@@ -1,0 +1,362 @@
+//! The race between HTTP/3 and TCP on tokio's paused clock, with dials that end when the test says so.
+
+use crate::{
+  Error, ErrorKind, Phase, RetryClass,
+  race::{Dial, Other, QuicDial, Race, Won, counts},
+};
+use agnostic_lite::tokio::TokioRuntime;
+use std::{
+  cell::Cell,
+  future::Future,
+  pin::{Pin, pin},
+  rc::Rc,
+  sync::Arc,
+  task::{Context, Poll},
+  time::Duration,
+};
+use tokio::time::{Instant, Sleep, sleep_until, timeout};
+
+/// The moments at which something happens, in milliseconds.
+const MOMENTS: [u64; 12] = [0, 1, 50, 99, 100, 101, 150, 199, 200, 201, 300, 5_000];
+
+/// Behind everything that ends at all.
+const LONG: Duration = Duration::from_secs(60);
+
+/// How a dial ends, and after how many milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+  Ready(u64),
+  Fails(u64, ErrorKind),
+  Never,
+}
+
+impl End {
+  /// When it ends, for a dial that began at `since`.
+  fn at(self, since: Instant) -> Option<Instant> {
+    match self {
+      Self::Ready(ms) | Self::Fails(ms, _) => Some(since + Duration::from_millis(ms)),
+      Self::Never => None,
+    }
+  }
+
+  fn result(self) -> Result<(), Error> {
+    match self {
+      Self::Fails(_, kind) => Err(Error::new(kind, RetryClass::Unprocessed)),
+      Self::Ready(_) | Self::Never => Ok(()),
+    }
+  }
+}
+
+/// A moment, and what wakes whoever waits for it.
+struct Clock {
+  at: Option<Instant>,
+  sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl Clock {
+  fn new(at: Option<Instant>) -> Self {
+    Self { at, sleep: None }
+  }
+
+  fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    match self.at {
+      Some(at) if Instant::now() >= at => Poll::Ready(()),
+      Some(at) => {
+        let sleep = self.sleep.get_or_insert_with(|| Box::pin(sleep_until(at)));
+        sleep.as_mut().poll(cx)
+      }
+      None => Poll::Pending,
+    }
+  }
+}
+
+/// A dial over HTTP/3. As the real one it knows what has come back as of its last poll.
+struct Quic {
+  end: End,
+  ends: Clock,
+  hears: Clock,
+  heard: bool,
+}
+
+impl Quic {
+  fn new(end: End, heard: Option<u64>) -> Self {
+    let since = Instant::now();
+    Self {
+      end,
+      ends: Clock::new(end.at(since)),
+      hears: Clock::new(heard.map(|ms| since + Duration::from_millis(ms))),
+      heard: false,
+    }
+  }
+}
+
+impl Future for Quic {
+  type Output = Result<(), Error>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
+    if !this.heard {
+      this.heard = this.hears.poll(cx).is_ready();
+    }
+    this.ends.poll(cx).map(|()| this.end.result())
+  }
+}
+
+impl QuicDial<()> for Quic {
+  fn heard(&self) -> bool {
+    self.heard
+  }
+}
+
+/// A dial over TCP that begins now. `token` lives as long as it does.
+fn tcp(end: End, token: Arc<()>) -> Dial<()> {
+  let mut ends = Clock::new(end.at(Instant::now()));
+  Box::pin(async move {
+    let _token = token;
+    std::future::poll_fn(|cx| ends.poll(cx)).await;
+    end.result()
+  })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+  Quic,
+  Tcp,
+  ErrorOfTcp,
+  Pending,
+}
+
+/// What the race says about the side that was not first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rest {
+  /// HTTP/3 was first, or there is no result.
+  Unsaid,
+  UnderWay,
+  /// It has failed, and that counts.
+  Failed,
+  /// It has failed, and that does not count.
+  Nothing,
+}
+
+/// What is known of the origin when both sides are over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Learnt {
+  Nothing,
+  Failed,
+  /// Nothing. A late connection is ready at this moment.
+  Offered(u64),
+  /// Nothing: HTTP/3 never ends.
+  Open,
+}
+
+/// One line of the table. All moments are in milliseconds from the start of the race.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Line {
+  tcp_begun: Option<u64>,
+  outcome: Outcome,
+  moment: Option<u64>,
+  rest: Rest,
+  learnt: Learnt,
+}
+
+impl Line {
+  fn numbers(&self) -> [u32; 6] {
+    let or_none = |ms: Option<u64>| ms.map_or(u32::MAX, |ms| ms as u32);
+    let (learnt, offered) = match self.learnt {
+      Learnt::Nothing => (0, None),
+      Learnt::Failed => (1, None),
+      Learnt::Offered(at) => (2, Some(at)),
+      Learnt::Open => (3, None),
+    };
+    [
+      or_none(self.tcp_begun),
+      self.outcome as u32,
+      or_none(self.moment),
+      self.rest as u32,
+      learnt,
+      or_none(offered),
+    ]
+  }
+}
+
+/// What the rules say. `tcp` counts from the moment at which TCP begins.
+///
+/// - TCP begins when HTTP/3 fails, after 100 ms if no packet has come back by then, or after 200 ms.
+///   A packet at 100 ms has come back. If HTTP/3 is ready by then, or in that moment, TCP does not
+///   begin at all.
+/// - The first that is ready is the result, and HTTP/3 if both are ready in one moment.
+/// - One that fails waits for the other. If both have failed the error is that of TCP, at the moment of
+///   the later failure.
+/// - HTTP/3 has failed at this origin if TCP was ready and HTTP/3 was not in the end, but for a failure
+///   of the kind `Connect` before anything was heard.
+fn expected(quic: End, heard: Option<u64>, tcp: End) -> Line {
+  let heard_by = |at: u64| heard.is_some_and(|heard| heard <= at);
+  let alone = if heard_by(100) { 200 } else { 100 };
+  let tcp_begun = match quic {
+    End::Ready(at) if at <= alone => None,
+    End::Fails(at, _) => Some(at.min(alone)),
+    End::Ready(_) | End::Never => Some(alone),
+  };
+  let line = |outcome, moment, rest, learnt| Line {
+    tcp_begun,
+    outcome,
+    moment,
+    rest,
+    learnt,
+  };
+  let first = |at| line(Outcome::Quic, Some(at), Rest::Unsaid, Learnt::Nothing);
+  let pending = line(Outcome::Pending, None, Rest::Unsaid, Learnt::Nothing);
+  let Some(begun) = tcp_begun else {
+    let End::Ready(at) = quic else {
+      unreachable!("TCP always begins behind a failure");
+    };
+    return first(at);
+  };
+  let counts = match quic {
+    End::Fails(at, kind) => kind != ErrorKind::Connect || heard_by(at),
+    End::Ready(_) | End::Never => false,
+  };
+  let (rest, learnt) = if counts {
+    (Rest::Failed, Learnt::Failed)
+  } else {
+    (Rest::Nothing, Learnt::Nothing)
+  };
+  match (quic, tcp) {
+    (End::Ready(at), End::Ready(after)) if at <= begun + after => first(at),
+    (End::Ready(at), End::Ready(after)) => line(
+      Outcome::Tcp,
+      Some(begun + after),
+      Rest::UnderWay,
+      Learnt::Offered(at),
+    ),
+    (End::Fails(at, _), End::Ready(after)) if at <= begun + after => {
+      line(Outcome::Tcp, Some(begun + after), rest, learnt)
+    }
+    (End::Fails(..), End::Ready(after)) => {
+      line(Outcome::Tcp, Some(begun + after), Rest::UnderWay, learnt)
+    }
+    (End::Never, End::Ready(after)) => line(
+      Outcome::Tcp,
+      Some(begun + after),
+      Rest::UnderWay,
+      Learnt::Open,
+    ),
+    (End::Ready(at), End::Fails(..) | End::Never) => first(at),
+    (End::Fails(at, _), End::Fails(after, _)) => line(
+      Outcome::ErrorOfTcp,
+      Some(at.max(begun + after)),
+      Rest::Unsaid,
+      Learnt::Nothing,
+    ),
+    (End::Never, End::Fails(..) | End::Never) | (End::Fails(..), End::Never) => pending,
+  }
+}
+
+/// What the race does.
+async fn seen(quic: End, heard: Option<u64>, over_tcp: End) -> Line {
+  let since = Instant::now();
+  let elapsed = || since.elapsed().as_millis() as u64;
+  let tcp_begun = Rc::new(Cell::new(None));
+  let token = Arc::new(());
+  let start = {
+    let (tcp_begun, token) = (Rc::clone(&tcp_begun), Arc::clone(&token));
+    move || {
+      tcp_begun.set(Some(elapsed()));
+      tcp(over_tcp, token)
+    }
+  };
+  let race = Race::<TokioRuntime, (), (), _>::new(Box::pin(Quic::new(quic, heard)), start);
+  let mut race = pin!(race);
+  let result = timeout(LONG, race.as_mut()).await;
+  let moment = result.is_ok().then(elapsed);
+  let (outcome, rest, learnt) = match result {
+    Err(_) => (Outcome::Pending, Rest::Unsaid, Learnt::Nothing),
+    Ok(Err(error)) => {
+      assert_eq!(error.kind(), ErrorKind::Tls, "the error is that of TCP");
+      (Outcome::ErrorOfTcp, Rest::Unsaid, Learnt::Nothing)
+    }
+    Ok(Ok(Won::Quic(()))) => {
+      assert_eq!(Arc::strong_count(&token), 1, "the dial over TCP is dropped");
+      (Outcome::Quic, Rest::Unsaid, Learnt::Nothing)
+    }
+    Ok(Ok(Won::Tcp((), Other::Failed))) => (Outcome::Tcp, Rest::Failed, Learnt::Failed),
+    Ok(Ok(Won::Tcp((), Other::Nothing))) => (Outcome::Tcp, Rest::Nothing, Learnt::Nothing),
+    Ok(Ok(Won::Tcp((), Other::UnderWay(mut quic)))) => {
+      let end = timeout(LONG, quic.as_mut()).await;
+      let learnt = match end {
+        Ok(Ok(())) => Learnt::Offered(elapsed()),
+        Ok(Err(error)) if counts(quic.heard(), &error) => Learnt::Failed,
+        Ok(Err(_)) => Learnt::Nothing,
+        Err(_) => Learnt::Open,
+      };
+      (Outcome::Tcp, Rest::UnderWay, learnt)
+    }
+  };
+  Line {
+    tcp_begun: tcp_begun.get(),
+    outcome,
+    moment,
+    rest,
+    learnt,
+  }
+}
+
+/// Every order in which the two sides can end, and the first packet can come back.
+#[tokio::test(start_paused = true)]
+async fn every_order() {
+  /// Of the whole table, as it was written from the rules alone.
+  const DIGEST: u64 = 0xf6b4_e20d_e324_d53e;
+
+  let ready = MOMENTS.map(End::Ready);
+  let fails = |kind| MOMENTS.map(|ms| End::Fails(ms, kind));
+  let timed_out = ErrorKind::Timeout(Phase::Connect);
+  let quic = [
+    &ready[..],
+    &fails(ErrorKind::Connect),
+    &fails(timed_out),
+    &[End::Never],
+  ]
+  .concat();
+  let heard = [&MOMENTS.map(Some)[..], &[None]].concat();
+  let tcp = [&ready[..], &fails(ErrorKind::Tls), &[End::Never]].concat();
+
+  let mut lines = 0_usize;
+  let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+  for &quic in &quic {
+    for &heard in &heard {
+      for &tcp in &tcp {
+        let line = expected(quic, heard, tcp);
+        assert_eq!(
+          seen(quic, heard, tcp).await,
+          line,
+          "HTTP/3 {quic:?}, heard {heard:?}, TCP {tcp:?}"
+        );
+        lines += 1;
+        // FNV-1a.
+        for octet in line.numbers().into_iter().flat_map(u32::to_le_bytes) {
+          digest = (digest ^ u64::from(octet)).wrapping_mul(0x0100_0000_01b3);
+        }
+      }
+    }
+  }
+  assert_eq!(lines, 12_025);
+  assert_eq!(digest, DIGEST, "the table itself has changed: {digest:#x}");
+}
+
+/// What can be said by anybody on the path, or by our own system, says nothing about an origin.
+#[test]
+fn counts_is_for_the_origin() {
+  let error = |kind| Error::new(kind, RetryClass::Unprocessed);
+  assert!(!counts(false, &error(ErrorKind::Connect)));
+  assert!(counts(true, &error(ErrorKind::Connect)));
+  for kind in [
+    ErrorKind::Timeout(Phase::Connect),
+    ErrorKind::Tls,
+    ErrorKind::OtherVersion,
+    ErrorKind::Resolve,
+  ] {
+    for heard in [false, true] {
+      assert!(counts(heard, &error(kind)), "{kind:?}, heard: {heard}");
+    }
+  }
+}
