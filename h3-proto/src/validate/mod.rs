@@ -219,13 +219,19 @@ pub(crate) fn parse_content_length(bytes: &[u8]) -> Option<u64> {
 ///   `:path` (and for `http`/`https`, a non-empty `:authority` or `host`, equal
 ///   if both are present); **CONNECT** = only `:method` + `:authority` (no
 ///   `:scheme`/`:path`); **Extended CONNECT** (`:method`=CONNECT + `:protocol`) =
-///   `:protocol` + `:scheme`/`:path`/`:authority` (RFC 8441/9220);
+///   `:protocol` + `:scheme`/`:path`/`:authority` (RFC 8441/9220, following the
+///   same `http`/`https` authority and `host` rules);
 /// - **Response/Interim:** `:status` required (exactly three ASCII digits in the
 ///   `1xx`–`5xx` classes); an interim status is `1xx`; a final status is `2xx`–`5xx`;
 /// - **Field rules (§4.2):** reject `Connection`/`Keep-Alive`/`Proxy-Connection`/
 ///   `Transfer-Encoding`/`Upgrade`; `TE` may only be `trailers`; field names must
 ///   be lowercase;
 /// - **Trailers:** no pseudo-headers; no connection-specific fields.
+///
+/// When a decoded `http`/`https` request carries both `:authority` and `host`,
+/// `:authority` values longer than 264 octets cannot be verified equal and are
+/// rejected with [`H3Error::MessageError`]; without a `host` field, longer
+/// `:authority` values remain accepted.
 pub fn validate(kind: MessageKind, headers: &mut HeaderSet<'_>) -> Result<(), H3Error> {
   validate_with(
     kind,
@@ -265,6 +271,11 @@ pub(crate) fn validate_connection(
   )
 }
 
+/// Maximum `:authority` length copied onto the stack for direct octet
+/// comparison against `host` in a decoded field section (253-octet DNS name,
+/// optional trailing dot, and `:65535`, rounded up).
+const MAX_AUTHORITY_COMPARE: usize = 264;
+
 fn validate_with(
   kind: MessageKind,
   headers: &mut HeaderSet<'_>,
@@ -274,9 +285,9 @@ fn validate_with(
   response_to_connect: bool,
 ) -> Result<ValidatedSection, H3Error> {
   let mut scan = Scan::default();
-  let start_cursor = headers.cursor();
-  let mut authority_line: usize = 0;
-  let mut host_line: usize = 0;
+  let mut auth_buf = [0u8; MAX_AUTHORITY_COMPARE];
+  let mut auth_len: usize = 0;
+  let mut auth_overlong = false;
   let mut stream_err: Option<H3Error> = None;
   let mut line_count: usize = 0;
   let mut decoded_bytes: usize = 0;
@@ -313,7 +324,12 @@ fn validate_with(
           let had_authority = scan.authority;
           record_pseudo(&mut scan, pseudo, value);
           if !had_authority && scan.authority {
-            authority_line = line_count;
+            if let Some(dst) = auth_buf.get_mut(..value.len()) {
+              dst.copy_from_slice(value);
+              auth_len = value.len();
+            } else {
+              auth_overlong = true;
+            }
           }
         } else {
           // A regular field: enforce the §4.2 field rules inline.
@@ -326,7 +342,9 @@ fn validate_with(
           }
           if name == "host" {
             record_host(&mut scan, value);
-            host_line = line_count;
+            if scan.authority && (auth_overlong || auth_buf.get(..auth_len) != Some(value)) {
+              scan.host_mismatch = true;
+            }
           }
           if name == "content-length" {
             // RFC 9110 §6.5.1: inbound trailers ignore Content-Length.
@@ -367,19 +385,6 @@ fn validate_with(
   }
   if let Some(err) = stream_err {
     return Err(err);
-  }
-  if host_line != 0
-    && authority_line != 0
-    && kind == MessageKind::Request
-    && scan.scheme_requires_authority
-    && scan.method != Some(MethodKind::Connect)
-    && !headers.values_equal_at(
-      start_cursor,
-      authority_line.saturating_sub(1),
-      host_line.saturating_sub(1),
-    )
-  {
-    scan.host_mismatch = true;
   }
   finish_with_capsule(&scan, kind, capsule_rules)?;
   let is_connect = scan.method == Some(MethodKind::Connect);
@@ -572,7 +577,7 @@ impl OutboundScan {
   #[inline]
   pub(crate) const fn needs_authority_host_match(&self, kind: MessageKind) -> bool {
     matches!(kind, MessageKind::Request)
-      && !matches!(self.scan.method, Some(MethodKind::Connect))
+      && (!matches!(self.scan.method, Some(MethodKind::Connect)) || self.scan.protocol.is_some())
       && self.scan.scheme_requires_authority
       && self.scan.authority
       && self.scan.saw_host
@@ -898,16 +903,22 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
       // request takes the normal-method origin form (:scheme + :path +
       // :authority). For Capsule Protocol tokens (`connect-udp`, `connect-ip`),
       // RFC 9297 §3.2 additionally forbids `content-length`, `content-type`,
-      // and `transfer-encoding`.
-      if scan.scheme
+      // and `transfer-encoding`. For `http` and `https` (RFC 8441 §4),
+      // `:authority` must be non-empty, `host` must not be empty or repeated,
+      // and if `host` is present it must match `:authority`.
+      if !(scan.scheme
         && scan.path
         && scan.authority
-        && !(matches!(proto, ProtocolKind::Datagram) && scan.forbidden_capsule_hdr)
+        && !(matches!(proto, ProtocolKind::Datagram) && scan.forbidden_capsule_hdr))
       {
-        Ok(())
-      } else {
-        Err(H3Error::MessageError)
+        return Err(H3Error::MessageError);
       }
+      if scan.scheme_requires_authority
+        && (scan.authority_empty || scan.host_empty || scan.dup_host || scan.host_mismatch)
+      {
+        return Err(H3Error::MessageError);
+      }
+      Ok(())
     } else {
       // Plain CONNECT (RFC 9114 §4.3.1): exactly :method + :authority — no
       // :scheme, no :path.

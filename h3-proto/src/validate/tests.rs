@@ -1232,3 +1232,291 @@ fn authority_host_octet_comparison_boundaries_both_directions() {
     }
   }
 }
+
+#[test]
+fn authority_host_264_and_265_octet_boundary() {
+  let check_outbound = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, usize) {
+    let counting = CountingHeaders {
+      pairs,
+      passes: core::cell::Cell::new(0),
+    };
+    let mut out = OutboundScan::new();
+    counting
+      .for_each(&mut |field| out.observe(field.name(), field.value()))
+      .unwrap();
+    let res = out
+      .finish_headers(&counting, MessageKind::Request, false, false)
+      .map_err(|e| match e {
+        crate::Error::Protocol(h3) => h3,
+        other => panic!("unexpected outbound error: {other:?}"),
+      });
+    (res, counting.passes.get())
+  };
+
+  let check_huffman_inbound = |auth: &str, host: &str| -> Result<(), H3Error> {
+    let wire = huffman_request_section(auth, host);
+    let mut scratch = std::vec![0u8; 4096];
+    let mut hs = decode_field_section_into(&wire, scratch.as_mut_slice()).expect("decode");
+    validate(MessageKind::Request, &mut hs)
+  };
+
+  // 264 octets: exact stack buffer limit — equal accepted, last-octet diff rejected.
+  let eq_264 = "0".repeat(264);
+  let mut diff_264 = "0".repeat(263);
+  diff_264.push('1');
+  let eq_264_pairs = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", eq_264.as_str()),
+    (":path", "/"),
+    ("host", eq_264.as_str()),
+  ];
+  assert_eq!(check(MessageKind::Request, &eq_264_pairs), Ok(()));
+  assert_eq!(check_huffman_inbound(&eq_264, &eq_264), Ok(()));
+  assert_eq!(check_outbound(&eq_264_pairs).0, Ok(()));
+
+  let diff_264_pairs = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", eq_264.as_str()),
+    (":path", "/"),
+    ("host", diff_264.as_str()),
+  ];
+  assert_eq!(
+    check(MessageKind::Request, &diff_264_pairs),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(
+    check_huffman_inbound(&eq_264, &diff_264),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(
+    check_outbound(&diff_264_pairs).0,
+    Err(H3Error::MessageError)
+  );
+
+  // 265 octets with an equal `host`: decoded section refuses with H3_MESSAGE_ERROR,
+  // while outbound window comparison still accepts equal octets.
+  let eq_265 = "0".repeat(265);
+  let eq_265_pairs = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", eq_265.as_str()),
+    (":path", "/"),
+    ("host", eq_265.as_str()),
+  ];
+  assert_eq!(
+    check(MessageKind::Request, &eq_265_pairs),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(
+    check_huffman_inbound(&eq_265, &eq_265),
+    Err(H3Error::MessageError)
+  );
+  assert_eq!(check_outbound(&eq_265_pairs).0, Ok(()));
+
+  // 265 octets without `host`: accepted in both directions (and single-pass outbound).
+  let no_host_265 = [
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", eq_265.as_str()),
+    (":path", "/"),
+  ];
+  assert_eq!(check(MessageKind::Request, &no_host_265), Ok(()));
+  assert_eq!(check_outbound(&no_host_265), (Ok(()), 1));
+}
+
+#[test]
+fn extended_connect_authority_and_host_rules() {
+  let check_both = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, Result<(), H3Error>) {
+    let inbound = check(MessageKind::Request, pairs);
+    let mut out = OutboundScan::new();
+    for &(k, v) in pairs {
+      out.observe(k, v.as_bytes());
+    }
+    let outbound = out
+      .finish_headers(pairs, MessageKind::Request, false, false)
+      .map_err(|e| match e {
+        crate::Error::Protocol(h3) => h3,
+        other => panic!("unexpected outbound error: {other:?}"),
+      });
+    (inbound, outbound)
+  };
+
+  let auth_264 = "a".repeat(264);
+  let auth_265 = "a".repeat(265);
+
+  let good_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "websocket https with equal host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "example.com"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "websocket http with equal host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "http"),
+        (":path", "/chat"),
+        (":authority", "example.com:8080"),
+        ("host", "example.com:8080"),
+      ],
+    ),
+    (
+      "connect-udp https with equal host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+        (":authority", "proxy.example"),
+        ("host", "proxy.example"),
+      ],
+    ),
+    (
+      "websocket https with 264-octet equal host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", auth_264.as_str()),
+        ("host", auth_264.as_str()),
+      ],
+    ),
+    (
+      "websocket https with 265-octet authority and no host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", auth_265.as_str()),
+      ],
+    ),
+    (
+      "plain CONNECT unchanged",
+      &[
+        (":method", "CONNECT"),
+        (":authority", "example.com:443"),
+        ("host", "other.example:443"),
+      ],
+    ),
+  ];
+  for &(label, pairs) in good_cases {
+    assert_eq!(
+      check_both(pairs),
+      (Ok(()), Ok(())),
+      "{label} must succeed on both inbound and outbound"
+    );
+  }
+
+  let bad_cases: &[(&str, &[(&str, &str)])] = &[
+    (
+      "websocket https with different host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "a.example"),
+        ("host", "b.example"),
+      ],
+    ),
+    (
+      "websocket HTTP uppercase with different host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "HTTP"),
+        (":path", "/chat"),
+        (":authority", "a.example"),
+        ("host", "b.example"),
+      ],
+    ),
+    (
+      "connect-udp https with different host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":path", "/.well-known/masque/udp/192.0.2.1/443/"),
+        (":authority", "a.example"),
+        ("host", "b.example"),
+      ],
+    ),
+    (
+      "websocket https with empty host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "example.com"),
+        ("host", ""),
+      ],
+    ),
+    (
+      "websocket https with duplicate host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", "example.com"),
+        ("host", "example.com"),
+        ("host", "example.com"),
+      ],
+    ),
+    (
+      "websocket https with empty authority",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", ""),
+      ],
+    ),
+    (
+      "websocket https with empty authority and non-empty host",
+      &[
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "https"),
+        (":path", "/chat"),
+        (":authority", ""),
+        ("host", "example.com"),
+      ],
+    ),
+  ];
+  for &(label, pairs) in bad_cases {
+    assert_eq!(
+      check_both(pairs),
+      (Err(H3Error::MessageError), Err(H3Error::MessageError)),
+      "{label} must fail with H3_MESSAGE_ERROR on both inbound and outbound"
+    );
+  }
+
+  // Extended CONNECT with 265-octet `:authority` and equal `host`: inbound refuses,
+  // outbound window comparison accepts.
+  let ext_265_eq = [
+    (":method", "CONNECT"),
+    (":protocol", "websocket"),
+    (":scheme", "https"),
+    (":path", "/chat"),
+    (":authority", auth_265.as_str()),
+    ("host", auth_265.as_str()),
+  ];
+  assert_eq!(
+    check_both(&ext_265_eq),
+    (Err(H3Error::MessageError), Ok(()))
+  );
+}
