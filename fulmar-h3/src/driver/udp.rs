@@ -6,8 +6,11 @@ use std::{
   task::{Context, Poll, ready},
 };
 
-/// Requested kernel UDP send and receive socket buffer size in octets (1 MiB).
-const SOCKET_BUFFER_BYTES: usize = 1024 * 1024;
+/// Requested kernel UDP send and receive socket buffer size for clients (1 MiB).
+pub(crate) const CLIENT_SOCKET_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Requested kernel UDP send and receive socket buffer size for servers (2 MiB).
+pub(crate) const SERVER_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// A runtime that can drive HTTP/3. Sealed, so that what it asks of a runtime can change.
 pub trait Udp: sealed::Udp {}
@@ -32,8 +35,9 @@ pub(crate) mod sealed {
 
   /// Private non-blocking UDP socket interface wrapping `quinn-udp` without exposing it.
   pub trait UdpIo: Send + Sync + Unpin + 'static {
-    /// Wraps a bound standard UDP socket, setting it non-blocking and configuring UDP offloads.
-    fn from_std(socket: std::net::UdpSocket) -> io::Result<Self>
+    /// Wraps a bound standard UDP socket, setting it non-blocking, requesting `buffer_bytes` for
+    /// kernel send and receive buffers, and configuring UDP offloads.
+    fn from_std(socket: std::net::UdpSocket, buffer_bytes: usize) -> io::Result<Self>
     where
       Self: Sized;
 
@@ -85,11 +89,11 @@ pub struct TokioSocket {
 }
 
 impl sealed::UdpIo for TokioSocket {
-  fn from_std(socket: std::net::UdpSocket) -> io::Result<Self> {
+  fn from_std(socket: std::net::UdpSocket, buffer_bytes: usize) -> io::Result<Self> {
     socket.set_nonblocking(true)?;
     let state = quinn_udp::UdpSocketState::new((&socket).into())?;
-    let _ = state.set_send_buffer_size((&socket).into(), SOCKET_BUFFER_BYTES);
-    let _ = state.set_recv_buffer_size((&socket).into(), SOCKET_BUFFER_BYTES);
+    let _ = state.set_send_buffer_size((&socket).into(), buffer_bytes);
+    let _ = state.set_recv_buffer_size((&socket).into(), buffer_bytes);
     let send_buf = state.send_buffer_size((&socket).into()).ok();
     let recv_buf = state.recv_buffer_size((&socket).into()).ok();
     fulmar_trace::debug!(
@@ -98,7 +102,7 @@ impl sealed::UdpIo for TokioSocket {
       max_gso = state.max_gso_segments(),
       gro = state.gro_segments(),
       may_fragment = state.may_fragment(),
-      "configured client UDP socket"
+      "configured UDP socket"
     );
     let io = ::tokio::net::UdpSocket::from_std(socket)?;
     Ok(Self { io, state })
