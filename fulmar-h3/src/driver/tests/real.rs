@@ -4,6 +4,8 @@ use super::{
   ClosedLog, EchoHandler, SERVER_NAME, ServerTask, TestCerts, make_certs, make_client_config,
   make_server_config, run_echo,
 };
+#[cfg(feature = "smol")]
+use crate::driver::owner::PollMode;
 use crate::{
   ClientConnection, ClientDriver, Connecting, Limits, ServerEndpoint, ServerOptions, Udp,
   driver::{
@@ -28,8 +30,6 @@ use fulmar_net::LazyTimer;
 use fulmar_proto::{
   Error, ErrorKind, Request, Response, RetryClass, StatusCode, Timeouts, Version,
 };
-#[cfg(feature = "smol")]
-use crate::driver::owner::PollMode;
 #[cfg(feature = "smol")]
 use std::task::Wake;
 use std::{
