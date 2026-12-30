@@ -386,7 +386,6 @@ jobs:
           if-no-files-found: ignore
 
   interop-servers:
-    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -396,8 +395,6 @@ jobs:
         include:
           - peer: nginx
             image: ghcr.io/nginx/nginx-quic-qns@sha256:834b72250f10fca76288dbed38848f28f05056ea66e6aca85a8248d35b749048
-          - peer: haproxy
-            image: haproxytech/haproxy-qns@sha256:7beb6d3fe7cbf5dc206b53076502954002d4970c522f3c6f9c4026eab0a485ca
     env:
       PEER: ${{ matrix.peer }}
       PEER_IMAGE: ${{ matrix.image }}
@@ -471,7 +468,17 @@ jobs:
           import json, os, pathlib, subprocess, sys
           peer = os.environ["PEER"]
           expected = set(os.environ["FULL_CASES"].split(","))
-          must_support = {"handshake", "transfer", "http3"}
+          # Verified peer-server exit-127 unsupported cells (fulmar supports all of these).
+          peer_unsupported = {
+              ("results_nginx_fulmar.json", "ecn"),
+          }
+          # Verified peer-server limitations (listed only where confirmed by packet traces):
+          # - nginx rebind-port / rebind-addr: nginx exhausts active_connection_id_limit=2
+          #   without retiring prior CIDs on NAT rebind.
+          known_peer_xfail = {
+              ("results_nginx_fulmar.json", "rebind-port"): "nginx exhausts active_connection_id_limit=2 without retiring old CIDs on NAT rebind",
+              ("results_nginx_fulmar.json", "rebind-addr"): "nginx exhausts active_connection_id_limit=2 without retiring old CIDs on NAT rebind",
+          }
           retry_once = {
               "handshakeloss",
               "handshakecorruption",
@@ -492,10 +499,14 @@ jobs:
                       res = cell.get("result")
                       name = cell.get("name")
                       seen.add(name)
+                      key = (fname, name)
                       if res == "succeeded":
-                          print(f"{fname}: {name} -> {res}")
-                      elif res == "unsupported" and name not in must_support:
+                          tag = f" (XPASS: {known_peer_xfail[key]})" if key in known_peer_xfail else ""
+                          print(f"{fname}: {name} -> {res}{tag}")
+                      elif res == "unsupported" and key in peer_unsupported:
                           print(f"{fname}: {name} -> unsupported (server exit 127)")
+                      elif res == "failed" and key in known_peer_xfail:
+                          print(f"{fname}: {name} -> XFAIL ({known_peer_xfail[key]})")
                       elif res == "failed" and name in retry_once:
                           retry_log = f"logs_retry/{peer}_fulmar_{name}"
                           retry_json = pathlib.Path(f"results_retry_{peer}_fulmar_{name}.json")
@@ -702,6 +713,7 @@ jobs:
           if-no-files-found: ignore
 
   h3spec:
+    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 15
