@@ -452,10 +452,10 @@ mod shared {
           let h3_origin = h3_origin.clone();
           async move {
             if let Some(client) = tcp_client {
-              client.send_request(req).await.unwrap()
+              client.send_request(req).await.map_err(Error::from)
             } else {
-              let conn = R::checkout_h3(h3_pool.unwrap(), &h3_origin).await.unwrap();
-              conn.send_request(req).await.unwrap()
+              let conn = R::checkout_h3(h3_pool.unwrap(), &h3_origin).await?;
+              conn.send_request(req).await.map_err(Error::from)
             }
           }
         };
@@ -467,7 +467,8 @@ mod shared {
             .unwrap()
             .with_body(msg.clone()),
         )
-        .await;
+        .await
+        .unwrap_or_else(|err| panic!("{loop_kind:?} {door:?} echo failed: {err:?}"));
         assert_eq!(resp.status(), StatusCode::OK, "{loop_kind:?} {door:?} echo");
         assert_eq!(
           resp.into_body().collect(1024).await.unwrap(),
@@ -481,7 +482,8 @@ mod shared {
             .with_expect_continue(true)
             .with_body("after-100"),
         )
-        .await;
+        .await
+        .unwrap_or_else(|err| panic!("{loop_kind:?} {door:?} 100 failed: {err:?}"));
         assert_eq!(resp.status(), StatusCode::OK, "{loop_kind:?} {door:?} 100");
         assert_eq!(resp.into_body().collect(1024).await.unwrap(), b"after-100");
 
@@ -491,7 +493,8 @@ mod shared {
             .unwrap()
             .with_body(vec![b'x'; 1024]),
         )
-        .await;
+        .await
+        .unwrap_or_else(|err| panic!("{loop_kind:?} {door:?} too-long failed: {err:?}"));
         assert_eq!(
           resp.status(),
           StatusCode::CONTENT_TOO_LARGE,
@@ -500,7 +503,13 @@ mod shared {
         let _ = resp.into_body().collect(1024).await;
 
         // (d) Handler that drops responder without answering -> 500 Internal Server Error.
-        let resp = send(Request::get(&format!("{base}/drop")).unwrap()).await;
+        let resp = send(
+          Request::get(&format!("{base}/drop"))
+            .unwrap()
+            .with_retry(false),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{loop_kind:?} {door:?} drop failed: {err:?}"));
         assert_eq!(
           resp.status(),
           StatusCode::INTERNAL_SERVER_ERROR,
@@ -508,23 +517,50 @@ mod shared {
         );
         let _ = resp.into_body().collect(1024).await;
 
-        // (e) Handler that panics -> 500 Internal Server Error (isolated under `serve_with_http3`),
-        //     and a follow-up request still succeeds.
-        if loop_kind == LoopKind::Serve {
-          let resp = send(Request::get(&format!("{base}/panic")).unwrap()).await;
-          assert_eq!(
-            resp.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{loop_kind:?} {door:?} panic"
-          );
-          let _ = resp.into_body().collect(1024).await;
+        // (e) Handler that panics:
+        //     - Under `LoopKind::Spawned` (all three doors), the spawned handler task unwinds and
+        //       drops its `Responder` while `ServerConnection` stays alive -> 500.
+        //     - Under `LoopKind::Serve`, HTTP/2 and HTTP/3 isolate panics per stream in
+        //       `run_shared_connection` -> 500 on the same connection; HTTP/1.1 runs inline on the
+        //       connection task (`run_h1_connection`), closing the connection while the server
+        //       continues answering follow-up requests.
+        if loop_kind == LoopKind::Spawned || loop_kind == LoopKind::Serve {
+          let panic_res = send(
+            Request::get(&format!("{base}/panic"))
+              .unwrap()
+              .with_retry(false),
+          )
+          .await;
+          if loop_kind == LoopKind::Serve && door == Door::Http11Tls {
+            match panic_res {
+              Err(_) => {}
+              Ok(resp) => {
+                assert_eq!(
+                  resp.status(),
+                  StatusCode::INTERNAL_SERVER_ERROR,
+                  "{loop_kind:?} {door:?} panic"
+                );
+                let _ = resp.into_body().collect(1024).await;
+              }
+            }
+          } else {
+            let resp = panic_res
+              .unwrap_or_else(|err| panic!("{loop_kind:?} {door:?} panic failed: {err:?}"));
+            assert_eq!(
+              resp.status(),
+              StatusCode::INTERNAL_SERVER_ERROR,
+              "{loop_kind:?} {door:?} panic"
+            );
+            let _ = resp.into_body().collect(1024).await;
+          }
 
           let resp = send(
             Request::post(&format!("{base}/after-panic"))
               .unwrap()
               .with_body("still-up"),
           )
-          .await;
+          .await
+          .unwrap_or_else(|err| panic!("{loop_kind:?} {door:?} after-panic failed: {err:?}"));
           assert_eq!(resp.status(), StatusCode::OK);
           assert_eq!(resp.into_body().collect(1024).await.unwrap(), b"still-up");
         }
@@ -823,8 +859,11 @@ mod shared {
     }));
 
     let make_h3_cfg = |local: Option<IpAddr>| {
-      let mut opts = H3ClientOptions::new(Arc::clone(&tls.quic_client))
-        .with_timeouts(Timeouts::client().with_connect(Some(Duration::from_secs(2))));
+      let mut opts = H3ClientOptions::new(Arc::clone(&tls.quic_client)).with_timeouts(
+        Timeouts::client()
+          .with_connect(Some(Duration::from_secs(2)))
+          .with_response_head(Some(Duration::from_secs(5))),
+      );
       if let Some(ip) = local {
         opts = opts.with_local_address(ip);
       }
@@ -838,18 +877,28 @@ mod shared {
       .unwrap();
     let h3_url = format!("https://127.0.0.1:{}", udp_addr.port());
     let tcp_url = format!("http://127.0.0.1:{}", tcp_addr.port());
-    let h3_1_done = StopSignal::new();
-    let h3_1_done_t = h3_1_done.clone();
+    let h3_1_res = Arc::new(Mutex::new(None::<Result<(), String>>));
+    let h3_1_res_t = Arc::clone(&h3_1_res);
     let h3_1_req_url = format!("{h3_url}/hold1");
     R::spawn_detached(Box::pin(async move {
-      let resp = h3_1
-        .send_request(Request::get(&h3_1_req_url).unwrap())
-        .await
-        .unwrap();
-      assert_eq!(resp.status(), StatusCode::OK);
-      let _ = resp.into_body().collect(64).await.unwrap();
-      drop(h3_1);
-      h3_1_done_t.trigger();
+      let outcome = async {
+        let resp = h3_1
+          .send_request(Request::get(&h3_1_req_url).unwrap())
+          .await
+          .map_err(|e| format!("h3 hold1 send: {e:?}"))?;
+        if resp.status() != StatusCode::OK {
+          return Err(format!("h3 hold1 status: {:?}", resp.status()));
+        }
+        let _ = resp
+          .into_body()
+          .collect(64)
+          .await
+          .map_err(|e| format!("h3 hold1 body: {e:?}"))?;
+        drop(h3_1);
+        Ok(())
+      }
+      .await;
+      *h3_1_res_t.lock().unwrap() = Some(outcome);
     }));
     wait_until::<R>(
       Duration::from_secs(5),
@@ -870,11 +919,17 @@ mod shared {
 
     // Release H3 #1 -> wait until its connection drops and frees the per-address slot.
     gate_1.trigger();
-    h3_1_done.wait().await;
+    wait_until::<R>(
+      Duration::from_secs(5),
+      || h3_1_res.lock().unwrap().is_some(),
+      "h3 hold1 finished",
+    )
+    .await;
+    h3_1_res.lock().unwrap().take().unwrap().unwrap();
 
     // Direction 2: TCP on 127.0.0.1 now takes the per-address slot; H3 on 127.0.0.1 is refused.
-    let tcp_1_done = StopSignal::new();
-    let tcp_1_done_t = tcp_1_done.clone();
+    let tcp_1_res = Arc::new(Mutex::new(None::<Result<(), String>>));
+    let tcp_1_res_t = Arc::clone(&tcp_1_res);
     let tcp_1_req_url = format!("{tcp_url}/hold2");
     let tcp_client =
       ClientHandle::<R::Net>::new(ClientOptions::new().with_versions(&[Version::Http11])).unwrap();
@@ -882,7 +937,7 @@ mod shared {
     let tcp_c_hold = tcp_client.clone();
     R::spawn_detached(Box::pin(async move {
       let deadline = Instant::now() + Duration::from_secs(5);
-      loop {
+      let outcome = loop {
         match tcp_c_hold
           .send_request(
             Request::get(&tcp_1_req_url)
@@ -894,24 +949,29 @@ mod shared {
           .await
         {
           Ok(resp) => {
-            assert_eq!(resp.status(), StatusCode::OK);
-            let _ = resp.into_body().collect(64).await.unwrap();
-            tcp_1_done_t.trigger();
-            return;
+            if resp.status() != StatusCode::OK {
+              break Err(format!("tcp hold2 status: {:?}", resp.status()));
+            }
+            let _ = resp.into_body().collect(64).await;
+            break Ok(());
           }
           Err(_) if Instant::now() < deadline => {
             let _ = <R::Net as Net>::Runtime::sleep(Duration::from_millis(10)).await;
           }
-          Err(err) => panic!("TCP failed after H3 released slot: {err:?}"),
+          Err(err) => break Err(format!("TCP failed after H3 released slot: {err:?}")),
         }
-      }
+      };
+      *tcp_1_res_t.lock().unwrap() = Some(outcome);
     }));
     wait_until::<R>(
       Duration::from_secs(5),
-      || entered.load(Ordering::SeqCst) >= 2,
+      || entered.load(Ordering::SeqCst) >= 2 || tcp_1_res.lock().unwrap().is_some(),
       "tcp hold2 entered",
     )
     .await;
+    if let Some(Err(msg)) = tcp_1_res.lock().unwrap().as_ref() {
+      panic!("{msg}");
+    }
 
     // H3 from same IP (127.0.0.1) is refused cleanly (GOAWAY / rejected).
     if let Ok(refused_h3) = connect_h3_raw::<R>(udp_addr, Arc::clone(&cfg_default)).await {
@@ -926,12 +986,19 @@ mod shared {
 
     // Release TCP hold2 -> wait until it finishes.
     gate_2.trigger();
-    tcp_1_done.wait().await;
+    wait_until::<R>(
+      Duration::from_secs(5),
+      || tcp_1_res.lock().unwrap().is_some(),
+      "tcp hold2 finished",
+    )
+    .await;
+    tcp_1_res.lock().unwrap().take().unwrap().unwrap();
     drop(tcp_client);
 
     // Global `max_connections = 2` test: fill BOTH global slots (from 127.0.0.1 and 127.0.0.2
-    // when available on loopback, e.g. Linux), park TCP on `wait_for_slot`, refuse an H3
-    // connection from 127.0.0.3 in between, then free slot 1 and verify TCP wakes and accepts!
+    // when available on loopback, e.g. Linux), force the TCP accept loop onto `wait_for_slot`,
+    // refuse an H3 connection from 127.0.0.3 in between, then free slot 1 and verify TCP wakes
+    // and accepts!
     let multi_loopback = UdpSocket::bind(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0)))
       .is_ok()
       && UdpSocket::bind(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 3), 0))).is_ok();
@@ -941,99 +1008,101 @@ mod shared {
       let cfg_ip3 = make_h3_cfg(Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3))));
 
       // Acquire slot 1 (H3 from 127.0.0.1) and slot 2 (H3 from 127.0.0.2).
-      let h3_s1_done = StopSignal::new();
-      let h3_s1_done_t = h3_s1_done.clone();
+      let h3_s1_res = Arc::new(Mutex::new(None::<Result<(), String>>));
+      let h3_s1_res_t = Arc::clone(&h3_s1_res);
       let h3_s1_url = format!("{h3_url}/hold3");
       R::spawn_detached(Box::pin(async move {
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        let outcome = loop {
           let Ok(conn) = connect_h3_raw::<R>(udp_addr, Arc::clone(&cfg_ip1)).await else {
-            assert!(Instant::now() < deadline);
+            if Instant::now() >= deadline {
+              break Err("h3 hold3 connect timed out".to_owned());
+            }
             let _ = <R::Net as Net>::Runtime::sleep(Duration::from_millis(10)).await;
             continue;
           };
           match conn.send_request(Request::get(&h3_s1_url).unwrap()).await {
             Ok(resp) => {
-              assert_eq!(resp.status(), StatusCode::OK);
-              let _ = resp.into_body().collect(64).await.unwrap();
+              if resp.status() != StatusCode::OK {
+                break Err(format!("h3 hold3 status: {:?}", resp.status()));
+              }
+              let _ = resp.into_body().collect(64).await;
               drop(conn);
-              h3_s1_done_t.trigger();
-              return;
+              break Ok(());
             }
             Err(_) if Instant::now() < deadline => {
               let _ = <R::Net as Net>::Runtime::sleep(Duration::from_millis(10)).await;
             }
-            Err(err) => panic!("h3 hold3 failed: {err:?}"),
+            Err(err) => break Err(format!("h3 hold3 failed: {err:?}")),
           }
-        }
+        };
+        *h3_s1_res_t.lock().unwrap() = Some(outcome);
       }));
       wait_until::<R>(
         Duration::from_secs(5),
-        || entered.load(Ordering::SeqCst) >= 3,
+        || entered.load(Ordering::SeqCst) >= 3 || h3_s1_res.lock().unwrap().is_some(),
         "h3 hold3 entered",
       )
       .await;
+      if let Some(Err(msg)) = h3_s1_res.lock().unwrap().as_ref() {
+        panic!("{msg}");
+      }
 
-      let h3_s2_done = StopSignal::new();
-      let h3_s2_done_t = h3_s2_done.clone();
+      let h3_s2_res = Arc::new(Mutex::new(None::<Result<(), String>>));
+      let h3_s2_res_t = Arc::clone(&h3_s2_res);
       let h3_s2_url = format!("{h3_url}/hold4");
       R::spawn_detached(Box::pin(async move {
-        let conn = connect_h3_raw::<R>(udp_addr, cfg_ip2).await.unwrap();
-        let resp = conn
-          .send_request(Request::get(&h3_s2_url).unwrap())
-          .await
-          .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let _ = resp.into_body().collect(64).await.unwrap();
-        drop(conn);
-        h3_s2_done_t.trigger();
+        let outcome = async {
+          let conn = connect_h3_raw::<R>(udp_addr, cfg_ip2)
+            .await
+            .map_err(|e| format!("h3 hold4 connect: {e:?}"))?;
+          let resp = conn
+            .send_request(Request::get(&h3_s2_url).unwrap())
+            .await
+            .map_err(|e| format!("h3 hold4 send: {e:?}"))?;
+          if resp.status() != StatusCode::OK {
+            return Err(format!("h3 hold4 status: {:?}", resp.status()));
+          }
+          let _ = resp
+            .into_body()
+            .collect(64)
+            .await
+            .map_err(|e| format!("h3 hold4 body: {e:?}"))?;
+          drop(conn);
+          Ok(())
+        }
+        .await;
+        *h3_s2_res_t.lock().unwrap() = Some(outcome);
       }));
       wait_until::<R>(
         Duration::from_secs(5),
-        || entered.load(Ordering::SeqCst) >= 4,
+        || entered.load(Ordering::SeqCst) >= 4 || h3_s2_res.lock().unwrap().is_some(),
         "h3 hold4 entered",
       )
       .await;
+      if let Some(Err(msg)) = h3_s2_res.lock().unwrap().as_ref() {
+        panic!("{msg}");
+      }
 
       // Now BOTH global slots are occupied (`active == 2 == max_connections`).
-      // Connect a TCP client so `tcp_loop` parks on `wait_for_slot` (and sits ready on backlog).
-      let tcp_waiter_ok = Arc::new(AtomicBool::new(false));
-      let tcp_waiter_flag = Arc::clone(&tcp_waiter_ok);
-      let tcp_waiter_done = StopSignal::new();
-      let tcp_waiter_done_t = tcp_waiter_done.clone();
-      let tcp_ok_url = format!("{tcp_url}/ok");
-      R::spawn_detached(Box::pin(async move {
-        let client = ClientHandle::<R::Net>::new(
-          ClientOptions::new()
-            .with_versions(&[Version::Http11])
-            .with_timeouts(Timeouts::client().with_response_head(Some(Duration::from_secs(5)))),
-        )
-        .unwrap();
-        let resp = client
-          .send_request(
-            Request::get(&tcp_ok_url)
-              .unwrap()
-              .with_field("connection", "close")
-              .unwrap()
-              .with_retry(false),
-          )
-          .await
-          .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
-        tcp_waiter_flag.store(true, Ordering::SeqCst);
-        tcp_waiter_done_t.trigger();
-      }));
-
-      // Let the TCP connect hit the listener while `active == 2`.
-      let _ = <R::Net as Net>::Runtime::sleep(Duration::from_millis(50)).await;
-      assert!(
-        !tcp_waiter_ok.load(Ordering::SeqCst),
-        "TCP must not be accepted while max_connections is full"
+      // Send one probe TCP connection so `run_tcp_accept_loop` consumes its in-flight
+      // `accept_next()`, sees `try_acquire == None`, drops the probe, and parks on
+      // `wait_for_slot()`.
+      let mut probe_tcp = <R::Net as Net>::TcpStream::connect(tcp_addr).await.unwrap();
+      let _ = probe_tcp
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await;
+      let mut probe_buf = [0u8; 64];
+      assert_eq!(
+        probe_tcp.read(&mut probe_buf).await.unwrap_or(0),
+        0,
+        "probe TCP connection must be dropped at capacity"
       );
+      drop(probe_tcp);
+      let _ = <R::Net as Net>::Runtime::sleep(Duration::from_millis(25)).await;
 
-      // Refuse an HTTP/3 connection from a 3rd IP (127.0.0.3) in between: must NOT steal TCP's
-      // `wait_for_slot` waker!
+      // Refuse an HTTP/3 connection from a 3rd IP (127.0.0.3) while TCP is parked on
+      // `wait_for_slot()`: HTTP/3 only uses `try_acquire` and must NOT steal TCP's waker.
       if let Ok(refused_h3) = connect_h3_raw::<R>(udp_addr, cfg_ip3).await {
         let res = refused_h3
           .send_request(Request::get(&format!("{h3_url}/ok")).unwrap())
@@ -1044,14 +1113,79 @@ mod shared {
         );
       }
 
+      // Queue a TCP client on the listener backlog while `run_tcp_accept_loop` is still parked on
+      // `wait_for_slot()`.
+      let tcp_waiter_res = Arc::new(Mutex::new(None::<Result<(), String>>));
+      let tcp_waiter_res_t = Arc::clone(&tcp_waiter_res);
+      let tcp_ok_url = format!("{tcp_url}/ok");
+      R::spawn_detached(Box::pin(async move {
+        let outcome = async {
+          let client = ClientHandle::<R::Net>::new(
+            ClientOptions::new()
+              .with_versions(&[Version::Http11])
+              .with_timeouts(Timeouts::client().with_response_head(Some(Duration::from_secs(5)))),
+          )
+          .map_err(|e| format!("tcp waiter client: {e:?}"))?;
+          let resp = client
+            .send_request(
+              Request::get(&tcp_ok_url)
+                .unwrap()
+                .with_field("connection", "close")
+                .unwrap()
+                .with_retry(false),
+            )
+            .await
+            .map_err(|e| format!("tcp waiter send: {e:?}"))?;
+          if resp.status() != StatusCode::OK {
+            return Err(format!("tcp waiter status: {:?}", resp.status()));
+          }
+          let body = resp
+            .into_body()
+            .collect(64)
+            .await
+            .map_err(|e| format!("tcp waiter body: {e:?}"))?;
+          if body != b"ok" {
+            return Err(format!("tcp waiter body mismatch: {body:?}"));
+          }
+          Ok(())
+        }
+        .await;
+        *tcp_waiter_res_t.lock().unwrap() = Some(outcome);
+      }));
+
+      let _ = <R::Net as Net>::Runtime::sleep(Duration::from_millis(50)).await;
+      assert!(
+        tcp_waiter_res.lock().unwrap().is_none(),
+        "TCP must remain queued while max_connections is full: {:?}",
+        tcp_waiter_res.lock().unwrap()
+      );
+
       // Free slot 1 (127.0.0.1) -> TCP wakes from `wait_for_slot`, accepts, and answers!
       gate_3.trigger();
-      h3_s1_done.wait().await;
-      tcp_waiter_done.wait().await;
-      assert!(tcp_waiter_ok.load(Ordering::SeqCst));
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_s1_res.lock().unwrap().is_some(),
+        "h3 hold3 finished",
+      )
+      .await;
+      h3_s1_res.lock().unwrap().take().unwrap().unwrap();
+
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || tcp_waiter_res.lock().unwrap().is_some(),
+        "tcp waiter accepted after slot freed",
+      )
+      .await;
+      tcp_waiter_res.lock().unwrap().take().unwrap().unwrap();
 
       gate_4.trigger();
-      h3_s2_done.wait().await;
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_s2_res.lock().unwrap().is_some(),
+        "h3 hold4 finished",
+      )
+      .await;
+      h3_s2_res.lock().unwrap().take().unwrap().unwrap();
     }
 
     stop.trigger();
@@ -1381,32 +1515,56 @@ mod shared {
     .unwrap();
     let h3_pool = R::make_h3_pool(dial, H3ClientOptions::default());
 
-    let tcp_failed = Arc::new(AtomicBool::new(false));
-    let tcp_failed_t = Arc::clone(&tcp_failed);
+    let tcp_res = Arc::new(Mutex::new(None::<Result<(), String>>));
+    let tcp_res_t = Arc::clone(&tcp_res);
     let tcp_url = format!("https://127.0.0.1:{}/hold", tcp_addr.port());
     R::spawn_detached(Box::pin(async move {
-      assert!(
-        tcp_client
-          .send_request(Request::get(&tcp_url).unwrap())
-          .await
-          .is_err()
-      );
-      tcp_failed_t.store(true, Ordering::SeqCst);
+      let outcome = match tcp_client
+        .send_request(Request::get(&tcp_url).unwrap().with_retry(false))
+        .await
+      {
+        Err(_) => Ok(()),
+        Ok(resp) => Err(format!(
+          "expected TCP failure on drop, got {:?}",
+          resp.status()
+        )),
+      };
+      *tcp_res_t.lock().unwrap() = Some(outcome);
     }));
 
-    let h3_failed = Arc::new(AtomicBool::new(false));
-    let h3_failed_t = Arc::clone(&h3_failed);
+    let h3_res = Arc::new(Mutex::new(None::<Result<(), String>>));
+    let h3_res_t = Arc::clone(&h3_res);
     let h3_origin = Origin::parse(&format!("https://127.0.0.1:{}", udp_addr.port())).unwrap();
     let h3_conn = R::checkout_h3(&h3_pool, &h3_origin).await.unwrap();
     let h3_url = format!("{h3_origin}/hold");
+    let h3_after_url = format!("{h3_origin}/after-drop");
     R::spawn_detached(Box::pin(async move {
-      assert!(
-        h3_conn
-          .send_request(Request::get(&h3_url).unwrap())
-          .await
-          .is_err()
-      );
-      h3_failed_t.store(true, Ordering::SeqCst);
+      // Dropping `serve_with_http3` drops the H3 handler (which may flush 500 before the endpoint's
+      // short drain expires) and drops both `ServerConnection` and `ServerEndpoint`. Any follow-up
+      // request on the connection must fail.
+      let first = h3_conn.send_request(Request::get(&h3_url).unwrap()).await;
+      let outcome = match first {
+        Err(_) => Ok(()),
+        Ok(resp) if resp.status() == StatusCode::INTERNAL_SERVER_ERROR => {
+          let _ = resp.into_body().collect(64).await;
+          match h3_conn
+            .send_request(Request::get(&h3_after_url).unwrap())
+            .await
+          {
+            Err(_) => Ok(()),
+            Ok(next) => Err(format!(
+              "expected closed H3 connection after serve drop, got {:?}",
+              next.status()
+            )),
+          }
+        }
+        Ok(resp) => Err(format!(
+          "unexpected H3 response on serve drop: {:?}",
+          resp.status()
+        )),
+      };
+      drop(h3_conn);
+      *h3_res_t.lock().unwrap() = Some(outcome);
     }));
 
     wait_until::<R>(
@@ -1429,10 +1587,12 @@ mod shared {
     .await;
     wait_until::<R>(
       Duration::from_secs(5),
-      || tcp_failed.load(Ordering::SeqCst) && h3_failed.load(Ordering::SeqCst),
+      || tcp_res.lock().unwrap().is_some() && h3_res.lock().unwrap().is_some(),
       "both client connections closed",
     )
     .await;
+    tcp_res.lock().unwrap().take().unwrap().unwrap();
+    h3_res.lock().unwrap().take().unwrap().unwrap();
     h3_drv_done.wait().await;
 
     // Both the TCP listener socket and the UDP socket are closed and re-bindable.
