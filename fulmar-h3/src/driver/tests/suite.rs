@@ -2072,3 +2072,147 @@ async fn recv_errors_during_draining_preserve_closing_error() {
   srv_task.abort();
   pump_task.abort();
 }
+
+// ============================================================================
+// 26. pending_wake_poll_writable_backs_off
+// ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn pending_wake_poll_writable_backs_off() {
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+  // Part A: when `poll_writable` wakes the task yet returns `Pending` while `try_send` returns
+  // `WouldBlock`, eight consecutive refusals engage the 1 ms backoff so 100 ms of paused time
+  // takes at most 8 + 100 tries and the packet leaves as soon as the socket accepts it.
+  {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(26026, start);
+    let server_addr = sim_addr(26, 443);
+    let client_addr = sim_addr(27, 36026);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let (_closed, _cnt, stop_srv, srv_task) =
+      setup_sim_server(world.clone(), server_addr, s_cfg.clone());
+
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+    let (conn, mut driver) =
+      Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg.clone(), c_sock)
+        .await
+        .unwrap();
+
+    let blocked_at = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let pump_wake = {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.writable = false;
+      slot.wake_pending_writable = true;
+      slot.try_send_calls = 0;
+      slot.refused_sends = 0;
+      slot.room_opened_at = None;
+      slot.sent_after_open_at = None;
+      slot.drain_at = Some(blocked_at + Duration::from_millis(100));
+      w.wake_pump()
+    };
+    if let Some(wk) = pump_wake {
+      wk.wake();
+    }
+    conn.shutdown();
+
+    let mut last_refused = 0usize;
+    let mut last_room_opened = None;
+    let mut last_sent_after_open = None;
+    let res = ::tokio::time::timeout(
+      Duration::from_secs(5),
+      core::future::poll_fn(|cx| {
+        let poll_res = Pin::new(&mut driver).poll(cx);
+        let w = world.lock().unwrap();
+        if let Some(slot) = w.endpoints.get(&client_addr) {
+          last_refused = slot.refused_sends;
+          last_room_opened = slot.room_opened_at;
+          last_sent_after_open = slot.sent_after_open_at;
+        }
+        poll_res
+      }),
+    )
+    .await
+    .expect("driver must finish promptly once socket accepts packets after 100 ms");
+    assert!(res.is_ok(), "clean shutdown after refusal backoff: {res:?}");
+
+    assert!(
+      (8..=108).contains(&last_refused),
+      "expected 8..=108 refused tries over 100 ms of paused time, got {last_refused}"
+    );
+    let opened = last_room_opened.expect("room_opened_at recorded when drain_at fired");
+    let sent = last_sent_after_open.expect("packet sent once socket accepted it");
+    let delay = sent.saturating_duration_since(opened);
+    assert!(
+      delay <= Duration::from_millis(2),
+      "packet must leave as soon as the socket accepts it, took {delay:?}"
+    );
+
+    stop_srv.store(true, Ordering::Release);
+    stop_pump.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  }
+
+  // Part B (planted fault): with write backoff disabled, `poll_writable` waking and returning
+  // `Pending` spins without ever engaging backoff.
+  {
+    let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+    let world = SimWorld::new(26027, start);
+    let server_addr = sim_addr(26, 444);
+    let client_addr = sim_addr(27, 36027);
+    let (stop_pump, pump_task) = spawn_sim_pump(world.clone());
+    let (_closed, _cnt, stop_srv, srv_task) = setup_sim_server(world.clone(), server_addr, s_cfg);
+
+    let c_sock = SimSocket::bind(world.clone(), client_addr);
+    let (conn, mut driver) =
+      Connecting::<SimUdp>::with_socket(server_addr, SERVER_NAME, c_cfg, c_sock)
+        .await
+        .unwrap();
+
+    driver.test_disable_write_backoff();
+    {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.writable = false;
+      slot.wake_pending_writable = true;
+      slot.try_send_calls = 0;
+      slot.refused_sends = 0;
+    }
+    conn.shutdown();
+
+    let counting = CountingWaker::new();
+    let waker = Waker::from(counting.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut self_wakes = 0usize;
+    for _ in 0..25 {
+      let before = counting.count();
+      assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+      if counting.count() > before {
+        self_wakes += 1;
+      }
+    }
+    assert_eq!(
+      self_wakes, 25,
+      "without refusal backoff every poll spins and self-wakes immediately"
+    );
+    let refused = world.lock().unwrap().endpoints[&client_addr].refused_sends;
+    assert_eq!(refused, 25);
+
+    {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&client_addr).unwrap();
+      slot.wake_pending_writable = false;
+      slot.writable = true;
+    }
+    assert!(driver.await.is_ok());
+
+    stop_srv.store(true, Ordering::Release);
+    stop_pump.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  }
+}

@@ -23,7 +23,9 @@ impl Udp for SmolUdp {}
 /// Non-blocking UDP socket driven by `async-io` (`smol`) and `quinn-udp`.
 ///
 /// [`async_io::Async`] keeps one waker for readability and one for writability. The HTTP/3 socket
-/// owner polls this socket from a single task, so one waker per direction is sufficient.
+/// owner polls this socket from a single task, so one waker per direction is sufficient. Modifying
+/// reactor interest on an already-registered socket allocates no kernel memory on Linux, and if
+/// registration fails on a BSD under memory exhaustion the process is already in distress.
 pub struct SmolSocket {
   io: async_io::Async<std::net::UdpSocket>,
   state: quinn_udp::UdpSocketState,
