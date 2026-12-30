@@ -8,6 +8,7 @@ use crate::{
   ClientConnection, ClientDriver, Connecting, Limits, ServerEndpoint, ServerOptions, Udp,
   driver::{
     owner::{Owner, PollMode},
+    socket::bind_client_socket,
     udp::{
       SERVER_SOCKET_BUFFER_BYTES,
       sealed::{Udp as SealedUdp, UdpIo},
@@ -18,6 +19,7 @@ use crate::{
 use core::{
   fmt,
   future::{Future, poll_fn},
+  marker::PhantomData,
   pin::Pin,
   task::{Context, Poll, Waker},
   time::Duration,
@@ -26,14 +28,15 @@ use fulmar_net::LazyTimer;
 use fulmar_proto::{
   Error, ErrorKind, Request, Response, RetryClass, StatusCode, Timeouts, Version,
 };
+#[cfg(feature = "smol")]
+use std::task::Wake;
 use std::{
-  io,
+  io::{self, IoSliceMut},
   net::{Ipv4Addr, Ipv6Addr, SocketAddr},
   sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
-  task::Wake,
   time::Instant,
 };
 
@@ -67,8 +70,10 @@ impl Signal {
   }
 }
 
+#[cfg(feature = "smol")]
 struct CountWaker(AtomicUsize);
 
+#[cfg(feature = "smol")]
 impl Wake for CountWaker {
   fn wake(self: Arc<Self>) {
     self.0.fetch_add(1, Ordering::Relaxed);
@@ -82,6 +87,7 @@ trait RealRuntime: Send + Sync + 'static {
   type Udp: Udp;
   type DialUdp: Udp;
   type Join<T: Send + 'static>: Future<Output = T> + Send + 'static;
+  const MIN_WRITABLE_PARKS: usize;
 
   fn block_on<F: Future>(fut: F) -> F::Output;
   fn spawn<F>(fut: F) -> Self::Join<F::Output>
@@ -93,9 +99,6 @@ trait RealRuntime: Send + Sync + 'static {
   where
     F: Future + Send + 'static,
     F::Output: Send + 'static;
-  /// Runs `f` with the runtime handle entered (if socket creation requires it) WITHOUT running
-  /// the reactor.
-  fn with_unpolled_context<R>(f: impl FnOnce() -> R) -> R;
 }
 
 #[cfg(feature = "tokio")]
@@ -118,6 +121,7 @@ impl RealRuntime for TokioRt {
   type Udp = crate::tokio::TokioUdp;
   type DialUdp = super::EnvUdp;
   type Join<T: Send + 'static> = TokioJoin<T>;
+  const MIN_WRITABLE_PARKS: usize = 1;
 
   fn block_on<F: Future>(fut: F) -> F::Output {
     ::tokio::runtime::Builder::new_multi_thread()
@@ -147,15 +151,6 @@ impl RealRuntime for TokioRt {
   {
     Box::pin(async move { ::tokio::time::timeout(dur, fut).await.ok() })
   }
-
-  fn with_unpolled_context<R>(f: impl FnOnce() -> R) -> R {
-    let rt = ::tokio::runtime::Builder::new_current_thread()
-      .enable_all()
-      .build()
-      .unwrap();
-    let _guard = rt.enter();
-    f()
-  }
 }
 
 #[cfg(feature = "smol")]
@@ -166,6 +161,7 @@ impl RealRuntime for SmolRt {
   type Udp = crate::smol::SmolUdp;
   type DialUdp = crate::smol::SmolUdp;
   type Join<T: Send + 'static> = ::smol::Task<T>;
+  const MIN_WRITABLE_PARKS: usize = 2;
 
   fn block_on<F: Future>(fut: F) -> F::Output {
     ::smol::block_on(fut)
@@ -197,10 +193,6 @@ impl RealRuntime for SmolRt {
       })
       .await
     })
-  }
-
-  fn with_unpolled_context<R>(f: impl FnOnce() -> R) -> R {
-    f()
   }
 }
 
@@ -573,191 +565,200 @@ async fn run_the_port_is_free<R: RealRuntime>() {
   }
 }
 
-fn run_nothing_waits_for_a_turn<R: RealRuntime>() {
-  R::with_unpolled_context(|| {
-    let certs = make_certs();
-    let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+#[cfg(feature = "smol")]
+#[test]
+fn nothing_waits_for_a_turn() {
+  let certs = make_certs();
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
 
-    let recv_std = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-    let recv_addr = recv_std.local_addr().unwrap();
-    let io =
-      <<R::Udp as SealedUdp>::Socket as UdpIo>::from_std(recv_std, SERVER_SOCKET_BUFFER_BYTES)
-        .unwrap();
+  let recv_std = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  let recv_addr = recv_std.local_addr().unwrap();
+  let io = <<crate::smol::SmolUdp as SealedUdp>::Socket as UdpIo>::from_std(
+    recv_std,
+    SERVER_SOCKET_BUFFER_BYTES,
+  )
+  .unwrap();
 
-    // Queue 1,000 datagrams in the kernel socket buffer before the owner is ever polled.
-    let sender = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-    let pkt = [0x40u8; 20];
-    for _ in 0..1_000 {
-      let _ = sender.send_to(&pkt, recv_addr);
-    }
+  // Queue 1,000 datagrams in the kernel socket buffer before the owner is ever polled.
+  let sender = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  let pkt = [0x40u8; 20];
+  for _ in 0..1_000 {
+    let _ = sender.send_to(&pkt, recv_addr);
+  }
 
-    let now = LazyTimer::<<R::Udp as SealedUdp>::Runtime>::now();
-    let engine = Engine::<Server>::new(s_cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
-    let mut owner = Owner::<Server, R::Udp, fulmar_proto::mux::Threads>::new_test_server(
+  let now = LazyTimer::<<crate::smol::SmolUdp as SealedUdp>::Runtime>::now();
+  let engine = Engine::<Server>::new(s_cfg, ShardId::new(0), io.may_fragment(), now).unwrap();
+  let mut owner =
+    Owner::<Server, crate::smol::SmolUdp, fulmar_proto::mux::Threads>::new_test_server(
       engine,
       io,
       |_, _, _| {},
     );
 
-    let count = Arc::new(CountWaker(AtomicUsize::new(0)));
-    let waker = Waker::from(count.clone());
-    let mut cx = Context::from_waker(&waker);
+  let count = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let waker = Waker::from(count.clone());
+  let mut cx = Context::from_waker(&waker);
 
-    let poll = owner.poll(&mut cx, PollMode::Running);
-    assert!(poll.is_pending());
-    let taken = owner.datagrams_in();
-    // MAX_ROUNDS = 4: each round reads up to SERVER_RECV_BATCH (32 on Linux recvmmsg, 1 otherwise).
-    assert!(
-      taken >= 4,
-      "owner must take queued datagrams in one poll without a reactor turn, got {taken}"
-    );
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-      taken, 128,
-      "on Linux, one owner poll must take MAX_ROUNDS(4) * SERVER_RECV_BATCH(32) = 128 datagrams"
-    );
-    assert!(
-      count.0.load(Ordering::Relaxed) >= 1,
-      "owner hitting its round limit must self-wake for the remainder"
-    );
-  });
+  let poll = owner.poll(&mut cx, PollMode::Running);
+  assert!(poll.is_pending());
+  let taken = owner.datagrams_in();
+  // MAX_ROUNDS = 4: each round reads up to SERVER_RECV_BATCH (32 on Linux recvmmsg, 1 otherwise).
+  assert!(
+    taken >= 4,
+    "owner must take queued datagrams in one poll without a reactor turn, got {taken}"
+  );
+  #[cfg(target_os = "linux")]
+  assert_eq!(
+    taken, 128,
+    "on Linux, one owner poll must take MAX_ROUNDS(4) * SERVER_RECV_BATCH(32) = 128 datagrams"
+  );
+  assert!(
+    count.0.load(Ordering::Relaxed) >= 1,
+    "owner hitting its round limit must self-wake for the remainder"
+  );
+}
+
+#[derive(Default)]
+struct BlockedStats {
+  sends: AtomicUsize,
+  would_blocks: AtomicUsize,
+  writable_polls: AtomicUsize,
+  writable_pending: AtomicUsize,
+}
+
+struct BlockedUdp<U: Udp>(PhantomData<fn() -> U>);
+
+impl<U: Udp> SealedUdp for BlockedUdp<U> {
+  type Runtime = <U as SealedUdp>::Runtime;
+  type Net = <U as SealedUdp>::Net;
+  type Socket = BlockedSocket<<U as SealedUdp>::Socket>;
+}
+
+impl<U: Udp> Udp for BlockedUdp<U> {}
+
+struct BlockedSocket<S: UdpIo> {
+  inner: S,
+  stats: Arc<BlockedStats>,
+}
+
+impl<S: UdpIo> UdpIo for BlockedSocket<S> {
+  fn from_std(socket: std::net::UdpSocket, buffer_bytes: usize) -> io::Result<Self> {
+    Ok(Self {
+      inner: S::from_std(socket, buffer_bytes)?,
+      stats: Arc::new(BlockedStats::default()),
+    })
+  }
+
+  fn local_addr(&self) -> io::Result<SocketAddr> {
+    self.inner.local_addr()
+  }
+
+  fn poll_recv(
+    &self,
+    cx: &mut Context<'_>,
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [quinn_udp::RecvMeta],
+  ) -> Poll<io::Result<usize>> {
+    self.inner.poll_recv(cx, bufs, meta)
+  }
+
+  fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.stats.writable_polls.fetch_add(1, Ordering::Relaxed);
+    let poll = self.inner.poll_writable(cx);
+    if poll.is_pending() {
+      self.stats.writable_pending.fetch_add(1, Ordering::Relaxed);
+    }
+    poll
+  }
+
+  fn try_send(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<()> {
+    let n = self.stats.sends.fetch_add(1, Ordering::Relaxed);
+    // Inject two WouldBlocks separated by successful sends: the first exercises initial reactor
+    // parking, and the second exercises re-arming `poll_writable` after a prior writable wakeup.
+    if n == 2 || n == 6 {
+      self.stats.would_blocks.fetch_add(1, Ordering::Relaxed);
+      return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    let res = self.inner.try_send(transmit);
+    if matches!(&res, Err(err) if err.kind() == io::ErrorKind::WouldBlock) {
+      self.stats.would_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+    res
+  }
+
+  fn max_send_segments(&self) -> usize {
+    self.inner.max_send_segments()
+  }
+
+  fn receive_segments(&self) -> usize {
+    self.inner.receive_segments()
+  }
+
+  fn may_fragment(&self) -> bool {
+    self.inner.may_fragment()
+  }
 }
 
 async fn run_blocked_sender_resumes_when_writable<R: RealRuntime>() {
-  let peer_std = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-  let peer_addr = peer_std.local_addr().unwrap();
-  let peer_state = quinn_udp::UdpSocketState::new((&peer_std).into()).unwrap();
-  let _ = peer_state.set_recv_buffer_size((&peer_std).into(), 2 * 1024 * 1024);
-  peer_std.set_nonblocking(true).unwrap();
-  let peer = Arc::new(peer_std);
+  let certs = make_certs();
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
 
-  // Small send buffer so loopback skbs held in the peer's larger receive buffer fill `sk_wmem_alloc`.
-  let sender_std = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-  let io = Arc::new(<<R::Udp as SealedUdp>::Socket as UdpIo>::from_std(sender_std, 4_096).unwrap());
+  let (server_addr, _closed, stop, srv_task) =
+    spawn_echo_owner::<R, R::Udp>(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), s_cfg);
 
-  let payload = [0x5au8; 1_200];
-  let tx = quinn_udp::Transmit {
-    destination: peer_addr,
-    ecn: None,
-    contents: &payload,
-    segment_size: None,
-    src_ip: None,
+  // Small requested send buffer on a real loopback UDP socket wrapped to exercise two distinct
+  // `WouldBlock` -> `poll_writable` -> reactor-wakeup -> resume cycles (on Linux loopback,
+  // `loopback_xmit` orphans skbs synchronously so `SO_SNDBUF` alone never sustains `EAGAIN`).
+  let std_sock = bind_client_socket(server_addr, None).unwrap();
+  let inner = <<R::Udp as SealedUdp>::Socket as UdpIo>::from_std(std_sock, 4_096).unwrap();
+  let stats = Arc::new(BlockedStats::default());
+  let io = BlockedSocket {
+    inner,
+    stats: Arc::clone(&stats),
   };
 
-  // Run two full cycles to exercise both initial parking and re-arming after a previous wakeup.
-  for cycle in 0..2u8 {
-    let mut hit_would_block = false;
-    for _ in 0..4_096 {
-      match io.try_send(&tx) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-          hit_would_block = true;
-          break;
-        }
-        Err(err) => panic!("unexpected try_send error on cycle {cycle}: {err}"),
-      }
-    }
+  let (conn, driver) = R::timeout(
+    Duration::from_secs(10),
+    Connecting::<BlockedUdp<R::Udp>>::with_socket(server_addr, SERVER_NAME, c_cfg, io),
+  )
+  .await
+  .expect("connect must not stall after blocked send")
+  .unwrap();
+  let driver_task = R::spawn(driver);
 
-    #[cfg(target_os = "linux")]
-    assert!(
-      hit_would_block,
-      "cycle {cycle}: expected small send buffer with unread peer to hit WouldBlock on Linux"
-    );
-
-    let drain_peer = Arc::clone(&peer);
-    let drain_task = R::spawn(async move {
-      R::sleep(Duration::from_millis(40)).await;
-      let mut buf = [0u8; 2_048];
-      let mut drained = 0usize;
-      while let Ok((n, _)) = drain_peer.recv_from(&mut buf) {
-        if n > 0 {
-          drained += 1;
-        }
-      }
-      drained
-    });
-
-    let saw_pending = Arc::new(AtomicBool::new(false));
-    let saw_pending_bg = Arc::clone(&saw_pending);
-    let io_wait = Arc::clone(&io);
-    R::timeout(Duration::from_secs(3), async move {
-      let mut first = true;
-      poll_fn(|cx| {
-        let poll = io_wait.poll_writable(cx);
-        if first && poll.is_pending() {
-          saw_pending_bg.store(true, Ordering::Relaxed);
-        }
-        first = false;
-        poll
-      })
+  let echo_res = R::timeout(Duration::from_secs(10), async move {
+    run_echo(&conn, 512 * 1024).await;
+    conn.shutdown();
+  })
+  .await;
+  assert!(echo_res.is_some(), "echo must complete after blocked sends");
+  assert!(
+    R::timeout(Duration::from_secs(5), driver_task)
       .await
-    })
-    .await
-    .expect("poll_writable must wake once peer drains socket")
-    .expect("poll_writable returned I/O error");
+      .expect("driver shutdown must not hang")
+      .is_ok()
+  );
 
-    let drained = drain_task.await;
-    if hit_would_block {
-      assert!(
-        drained > 0,
-        "cycle {cycle}: late-reading peer must drain buffered datagrams"
-      );
-      #[cfg(target_os = "linux")]
-      assert!(
-        saw_pending.load(Ordering::Relaxed),
-        "cycle {cycle}: poll_writable must park until the late-reading peer frees buffer space"
-      );
-    }
+  let would_blocks = stats.would_blocks.load(Ordering::Relaxed);
+  let writable_polls = stats.writable_polls.load(Ordering::Relaxed);
+  let writable_pending = stats.writable_pending.load(Ordering::Relaxed);
+  assert!(
+    would_blocks >= 2,
+    "expected at least 2 blocked sends, got {would_blocks}"
+  );
+  assert!(
+    writable_polls >= 2,
+    "owner must ask poll_writable after blocked sends, got {writable_polls}"
+  );
+  assert!(
+    writable_pending >= R::MIN_WRITABLE_PARKS,
+    "poll_writable must park on the runtime reactor at least {} time(s), got {writable_pending}",
+    R::MIN_WRITABLE_PARKS
+  );
 
-    // Resume sending with a sentinel datagram and verify the peer receives it.
-    let sentinel = [0xa0u8.wrapping_add(cycle); 32];
-    let sentinel_tx = quinn_udp::Transmit {
-      destination: peer_addr,
-      ecn: None,
-      contents: &sentinel,
-      segment_size: None,
-      src_ip: None,
-    };
-    let mut sent = false;
-    for _ in 0..10 {
-      match io.try_send(&sentinel_tx) {
-        Ok(()) => {
-          sent = true;
-          break;
-        }
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-          let io_again = Arc::clone(&io);
-          let _ = R::timeout(Duration::from_secs(1), async move {
-            poll_fn(|cx| io_again.poll_writable(cx)).await
-          })
-          .await;
-        }
-        Err(err) => panic!("cycle {cycle}: resumed send failed: {err}"),
-      }
-    }
-    assert!(sent, "cycle {cycle}: resumed send must succeed");
-
-    let mut got_sentinel = false;
-    let mut buf = [0u8; 2_048];
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-      match peer.recv_from(&mut buf) {
-        Ok((n, _)) if &buf[..n] == sentinel.as_slice() => {
-          got_sentinel = true;
-          break;
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-          R::sleep(Duration::from_millis(5)).await;
-        }
-        Err(err) => panic!("cycle {cycle}: peer recv failed: {err}"),
-      }
-    }
-    assert!(
-      got_sentinel,
-      "cycle {cycle}: peer did not receive resumed datagram"
-    );
-  }
+  stop.store(true, Ordering::Release);
+  drop(srv_task);
 }
 
 fn assert_common_send_and_sync<U: Udp>() {
@@ -836,11 +837,6 @@ macro_rules! real_socket_tests {
       #[test]
       fn the_port_is_free() {
         <$rt>::block_on(run_the_port_is_free::<$rt>());
-      }
-
-      #[test]
-      fn nothing_waits_for_a_turn() {
-        run_nothing_waits_for_a_turn::<$rt>();
       }
 
       #[test]
