@@ -487,7 +487,7 @@ pub(crate) async fn run_connection<N, H, F>(
 
   #[cfg(feature = "h2")]
   if connection.version() == Version::H2 {
-    run_h2_connection(connection, handler, &state, wait_sig).await;
+    run_shared_connection(connection, handler, &state, wait_sig).await;
     return;
   }
 
@@ -751,7 +751,7 @@ async fn next_h2_request<N: Net, F>(
   seat: &mut Option<Pin<Box<Option<F>>>>,
 ) -> Result<Option<Exchange<N>>, fulmar_proto::Error> {
   poll_fn(|cx| {
-    let result = connection.poll_next_h2_request(cx);
+    let result = connection.poll_next_shared_request(cx);
     if result.is_pending() {
       *ready_streak = 0;
       if seat.take().is_some() {
@@ -765,7 +765,7 @@ async fn next_h2_request<N: Net, F>(
 }
 
 #[cfg(feature = "h2")]
-async fn run_h2_connection<N, H, F>(
+async fn run_shared_connection<N, H, F>(
   mut connection: ServerConnection<N>,
   handler: H,
   state: &Arc<ServeState>,
@@ -1127,7 +1127,7 @@ mod tests {
         }
       };
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,
@@ -1204,7 +1204,7 @@ mod tests {
         }
       };
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,
@@ -1262,7 +1262,7 @@ mod tests {
           .unwrap();
       };
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,
@@ -1344,7 +1344,7 @@ mod tests {
           }
         };
         let mut wait = pin!(state.wait_for(Phase::Stopping));
-        let mut server = pin!(run_h2_connection(
+        let mut server = pin!(run_shared_connection(
           connection,
           handler,
           &state,
@@ -1391,7 +1391,7 @@ mod tests {
           }
         };
         let mut wait = pin!(state.wait_for(Phase::Stopping));
-        let mut server = pin!(run_h2_connection(
+        let mut server = pin!(run_shared_connection(
           connection,
           handler,
           &state,
@@ -1432,7 +1432,7 @@ mod tests {
           .unwrap();
       };
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,
@@ -1560,7 +1560,7 @@ mod tests {
       };
       let state = ServeState::new(1, None);
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,
@@ -1626,7 +1626,7 @@ mod tests {
         }
       };
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,
@@ -1723,7 +1723,7 @@ mod tests {
       };
 
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,
@@ -1901,7 +1901,7 @@ mod tests {
       };
 
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,
@@ -1956,7 +1956,7 @@ mod tests {
       assert_eq!(client.stream(ok_sid).unwrap().data, b"ok");
 
       // A parked handler whose `Drop` panics when cancelled by `Phase::Over` must still let
-      // `run_h2_connection` exit cleanly.
+      // `run_shared_connection` exit cleanly.
       let _cancel_sid = get(&mut client, "/cancel-drop");
       client.flush().await.unwrap();
       for _ in 0..8 {
@@ -1998,7 +1998,7 @@ mod tests {
         }
       };
       let mut wait = pin!(state.wait_for(Phase::Stopping));
-      let mut server = pin!(run_h2_connection(
+      let mut server = pin!(run_shared_connection(
         connection,
         handler,
         &state,

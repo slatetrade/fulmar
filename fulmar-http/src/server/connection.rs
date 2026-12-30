@@ -125,6 +125,8 @@ enum ServerConnInner<N: Net> {
   Http11(fulmar_h1::ServerConnection<N>),
   #[cfg(feature = "h2")]
   H2(Box<fulmar_h2::ServerConnection<N>>),
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  H3(fulmar_h3::ServerConnection),
 }
 
 /// One server-side HTTP connection covering every HTTP version enabled in this build.
@@ -272,6 +274,11 @@ impl<N: Net> ServerConnection<N> {
         let next = conn.next_request().await?;
         Ok(next.map(|exchange| Exchange::from_h2(exchange, Arc::clone(&self.info))))
       }
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ServerConnInner::H3(conn) => {
+        let next = conn.next_request().await?;
+        Ok(next.map(|exchange| Exchange::from_h3(exchange, Arc::clone(&self.info))))
+      }
     }
   }
 
@@ -280,11 +287,15 @@ impl<N: Net> ServerConnection<N> {
   /// Intended for handlers awaited in place and for thread-per-core runtimes where a handler need
   /// not be `Send`. Requests that arrive meanwhile wait for the next
   /// [`next_request`](Self::next_request), and so does any connection error.
+  ///
+  /// Over HTTP/3 the connection moves by itself, so this awaits `work` directly.
   pub async fn drive_with<F: Future>(&mut self, work: F) -> F::Output {
     match &mut self.inner {
       ServerConnInner::Http11(conn) => conn.drive_with(work).await,
       #[cfg(feature = "h2")]
       ServerConnInner::H2(conn) => conn.drive_with(work).await,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ServerConnInner::H3(_) => work.await,
     }
   }
 
@@ -297,6 +308,8 @@ impl<N: Net> ServerConnection<N> {
       ServerConnInner::Http11(conn) => conn.shutdown(),
       #[cfg(feature = "h2")]
       ServerConnInner::H2(conn) => conn.shutdown(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ServerConnInner::H3(conn) => conn.shutdown(),
     }
   }
 
@@ -306,6 +319,8 @@ impl<N: Net> ServerConnection<N> {
       ServerConnInner::Http11(_) => Version::Http11,
       #[cfg(feature = "h2")]
       ServerConnInner::H2(_) => Version::H2,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ServerConnInner::H3(_) => Version::H3,
     }
   }
 
@@ -315,7 +330,7 @@ impl<N: Net> ServerConnection<N> {
   }
 
   #[cfg(feature = "h2")]
-  pub(crate) fn poll_next_h2_request(
+  pub(crate) fn poll_next_shared_request(
     &mut self,
     cx: &mut Context<'_>,
   ) -> Poll<Result<Option<Exchange<N>>, Error>> {
@@ -323,7 +338,28 @@ impl<N: Net> ServerConnection<N> {
       ServerConnInner::H2(conn) => conn
         .poll_next_request(cx)
         .map_ok(|opt| opt.map(|exchange| Exchange::from_h2(exchange, Arc::clone(&self.info)))),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ServerConnInner::H3(conn) => conn
+        .poll_next_request(cx)
+        .map_ok(|opt| opt.map(|exchange| Exchange::from_h3(exchange, Arc::clone(&self.info)))),
       ServerConnInner::Http11(_) => Poll::Ready(Ok(None)),
+    }
+  }
+}
+
+/// Wraps an accepted [`fulmar_h3::ServerConnection`] for callers that accept HTTP/3 connections
+/// directly.
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+)]
+impl<N: Net> From<fulmar_h3::ServerConnection> for ServerConnection<N> {
+  fn from(conn: fulmar_h3::ServerConnection) -> Self {
+    let info = info_with_version(conn.info(), Version::H3);
+    Self {
+      inner: ServerConnInner::H3(conn),
+      info,
     }
   }
 }
@@ -344,6 +380,13 @@ impl<N: Net> fmt::Debug for ServerConnection<N> {
         .field("info", &self.info)
         .field("inner", conn)
         .finish(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ServerConnInner::H3(conn) => f
+        .debug_struct("ServerConnection")
+        .field("version", &Version::H3)
+        .field("info", &self.info)
+        .field("inner", conn)
+        .finish(),
     }
   }
 }
@@ -355,12 +398,18 @@ enum ExchangeInner<N: Net> {
     exchange: fulmar_h2::Exchange,
     info: Arc<ConnectInfo>,
   },
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  H3 {
+    exchange: fulmar_h3::Exchange,
+    info: Arc<ConnectInfo>,
+  },
 }
 
 /// One incoming HTTP request and its [`Responder`].
 ///
 /// Dropping an `Exchange` without answering queues a `500 Internal Server Error` (or the broken
-/// request's refusal status). Over HTTP/1.1 the connection closes; over HTTP/2 it continues.
+/// request's refusal status). Over HTTP/1.1 the connection closes; over HTTP/2 and HTTP/3 it
+/// continues.
 pub struct Exchange<N: Net> {
   inner: ExchangeInner<N>,
 }
@@ -379,12 +428,21 @@ impl<N: Net> Exchange<N> {
     }
   }
 
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn from_h3(exchange: fulmar_h3::Exchange, info: Arc<ConnectInfo>) -> Self {
+    Self {
+      inner: ExchangeInner::H3 { exchange, info },
+    }
+  }
+
   /// The incoming request.
   pub fn request(&self) -> &Request {
     match &self.inner {
       ExchangeInner::Http11(exchange) => exchange.request(),
       #[cfg(feature = "h2")]
       ExchangeInner::H2 { exchange, .. } => exchange.request(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, .. } => exchange.request(),
     }
   }
 
@@ -395,6 +453,8 @@ impl<N: Net> Exchange<N> {
       ExchangeInner::Http11(exchange) => exchange.request_mut(),
       #[cfg(feature = "h2")]
       ExchangeInner::H2 { exchange, .. } => exchange.request_mut(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, .. } => exchange.request_mut(),
     }
   }
 
@@ -404,6 +464,8 @@ impl<N: Net> Exchange<N> {
       ExchangeInner::Http11(exchange) => exchange.info(),
       #[cfg(feature = "h2")]
       ExchangeInner::H2 { exchange, .. } => exchange.info(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, .. } => exchange.info(),
     }
   }
 
@@ -415,6 +477,8 @@ impl<N: Net> Exchange<N> {
       ExchangeInner::Http11(exchange) => exchange.set_limit_for(wait, limit),
       #[cfg(feature = "h2")]
       ExchangeInner::H2 { exchange, .. } => exchange.set_limit_for(wait, limit),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, .. } => exchange.set_limit_for(wait, limit),
     }
   }
 
@@ -426,6 +490,8 @@ impl<N: Net> Exchange<N> {
       ExchangeInner::Http11(exchange) => exchange.set_max_body(bytes),
       #[cfg(feature = "h2")]
       ExchangeInner::H2 { exchange, .. } => exchange.set_max_body(bytes),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, .. } => exchange.set_max_body(bytes),
     }
   }
 
@@ -442,6 +508,11 @@ impl<N: Net> Exchange<N> {
         let (request, responder) = exchange.into_parts();
         (request, Responder::from_h2(responder, info))
       }
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, info } => {
+        let (request, responder) = exchange.into_parts();
+        (request, Responder::from_h3(responder, info))
+      }
     }
   }
 }
@@ -452,6 +523,8 @@ impl<N: Net> fmt::Debug for Exchange<N> {
       ExchangeInner::Http11(exchange) => f.debug_tuple("Exchange").field(exchange).finish(),
       #[cfg(feature = "h2")]
       ExchangeInner::H2 { exchange, .. } => f.debug_tuple("Exchange").field(exchange).finish(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, .. } => f.debug_tuple("Exchange").field(exchange).finish(),
     }
   }
 }
@@ -466,12 +539,17 @@ enum ResponderInner<N: Net> {
     responder: fulmar_h2::Responder,
     info: Arc<ConnectInfo>,
   },
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  H3 {
+    responder: fulmar_h3::Responder,
+    info: Arc<ConnectInfo>,
+  },
 }
 
 /// Handle for sending the response to one [`Exchange`].
 ///
 /// Dropped without an answer, the connection responds with `500` (or the broken request's status).
-/// Over HTTP/1.1 the connection closes in stages; over HTTP/2 it continues.
+/// Over HTTP/1.1 the connection closes in stages; over HTTP/2 and HTTP/3 it continues.
 pub struct Responder<N: Net> {
   inner: ResponderInner<N>,
 }
@@ -493,10 +571,17 @@ impl<N: Net> Responder<N> {
     }
   }
 
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn from_h3(responder: fulmar_h3::Responder, info: Arc<ConnectInfo>) -> Self {
+    Self {
+      inner: ResponderInner::H3 { responder, info },
+    }
+  }
+
   /// Sends the whole response.
   ///
   /// Resolves when the connection has all of it. Over HTTP/1.1 the kernel then has it too; over
-  /// HTTP/2 the socket may get it later.
+  /// HTTP/2 and HTTP/3 the socket may get it later.
   ///
   /// # Errors
   ///
@@ -507,6 +592,8 @@ impl<N: Net> Responder<N> {
       ResponderInner::Http11 { responder, .. } => responder.respond(response).await,
       #[cfg(feature = "h2")]
       ResponderInner::H2 { responder, .. } => responder.respond(response).await,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ResponderInner::H3 { responder, .. } => responder.respond(response).await,
     }
   }
 
@@ -532,6 +619,11 @@ impl<N: Net> Responder<N> {
         let writer = responder.start(response, length).await?;
         Ok(BodyWriter::from_h2(writer))
       }
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ResponderInner::H3 { responder, .. } => {
+        let writer = responder.start(response, length).await?;
+        Ok(BodyWriter::from_h3(writer))
+      }
     }
   }
 
@@ -549,6 +641,8 @@ impl<N: Net> Responder<N> {
       ResponderInner::Http11 { responder, .. } => responder.inform(status, fields).await,
       #[cfg(feature = "h2")]
       ResponderInner::H2 { responder, .. } => responder.inform(status, fields).await,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ResponderInner::H3 { responder, .. } => responder.inform(status, fields).await,
     }
   }
 
@@ -561,16 +655,20 @@ impl<N: Net> Responder<N> {
       ResponderInner::Http11 { responder, .. } => responder.peer_closed().await,
       #[cfg(feature = "h2")]
       ResponderInner::H2 { responder, .. } => responder.peer_closed().await,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ResponderInner::H3 { responder, .. } => responder.peer_closed().await,
     }
   }
 
   /// Switches the exchange to another protocol: answers `101 Switching Protocols` over HTTP/1.1
-  /// and `200 OK` over HTTP/2 (RFC 8441), whatever status `response` carries, keeping its fields.
+  /// and `200 OK` over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220), whatever status `response`
+  /// carries, keeping its fields.
   ///
   /// Checking that the request offered the protocol is up to the caller
   /// (`RequestHead::protocol`), without needing to inspect the HTTP method (`GET` over HTTP/1.1,
-  /// `CONNECT` over HTTP/2). Over HTTP/1.1, an `upgrade` field matching the requested protocol is
-  /// added if absent; over HTTP/2, connection-specific fields such as `upgrade` are omitted.
+  /// `CONNECT` over HTTP/2 and HTTP/3). Over HTTP/1.1, an `upgrade` field matching the requested
+  /// protocol is added if absent; over HTTP/2 and HTTP/3, connection-specific fields such as
+  /// `upgrade` are omitted.
   ///
   /// # Errors
   ///
@@ -603,11 +701,21 @@ impl<N: Net> Responder<N> {
           .map(|tunnel| Upgraded::from_h2(tunnel, Arc::clone(&info)))
           .map_err(|error| UpgradeError::from_h2(error, info))
       }
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ResponderInner::H3 { responder, info } => {
+        let response = rewrite_upgrade_head(response, StatusCode::OK);
+        responder
+          .upgrade(response)
+          .await
+          .map(|tunnel| Upgraded::from_h3(tunnel, Arc::clone(&info)))
+          .map_err(|error| UpgradeError::from_h3(error, info))
+      }
     }
   }
 
-  /// Answers `101` over HTTP/1.1 or `200` over HTTP/2 (RFC 8441) and gives the WebSocket. An offer
-  /// that RFC 6455 or RFC 8441 does not allow gives the responder back.
+  /// Answers `101` over HTTP/1.1 or `200` over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220) and gives
+  /// the WebSocket. An offer that RFC 6455, RFC 8441, or RFC 9220 does not allow gives the
+  /// responder back.
   ///
   /// # Errors
   ///
@@ -642,6 +750,14 @@ impl<N: Net> Responder<N> {
           .map_err(|error| UpgradeError::from_h2(error, Arc::clone(&info)))?;
         Ok(ws.map_stream(move |tunnel| Upgraded::from_h2(tunnel, info)))
       }
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ResponderInner::H3 { responder, info } => {
+        let ws = responder
+          .into_websocket::<N::Runtime>(options)
+          .await
+          .map_err(|error| UpgradeError::from_h3(error, Arc::clone(&info)))?;
+        Ok(ws.map_stream(move |tunnel| Upgraded::from_h3(tunnel, info)))
+      }
     }
   }
 }
@@ -654,6 +770,8 @@ impl<N: Net> fmt::Debug for Responder<N> {
       }
       #[cfg(feature = "h2")]
       ResponderInner::H2 { responder, .. } => f.debug_tuple("Responder").field(responder).finish(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ResponderInner::H3 { responder, .. } => f.debug_tuple("Responder").field(responder).finish(),
     }
   }
 }
@@ -662,6 +780,8 @@ enum BodyWriterInner<N: Net> {
   Http11(fulmar_h1::BodyWriter<N>),
   #[cfg(feature = "h2")]
   H2(fulmar_h2::BodyWriter),
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  H3(fulmar_h3::BodyWriter),
 }
 
 /// Streaming response body writer returned by [`Responder::start`].
@@ -683,6 +803,8 @@ impl<N: Net> BodyWriter<N> {
       BodyWriterInner::Http11(writer) => writer.closed().await,
       #[cfg(feature = "h2")]
       BodyWriterInner::H2(writer) => writer.closed().await,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      BodyWriterInner::H3(writer) => writer.closed().await,
     }
   }
 
@@ -699,6 +821,13 @@ impl<N: Net> BodyWriter<N> {
     }
   }
 
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn from_h3(inner: fulmar_h3::BodyWriter) -> Self {
+    Self {
+      inner: BodyWriterInner::H3(inner),
+    }
+  }
+
   /// Queues `data` once buffered output is below `send_high_water`.
   ///
   /// An empty piece does nothing.
@@ -712,6 +841,8 @@ impl<N: Net> BodyWriter<N> {
       BodyWriterInner::Http11(writer) => writer.send(data).await,
       #[cfg(feature = "h2")]
       BodyWriterInner::H2(writer) => writer.send(data).await,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      BodyWriterInner::H3(writer) => writer.send(data).await,
     }
   }
 
@@ -726,6 +857,8 @@ impl<N: Net> BodyWriter<N> {
       BodyWriterInner::Http11(writer) => writer.finish(trailers).await,
       #[cfg(feature = "h2")]
       BodyWriterInner::H2(writer) => writer.finish(trailers).await,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      BodyWriterInner::H3(writer) => writer.finish(trailers).await,
     }
   }
 }
@@ -736,6 +869,8 @@ impl<N: Net> fmt::Debug for BodyWriter<N> {
       BodyWriterInner::Http11(writer) => f.debug_tuple("BodyWriter").field(writer).finish(),
       #[cfg(feature = "h2")]
       BodyWriterInner::H2(writer) => f.debug_tuple("BodyWriter").field(writer).finish(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      BodyWriterInner::H3(writer) => f.debug_tuple("BodyWriter").field(writer).finish(),
     }
   }
 }
@@ -748,6 +883,11 @@ enum UpgradeErrorInner<N: Net> {
   #[cfg(feature = "h2")]
   H2 {
     error: fulmar_h2::UpgradeError,
+    info: Arc<ConnectInfo>,
+  },
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  H3 {
+    error: fulmar_h3::UpgradeError,
     info: Arc<ConnectInfo>,
   },
 }
@@ -775,12 +915,21 @@ impl<N: Net> UpgradeError<N> {
     }
   }
 
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn from_h3(error: fulmar_h3::UpgradeError, info: Arc<ConnectInfo>) -> Self {
+    Self {
+      inner: UpgradeErrorInner::H3 { error, info },
+    }
+  }
+
   /// Why the upgrade failed.
   pub fn error(&self) -> &Error {
     match &self.inner {
       UpgradeErrorInner::Http11 { error, .. } => error.error(),
       #[cfg(feature = "h2")]
       UpgradeErrorInner::H2 { error, .. } => error.error(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradeErrorInner::H3 { error, .. } => error.error(),
     }
   }
 
@@ -796,6 +945,10 @@ impl<N: Net> UpgradeError<N> {
       UpgradeErrorInner::H2 { error, info } => error
         .into_responder()
         .map(|responder| Responder::from_h2(responder, info)),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradeErrorInner::H3 { error, info } => error
+        .into_responder()
+        .map(|responder| Responder::from_h3(responder, info)),
     }
   }
 
@@ -805,6 +958,8 @@ impl<N: Net> UpgradeError<N> {
       UpgradeErrorInner::Http11 { error, .. } => error.into_error(),
       #[cfg(feature = "h2")]
       UpgradeErrorInner::H2 { error, .. } => Error::from(error),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradeErrorInner::H3 { error, .. } => Error::from(error),
     }
   }
 
@@ -816,6 +971,8 @@ impl<N: Net> UpgradeError<N> {
       UpgradeErrorInner::Http11 { error, .. } => error.suggested_response(),
       #[cfg(feature = "h2")]
       UpgradeErrorInner::H2 { error, .. } => error.suggested_response(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradeErrorInner::H3 { error, .. } => error.suggested_response(),
     }
   }
 }
@@ -828,6 +985,8 @@ impl<N: Net> fmt::Debug for UpgradeError<N> {
       }
       #[cfg(feature = "h2")]
       UpgradeErrorInner::H2 { error, .. } => f.debug_tuple("UpgradeError").field(error).finish(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradeErrorInner::H3 { error, .. } => f.debug_tuple("UpgradeError").field(error).finish(),
     }
   }
 }
@@ -850,6 +1009,8 @@ enum UpgradedInner<N: Net> {
   Stream(NetStream<N::TcpStream>),
   #[cfg(feature = "h2")]
   H2(fulmar_h2::Tunnel),
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  H3(fulmar_h3::Tunnel),
 }
 
 /// The byte stream behind a protocol upgrade, in every HTTP version.
@@ -888,6 +1049,15 @@ impl<N: Net> Upgraded<N> {
     }
   }
 
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn from_h3(tunnel: fulmar_h3::Tunnel, info: Arc<ConnectInfo>) -> Self {
+    let info = info_with_version(&info, Version::H3);
+    Self {
+      inner: UpgradedInner::H3(tunnel),
+      info,
+    }
+  }
+
   /// Connection metadata for the underlying stream, with [`ConnectInfo::version`] naming the HTTP
   /// version the upgrade came over.
   pub fn info(&self) -> &Arc<ConnectInfo> {
@@ -907,6 +1077,8 @@ impl<N: Net> AsyncRead for Upgraded<N> {
       UpgradedInner::Stream(stream) => Pin::new(stream).poll_read(cx, buf),
       #[cfg(feature = "h2")]
       UpgradedInner::H2(tunnel) => Pin::new(tunnel).poll_read(cx, buf),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradedInner::H3(tunnel) => Pin::new(tunnel).poll_read(cx, buf),
     }
   }
 }
@@ -919,6 +1091,8 @@ impl<N: Net> AsyncWrite for Upgraded<N> {
       UpgradedInner::Stream(stream) => Pin::new(stream).poll_write(cx, buf),
       #[cfg(feature = "h2")]
       UpgradedInner::H2(tunnel) => Pin::new(tunnel).poll_write(cx, buf),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradedInner::H3(tunnel) => Pin::new(tunnel).poll_write(cx, buf),
     }
   }
 
@@ -933,6 +1107,8 @@ impl<N: Net> AsyncWrite for Upgraded<N> {
       UpgradedInner::Stream(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
       #[cfg(feature = "h2")]
       UpgradedInner::H2(tunnel) => Pin::new(tunnel).poll_write_vectored(cx, bufs),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradedInner::H3(tunnel) => Pin::new(tunnel).poll_write_vectored(cx, bufs),
     }
   }
 
@@ -943,6 +1119,8 @@ impl<N: Net> AsyncWrite for Upgraded<N> {
       UpgradedInner::Stream(stream) => Pin::new(stream).poll_flush(cx),
       #[cfg(feature = "h2")]
       UpgradedInner::H2(tunnel) => Pin::new(tunnel).poll_flush(cx),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradedInner::H3(tunnel) => Pin::new(tunnel).poll_flush(cx),
     }
   }
 
@@ -953,6 +1131,8 @@ impl<N: Net> AsyncWrite for Upgraded<N> {
       UpgradedInner::Stream(stream) => Pin::new(stream).poll_close(cx),
       #[cfg(feature = "h2")]
       UpgradedInner::H2(tunnel) => Pin::new(tunnel).poll_close(cx),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradedInner::H3(tunnel) => Pin::new(tunnel).poll_close(cx),
     }
   }
 }
@@ -965,6 +1145,8 @@ impl<N: Net> fmt::Debug for Upgraded<N> {
       UpgradedInner::Stream(stream) => f.debug_tuple("Upgraded").field(stream).finish(),
       #[cfg(feature = "h2")]
       UpgradedInner::H2(tunnel) => f.debug_tuple("Upgraded").field(tunnel).finish(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      UpgradedInner::H3(tunnel) => f.debug_tuple("Upgraded").field(tunnel).finish(),
     }
   }
 }
