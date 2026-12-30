@@ -60,6 +60,9 @@ const MAX_PACKETS_PER_ROUND: usize = 64;
 /// Maximum consecutive receive errors before aborting the connection with `ErrorKind::Io`.
 const MAX_CONSECUTIVE_RECV_ERRORS: u8 = 16;
 
+/// Maximum consecutive send refusals with nothing transmitted before engaging write backoff.
+const MAX_CONSECUTIVE_SEND_REFUSALS: u8 = 8;
+
 /// Maximum `CONNECTION_CLOSE` packets attempted synchronously when an owner is dropped early.
 const MAX_DROP_CLOSE_PACKETS: usize = 2;
 
@@ -67,7 +70,7 @@ const MAX_DROP_CLOSE_PACKETS: usize = 2;
 const MIN_TABLE_SHRINK: usize = 8;
 
 /// Fixed retry delay when `poll_writable` reported ready yet `try_send` immediately blocked
-/// without transmitting anything (e.g. sticky `WRITE_CLOSED` readiness after an ICMP error).
+/// without transmitting anything, or after eight consecutive send refusals without progress.
 const WRITE_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 #[cfg(test)]
@@ -774,6 +777,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   extra: Ro::OwnerExtra,
   published: Published,
   consecutive_recv_errors: u8,
+  refusals: u8,
   flags: u8,
   #[cfg(test)]
   ignore_write_backoff: bool,
@@ -831,6 +835,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       extra: (),
       published: Published::new(),
       consecutive_recv_errors: 0,
+      refusals: 0,
       flags: 0,
       #[cfg(test)]
       ignore_write_backoff: false,
@@ -874,6 +879,7 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       extra: Some(Box::new(state)),
       published: Published::new(),
       consecutive_recv_errors: 0,
+      refusals: 0,
       flags: 0,
       #[cfg(test)]
       ignore_write_backoff: false,
@@ -914,6 +920,7 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       extra: None,
       published: Published::new(),
       consecutive_recv_errors: 0,
+      refusals: 0,
       flags: 0,
       ignore_write_backoff: false,
       wait_for_closed_on_connect: false,
@@ -1182,22 +1189,27 @@ where
         did = true;
         send_state.blocked = false;
         send_state.believed_writable = false;
+        self.refusals = 0;
         self.set_flag(FLAG_WRITE_BACKOFF, false);
       }
       if outcome.blocked {
         send_state.blocked = true;
-        if send_state.believed_writable && !outcome.sent_any {
-          #[cfg(test)]
-          let enable_backoff = !self.ignore_write_backoff;
-          #[cfg(not(test))]
-          let enable_backoff = true;
-          if enable_backoff {
-            self.set_flag(FLAG_WRITE_BACKOFF, true);
+        if !outcome.sent_any {
+          self.refusals = self.refusals.saturating_add(1);
+          if send_state.believed_writable || self.refusals >= MAX_CONSECUTIVE_SEND_REFUSALS {
+            #[cfg(test)]
+            let enable_backoff = !self.ignore_write_backoff;
+            #[cfg(not(test))]
+            let enable_backoff = true;
+            if enable_backoff {
+              self.set_flag(FLAG_WRITE_BACKOFF, true);
+            }
           }
         }
       }
     }
     if self.staged.is_none() {
+      self.refusals = 0;
       self.set_flag(FLAG_WRITE_BACKOFF, false);
       send_state.blocked = false;
     }
