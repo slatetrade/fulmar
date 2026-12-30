@@ -608,6 +608,8 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) extra: Ro::HubExtra,
   #[cfg(test)]
   pub(crate) room_commands: AtomicUsize,
+  #[cfg(all(test, feature = "tokio"))]
+  pub(crate) wrote_commands: AtomicUsize,
 }
 
 impl<S: Sharing> Hub<Client, S> {
@@ -625,6 +627,8 @@ impl<S: Sharing> Hub<Client, S> {
       extra: (),
       #[cfg(test)]
       room_commands: AtomicUsize::new(0),
+      #[cfg(all(test, feature = "tokio"))]
+      wrote_commands: AtomicUsize::new(0),
     }
   }
 }
@@ -644,6 +648,8 @@ impl<S: Sharing> Hub<Server, S> {
       extra,
       #[cfg(test)]
       room_commands: AtomicUsize::new(0),
+      #[cfg(all(test, feature = "tokio"))]
+      wrote_commands: AtomicUsize::new(0),
     }
   }
 }
@@ -1673,6 +1679,8 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         }
       }
       Command::Wrote(key) => {
+        #[cfg(all(test, feature = "tokio"))]
+        self.hub.wrote_commands.fetch_add(1, Ordering::AcqRel);
         let _ = self.feed_client_port(key, now, lease);
       }
       Command::Reset(key, code) => {

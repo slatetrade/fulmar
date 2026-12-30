@@ -4119,6 +4119,10 @@ impl<Ro: Role> Conn<Ro> {
         }
         match started {
           Ok(start) => {
+            #[cfg(all(test, feature = "tokio"))]
+            if let Some(log) = self.data_frames_sent.as_mut() {
+              log.push(len);
+            }
             sc.stats.body_out = sc.stats.body_out.saturating_add(len as u64);
             let hdr = start.header();
             if !hdr.is_empty() {

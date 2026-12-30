@@ -19,11 +19,18 @@ Built over the Sans-I/O [`h3-proto`] core.
 
 ## Status
 
-**Early scaffold.** Re-exports [`h3-proto`] and wires the zero-cost [`fulmar-trace`] shim;
-async HTTP/3 over QUIC and Extended-CONNECT WebSocket tunneling drivers are under development.
+Async HTTP/3 client, server, `ClientPool` connector, plain and RFC 9220 Extended `CONNECT`
+tunnels, and WebSocket over HTTP/3 on both `tokio` and `smol`.
 
 ## Features
 
+- `tokio` (default): enables the `tokio` UDP driver (`fulmar_h3::tokio`).
+- `smol`: enables the `smol` UDP driver (`fulmar_h3::smol`).
+- `tls-aws-lc-rs` (default; alias `tls`) / `tls-ring`: selects the rustls crypto provider.
+- `platform-roots`: forwards `platform-roots` to `fulmar-net`.
+- `websocket`: enables `ClientConnection::connect_websocket`, `Responder::into_websocket`, and
+  `UpgradeError::suggested_response` over `fulmar-reactor`.
+- `deflate`: enables `permessage-deflate` negotiation when `websocket` is enabled.
 - `tracing`: enables structured `tracing` instrumentation via [`fulmar-trace`]. At the level
   `DEBUG` it has the text of a TLS error, which can quote names from the peer's certificate. It
   does not turn on the trace of rustls, which prints whole session tickets.

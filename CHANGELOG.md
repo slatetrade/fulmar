@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `fulmar-h3` — tunnels, and WebSocket over HTTP/3
+
+### Added
+
+- `Tunnel` (`AsyncRead + AsyncWrite + Unpin + Send + 'static`, `reset(Code)`), `Switch`, `UpgradeError`, `ServerOptions::with_extended_connect` / `extended_connect`, `ClientConnection::open_tunnel`, `ClientConnection::connect_to`, and `Responder::upgrade` for plain HTTP/3 `CONNECT` (RFC 9114 §4.4) and RFC 9220 Extended `CONNECT` tunnels on both `tokio` and `smol`.
+- `websocket` and `deflate` features on `fulmar-h3` (forwarded from `fulmar`'s `reactor` and `deflate` features), adding `ClientConnection::connect_websocket` (`wss:` only), `Responder::into_websocket`, and `UpgradeError::suggested_response` (returning `501 Not Implemented` for non-`websocket` `:protocol`, `400 Bad Request` with `sec-websocket-version: 13` for wrong/missing versions, and `400 Bad Request` for other invalid offers).
+- Engine tunnel lifecycle: `SETTINGS_ENABLE_CONNECT_PROTOCOL` wiring, 64 KiB `OutboundCell` write coalescing with 16 KiB notify threshold, tunnel incremental scheduling, `response_head` clock while a `CONNECT` awaits its answer, body/limit exemption once switched to `2xx`, clean drop draining with fresh write timeout and 5 s `tunnel_end` FIN wait, and `tests/h3-oracle` interoperability against `h3` 0.0.8.
+
 ## `fulmar-h3` — QUIC and HTTP/3 interoperability matrix
 
 ### Added

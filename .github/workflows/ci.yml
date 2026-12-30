@@ -298,9 +298,12 @@ jobs:
       - run: cargo hack build -p fulmar-h2 --feature-powerset --depth 2 --no-dev-deps
       - run: cargo hack test -p fulmar-h3 --each-feature
       - run: cargo test -p fulmar-h3 --no-default-features --features smol,tls-ring
-      # `tls` only turns on `tls-aws-lc-rs`, `default` only `tls-aws-lc-rs,tokio`, and
-      # `platform-roots` only forwards to `fulmar-net`.
-      - run: cargo hack build -p fulmar-h3 --feature-powerset --no-dev-deps --exclude-features tls,default,platform-roots
+      # `tls` only turns on `tls-aws-lc-rs`, `default` only `tls-aws-lc-rs,tokio`,
+      # `platform-roots` only forwards to `fulmar-net`, and `websocket`/`deflate`
+      # are built explicitly below so the powerset stays bounded.
+      - run: cargo hack build -p fulmar-h3 --feature-powerset --no-dev-deps --exclude-features tls,default,platform-roots,websocket,deflate
+      - run: cargo build -p fulmar-h3 --no-default-features --features tls-ring,websocket
+      - run: cargo build -p fulmar-h3 --no-default-features --features tls-ring,smol,websocket,deflate
 
   hack-3:
     runs-on: ubuntu-latest

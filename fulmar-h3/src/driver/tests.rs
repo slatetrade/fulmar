@@ -14,6 +14,8 @@ mod server;
 mod sim;
 #[cfg(feature = "tokio")]
 mod suite;
+#[cfg(feature = "tokio")]
+mod tunnels;
 
 #[cfg(feature = "tokio")]
 use crate::driver::udp::{

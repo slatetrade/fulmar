@@ -1159,6 +1159,11 @@ impl ClientConnection {
     self.inner.hub.room_commands.load(Ordering::Acquire)
   }
 
+  #[cfg(all(test, feature = "tokio"))]
+  pub(crate) fn test_wrote_commands(&self) -> usize {
+    self.inner.hub.wrote_commands.load(Ordering::Acquire)
+  }
+
   #[cfg(test)]
   pub(crate) fn set_observer(
     &self,

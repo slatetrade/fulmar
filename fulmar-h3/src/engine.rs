@@ -219,6 +219,8 @@ pub(crate) struct Conn<Ro> {
   drop_bomb: DropBomb,
   #[cfg(test)]
   timeout_hits: usize,
+  #[cfg(all(test, feature = "tokio"))]
+  pub(crate) data_frames_sent: Option<Vec<usize>>,
 }
 
 #[cfg(test)]
@@ -2285,6 +2287,8 @@ impl<Ro: Role> Engine<Ro> {
       drop_bomb: DropBomb(false),
       #[cfg(test)]
       timeout_hits: 0,
+      #[cfg(all(test, feature = "tokio"))]
+      data_frames_sent: None,
     });
 
     if let Some((_, slot)) = self.conns.get_mut(idx) {
@@ -3193,6 +3197,22 @@ impl<Ro: Role> Engine<Ro> {
   #[cfg(feature = "tokio")]
   pub(crate) fn test_take_turned_conns(&mut self) -> Vec<ConnId> {
     mem::take(&mut self.turned_conns)
+  }
+
+  #[cfg(feature = "tokio")]
+  pub(crate) fn test_record_data_frames(&mut self, id: ConnId) {
+    if let Some(conn) = self.get_mut(id) {
+      conn.data_frames_sent = Some(Vec::new());
+    }
+  }
+
+  #[cfg(feature = "tokio")]
+  pub(crate) fn test_take_data_frames(&mut self, id: ConnId) -> Vec<usize> {
+    self
+      .get_mut(id)
+      .and_then(|conn| conn.data_frames_sent.as_mut())
+      .map(mem::take)
+      .unwrap_or_default()
   }
 }
 
