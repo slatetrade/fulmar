@@ -1134,7 +1134,7 @@ fn loom_first_read() {
         foreign: Inbox::new(),
       },
     ));
-    let shards = Shards::new(vec![hub.clone()]);
+    let shards = Shards::<Threads>::new(vec![hub.clone()]);
     let accepts = Arc::new(Inbox::new());
     let conn_id = ConnId {
       index: 0,
@@ -1625,7 +1625,7 @@ fn loom_the_last_shard_ends_the_queue() {
         ))
       })
       .collect();
-    let shards = Shards::new(hubs.clone());
+    let shards = Shards::<Threads>::new(hubs.clone());
     let accepts = Arc::new(Inbox::<Next<ServerConn<Threads>>, Threads>::new());
 
     let workers: Vec<_> = (0usize..2)

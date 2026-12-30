@@ -5310,7 +5310,7 @@ async fn run_small_exchange_counts(shard_count: usize) -> (usize, usize) {
     )));
   }
   let hub = hubs[0].clone();
-  let shards = Shards::new(hubs);
+  let shards = Shards::<ServerCountingSharing>::new(hubs);
   let state = ServerState::new(
     accepts.clone(),
     shards.clone(),

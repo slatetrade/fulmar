@@ -850,7 +850,7 @@ impl ServerEndpoint {
         },
       )));
     }
-    let shards = Shards::new(hubs);
+    let shards = Shards::<Threads>::new(hubs);
 
     let mut drivers = Vec::with_capacity(count);
     for (socket, hub) in sockets.into_iter().zip(shards.hubs.iter()) {

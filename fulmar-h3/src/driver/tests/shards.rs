@@ -1416,13 +1416,12 @@ async fn shutdown_reaches_all() {
 
     // Shard 0: runs briefly with 1 client, then ends before shutdown.
     let (drop0_tx, drop0_rx) = ::tokio::sync::oneshot::channel::<()>();
-    let mut drop0_tx = Some(drop0_tx);
-    let mut drv0_task = Some(::tokio::spawn(async move {
+    let drv0_task = ::tokio::spawn(async move {
       ::tokio::select! {
         _ = drv0 => {}
         _ = drop0_rx => {}
       }
-    }));
+    });
     // Shard 2: live.
     let drv2_task = ::tokio::spawn(drv2);
 
