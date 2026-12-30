@@ -297,8 +297,9 @@ jobs:
       # Ten features: all of their combinations take 22 minutes, all pairs two.
       - run: cargo hack build -p fulmar-h2 --feature-powerset --depth 2 --no-dev-deps
       - run: cargo hack test -p fulmar-h3 --each-feature
-      # `tls` only turns on `tls-aws-lc-rs`, and so does `default`.
-      - run: cargo hack build -p fulmar-h3 --feature-powerset --no-dev-deps --exclude-features tls,default
+      # `tls` only turns on `tls-aws-lc-rs`, `default` only `tls-aws-lc-rs,tokio`, and
+      # `platform-roots` only forwards to `fulmar-net`.
+      - run: cargo hack build -p fulmar-h3 --feature-powerset --no-dev-deps --exclude-features tls,default,platform-roots
 
   hack-3:
     runs-on: ubuntu-latest
@@ -469,7 +470,7 @@ jobs:
       - name: the feature tracing of fulmar-h3 does not turn on the trace of rustls
         run: |
           set -euo pipefail
-          features="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features tracing \
+          features="$(cargo tree -p fulmar-h3 -e normal --no-default-features --features tracing,tokio,tls-ring \
             --prefix none --format '{p} {f}' | awk '$1 == "rustls" {print $3}' | sort -u)"
           [ -n "$features" ] || { echo "::error::the features of rustls were not read"; exit 1; }
           ! grep -qwE 'tracing|log|logging' <<<"$features" \
