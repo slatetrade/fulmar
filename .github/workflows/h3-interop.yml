@@ -393,8 +393,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - peer: nginx
-            image: ghcr.io/nginx/nginx-quic-qns@sha256:834b72250f10fca76288dbed38848f28f05056ea66e6aca85a8248d35b749048
+          - peer: haproxy
+            image: haproxytech/haproxy-qns@sha256:7beb6d3fe7cbf5dc206b53076502954002d4970c522f3c6f9c4026eab0a485ca
     env:
       PEER: ${{ matrix.peer }}
       PEER_IMAGE: ${{ matrix.image }}
@@ -471,13 +471,18 @@ jobs:
           # Verified peer-server exit-127 unsupported cells (fulmar supports all of these).
           peer_unsupported = {
               ("results_nginx_fulmar.json", "ecn"),
+              ("results_haproxy_fulmar.json", "ecn"),
           }
           # Verified peer-server limitations (listed only where confirmed by packet traces):
           # - nginx rebind-port / rebind-addr: nginx exhausts active_connection_id_limit=2
           #   without retiring prior CIDs on NAT rebind.
+          # - haproxy rebind-port / rebind-addr: haproxy drops packets on NAT rebind when
+          #   disable_active_migration is set.
           known_peer_xfail = {
               ("results_nginx_fulmar.json", "rebind-port"): "nginx exhausts active_connection_id_limit=2 without retiring old CIDs on NAT rebind",
               ("results_nginx_fulmar.json", "rebind-addr"): "nginx exhausts active_connection_id_limit=2 without retiring old CIDs on NAT rebind",
+              ("results_haproxy_fulmar.json", "rebind-port"): "haproxy drops packets on NAT rebind when disable_active_migration is set",
+              ("results_haproxy_fulmar.json", "rebind-addr"): "haproxy drops packets on NAT rebind when disable_active_migration is set",
           }
           retry_once = {
               "handshakeloss",
