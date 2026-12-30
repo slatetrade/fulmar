@@ -297,7 +297,7 @@ impl RoleState {
         if config.use_hq {
           return Core::new_hq_server();
         }
-        Core::new_server(config.h3_limits())
+        Core::new_server(config.h3_limits(), config.extended_connect)
       }
     }
   }
@@ -1618,6 +1618,9 @@ impl<Ro: Role> Engine<Ro> {
 
   /// Releases application ownership of `key`. Every key must be released, including after
   /// [`Event::Failed`].
+  ///
+  /// A tunnel whose sending half was already finished ends cleanly behind this call; one that was
+  /// not finished is reset.
   pub fn release(&mut self, now: Instant, key: StreamKey) {
     self.now = now;
     let _ = self.with_conn_wall(key.conn, "release", true, |conn, sc| {

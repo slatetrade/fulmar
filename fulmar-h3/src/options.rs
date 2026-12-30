@@ -155,6 +155,7 @@ pub struct ServerOptions {
   pub(crate) secret: Option<Arc<Secret>>,
   pub(crate) stateless_resets: Option<bool>,
   pub(crate) session_memory: Option<usize>,
+  pub(crate) extended_connect: bool,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
   #[cfg(test)]
@@ -175,6 +176,7 @@ impl ServerOptions {
       secret: None,
       stateless_resets: None,
       session_memory: Some(DEFAULT_SESSION_MEMORY),
+      extended_connect: false,
       rng_seed: None,
       isolate_panics: true,
       #[cfg(test)]
@@ -242,6 +244,18 @@ impl ServerOptions {
     self
   }
 
+  /// Enables or disables advertising `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 9220 §3) on
+  /// incoming HTTP/3 connections.
+  ///
+  /// Defaults to `false`. When disabled, incoming extended `CONNECT` requests carrying a
+  /// `:protocol` pseudo-header are rejected as malformed (`H3_MESSAGE_ERROR`) and never reach the
+  /// application. Plain `CONNECT` requests are always delivered.
+  #[must_use]
+  pub fn with_extended_connect(mut self, offer: bool) -> Self {
+    self.extended_connect = offer;
+    self
+  }
+
   /// Returns the configured [`Limits`].
   pub const fn limits(&self) -> Limits {
     self.limits
@@ -265,6 +279,11 @@ impl ServerOptions {
   /// Returns how many TLS sessions are remembered in this server's own session memory, if any.
   pub const fn session_memory(&self) -> Option<usize> {
     self.session_memory
+  }
+
+  /// Returns whether `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 9220 §3) is advertised to peers.
+  pub const fn extended_connect(&self) -> bool {
+    self.extended_connect
   }
 
   /// Sets a deterministic seed for QUIC and connection-ID randomness. For tests only.
@@ -302,6 +321,7 @@ impl fmt::Debug for ServerOptions {
       .field("secret", &Redacted)
       .field("stateless_resets", &self.stateless_resets())
       .field("session_memory", &self.session_memory)
+      .field("extended_connect", &self.extended_connect)
       .finish_non_exhaustive()
   }
 }

@@ -118,6 +118,7 @@ pub struct ServerConfig {
   pub(crate) reset_key: Arc<ResetKey>,
   pub(crate) admission: Option<Arc<dyn Admission>>,
   pub(crate) stateless_resets: bool,
+  pub(crate) extended_connect: bool,
   pub(crate) shards: usize,
   pub(crate) limits: Limits,
   pub(crate) timeouts: Timeouts,
@@ -219,6 +220,7 @@ impl ServerConfig {
       reset_key,
       admission: options.admission,
       stateless_resets,
+      extended_connect: options.extended_connect,
       shards,
       limits: options.limits,
       timeouts: options.timeouts,
@@ -254,6 +256,11 @@ impl ServerConfig {
     self.stateless_resets
   }
 
+  /// Returns whether `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 9220 §3) is advertised to peers.
+  pub const fn extended_connect(&self) -> bool {
+    self.extended_connect
+  }
+
   /// Returns the number of shards sharing this configuration.
   pub const fn shards(&self) -> usize {
     self.shards
@@ -267,6 +274,7 @@ impl fmt::Debug for ServerConfig {
       .field("timeouts", &self.timeouts)
       .field("has_admission", &self.admission.is_some())
       .field("stateless_resets", &self.stateless_resets)
+      .field("extended_connect", &self.extended_connect)
       .field("shards", &self.shards)
       .finish_non_exhaustive()
   }
