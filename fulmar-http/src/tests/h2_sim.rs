@@ -2,8 +2,8 @@
 
 use crate::{
   AcceptorOptions, Body, BodyLength, ClientOptions, ConnectInfo, DialOptions, Error, ErrorKind,
-  Exchange, Limit, Limits, Origin, Phase, PoolLimits, Request, Response, RetryClass, ServeOptions,
-  ServerOptions, StatusCode, Timeouts, Version,
+  Exchange, Limit, Limits, Origin, Phase, PoolLimits, Request, Response, RetryClass, SendError,
+  ServeOptions, ServerOptions, StatusCode, Timeouts, Version,
   client::Client,
   http1::{Connector, Http},
   server::{AcceptSource, Incoming, serve_with},
@@ -409,7 +409,13 @@ async fn callers_who_wait_for_less_than_a_connection_takes() {
       });
       let options = plain_options().with_total_timeout(ms(80));
       let (client, _) = make_client(connector, options);
-      let call = || client.send_request(Request::get("https://far.example/").unwrap());
+      // Whoever has an answer reads it to its end. Over HTTP/1.1 the connection is free only then.
+      let call = async || {
+        let request = Request::get("https://far.example/").unwrap();
+        let answer = client.send_request(request).await?;
+        assert_eq!(answer.into_body().collect(64).await.unwrap(), &b"/"[..]);
+        Ok::<(), SendError>(())
+      };
       let answers = if gap == 0 {
         let mut answers = Vec::new();
         for _ in 0..100 {
@@ -428,7 +434,7 @@ async fn callers_who_wait_for_less_than_a_connection_takes() {
       };
       for (caller, answer) in answers.into_iter().enumerate() {
         match answer {
-          Ok(answer) => assert!(caller >= lost, "{label}: {caller}, {}", answer.status()),
+          Ok(()) => assert!(caller >= lost, "{label}: {caller}"),
           Err(failed) => {
             assert!(caller < lost, "{label}: {caller}, {failed:?}");
             let (error, request) = failed.into_parts();
