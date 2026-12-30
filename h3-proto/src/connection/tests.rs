@@ -23348,11 +23348,13 @@ fn http_request_authority_and_host_enforced_on_server_and_client() {
       }
     }
     let _ = h.server.provide_stream(StreamRole::Request, sid);
-    let mut frames = h.server.handle_stream(sid, &wire, &mut sc).unwrap();
-    assert!(
-      matches!(frames.next(), Ok(Some(Frame::Request(_)))),
-      "server must accept {label}"
-    );
+    {
+      let mut frames = h.server.handle_stream(sid, &wire, &mut sc).unwrap();
+      assert!(
+        matches!(frames.next(), Ok(Some(Frame::Request(_)))),
+        "server must accept {label}"
+      );
+    }
     assert!(!h.server.is_failed());
   }
 }
