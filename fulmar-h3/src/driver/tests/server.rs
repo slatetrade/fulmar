@@ -6031,3 +6031,149 @@ async fn foreign_shard_datagram_does_not_stall_single_shard_shutdown() {
   drop(ep);
   env.stop_pump();
 }
+
+#[test]
+fn omitted_feed_is_bounded_by_pieces_and_bytes_per_round() {
+  use crate::driver::{
+    body::BodyReader,
+    ports::{Port, Ports, ServerPort},
+    served::{self, ServerEngine},
+  };
+  use crate::engine::{BodyRead, BodyRule, InboundRequest, SendRefused, StreamKey};
+  use fulmar_proto::{RequestHead, ResponseHead, mux::Threads};
+
+  struct NoopEngine;
+  impl BodyReader for NoopEngine {
+    fn read_body(
+      &mut self,
+      _: StreamKey,
+      _: usize,
+      _: &mut VecDeque<Bytes>,
+    ) -> Result<BodyRead, Error> {
+      Ok(BodyRead::Wait)
+    }
+    fn read_body_into(
+      &mut self,
+      _: StreamKey,
+      _: usize,
+      _: &mut Vec<u8>,
+    ) -> Result<BodyRead, Error> {
+      Ok(BodyRead::Wait)
+    }
+    fn take_trailers(&mut self, _: StreamKey) -> Option<Fields> {
+      None
+    }
+    fn failure(&mut self, _: StreamKey) -> Option<(Error, Option<RequestHead>)> {
+      None
+    }
+    fn release(&mut self, _: StreamKey) {}
+  }
+  impl ServerEngine for NoopEngine {
+    fn take_request(&mut self, _: StreamKey) -> Option<InboundRequest> {
+      None
+    }
+    fn stop_reading(&mut self, _: StreamKey) {}
+    fn set_max_body(&mut self, _: StreamKey, _: Option<u64>) {}
+    fn inform(&mut self, _: StreamKey, _: &ResponseHead) -> Result<(), SendRefused> {
+      Ok(())
+    }
+    fn respond(
+      &mut self,
+      _: StreamKey,
+      _: &ResponseHead,
+      _: BodyLength,
+      _: bool,
+    ) -> Result<BodyRule, SendRefused> {
+      Ok(BodyRule::Omit)
+    }
+    fn send(&mut self, _: StreamKey, _: Bytes) -> Result<bool, SendRefused> {
+      Ok(true)
+    }
+    fn finish(&mut self, _: StreamKey, _: Option<Fields>) -> Result<(), SendRefused> {
+      Ok(())
+    }
+    fn reset(&mut self, _: StreamKey, _: Code) {}
+    fn wait_longer(&mut self, _: StreamKey, _: Instant) {}
+  }
+
+  let key = StreamKey {
+    conn: ConnId {
+      index: 0,
+      generation: 1,
+    },
+    index: 0,
+    generation: 1,
+  };
+
+  // Piece cap: 200 chunks of 16 octets -> one feed call discards 64 pieces and re-queues `key`.
+  {
+    let (mut sender, body) = fulmar_proto::Body::channel(128 * 1024);
+    let BodyParts::Channel(receiver) = body.into_parts() else {
+      panic!("expected channel body");
+    };
+    let mut ports = Ports::<Threads, ServerPort<Threads>>::new();
+    let mut port = Port::new_server(None, false, None, None);
+    port.role.omit = true;
+    ports.insert(key, port);
+    ports.set_receiver(key, receiver);
+
+    for _ in 0..200 {
+      block_on_std(sender.send(Bytes::copy_from_slice(&[b'a'; 16]))).unwrap();
+    }
+    sender.finish(None);
+
+    let mut engine = NoopEngine;
+    let mut wake = Vec::new();
+    let mut rounds = 0usize;
+    while ports.open_receivers() > 0 {
+      rounds += 1;
+      assert!(served::feed(key, &mut ports, &mut engine, &mut wake));
+      if ports.open_receivers() > 0 {
+        ports.poll_take_pulls();
+        let pulls = ports.take_pulls_buf();
+        assert_eq!(
+          pulls,
+          vec![key],
+          "round {rounds} must re-queue stream in pulls when capped"
+        );
+      }
+      assert!(rounds <= 10);
+    }
+    // 200 pieces at 64/round takes 4 rounds (64 + 64 + 64 + 8 + EOF).
+    assert_eq!(rounds, 4);
+  }
+
+  // Byte cap: 4 chunks of 16 KiB -> one feed call discards 32 KiB (2 chunks) and re-queues `key`.
+  {
+    let (mut sender, body) = fulmar_proto::Body::channel(128 * 1024);
+    let BodyParts::Channel(receiver) = body.into_parts() else {
+      panic!("expected channel body");
+    };
+    let mut ports = Ports::<Threads, ServerPort<Threads>>::new();
+    let mut port = Port::new_server(None, false, None, None);
+    port.role.omit = true;
+    ports.insert(key, port);
+    ports.set_receiver(key, receiver);
+
+    for _ in 0..4 {
+      block_on_std(sender.send(Bytes::from(vec![b'b'; 16 * 1024]))).unwrap();
+    }
+    sender.finish(None);
+
+    let mut engine = NoopEngine;
+    let mut wake = Vec::new();
+    let mut rounds = 0usize;
+    while ports.open_receivers() > 0 {
+      rounds += 1;
+      assert!(served::feed(key, &mut ports, &mut engine, &mut wake));
+      if ports.open_receivers() > 0 {
+        ports.poll_take_pulls();
+        let pulls = ports.take_pulls_buf();
+        assert_eq!(pulls, vec![key]);
+      }
+      assert!(rounds <= 10);
+    }
+    // 64 KiB in 16 KiB chunks at 32 KiB/round takes 3 rounds (32 KiB, 32 KiB, EOF).
+    assert_eq!(rounds, 3);
+  }
+}

@@ -433,6 +433,11 @@ pub(crate) fn answer<S: Sharing, E: ServerEngine>(
   whole(key, ports, engine, wake);
 }
 
+/// Maximum discarded octets per stream in one round for bodyless answers (`HEAD`, `204`, `304`).
+const OMIT_ROUND_BYTES: usize = 32 * 1024;
+/// Maximum discarded chunks per stream in one round for bodyless answers (`HEAD`, `204`, `304`).
+const OMIT_ROUND_PIECES: usize = 64;
+
 /// Feeds outbound chunks from `key`'s channel receiver into `engine`, or discards them if `omit`.
 pub(crate) fn feed<S: Sharing, E: ServerEngine>(
   key: StreamKey,
@@ -442,7 +447,13 @@ pub(crate) fn feed<S: Sharing, E: ServerEngine>(
 ) -> bool {
   let omit = ports.get(key).is_some_and(|p| p.role.omit);
   let mut did = false;
+  let mut omitted_bytes: usize = 0;
+  let mut omitted_pieces: usize = 0;
   loop {
+    if omit && (omitted_bytes >= OMIT_ROUND_BYTES || omitted_pieces >= OMIT_ROUND_PIECES) {
+      let _ = ports.pulls_or_init().push(key, None);
+      break;
+    }
     let poll = {
       let pulls = ports.pulls_or_init();
       let Some(port) = ports.get_mut(key) else {
@@ -468,7 +479,11 @@ pub(crate) fn feed<S: Sharing, E: ServerEngine>(
     if omit {
       match poll {
         Poll::Pending => break,
-        Poll::Ready(Some(Ok(_))) => did = true,
+        Poll::Ready(Some(Ok(chunk))) => {
+          did = true;
+          omitted_bytes = omitted_bytes.saturating_add(chunk.len());
+          omitted_pieces = omitted_pieces.saturating_add(1);
+        }
         Poll::Ready(Some(Err(_)) | None) => {
           did = true;
           ports.drop_receiver(key);

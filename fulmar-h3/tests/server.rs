@@ -373,3 +373,164 @@ async fn a_thousand_exchanges() {
     run_provider_thousand(p, false).await;
   }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endless_head_writer_on_other_thread_does_not_starve_other_connection() {
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  #[cfg(feature = "tls-aws-lc-rs")]
+  let provider = Arc::new(fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER.clone());
+  #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+  let provider = Arc::new(fulmar_tls::rustls_ring::DEFAULT_PROVIDER.clone());
+
+  let (cli_tls, srv_tls) = make_tls(provider);
+  let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  let (mut ep, drivers) =
+    ServerEndpoint::new::<TokioUdp>(vec![sock], ServerOptions::new(srv_tls)).unwrap();
+  let addr = ep.local_addr();
+  let handle = ep.handle();
+  let driver_tasks: Vec<_> = drivers.into_iter().map(tokio::spawn).collect();
+
+  let stop_writer = Arc::new(AtomicBool::new(false));
+  let sent_chunks = Arc::new(AtomicUsize::new(0));
+  let writer_thread = Arc::new(std::sync::Mutex::new(None));
+
+  let stop_for_srv = stop_writer.clone();
+  let sent_for_srv = sent_chunks.clone();
+  let wt_for_srv = writer_thread.clone();
+  let accept_task = tokio::spawn(async move {
+    while let Some(mut conn) = ep.accept().await {
+      let stop = stop_for_srv.clone();
+      let sent = sent_for_srv.clone();
+      let wt = wt_for_srv.clone();
+      tokio::spawn(async move {
+        while let Ok(Some(ex)) = conn.next_request().await {
+          let (req, responder) = ex.into_parts();
+          if req.head().method() == &Method::HEAD {
+            let stop = stop.clone();
+            let sent = sent.clone();
+            let join = std::thread::spawn(move || {
+              let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+              rt.block_on(async move {
+                let head = Response::new(StatusCode::OK).map_body(|_| ());
+                let Ok(mut writer) = responder.start(head, BodyLength::Unknown).await else {
+                  return;
+                };
+                let piece = Bytes::copy_from_slice(&[b'x'; 16]);
+                while !stop.load(Ordering::Acquire) {
+                  if writer.send(piece.clone()).await.is_err() {
+                    break;
+                  }
+                  sent.fetch_add(1, Ordering::Relaxed);
+                }
+              });
+            });
+            *wt.lock().unwrap() = Some(join);
+          } else {
+            let _ = responder
+              .respond(Response::new(StatusCode::OK).with_body(Bytes::copy_from_slice(b"pong")))
+              .await;
+          }
+        }
+      });
+    }
+  });
+
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(cli_tls)
+      .with_limits(Limits::client())
+      .with_timeouts(Timeouts::client()),
+  )
+  .unwrap();
+
+  let (cli1, drv1) = Connecting::new(addr, "localhost", c_cfg.clone())
+    .await
+    .unwrap();
+  let drv1_task = tokio::spawn(drv1);
+  let (cli2, drv2) = Connecting::new(addr, "localhost", c_cfg).await.unwrap();
+  let drv2_task = tokio::spawn(drv2);
+
+  // Measure baseline latency of 10 requests on connection 2 without the endless HEAD writer.
+  let baseline_start = std::time::Instant::now();
+  for _ in 0..10 {
+    let r = cli2
+      .send_request(Request::get("https://localhost/ping").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.into_body().collect(1024).await.unwrap(), b"pong");
+  }
+  let baseline = baseline_start.elapsed();
+
+  // Start the endless 16-octet HEAD writer on another OS thread.
+  let head_resp = cli1
+    .send_request(Request::new(Method::HEAD, "https://localhost/endless").unwrap())
+    .await
+    .unwrap();
+  assert_eq!(head_resp.status(), StatusCode::OK);
+  assert!(
+    head_resp
+      .into_body()
+      .collect(1024)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  // Wait until the background OS thread is actively pumping 16-octet chunks into `feed`.
+  let spin_deadline = std::time::Instant::now() + Duration::from_secs(5);
+  while sent_chunks.load(Ordering::Relaxed) < 512 {
+    assert!(
+      std::time::Instant::now() < spin_deadline,
+      "HEAD writer thread never made progress"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+
+  // Connection 2 must still be answered promptly while the HEAD writer runs continuously.
+  let under_load_start = std::time::Instant::now();
+  for _ in 0..20 {
+    let r = tokio::time::timeout(
+      Duration::from_secs(2),
+      cli2.send_request(Request::get("https://localhost/ping").unwrap()),
+    )
+    .await
+    .expect("second connection starved by endless HEAD writer")
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.into_body().collect(1024).await.unwrap(), b"pong");
+  }
+  let under_load = under_load_start.elapsed();
+  let budget = (baseline * 20).max(Duration::from_secs(2));
+  assert!(
+    under_load <= budget,
+    "second connection slowed excessively under HEAD load: {under_load:?} vs baseline {baseline:?}"
+  );
+
+  stop_writer.store(true, Ordering::Release);
+  if let Some(join) = writer_thread.lock().unwrap().take() {
+    join.join().unwrap();
+  }
+  drop(cli1);
+  drop(cli2);
+  let _ = tokio::time::timeout(Duration::from_secs(5), drv1_task)
+    .await
+    .unwrap();
+  let _ = tokio::time::timeout(Duration::from_secs(5), drv2_task)
+    .await
+    .unwrap();
+  let left = tokio::time::timeout(
+    Duration::from_secs(5),
+    handle.shutdown(Some(Duration::from_secs(5))),
+  )
+  .await
+  .unwrap();
+  assert_eq!(left, 0);
+  accept_task.await.unwrap();
+  for t in driver_tasks {
+    t.await.unwrap();
+  }
+}
