@@ -4059,3 +4059,108 @@ fn the_engine_is_send() {
   assert_send::<ServerConfig>();
   assert_sync::<ServerConfig>();
 }
+
+#[test]
+fn socket_is_empty_lifts_refused_send_hold() {
+  let start = epoch();
+  let provider = fast_provider();
+  let (_, mut client, mut server) = make_pair(provider, start);
+  let mut net = SimNet::new(1003, start);
+  let (ca, sa) = (addr("192.0.2.1:50103"), addr("192.0.2.2:443"));
+  let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+
+  let (mut ce, mut se) = (Vec::new(), Vec::new());
+  let limit = net.now() + Duration::from_secs(5);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    limit,
+    (&mut ce, &mut se),
+    |_, _, ce, se| {
+      ce.iter().any(|e| matches!(e, Event::Connected(_)))
+        && se.iter().any(|e| matches!(e, Event::Connected(_)))
+    },
+  );
+  assert_eq!(client.stage(cid), Stage::Open);
+
+  // Calling `socket_is_empty` with no active doubt is a no-op.
+  client.socket_is_empty(cid);
+
+  // Reporting a local refused send holds back all packets until `socket_is_empty` is called.
+  client.handle_unreachable(net.now(), sa, Unreachable::Local);
+  let req_head = make_req(Method::GET, "https://localhost/after-empty");
+  let ck = client
+    .request(
+      net.now(),
+      cid,
+      req_head,
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+
+  let mut buf = Vec::with_capacity(16_384);
+  assert!(
+    client.poll_transmit(net.now(), 10, &mut buf).is_none(),
+    "open client must hold back transmits after Unreachable::Local until socket_is_empty"
+  );
+
+  // Once the caller reports the socket read empty, packets leave and the exchange completes.
+  client.socket_is_empty(cid);
+  let tx = client
+    .poll_transmit(net.now(), 10, &mut buf)
+    .expect("socket_is_empty must release held transmits");
+  net.send(
+    ca,
+    tx.destination(),
+    ecn_to_bits(tx.ecn()),
+    tx.segment_size(),
+    &buf,
+  );
+
+  ce.clear();
+  se.clear();
+  let limit = net.now() + Duration::from_secs(5);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    limit,
+    (&mut ce, &mut se),
+    |_, _, _, se| se.iter().any(|e| matches!(e, Event::Head(_))),
+  );
+  let sk = se
+    .iter()
+    .find_map(|e| match e {
+      Event::Head(k) => Some(*k),
+      _ => None,
+    })
+    .expect("server must receive request once socket_is_empty lifted the hold");
+  assert!(server.take_request(sk).is_some());
+  server
+    .respond(
+      net.now(),
+      sk,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .unwrap();
+  server.release(net.now(), sk);
+
+  ce.clear();
+  let limit = net.now() + Duration::from_secs(5);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    limit,
+    (&mut ce, &mut se),
+    |_, _, ce, _| ce.iter().any(|e| matches!(e, Event::Head(k) if *k == ck)),
+  );
+  let resp = client.take_response(ck).expect("client response head");
+  assert_eq!(resp.head().status(), StatusCode::OK);
+  client.release(net.now(), ck);
+}
