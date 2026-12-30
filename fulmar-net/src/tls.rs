@@ -138,7 +138,37 @@ impl TlsClient {
     host: &str,
     offer: &[Version],
   ) -> Result<NetStream<T>, Error> {
-    let handshake = ClientHandshake::new(self, host, offer)?;
+    let offer = protocols(offer)
+      .ok_or_else(|| Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed))?;
+    self.connect_names(stream, host, offer.as_slice()).await
+  }
+
+  /// Runs a handshake over a stream that is there already, offering raw ALPN protocol names, the
+  /// best one first. If `names` is empty, nothing is offered.
+  ///
+  /// Each name must be 1 to 255 octets long, and the deduplicated list must fit within
+  /// [`fulmar_tls::MAX_ALPN_BYTES`] encoded octets (one length byte plus the name per entry). A
+  /// repeated name is accepted and sent once in its first position. The agreed protocol is
+  /// reported by [`TlsInfo::protocol`]; [`ConnectInfo::version`](fulmar_proto::ConnectInfo::version)
+  /// is `Some` for `http/1.1` and `h2` alone.
+  ///
+  /// # Errors
+  ///
+  /// Each has the class [`RetryClass::Unprocessed`], because no request has gone out.
+  ///
+  /// - [`ErrorKind::InvalidMessage`] if `host` is neither a name nor an address, or if `names`
+  ///   contains an empty or over-long name or exceeds [`fulmar_tls::MAX_ALPN_BYTES`].
+  /// - [`ErrorKind::Protocol`] if bytes wait in the stream before the handshake begins.
+  /// - [`ErrorKind::Closed`] if one side of the stream is closed already.
+  /// - [`ErrorKind::OtherVersion`] if the peer refuses every protocol offered by ALPN.
+  /// - [`ErrorKind::Tls`] if the handshake fails for any other reason.
+  pub async fn connect_names<T: TcpStream>(
+    &self,
+    stream: NetStream<T>,
+    host: &str,
+    names: &[&[u8]],
+  ) -> Result<NetStream<T>, Error> {
+    let handshake = ClientHandshake::new(self, host, names)?;
     handshake.run(stream, false).await
   }
 }
@@ -149,28 +179,134 @@ impl fmt::Debug for TlsClient {
   }
 }
 
+/// Validated, deduplicated ALPN offer carried by [`ClientHandshake`].
+///
+/// Lists made only of HTTP's TCP names stay inline without allocating.
+enum Offer {
+  Static(HttpProtocols),
+  Owned { bytes: Box<[u8]>, ends: Box<[u16]> },
+}
+
+impl Offer {
+  fn from_names(names: &[&[u8]]) -> Option<Self> {
+    if names.iter().all(|name| static_http_name(name).is_some()) {
+      let mut out = [&b""[..]; 2];
+      let mut len = 0usize;
+      for name in names {
+        let known = static_http_name(name)?;
+        if !out.get(..len).unwrap_or_default().contains(&known)
+          && let Some(slot) = out.get_mut(len)
+        {
+          *slot = known;
+          len = len.saturating_add(1);
+        }
+      }
+      return Some(Self::Static(HttpProtocols { names: out, len }));
+    }
+
+    let mut bytes = Vec::new();
+    let mut ends: Vec<u16> = Vec::new();
+    let mut encoded = 0usize;
+    for &name in names {
+      if !(1..=255).contains(&name.len()) {
+        return None;
+      }
+      let mut start = 0usize;
+      let mut seen = false;
+      for &end in &ends {
+        let end = usize::from(end);
+        if bytes.get(start..end) == Some(name) {
+          seen = true;
+          break;
+        }
+        start = end;
+      }
+      if seen {
+        continue;
+      }
+      encoded = encoded.saturating_add(name.len()).saturating_add(1);
+      if encoded > fulmar_tls::MAX_ALPN_BYTES {
+        return None;
+      }
+      bytes.extend_from_slice(name);
+      ends.push(u16::try_from(bytes.len()).ok()?);
+    }
+    Some(Self::Owned {
+      bytes: bytes.into_boxed_slice(),
+      ends: ends.into_boxed_slice(),
+    })
+  }
+
+  fn with_slices<R>(&self, f: impl FnOnce(&[&[u8]]) -> R) -> R {
+    match self {
+      Self::Static(http) => f(http.as_slice()),
+      Self::Owned { bytes, ends } => {
+        let mut slices = Vec::with_capacity(ends.len());
+        let mut start = 0usize;
+        for &end in ends {
+          let end = usize::from(end);
+          if let Some(slice) = bytes.get(start..end) {
+            slices.push(slice);
+          }
+          start = end;
+        }
+        f(&slices)
+      }
+    }
+  }
+
+  fn into_application_protocols(self) -> Vec<ApplicationProtocol<'static>> {
+    match self {
+      Self::Static(http) => http
+        .as_slice()
+        .iter()
+        .copied()
+        .map(ApplicationProtocol::from)
+        .collect(),
+      Self::Owned { bytes, ends } => {
+        let mut out = Vec::with_capacity(ends.len());
+        let mut start = 0usize;
+        for &end in &ends {
+          let end = usize::from(end);
+          if let Some(slice) = bytes.get(start..end) {
+            let proto = match static_http_name(slice) {
+              Some(known) => ApplicationProtocol::from(known),
+              None => ApplicationProtocol::from(slice.to_vec()),
+            };
+            out.push(proto);
+          }
+          start = end;
+        }
+        out
+      }
+    }
+  }
+}
+
 /// A handshake that a client can begin. What can be wrong with it is found before a connection is
 /// made.
 pub(crate) struct ClientHandshake {
   config: Arc<ClientConfig>,
   name: ServerName<'static>,
-  offer: Vec<&'static [u8]>,
+  offer: Offer,
 }
 
 impl ClientHandshake {
-  pub(crate) fn new(client: &TlsClient, host: &str, offer: &[Version]) -> Result<Self, Error> {
+  pub(crate) fn new(client: &TlsClient, host: &str, names: &[&[u8]]) -> Result<Self, Error> {
     let invalid = || Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed);
     Ok(Self {
       config: Arc::clone(client.config()),
       name: server_name(host).ok_or_else(invalid)?,
-      offer: protocols(offer).ok_or_else(invalid)?,
+      offer: Offer::from_names(names).ok_or_else(invalid)?,
     })
   }
 
   /// Builds the initial [`RecordIo`] and client hello flight for either async or blocking drivers.
   pub(crate) fn start(self) -> Result<(RecordIo, Vec<u8>), Error> {
     let mut hello = Vec::new();
-    let io = RecordIo::client(&self.config, self.name, Some(&self.offer), &mut hello);
+    let io = self
+      .offer
+      .with_slices(|alpn| RecordIo::client(&self.config, self.name, Some(alpn), &mut hello));
     let io = io.map_err(refused)?;
     Ok((io, hello))
   }
@@ -207,12 +343,31 @@ impl TlsServer {
   ///
   /// The option `versions` if one of them does not run over TLS and TCP, and the option `config` if
   /// rustls refuses it, or if it allows early data. rustls would drop a request that came in it.
-  pub fn from_config(mut config: ServerConfig, versions: &[Version]) -> Result<Self, OptionsError> {
+  pub fn from_config(config: ServerConfig, versions: &[Version]) -> Result<Self, OptionsError> {
     let versions = protocols(versions).ok_or(OptionsError::new("versions"))?;
-    config.alpn_protocols = versions
-      .into_iter()
-      .map(ApplicationProtocol::from)
-      .collect();
+    Self::from_config_names(config, versions.as_slice())
+  }
+
+  /// Offers raw ALPN protocol `names`, the best one first, taking the place of the list in
+  /// `config`. Custom names may be mixed freely with `b"h2"` and `b"http/1.1"`.
+  ///
+  /// Each name must be 1 to 255 octets long, and the deduplicated list must fit within
+  /// [`fulmar_tls::MAX_ALPN_BYTES`] encoded octets (one length byte plus the name per entry). A
+  /// repeated name is accepted and stored once in its first position. A client that names no
+  /// protocol is let in unless `config` says otherwise, in which case [`TlsInfo::protocol`] is
+  /// `None`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`OptionsError`] naming `"names"` if any name is empty or longer than 255 octets or
+  /// the encoded list exceeds [`fulmar_tls::MAX_ALPN_BYTES`], and `"config"` if rustls refuses
+  /// `config` or if `config` allows early data.
+  pub fn from_config_names(
+    mut config: ServerConfig,
+    names: &[&[u8]],
+  ) -> Result<Self, OptionsError> {
+    let offer = Offer::from_names(names).ok_or(OptionsError::new("names"))?;
+    config.alpn_protocols = offer.into_application_protocols();
     let config = Arc::new(config);
     // It would refuse the same for every client.
     if let Err(error) = RecordIo::server(&config) {
@@ -314,7 +469,11 @@ pub(crate) fn agreed(
     let chain = iter::once(&chain.end_entity).chain(&chain.intermediates);
     info = info.with_peer_certificates(chain.map(|der| Bytes::from(der.to_vec())));
   }
-  let http = io.alpn().and_then(version_of);
+  let alpn = io.alpn();
+  if let Some(protocol) = alpn {
+    info = info.with_protocol(protocol);
+  }
+  let http = alpn.and_then(version_of);
   Some((http, info))
 }
 
@@ -322,14 +481,41 @@ pub(crate) fn agreed(
 /// RFC 9113 §3.1).
 static PROTOCOLS: [(Version, &[u8]); 2] = [(Version::Http11, b"http/1.1"), (Version::H2, b"h2")];
 
-/// The names of `versions`. `None` if one of them has none here: HTTP/3 has its own transport, and
-/// nobody agrees on HTTP/1.0.
-fn protocols(versions: &[Version]) -> Option<Vec<&'static [u8]>> {
-  let name = |version: &Version| {
-    let found = PROTOCOLS.iter().find(|(known, _)| known == version);
-    found.map(|(_, name)| *name)
-  };
-  versions.iter().map(name).collect()
+/// Inline storage for up to two HTTP-over-TCP ALPN names without allocating.
+pub(crate) struct HttpProtocols {
+  names: [&'static [u8]; 2],
+  len: usize,
+}
+
+impl HttpProtocols {
+  #[inline]
+  pub(crate) fn as_slice(&self) -> &[&'static [u8]] {
+    self.names.get(..self.len).unwrap_or_default()
+  }
+}
+
+/// The names of `versions`, deduplicated in caller order. `None` if one of them has none here:
+/// HTTP/3 has its own transport, and nobody agrees on HTTP/1.0.
+pub(crate) fn protocols(versions: &[Version]) -> Option<HttpProtocols> {
+  let mut names = [&b""[..]; 2];
+  let mut len = 0usize;
+  for version in versions {
+    let &(_, name) = PROTOCOLS.iter().find(|(known, _)| known == version)?;
+    if !names.get(..len).unwrap_or_default().contains(&name)
+      && let Some(slot) = names.get_mut(len)
+    {
+      *slot = name;
+      len = len.saturating_add(1);
+    }
+  }
+  Some(HttpProtocols { names, len })
+}
+
+fn static_http_name(name: &[u8]) -> Option<&'static [u8]> {
+  PROTOCOLS
+    .iter()
+    .find(|(_, known)| *known == name)
+    .map(|(_, known)| *known)
 }
 
 fn version_of(name: &[u8]) -> Option<Version> {
