@@ -10,6 +10,8 @@ pub(crate) mod server;
 pub(crate) mod socket;
 pub(crate) mod tunnel;
 pub(crate) mod udp;
+#[cfg(feature = "websocket")]
+mod ws;
 
 pub use client::{ClientConnection, ClientDriver, Connecting};
 pub use pooled::{Dialing, H3, Never};
