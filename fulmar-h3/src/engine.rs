@@ -1720,18 +1720,13 @@ impl<Ro: Role> Engine<Ro> {
   }
 
   /// Returns `true` when there are no live connections, no queued events, and nothing waiting to
-  /// be sent or forwarded.
+  /// be sent. Foreign datagrams belong to another shard and do not hold back shutdown.
   pub fn is_empty(&self) -> bool {
-    let foreign_empty = match &self.state {
-      RoleState::Client { .. } => true,
-      RoleState::Server { foreign, .. } => foreign.is_empty(),
-    };
     self.open == 0
       && self.leaving.is_empty()
       && self.events.is_empty()
       && self.told_conns.is_empty()
       && self.answers.is_empty()
-      && foreign_empty
   }
 
   fn conn_any_mut(&mut self, id: ConnId) -> Option<&mut Conn<Ro>> {
@@ -1889,6 +1884,7 @@ impl<Ro: Role> Engine<Ro> {
       && !meta.is_forwarded()
       && let Some(cid) = destination(&datagram)
       && let Some(target) = config.cid_key.shard(cid)
+      && usize::from(target) < config.shards
       && target != shard.get()
     {
       if foreign.len() < MAX_FOREIGN {

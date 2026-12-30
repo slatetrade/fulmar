@@ -6004,3 +6004,30 @@ async fn the_server_and_its_application() {
     pump_task.abort();
   }
 }
+
+#[::tokio::test(start_paused = true)]
+async fn foreign_shard_datagram_does_not_stall_single_shard_shutdown() {
+  let secret = [0x33u8; 32];
+  let (mut env, ep, drv) = SimServerHarness::start(9_101, |c| {
+    ServerOptions::new(c.server.clone()).with_secret(secret)
+  });
+  let probe_cfg =
+    ServerConfig::new(ServerOptions::new(env.certs.server.clone()).with_secret(secret)).unwrap();
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+
+  // Send a short-header datagram whose 12-octet DCID carries the server's own key tag for shard 1.
+  let mut pkt = vec![0x40u8];
+  pkt.extend_from_slice(&probe_cfg.cid_key.make([0x11; 8], 1));
+  pkt.extend_from_slice(&[0u8; 32]);
+  let stranger = env.next_client_addr();
+  sim_send_raw(&env.world, stranger, env.server_addr, &pkt);
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+  assert_eq!(handle.stats().foreign(), 0);
+  // `shutdown(None)` must complete at once with 0 remaining connections.
+  assert_eq!(bounded(handle.shutdown(None)).await, 0);
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
