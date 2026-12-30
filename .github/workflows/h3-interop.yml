@@ -702,7 +702,6 @@ jobs:
           if-no-files-found: ignore
 
   h3spec:
-    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -745,9 +744,14 @@ jobs:
             wait "$TCPDUMP_PID" 2>/dev/null || true
           }
           trap cleanup EXIT
-          sleep 1
+          for _ in $(seq 1 30); do
+            if ss -uln | grep -q ':4433 '; then
+              break
+            fi
+            sleep 0.2
+          done
 
-          ./h3spec 127.0.0.1 4433 | tee "$work/logs/h3spec.log"
+          ./h3spec -n -l "$work/logs/h3spec-keys.log" 127.0.0.1 4433 | tee "$work/logs/h3spec.log"
 
       - name: Upload traces, keys, and logs on failure
         if: failure()
@@ -758,6 +762,7 @@ jobs:
           if-no-files-found: ignore
 
   caddy-h3:
+    if: github.event_name != 'pull_request'
     needs: build-full
     runs-on: ubuntu-latest
     timeout-minutes: 15

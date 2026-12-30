@@ -1067,7 +1067,7 @@ async fn serve_h3_suite_exchange(mut exchange: Exchange, www_dir: Arc<PathBuf>) 
     return;
   }
 
-  if path == "/" || path == "/hello" {
+  if path == "/" || path == "/hello" || path == "/drain" {
     exchange.set_max_body(None);
     let (req, responder) = exchange.into_parts();
     let mut body = req.into_body();
