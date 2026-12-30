@@ -54,6 +54,9 @@ fn queue_head(
 ) -> Result<(), Error> {
   let mut room = tx.begin_header_block(max_frag)?;
   let most = block.len() + spare;
+  if most == 0 {
+    tx.ask_room(FRAME_HEADER_LEN)?;
+  }
   // In two halves, so that the queue may grow and move with the first one in it.
   let (first, second) = block.split_at(block.len() / 2);
   for (at, part, more) in [
