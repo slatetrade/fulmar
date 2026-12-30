@@ -36,7 +36,7 @@
 - The largest header block that can go out is `Limits::max_outbound_octets` as it is on the wire, and no longer as it
   would be without compression.
 
-## `http-semantics` and `h2-proto` — one Huffman code
+## `http-semantics`, `h2-proto` and `h3-proto` — one Huffman code
 
 ### Added
 
@@ -47,6 +47,7 @@
 ### Changed
 
 - `h2_proto::hpack` codes with it. `Encoder` writes a string in Huffman code once, and no longer counts it twice before.
+- `h3-proto` decodes QPACK with it, and has no table of its own any more.
 - What `h2_proto::hpack::huffman::encode` and `decode` leave behind the octets that they return is not specified, and
   neither is what they leave after an error. `Encoder::encode_field` may change what lies behind its octets too, but
   leaves all of the slice as it was on `HpackError::Buffer`.
