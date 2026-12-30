@@ -936,11 +936,12 @@ fn frames_theirs_decoded_by_ours() {
     ];
 
     for sf in s2n_frames {
-      let mut wire = sf.encode_to_vec();
+      let wire = sf.encode_to_vec();
       let (consumed, ours) = decode_frame(&wire)
         .unwrap_or_else(|e| panic!("we refused s2n frame {sf:?} ({wire:02x?}): {e:?}"));
       assert_eq!(consumed, wire.len());
-      let (theirs, rem) = S2nFrameMut::decode_mut(DecoderBufferMut::new(&mut wire)).unwrap();
+      let mut wire_mut = wire.clone();
+      let (theirs, rem) = S2nFrameMut::decode_mut(DecoderBufferMut::new(&mut wire_mut)).unwrap();
       assert!(rem.is_empty());
       assert_frames_match(&ours, &theirs);
     }
