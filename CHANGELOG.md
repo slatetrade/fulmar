@@ -1,5 +1,11 @@
 # UNRELEASED
 
+## `fulmar-net` — TLS reads preserve pending write readiness
+
+### Fixed
+
+- `NetStream` over TLS no longer flushes waiting caller writes during `poll_fill` or `poll_read` on an established connection; post-handshake protocol records (`KeyUpdate` replies and alerts) are still flushed when the write side is idle or on a fatal read error, preventing read polls from draining pending output and dropping the transport's write registration.
+
 ## `fulmar-h3` — HTTP/3 server on one socket
 
 ### Added
