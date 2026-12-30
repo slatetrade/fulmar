@@ -109,6 +109,7 @@ smol = [
   "fulmar-http?/smol",
   "fulmar-h1?/smol",
   "fulmar-h2?/smol",
+  "fulmar-h3?/smol",
 ]
 blocking = [
   "fulmar-net?/blocking",

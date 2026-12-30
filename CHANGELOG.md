@@ -1,5 +1,17 @@
 # UNRELEASED
 
+## `fulmar-h3` — the driver on smol
+
+### Added
+
+- **The feature `smol`** and the module `fulmar_h3::smol`, with the six names that `fulmar_h3::tokio`
+  has. The driver itself is the same code on both. The umbrella crate's `smol` turns it on.
+
+### Fixed
+
+- A socket that says it can be written to and then refuses the datagram is asked once in a
+  millisecond after eight refusals in a row, instead of at once each time.
+
 ## `fulmar-h2` — tunnel timeouts, expect-continue, omit drain bound, and hub publication
 
 ### Fixed
