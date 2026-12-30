@@ -12,7 +12,9 @@ use core::fmt;
 #[cfg(any(feature = "alloc", feature = "std"))]
 use std::alloc::{Allocator, Global};
 
-use super::{ENTRY_OVERHEAD, HpackError, Tag, static_table::STATIC_TABLE_LEN};
+use super::{
+  ENTRY_OVERHEAD, HpackError, Tag, choose::Seen, octets::same, static_table::STATIC_TABLE_LEN,
+};
 #[cfg(any(feature = "alloc", feature = "std"))]
 use crate::{
   block::{Block, Reserved},
@@ -29,6 +31,19 @@ pub struct EntryMeta {
   name_len: u32,
   value_len: u32,
   tag: Tag,
+  seen: Seen,
+}
+
+impl EntryMeta {
+  #[inline]
+  pub(super) const fn tag(&self) -> Tag {
+    self.tag
+  }
+
+  #[inline]
+  pub(super) const fn seen(&self) -> Seen {
+    self.seen
+  }
 }
 
 /// Returns the maximum number of entries a [`DynamicTable`] of `max_size`
@@ -48,17 +63,6 @@ const fn ring_slot(head: usize, offset: usize, cap: usize) -> usize {
   } else {
     head.saturating_add(offset)
   }
-}
-
-/// Result of scanning the dynamic table for an outbound `(name, value)` pair.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum DynamicLookup {
-  /// Neither the name nor the value is in the dynamic table.
-  None,
-  /// First (newest) dynamic entry matching `name` only (1-based HPACK index `>= 62`).
-  NameOnly(usize),
-  /// First (newest) dynamic entry matching both `name` and `value` (1-based HPACK index `>= 62`).
-  Exact(usize),
 }
 
 /// Post-eviction occupancy computed read-only during insertion preflight.
@@ -374,6 +378,48 @@ impl TableState {
     self.write_pos = live_len;
   }
 
+  /// Puts an entry in front if there is room for it as everything lies, and changes
+  /// nothing otherwise.
+  #[inline]
+  fn append(
+    &mut self,
+    bytes: &mut [u8],
+    meta: &mut [EntryMeta],
+    name: &[u8],
+    value: &[u8],
+    tag: Tag,
+  ) -> Option<()> {
+    let raw_len = name.len().checked_add(value.len())?;
+    let size = self
+      .size
+      .checked_add(raw_len)?
+      .checked_add(ENTRY_OVERHEAD)?;
+    if size > self.max_size as usize || self.count >= meta.len() {
+      return None;
+    }
+    let end = self.write_pos.checked_add(raw_len)?;
+    let (its_name, rest) = bytes
+      .get_mut(self.write_pos..end)?
+      .split_at_mut_checked(name.len())?;
+    let (its_value, _) = rest.split_at_mut_checked(value.len())?;
+    let slot = meta.get_mut(ring_slot(self.head, self.count, meta.len()))?;
+    // The size of a table fits in 32 bits, so the lengths do.
+    *slot = EntryMeta {
+      name_offset: u32::try_from(self.write_pos).ok()?,
+      name_len: name.len() as u32,
+      value_len: value.len() as u32,
+      tag,
+      seen: Seen::default(),
+    };
+    its_name.copy_from_slice(name);
+    its_value.copy_from_slice(value);
+    self.write_pos = end;
+    self.inserted = self.inserted.wrapping_add(1);
+    self.count = self.count.saturating_add(1);
+    self.size = size;
+    Some(())
+  }
+
   #[inline]
   fn write_entry(
     &mut self,
@@ -415,6 +461,7 @@ impl TableState {
       name_len: name_len_u32,
       value_len: val_len_u32,
       tag,
+      seen: Seen::default(),
     };
 
     self.write_pos = start.saturating_add(raw_len);
@@ -460,24 +507,90 @@ impl<M: Memory> Table<M> {
   /// As [`get`](Self::get), with the tag of the entry.
   #[inline]
   pub(super) fn get_tagged(&self, rel_index: usize) -> Option<(&[u8], &[u8], Tag)> {
+    let entry = self.entry(rel_index)?;
+    let (name, value) = self.octets_of(entry)?;
+    Some((name, value, entry.tag))
+  }
+
+  #[inline]
+  fn entry(&self, rel_index: usize) -> Option<&EntryMeta> {
+    let (_, entries) = self.memory.parts();
+    entries.get(self.slot(rel_index, entries.len())?)
+  }
+
+  /// Where the entry lies in the ring, which has `cap` places.
+  #[inline]
+  fn slot(&self, rel_index: usize, cap: usize) -> Option<usize> {
     if rel_index >= self.state.count {
       return None;
     }
-    let (bytes, meta) = self.memory.parts();
-    if meta.is_empty() {
-      return None;
-    }
     let offset_from_head = self.state.count.saturating_sub(1).saturating_sub(rel_index);
-    let slot = ring_slot(self.state.head, offset_from_head, meta.len());
-    let entry = *meta.get(slot)?;
+    Some(ring_slot(self.state.head, offset_from_head, cap))
+  }
+
+  /// The name and the value of `entry`.
+  #[inline]
+  fn octets_of(&self, entry: &EntryMeta) -> Option<(&[u8], &[u8])> {
+    let (octets, _) = self.memory.parts();
     let start = usize::try_from(entry.name_offset).ok()?;
     let name_len = usize::try_from(entry.name_len).ok()?;
     let val_len = usize::try_from(entry.value_len).ok()?;
     let mid = start.checked_add(name_len)?;
     let end = mid.checked_add(val_len)?;
-    let name = bytes.get(start..mid)?;
-    let value = bytes.get(mid..end)?;
-    Some((name, value, entry.tag))
+    Some((octets.get(start..mid)?, octets.get(mid..end)?))
+  }
+
+  /// The entry at `rel_index`, if there is one with this name and value.
+  #[inline]
+  pub(super) fn with_field(
+    &self,
+    rel_index: usize,
+    name: &[u8],
+    value: &[u8],
+  ) -> Option<&EntryMeta> {
+    let entry = self.entry(rel_index)?;
+    // The lengths lie beside each other, and nearly always settle it.
+    if entry.value_len as usize != value.len() || entry.name_len as usize != name.len() {
+      return None;
+    }
+    let (its_name, its_value) = self.octets_of(entry)?;
+    (same(its_value, value) && same(its_name, name)).then_some(entry)
+  }
+
+  /// The entry at `rel_index`, if there is one with this name.
+  #[inline]
+  pub(super) fn with_name(&self, rel_index: usize, name: &[u8]) -> Option<&EntryMeta> {
+    let entry = self.entry(rel_index)?;
+    if entry.name_len as usize != name.len() {
+      return None;
+    }
+    let (its_name, _) = self.octets_of(entry)?;
+    same(its_name, name).then_some(entry)
+  }
+
+  /// Notes `seen` with the entry at `rel_index`.
+  #[inline]
+  pub(super) fn remember(&mut self, rel_index: usize, seen: Seen) {
+    let cap = self.memory.parts().1.len();
+    if let Some(slot) = self.slot(rel_index, cap)
+      && let Some(entry) = self.memory.parts_mut().1.get_mut(slot)
+    {
+      entry.seen = seen;
+    }
+  }
+
+  /// The number of the newest entry, as far as 16 bits go. Each one that goes in gets
+  /// the next, and one that is taken back leaves its number to another.
+  #[inline]
+  pub(super) const fn number(&self) -> u16 {
+    self.state.inserted as u16
+  }
+
+  /// Counts from `inserted`. The table is empty.
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  pub(super) fn start_at(&mut self, inserted: usize) {
+    assert_eq!(self.state.count, 0);
+    self.state.inserted = inserted;
   }
 
   /// Makes sure that there is memory for an entry of these lengths, and says how it
@@ -543,13 +656,13 @@ impl<M: Memory> Table<M> {
   }
 
   #[inline]
-  pub(super) fn max_size(&self) -> u32 {
+  pub(super) const fn max_size(&self) -> u32 {
     self.state.max_size
   }
 
   /// How many entries there are.
-  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
-  pub(super) fn len(&self) -> usize {
+  #[inline]
+  pub(super) const fn len(&self) -> usize {
     self.state.count
   }
 
@@ -569,33 +682,6 @@ impl<M: Memory> Table<M> {
   #[inline]
   pub(super) fn get_hpack_tagged(&self, hpack_index: usize) -> Option<(&[u8], &[u8], Tag)> {
     self.get_tagged(hpack_index.checked_sub(STATIC_TABLE_LEN.saturating_add(1))?)
-  }
-
-  /// Scans live entries from newest to oldest, returning the first exact
-  /// `(name, value)` match or else the first `name`-only match as a 1-based
-  /// HPACK index (`>= 62`).
-  #[inline]
-  pub(super) fn find(&self, name: &[u8], value: &[u8]) -> DynamicLookup {
-    let mut name_only: Option<usize> = None;
-    let base = STATIC_TABLE_LEN.saturating_add(1);
-    for rel in 0..self.state.count {
-      let Some((entry_name, entry_val)) = self.get(rel) else {
-        break;
-      };
-      if entry_name == name {
-        let hpack_idx = base.saturating_add(rel);
-        if entry_val == value {
-          return DynamicLookup::Exact(hpack_idx);
-        }
-        if name_only.is_none() {
-          name_only = Some(hpack_idx);
-        }
-      }
-    }
-    match name_only {
-      Some(idx) => DynamicLookup::NameOnly(idx),
-      None => DynamicLookup::None,
-    }
   }
 
   #[inline]
@@ -661,6 +747,15 @@ impl<M: Memory> Table<M> {
   /// (RFC 7541 §4.4). An error changes nothing.
   #[inline]
   pub(super) fn insert(&mut self, name: &[u8], value: &[u8], tag: Tag) -> Result<(), HpackError> {
+    let (octets, entries) = self.memory.parts_mut();
+    match self.state.append(octets, entries, name, value, tag) {
+      Some(()) => Ok(()),
+      None => self.insert_after_all(name, value, tag),
+    }
+  }
+
+  /// As [`insert`](Self::insert), when something has to make room first.
+  fn insert_after_all(&mut self, name: &[u8], value: &[u8], tag: Tag) -> Result<(), HpackError> {
     let Some(place) = self.make_room(name.len(), value.len())? else {
       // RFC 7541 §4.4: an entry larger than the table empties it.
       self.state.clear();
