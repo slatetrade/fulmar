@@ -180,7 +180,10 @@ impl Drop for SourceGuard {
 }
 
 /// Pumps chunks from `source` into `sender` until the source ends, fails, or the receiver closes.
-async fn pump_source_to_sender(source: Box<dyn BodySource>, mut sender: BodySender) {
+pub(crate) async fn pump_source_to_sender(
+  source: Box<dyn BodySource>,
+  mut sender: BodySender,
+) -> Result<(), Error> {
   let mut source = SourceGuard::new(source);
   let mut empty_in_a_row: usize = 0;
   loop {
@@ -200,7 +203,7 @@ async fn pump_source_to_sender(source: Box<dyn BodySource>, mut sender: BodySend
     };
     let Some(item) = next else {
       source.abandon_now();
-      return;
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     };
     match item {
       Some(Ok(chunk)) if chunk.is_empty() => {
@@ -224,18 +227,18 @@ async fn pump_source_to_sender(source: Box<dyn BodySource>, mut sender: BodySend
         empty_in_a_row = 0;
         if sender.send(chunk).await.is_err() {
           source.abandon_now();
-          return;
+          return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
         }
       }
       Some(Err(err)) => {
         source.abandon_now();
-        sender.fail(err);
-        return;
+        sender.fail(err.clone());
+        return Err(err);
       }
       None => {
         let trailers = source.finish_complete();
         sender.finish(trailers);
-        return;
+        return Ok(());
       }
     }
   }
@@ -243,7 +246,9 @@ async fn pump_source_to_sender(source: Box<dyn BodySource>, mut sender: BodySend
 
 /// Creates a caller-polled pump forwarding chunks from `source` into `sender`.
 pub(crate) fn make_pump(source: Box<dyn BodySource>, sender: BodySender) -> Pump {
-  Box::pin(pump_source_to_sender(source, sender))
+  Box::pin(async move {
+    let _ = pump_source_to_sender(source, sender).await;
+  })
 }
 
 /// Stream-specific waker pushing `key` into the owner's `pulls` inbox whenever the outbound
@@ -293,6 +298,7 @@ pub(crate) struct Received<Ro: DriverRole<S>, S: Sharing> {
   end: Option<Result<(), Error>>,
   pump: Option<Pump>,
   collecting: Option<CollectState<S>>,
+  begun: bool,
   released: bool,
 }
 
@@ -314,6 +320,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Received<Ro, S> {
       end: None,
       pump: None,
       collecting: None,
+      begun: Ro::IS_CLIENT,
       released: false,
     }
   }
@@ -359,6 +366,13 @@ impl<Ro: DriverRole<S>, S: Sharing> Received<Ro, S> {
 
   fn poll_collect_from_cell(&mut self, cx: &mut Context<'_>) -> Poll<Result<Vec<u8>, Error>> {
     loop {
+      if !self.begun {
+        self.begun = true;
+        if let Some(cmd) = Ro::begin_cmd(self.key) {
+          let _ = self.hub.inbox.push(cmd, None);
+        }
+      }
+
       let Poll::Ready(taken) = self.cell.poll_take(cx, &mut self.taken, usize::MAX) else {
         return Poll::Pending;
       };
@@ -431,6 +445,13 @@ where
           Poll::Ready(Some(Err(err.clone())))
         }
       };
+    }
+
+    if !self.begun {
+      self.begun = true;
+      if let Some(cmd) = Ro::begin_cmd(self.key) {
+        let _ = self.hub.inbox.push(cmd, None);
+      }
     }
 
     let Poll::Ready(taken) = self.cell.poll_take(cx, &mut self.taken, usize::MAX) else {

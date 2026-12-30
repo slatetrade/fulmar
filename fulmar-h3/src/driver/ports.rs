@@ -7,7 +7,7 @@ use crate::{
     BodyReader, COLLECT_READ_CHUNK, Collect, CollectAnswer, Received, known_body, refused_collect,
     yield_now,
   },
-  engine::{BodyRead, Client, StreamKey},
+  engine::{BodyRead, Client, ConnId, StreamKey},
 };
 use core::{
   mem,
@@ -20,7 +20,7 @@ use fulmar_proto::{
   mux::{InboundCell, Inbox, Reply, Sharing, Threads},
 };
 use std::{
-  collections::{HashMap, VecDeque},
+  collections::{BTreeMap, VecDeque},
   sync::Arc,
   time::Instant,
 };
@@ -101,15 +101,139 @@ pub(crate) enum FillOutcome {
   Cut,
 }
 
-/// Owner-side state for one active client HTTP/3 exchange.
-pub(crate) struct Port<S: Sharing> {
+/// Generational table keyed by [`ConnId`] index + generation, moving superseded entries to
+/// `leaving` while application handles still reference them.
+pub(crate) struct Table<T> {
+  now: Vec<Option<(u64, T)>>,
+  leaving: BTreeMap<ConnId, T>,
+  len: usize,
+}
+
+impl<T> Table<T> {
+  pub(crate) const fn new() -> Self {
+    Self {
+      now: Vec::new(),
+      leaving: BTreeMap::new(),
+      len: 0,
+    }
+  }
+
+  pub(crate) fn insert(&mut self, id: ConnId, value: T) {
+    if id.index >= self.now.len() {
+      self.now.resize_with(id.index.saturating_add(1), || None);
+    }
+    if let Some(slot) = self.now.get_mut(id.index) {
+      match slot.take() {
+        None => self.len = self.len.saturating_add(1),
+        Some((g, _)) if g == id.generation => {}
+        Some((old_gen, old_val)) => {
+          let old_id = ConnId {
+            index: id.index,
+            generation: old_gen,
+          };
+          if self.leaving.insert(old_id, old_val).is_none() {
+            self.len = self.len.saturating_add(1);
+          }
+        }
+      }
+      *slot = Some((id.generation, value));
+    }
+  }
+
+  pub(crate) fn get(&self, id: ConnId) -> Option<&T> {
+    if let Some(Some((g, val))) = self.now.get(id.index)
+      && *g == id.generation
+    {
+      return Some(val);
+    }
+    self.leaving.get(&id)
+  }
+
+  pub(crate) fn get_mut(&mut self, id: ConnId) -> Option<&mut T> {
+    if let Some(Some((g, val))) = self.now.get_mut(id.index)
+      && *g == id.generation
+    {
+      return Some(val);
+    }
+    self.leaving.get_mut(&id)
+  }
+
+  pub(crate) fn remove(&mut self, id: ConnId) -> Option<T> {
+    let val = if let Some(slot) = self.now.get_mut(id.index)
+      && slot.as_ref().is_some_and(|(g, _)| *g == id.generation)
+    {
+      slot.take().map(|(_, v)| v)
+    } else {
+      self.leaving.remove(&id)
+    };
+    if val.is_some() {
+      self.len = self.len.saturating_sub(1);
+      if self.len == 0 && self.now.capacity() > MIN_TABLE_CAP {
+        self.now.clear();
+        self.now.shrink_to(MIN_TABLE_CAP);
+      }
+    }
+    val
+  }
+
+  pub(crate) fn drain_all(&mut self) -> Vec<(ConnId, T)> {
+    self.len = 0;
+    let mut out = Vec::new();
+    for (index, slot) in self.now.iter_mut().enumerate() {
+      if let Some((generation, val)) = slot.take() {
+        out.push((ConnId { index, generation }, val));
+      }
+    }
+    out.extend(mem::take(&mut self.leaving));
+    if self.now.capacity() > MIN_TABLE_CAP {
+      self.now.clear();
+      self.now.shrink_to(MIN_TABLE_CAP);
+    }
+    out
+  }
+}
+
+/// Client-only fields stored in [`Port::role`] on [`Client`] and omitted (`()`) on [`Server`](crate::engine::Server).
+pub(crate) struct ClientPort<S: Sharing> {
   pub(crate) reply: Option<S::Ref<Reply<OwnerAnswer<S>, S>>>,
   pub(crate) body: PortBody,
   pub(crate) options: RequestOptions,
+  pub(crate) chunk_taken: bool,
+}
+
+/// Server-only fields stored in [`Port::role`] on [`Server`](crate::engine::Server) and omitted (`()`) on [`Client`].
+pub(crate) struct ServerPort<S: Sharing> {
+  pub(crate) ours: bool,
+  pub(crate) omit: bool,
+  pub(crate) begun: bool,
+  pub(crate) max_body: Option<u64>,
+  pub(crate) expects: bool,
+  pub(crate) broken: Option<fulmar_proto::StatusCode>,
+  pub(crate) failed: bool,
+  pub(crate) watch: Option<S::Ref<Reply<(), S>>>,
+}
+
+impl<S: Sharing> ServerPort<S> {
+  pub(crate) const fn new(max_body: Option<u64>, expects: bool) -> Self {
+    Self {
+      ours: true,
+      omit: false,
+      begun: false,
+      max_body,
+      expects,
+      broken: None,
+      failed: false,
+      watch: None,
+    }
+  }
+}
+
+/// Owner-side state for one active HTTP/3 exchange (generic over role-specific `P`).
+pub(crate) struct Port<S: Sharing, P = ClientPort<S>> {
+  pub(crate) role: P,
   pub(crate) receiver: Option<BodyReceiver>,
   pub(crate) waker: Option<Waker>,
   pub(crate) wants: bool,
-  pub(crate) chunk_taken: bool,
   pub(crate) cell: Option<S::Ref<InboundCell<S>>>,
   pub(crate) arrived: VecDeque<Bytes>,
   pub(crate) end: Option<Result<Option<Fields>, Error>>,
@@ -122,7 +246,7 @@ pub(crate) struct Port<S: Sharing> {
   pub(crate) body_limit: Option<Duration>,
 }
 
-impl<S: Sharing> Port<S> {
+impl<S: Sharing> Port<S, ClientPort<S>> {
   pub(crate) fn new(
     reply: S::Ref<Reply<OwnerAnswer<S>, S>>,
     body: PortBody,
@@ -131,13 +255,15 @@ impl<S: Sharing> Port<S> {
     body_limit: Option<Duration>,
   ) -> Self {
     Self {
-      reply: Some(reply),
-      body,
-      options,
+      role: ClientPort {
+        reply: Some(reply),
+        body,
+        options,
+        chunk_taken: false,
+      },
       receiver,
       waker: None,
       wants: true,
-      chunk_taken: false,
       cell: None,
       arrived: VecDeque::new(),
       end: None,
@@ -153,10 +279,10 @@ impl<S: Sharing> Port<S> {
 
   /// Reconstructs the request when `head` was returned by the engine and no body chunk was used.
   pub(crate) fn into_request(self, head: RequestHead) -> Option<Request> {
-    if self.chunk_taken {
+    if self.role.chunk_taken {
       return None;
     }
-    let body = match self.body {
+    let body = match self.role.body {
       PortBody::Known { data, trailers } => known_body(data, trailers),
       PortBody::Channel => {
         let rx = self.receiver?;
@@ -164,23 +290,66 @@ impl<S: Sharing> Port<S> {
       }
       PortBody::Pumped => return None,
     };
-    Some(Request::from_parts(head, body, self.options))
+    Some(Request::from_parts(head, body, self.role.options))
+  }
+}
+
+impl<S: Sharing> Port<S, ServerPort<S>> {
+  pub(crate) fn new_server(
+    max_body: Option<u64>,
+    expects: bool,
+    content_length: Option<u64>,
+    body_limit: Option<Duration>,
+  ) -> Self {
+    Self {
+      role: ServerPort::new(max_body, expects),
+      receiver: None,
+      waker: None,
+      wants: true,
+      cell: None,
+      arrived: VecDeque::new(),
+      end: None,
+      cell_ended: false,
+      is_stopped: false,
+      news: false,
+      reads: false,
+      collecting: None,
+      content_length,
+      body_limit,
+    }
+  }
+}
+
+/// Per-connection slot vector of live ports indexed by `StreamKey::index` and `generation`.
+struct ConnPorts<S: Sharing, P> {
+  slots: Vec<Option<(u32, Port<S, P>)>>,
+  live: usize,
+}
+
+impl<S: Sharing, P> ConnPorts<S, P> {
+  const fn new() -> Self {
+    Self {
+      slots: Vec::new(),
+      live: 0,
+    }
   }
 }
 
 /// Owner-side table of active ports, `news` worklist, and outbound channel `pulls` inbox.
-pub(crate) struct Ports<S: Sharing> {
-  map: HashMap<StreamKey, Port<S>>,
+pub(crate) struct Ports<S: Sharing, P = ClientPort<S>> {
+  map: Table<ConnPorts<S, P>>,
+  live: usize,
   news: Vec<StreamKey>,
   pulls: Option<Arc<Inbox<StreamKey, Threads>>>,
   pulls_buf: Vec<StreamKey>,
   open_receivers: usize,
 }
 
-impl<S: Sharing> Ports<S> {
+impl<S: Sharing, P> Ports<S, P> {
   pub(crate) fn new() -> Self {
     Self {
-      map: HashMap::new(),
+      map: Table::new(),
+      live: 0,
       news: Vec::new(),
       pulls: None,
       pulls_buf: Vec::new(),
@@ -188,57 +357,109 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
-  pub(crate) fn is_empty(&self) -> bool {
-    self.map.is_empty()
+  pub(crate) const fn is_empty(&self) -> bool {
+    self.live == 0
   }
 
-  pub(crate) fn open_receivers(&self) -> usize {
+  pub(crate) const fn open_receivers(&self) -> usize {
     self.open_receivers
   }
 
-  pub(crate) fn insert(&mut self, key: StreamKey, port: Port<S>) {
-    if port.receiver.is_some() {
-      self.open_receivers = self.open_receivers.saturating_add(1);
+  pub(crate) fn insert(&mut self, key: StreamKey, port: Port<S, P>) {
+    if self.map.get(key.conn).is_none() {
+      self.map.insert(key.conn, ConnPorts::new());
     }
-    if let Some(prev) = self.map.insert(key, port)
-      && prev.receiver.is_some()
-    {
+    let Some(cp) = self.map.get_mut(key.conn) else {
+      return;
+    };
+    let idx = key.index as usize;
+    if idx >= cp.slots.len() {
+      cp.slots.resize_with(idx.saturating_add(1), || None);
+    }
+    if let Some(slot) = cp.slots.get_mut(idx) {
+      if let Some((_, prev)) = slot.take() {
+        if prev.receiver.is_some() {
+          self.open_receivers = self.open_receivers.saturating_sub(1);
+        }
+      } else {
+        cp.live = cp.live.saturating_add(1);
+        self.live = self.live.saturating_add(1);
+      }
+      if port.receiver.is_some() {
+        self.open_receivers = self.open_receivers.saturating_add(1);
+      }
+      *slot = Some((key.generation, port));
+    }
+  }
+
+  pub(crate) fn get(&self, key: StreamKey) -> Option<&Port<S, P>> {
+    let cp = self.map.get(key.conn)?;
+    match cp.slots.get(key.index as usize)? {
+      Some((g, port)) if *g == key.generation => Some(port),
+      _ => None,
+    }
+  }
+
+  pub(crate) fn get_mut(&mut self, key: StreamKey) -> Option<&mut Port<S, P>> {
+    let cp = self.map.get_mut(key.conn)?;
+    match cp.slots.get_mut(key.index as usize)? {
+      Some((g, port)) if *g == key.generation => Some(port),
+      _ => None,
+    }
+  }
+
+  pub(crate) fn remove(&mut self, key: StreamKey) -> Option<Port<S, P>> {
+    let (port, conn_empty) = {
+      let cp = self.map.get_mut(key.conn)?;
+      let slot = cp.slots.get_mut(key.index as usize)?;
+      if !slot.as_ref().is_some_and(|(g, _)| *g == key.generation) {
+        return None;
+      }
+      let (_, port) = slot.take()?;
+      cp.live = cp.live.saturating_sub(1);
+      (port, cp.live == 0)
+    };
+    if port.receiver.is_some() {
       self.open_receivers = self.open_receivers.saturating_sub(1);
     }
-  }
-
-  pub(crate) fn get(&self, key: StreamKey) -> Option<&Port<S>> {
-    self.map.get(&key)
-  }
-
-  pub(crate) fn get_mut(&mut self, key: StreamKey) -> Option<&mut Port<S>> {
-    self.map.get_mut(&key)
-  }
-
-  pub(crate) fn remove(&mut self, key: StreamKey) -> Option<Port<S>> {
-    let port = self.map.remove(&key)?;
-    if port.receiver.is_some() {
-      self.open_receivers = self.open_receivers.saturating_sub(1);
-    }
-    if self.map.is_empty() && self.map.capacity() > MIN_TABLE_CAP {
-      self.map.shrink_to(MIN_TABLE_CAP);
+    self.live = self.live.saturating_sub(1);
+    if conn_empty {
+      let _ = self.map.remove(key.conn);
     }
     Some(port)
   }
 
+  /// Attaches an outbound channel receiver to `key` and updates `open_receivers`.
+  pub(crate) fn set_receiver(&mut self, key: StreamKey, rx: BodyReceiver) {
+    let added = if let Some(port) = self.get_mut(key) {
+      port.wants = true;
+      port.receiver.replace(rx).is_none()
+    } else {
+      false
+    };
+    if added {
+      self.open_receivers = self.open_receivers.saturating_add(1);
+    }
+  }
+
   /// Drops `port.receiver` and its stream waker, updating the open-receiver count.
   pub(crate) fn drop_receiver(&mut self, key: StreamKey) {
-    if let Some(port) = self.map.get_mut(&key)
-      && port.receiver.take().is_some()
-    {
-      port.waker = None;
+    let had = self.get_mut(key).is_some_and(|port| {
+      if port.receiver.take().is_some() {
+        port.waker = None;
+        true
+      } else {
+        false
+      }
+    });
+    if had {
       self.open_receivers = self.open_receivers.saturating_sub(1);
     }
   }
 
   /// Marks `key` as having inbound fill work, pushing it onto the worklist only once.
   pub(crate) fn mark_news(&mut self, key: StreamKey) {
-    if let Some(port) = self.map.get_mut(&key)
+    if let Some(port) = self.get_mut(key)
       && !port.news
     {
       port.news = true;
@@ -301,39 +522,150 @@ impl<S: Sharing> Ports<S> {
     }
   }
 
+  /// Removes and returns every remaining port belonging to `conn`.
+  pub(crate) fn drain_conn(&mut self, conn: crate::engine::ConnId) -> Vec<(StreamKey, Port<S, P>)> {
+    let Some(cp) = self.map.remove(conn) else {
+      return Vec::new();
+    };
+    let mut out = Vec::with_capacity(cp.live);
+    for (index, slot) in cp.slots.into_iter().enumerate() {
+      if let Some((generation, port)) = slot {
+        if port.receiver.is_some() {
+          self.open_receivers = self.open_receivers.saturating_sub(1);
+        }
+        self.live = self.live.saturating_sub(1);
+        out.push((
+          StreamKey {
+            conn,
+            index: index as u32,
+            generation,
+          },
+          port,
+        ));
+      }
+    }
+    out
+  }
+
+  /// Drains all remaining ports across every connection for owner shutdown.
+  pub(crate) fn drain_all(&mut self) -> Vec<(StreamKey, Port<S, P>)> {
+    self.open_receivers = 0;
+    self.live = 0;
+    self.news.clear();
+    self.pulls_buf.clear();
+    let mut out = Vec::new();
+    for (conn, cp) in self.map.drain_all() {
+      for (index, slot) in cp.slots.into_iter().enumerate() {
+        if let Some((generation, port)) = slot {
+          out.push((
+            StreamKey {
+              conn,
+              index: index as u32,
+              generation,
+            },
+            port,
+          ));
+        }
+      }
+    }
+    out
+  }
+}
+
+impl<S: Sharing> Ports<S, ClientPort<S>> {
   /// Finds the port waiting on `reply` by pointer identity.
   pub(crate) fn find_by_reply(
     &self,
     target: &S::Ref<Reply<OwnerAnswer<S>, S>>,
   ) -> Option<StreamKey> {
     let target_ptr: *const Reply<OwnerAnswer<S>, S> = &**target;
-    self.map.iter().find_map(|(&key, port)| {
-      port
-        .reply
-        .as_ref()
-        .is_some_and(|r| core::ptr::eq(&**r, target_ptr))
-        .then_some(key)
-    })
+    for (index, entry) in self.map.now.iter().enumerate() {
+      if let Some((generation, cp)) = entry {
+        let conn = crate::engine::ConnId {
+          index,
+          generation: *generation,
+        };
+        for (s_idx, slot) in cp.slots.iter().enumerate() {
+          if let Some((s_gen, port)) = slot
+            && port
+              .role
+              .reply
+              .as_ref()
+              .is_some_and(|r| core::ptr::eq(&**r, target_ptr))
+          {
+            return Some(StreamKey {
+              conn,
+              index: s_idx as u32,
+              generation: *s_gen,
+            });
+          }
+        }
+      }
+    }
+    for (&conn, cp) in &self.map.leaving {
+      for (s_idx, slot) in cp.slots.iter().enumerate() {
+        if let Some((s_gen, port)) = slot
+          && port
+            .role
+            .reply
+            .as_ref()
+            .is_some_and(|r| core::ptr::eq(&**r, target_ptr))
+        {
+          return Some(StreamKey {
+            conn,
+            index: s_idx as u32,
+            generation: *s_gen,
+          });
+        }
+      }
+    }
+    None
+  }
+}
+
+/// Role-specific hooks queried by [`fill_port`] without adding client overhead.
+pub(crate) trait PortRoleFill {
+  fn can_fill(&self) -> bool;
+  fn on_refused_body(&mut self);
+}
+
+impl<S: Sharing> PortRoleFill for ClientPort<S> {
+  #[inline]
+  fn can_fill(&self) -> bool {
+    true
   }
 
-  /// Drains all remaining ports for owner shutdown.
-  pub(crate) fn drain_all(&mut self) -> Vec<(StreamKey, Port<S>)> {
-    self.open_receivers = 0;
-    self.news.clear();
-    self.pulls_buf.clear();
-    self.map.drain().collect()
+  #[inline]
+  fn on_refused_body(&mut self) {}
+}
+
+impl<S: Sharing> PortRoleFill for ServerPort<S> {
+  #[inline]
+  fn can_fill(&self) -> bool {
+    self.begun
+  }
+
+  #[inline]
+  fn on_refused_body(&mut self) {
+    if self.broken.is_none() {
+      self.broken = Some(fulmar_proto::StatusCode::CONTENT_TOO_LARGE);
+    }
   }
 }
 
 /// Fills one port's [`InboundCell`] or active [`Collecting`] buffer from `reader`.
 ///
-/// Generic over [`BodyReader`] so `loom` models exercise the exact same code path as the driver.
-pub(crate) fn fill_port<S: Sharing, R: BodyReader>(
+/// Generic over [`BodyReader`] and role state `P` so both client/server drivers and `loom` models
+/// exercise the exact same code path.
+pub(crate) fn fill_port<S: Sharing, P: PortRoleFill, R: BodyReader>(
   key: StreamKey,
-  port: &mut Port<S>,
+  port: &mut Port<S, P>,
   reader: &mut R,
   wake: &mut Vec<Waker>,
 ) -> FillOutcome {
+  if !port.role.can_fill() {
+    return FillOutcome::Done;
+  }
   if port.collecting.is_some() {
     loop {
       let room = {
@@ -405,6 +737,10 @@ pub(crate) fn fill_port<S: Sharing, R: BodyReader>(
           };
         }
         Err(err) => {
+          if err.kind() == ErrorKind::Refused(fulmar_proto::Limit::Body) {
+            port.role.on_refused_body();
+            port.arrived.clear();
+          }
           if let Some(col) = port.collecting.take()
             && let Some(w) = col.reply.put(Err(err))
           {
@@ -462,6 +798,10 @@ pub(crate) fn fill_port<S: Sharing, R: BodyReader>(
         port.end = Some(Ok(reader.take_trailers(key)));
       }
       Err(err) => {
+        if err.kind() == ErrorKind::Refused(fulmar_proto::Limit::Body) {
+          port.role.on_refused_body();
+          port.arrived.clear();
+        }
         port.end = Some(Err(err));
       }
       Ok(BodyRead::Wait) if port.arrived.is_empty() => {
@@ -489,12 +829,12 @@ pub(crate) fn fill_port<S: Sharing, R: BodyReader>(
 ///
 /// Returns `true` if the port was removed.
 pub(crate) fn settle_port<S: Sharing, R: BodyReader>(
-  ports: &mut Ports<S>,
+  ports: &mut Ports<S, ClientPort<S>>,
   key: StreamKey,
   reader: &mut R,
 ) -> bool {
   let can_remove = ports.get(key).is_some_and(|port| {
-    port.reply.is_none() && !port.reads && port.collecting.is_none() && port.receiver.is_none()
+    port.role.reply.is_none() && !port.reads && port.collecting.is_none() && port.receiver.is_none()
   });
   if !can_remove {
     return false;
@@ -508,8 +848,8 @@ pub(crate) fn settle_port<S: Sharing, R: BodyReader>(
 /// the key from `reader`.
 ///
 /// Returns `true` if a port existed and was removed.
-pub(crate) fn cut_port<S: Sharing, R: BodyReader>(
-  ports: &mut Ports<S>,
+pub(crate) fn cut_port<S: Sharing, P, R: BodyReader>(
+  ports: &mut Ports<S, P>,
   key: StreamKey,
   reader: &mut R,
 ) -> bool {
@@ -525,9 +865,9 @@ pub(crate) fn cut_port<S: Sharing, R: BodyReader>(
 /// Processes a `Command::Collect` at the owner.
 ///
 /// Returns `Some(key)` if the bytes already present exceed `col.limit` so the caller should call
-/// [`cut_port`] after waking; returns `None` otherwise.
-pub(crate) fn carry_collect<S: Sharing>(
-  ports: &mut Ports<S>,
+/// [`cut_port`] (client) or stop reading (server) after waking; returns `None` otherwise.
+pub(crate) fn carry_collect<S: Sharing, P>(
+  ports: &mut Ports<S, P>,
   col: Collect<S>,
   stream_window: usize,
   now: Instant,
@@ -539,7 +879,9 @@ pub(crate) fn carry_collect<S: Sharing>(
     limit,
     reply,
   } = col;
-  let Some(port) = ports.get_mut(key) else {
+  // Without a cell the body has been given up (for example because the answer was whole before
+  // this reader began, after it looked into the cell just before the end was put there).
+  let Some(port) = ports.get_mut(key).filter(|port| port.cell.is_some()) else {
     #[cfg(fulmar_loom)]
     if loom_fault() == LoomFault::Order {
       return None;
@@ -549,7 +891,6 @@ pub(crate) fn carry_collect<S: Sharing>(
     }
     return None;
   };
-
   let mut cell_chunks = VecDeque::new();
   let mut cell_end = None;
   if let Some(cell) = port.cell.as_ref() {
@@ -560,6 +901,12 @@ pub(crate) fn carry_collect<S: Sharing>(
   }
   let arrived = mem::take(&mut port.arrived);
   let end = cell_end.or_else(|| port.end.take());
+  if end.is_none() && port.cell_ended {
+    if let Some(w) = reply.put(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown))) {
+      wake.push(w);
+    }
+    return None;
+  }
 
   let existing_bytes = have
     .iter()
@@ -615,10 +962,10 @@ pub(crate) fn carry_collect<S: Sharing>(
   None
 }
 
-/// Step 4 of owner `finish`: delivers remaining buffered bytes and final answers/errors to every
-/// live port, drops every outbound receiver, and releases every key when not panicking.
+/// Step 4 of client owner `finish`: delivers remaining buffered bytes and final answers/errors to
+/// every live port, drops every outbound receiver, and releases every key when not panicking.
 pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
-  ports: &mut Ports<S>,
+  ports: &mut Ports<S, ClientPort<S>>,
   mut reader: Option<&mut R>,
   fallback: &Error,
   wake: &mut Vec<Waker>,
@@ -626,7 +973,7 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
   for (key, mut port) in ports.drain_all() {
     // If an answer body or FIN arrived in QUIC before the connection closed (e.g. in the same
     // datagram batch as CONNECTION_CLOSE), drain it so a slow reader still receives a whole body.
-    if port.reply.is_none()
+    if port.role.reply.is_none()
       && (port.collecting.is_some()
         || (port.cell.is_some() && port.reads && !port.cell_ended && port.end.is_none()))
       && let Some(r) = reader.as_deref_mut()
@@ -643,7 +990,7 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
       }
     }
 
-    let needs_err = port.reply.is_some()
+    let needs_err = port.role.reply.is_some()
       || (port.collecting.is_some() && port.end.is_none())
       || (port.cell.is_some() && port.reads && !port.cell_ended && port.end.is_none());
     let failure = if needs_err {
@@ -653,7 +1000,7 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
       None
     };
 
-    if let Some(reply) = port.reply.take() {
+    if let Some(reply) = port.role.reply.take() {
       let (err, head) = failure.unwrap_or_else(|| (fallback.clone(), None));
       let returned_req = head.and_then(|h| port.into_request(h));
       let send_err = SendError::new(err, returned_req.map(Box::new));
