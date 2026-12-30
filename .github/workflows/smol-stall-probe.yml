@@ -28,7 +28,9 @@ jobs:
         with:
           shared-key: check-test
           save-if: false
-      - name: Run 50-iteration smol stall matrix with 2s diagnostic dumps
+      - name: Run 50-iteration smol stall verification (v01 baseline and v07 SO_SNDBUF=32K)
         env:
           PROBE_RUNS: '50'
-        run: cargo test -p fulmar-http --all-features --test smol_stall_probe -- --nocapture --test-threads=1
+        run: |
+          cargo test -p fulmar-http --all-features --test smol_stall_probe -- v01_baseline_smol_ring --nocapture --test-threads=1
+          cargo test -p fulmar-http --all-features --test smol_stall_probe -- v07_so_sndbuf_32k --nocapture --test-threads=1
