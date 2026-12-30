@@ -6,7 +6,7 @@ use crate::{
   error::{FrameError, H2Error},
   flow::{RecvWindow, SendWindow},
   frame::{self, ContinuationFrame, FrameHeader, HeadersFrame, PrioritySpec, RawFrame, Settings},
-  hpack::{self, Decoder, DynamicTable, Encoder, EntryMeta, IndexingPolicy},
+  hpack::{self, Decoder, DynamicTable, Encoder, EntryMeta, IndexingPolicy, Tag},
   priority::{MAX_ENCODED_LEN, MAX_OVERRIDE_ENCODED_LEN, Priority, PriorityOverride},
   stream::{ConcurrencyTracker, StreamEntry, StreamIdTracker},
   stream_id::StreamId,
@@ -265,7 +265,7 @@ pub fn validate_fields_roundtrip(
   let mut validator = HeaderValidator::new(kind, cfg);
   let mut aux = 0usize;
   for &(name, value) in fields {
-    validator.observe(name, value);
+    let _ = validator.observe(name, value, Tag::NONE);
     if status_is_interim(value).is_some() {
       aux = aux.wrapping_add(1);
     }
@@ -346,9 +346,9 @@ pub fn stream_fsm_ops(is_client: bool, peer_id_raw: u32, data_len: u32, wu_inc: 
   if let Some(entry) = places.into_mut(local_id) {
     let before = entry.state();
     let mut v = HeaderValidator::for_kind(MessageKind::Request);
-    v.observe(b":method", b"POST");
-    v.observe(b":scheme", b"https");
-    v.observe(b":path", b"/");
+    let _ = v.observe(b":method", b"POST", Tag::NONE);
+    let _ = v.observe(b":scheme", b"https", Tag::NONE);
+    let _ = v.observe(b":path", b"/", Tag::NONE);
     if let Ok(meta) = v.finish() {
       let _ = entry.on_send_headers(true, meta, false);
     }

@@ -1,3 +1,6 @@
+#[cfg(not(any(feature = "alloc", feature = "std")))]
+extern crate std;
+
 use super::*;
 use crate::{
   continuation::{AssemblyOutput, ContinuationAssembler},
@@ -18,7 +21,7 @@ fn check_with(
 ) -> Result<ValidatedMeta, ValidationError> {
   let mut v = HeaderValidator::new(kind, config);
   for &(n, val) in fields {
-    v.observe(n.as_bytes(), val.as_bytes());
+    let _ = v.observe(n.as_bytes(), val.as_bytes(), Tag::NONE);
   }
   v.finish()
 }
@@ -985,7 +988,7 @@ fn validate_headers_supplier_and_end_to_end_continuation_hpack_pipeline() {
   let mut validator = HeaderValidator::for_kind(MessageKind::Request);
   dec
     .decode_into(blk.block(), &mut scratch, |field| {
-      validator.observe(field.name(), field.value());
+      let _ = validator.observe(field.name(), field.value(), Tag::NONE);
     })
     .expect("hpack decode");
   let decoded_meta = validator.finish().expect("semantic validation");
@@ -1430,5 +1433,181 @@ fn authority_diff_table_against_uri_proto() {
       ok_connect,
       "CONNECT authority {input:?}: got {connect_res:?}"
     );
+  }
+}
+
+#[test]
+fn the_static_table_has_the_tags_of_its_octets() {
+  for (index, &tag) in STATIC_TAGS.iter().enumerate().skip(1) {
+    let (name, value) = crate::hpack::static_table::entry(index).expect("entry");
+    assert_eq!(tag, tag_of(name, value), "entry {index}");
+  }
+  assert_eq!(STATIC_TAGS[0], Tag::NONE);
+}
+
+#[test]
+fn a_long_authority_is_compared_by_its_host() {
+  // Too long to be held as it is, and its host is not.
+  let user = "u".repeat(INLINE_HOST_CAP);
+  let authority = std::format!("{user}@a.example:8080");
+  let long = std::format!("{}.example", "a".repeat(INLINE_HOST_CAP));
+  for (authority, host, is_right) in [
+    (&authority[..], "A.example:8080", true),
+    (&authority, "a.example:8081", false),
+    (&authority, "b.example:8080", false),
+    (&long, &long, false),
+    (&long[1..], &long[1..], false),
+    (&long[8..], &long[8..], true),
+  ] {
+    let head = [
+      (":method", "GET"),
+      (":scheme", "coap"),
+      (":path", "/"),
+      (":authority", authority),
+      ("host", host),
+    ];
+    let verdict = check(MessageKind::Request, &head);
+    let wrong = Err(ValidationError::AuthorityHostMismatch);
+    if is_right {
+      assert!(verdict.is_ok(), "{host}: {verdict:?}");
+    } else {
+      assert_eq!(verdict, wrong, "{host}");
+    }
+  }
+}
+
+mod known {
+  use proptest::prelude::*;
+
+  use super::*;
+
+  /// Right and wrong fields for every rule of RFC 9113 §8.2 and §8.3, and some that are
+  /// right in one message and wrong in another.
+  const LINES: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":method", "CONNECT"),
+    (":method", "OPTIONS"),
+    (":method", "HEAD"),
+    (":method", "NO TOKEN"),
+    (":scheme", "https"),
+    (":scheme", "HTTP"),
+    (":scheme", "ws"),
+    (":scheme", "coap"),
+    (":scheme", "1x"),
+    (":path", "/"),
+    (":path", "//a"),
+    (":path", "*"),
+    (":path", ""),
+    (":path", "?q"),
+    (":path", "a/b"),
+    (":path", "/a b"),
+    (":authority", "a.example"),
+    (":authority", "a.example:443"),
+    (":authority", "a.example:0"),
+    (":authority", "a.example:99999"),
+    (":authority", "user@a.example"),
+    (":authority", ""),
+    (":authority", "a b"),
+    (":status", "200"),
+    (":status", "100"),
+    (":status", "204"),
+    (":status", "101"),
+    (":status", "99"),
+    (":protocol", "websocket"),
+    (":protocol", "no token"),
+    (":unknown", "x"),
+    ("host", "A.EXAMPLE"),
+    ("host", "a.example:443"),
+    ("host", "b.example"),
+    ("host", ""),
+    ("host", "a b"),
+    ("te", "trailers"),
+    ("te", "Trailers, "),
+    ("te", ","),
+    ("te", "gzip"),
+    ("content-length", "5"),
+    ("content-length", "0"),
+    ("content-length", "05"),
+    ("content-length", "x"),
+    ("connection", "close"),
+    ("transfer-encoding", "chunked"),
+    ("expect", "100-continue"),
+    ("trailer", "x-sum"),
+    ("accept", "*/*"),
+    ("X-Upper", "x"),
+    ("", "x"),
+    ("x name", "x"),
+    ("x-space", " x"),
+    ("x-line", "a\nb"),
+    ("x-empty", ""),
+  ];
+
+  /// The verdict, and the tags. With `known`, those stand for the octets.
+  fn verdict(
+    mut validator: HeaderValidator,
+    head: &[(&str, &str)],
+    known: Option<&[Tag]>,
+  ) -> (Result<ValidatedMeta, ValidationError>, std::vec::Vec<Tag>) {
+    let tags = head.iter().enumerate().map(|(at, (name, value))| {
+      let tag = known.map_or(Tag::NONE, |known| known[at]);
+      validator.observe(name.as_bytes(), value.as_bytes(), tag)
+    });
+    let tags = tags.collect();
+    (validator.finish(), tags)
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig {
+      cases: if cfg!(miri) { 40 } else { 20_000 },
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn a_known_field_gives_the_verdict_of_one_written_out(
+      start in 0usize..=4,
+      lines in prop::collection::vec(0..LINES.len(), 0..=6),
+      kind in 0usize..5,
+      is_outbound in any::<bool>(),
+      takes_connect in any::<bool>(),
+      answers_connect in any::<bool>(),
+    ) {
+      // Often a head that is right so far.
+      let right = [LINES[0], LINES[5], LINES[17], LINES[10]];
+      let mut head = right[..start].to_vec();
+      head.extend(lines.iter().map(|&line| LINES[line]));
+      let kind = [
+        MessageKind::Request,
+        MessageKind::Response,
+        MessageKind::Interim,
+        MessageKind::ResponseAny,
+        MessageKind::Trailers,
+      ][kind];
+      let config = if is_outbound {
+        ValidationConfig::outbound()
+      } else {
+        ValidationConfig::inbound()
+      };
+      let config = config
+        .with_enable_connect_protocol(takes_connect)
+        .with_response_to_connect(answers_connect);
+      let validator = HeaderValidator::new(kind, config);
+
+      let (written_out, tags) = verdict(validator, &head, None);
+      for (&(name, value), &tag) in head.iter().zip(&tags) {
+        let right = tag_of(name.as_bytes(), value.as_bytes());
+        prop_assert!(tag.is_none() || tag == right);
+      }
+      // As the entries of a table have them, whatever came first there.
+      let all: std::vec::Vec<Tag> = head
+        .iter()
+        .map(|(name, value)| tag_of(name.as_bytes(), value.as_bytes()))
+        .collect();
+      for known in [&tags, &all] {
+        let (by_index, again) = verdict(validator, &head, Some(known));
+        prop_assert_eq!(by_index, written_out);
+        prop_assert_eq!(&again, &tags);
+      }
+    }
   }
 }

@@ -2,8 +2,17 @@
 
 mod generated;
 
+use super::Tag;
+use crate::validate::STATIC_TAGS;
+
 /// Number of entries in the RFC 7541 Appendix A static table (`61`).
 pub const STATIC_TABLE_LEN: usize = generated::STATIC_TABLE_LEN;
+
+/// Returns the tag of the entry at the 1-based `index`.
+#[inline]
+pub(super) fn tag(index: usize) -> Tag {
+  STATIC_TAGS.get(index).copied().unwrap_or(Tag::NONE)
+}
 
 /// Returns the `(name, value)` pair at 1-based static index `index` (`1..=61`),
 /// or `None` for `0` or any index above `61`.
