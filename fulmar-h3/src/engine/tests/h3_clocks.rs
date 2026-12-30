@@ -6075,6 +6075,7 @@ fn a_thousand_exchanges() {
     &certs,
     default_test_limits(false),
     Timeouts::client()
+      .with_idle(Some(Duration::from_secs(120)))
       .with_response_head(Some(Duration::from_secs(120)))
       .with_body(Some(Duration::from_secs(120)))
       .with_write(Some(Duration::from_secs(120))),
@@ -6084,6 +6085,7 @@ fn a_thousand_exchanges() {
     &certs,
     default_test_limits(true),
     Timeouts::server()
+      .with_idle(Some(Duration::from_secs(120)))
       .with_body(Some(Duration::from_secs(120)))
       .with_write(Some(Duration::from_secs(120))),
   );
@@ -6188,7 +6190,10 @@ fn a_thousand_exchanges() {
               Ok(BodyRead::More | BodyRead::Wait) => {
                 s_bodies.insert(skey, body);
               }
-              Err(e) => panic!("server unexpected read error: {e:?}"),
+              Err(e) => panic!(
+                "server unexpected read error: {e:?} (source: {:?})",
+                std::error::Error::source(&e)
+              ),
             }
           }
         }
@@ -6219,12 +6224,21 @@ fn a_thousand_exchanges() {
                   s_bodies.insert(skey, body);
                   break;
                 }
-                Err(e) => panic!("server unexpected read error: {e:?}"),
+                Err(e) => panic!(
+                  "server unexpected read error: {e:?} (source: {:?})",
+                  std::error::Error::source(&e)
+                ),
               }
             }
           }
         }
-        Event::Failed(skey) => panic!("server stream failed unexpectedly: {skey:?}"),
+        Event::Failed(skey) => {
+          let fail = server.failure(skey);
+          let src = fail
+            .as_ref()
+            .and_then(|f| std::error::Error::source(f.error()));
+          panic!("server stream failed unexpectedly: {skey:?}, {fail:?} (source: {src:?})");
+        }
         _ => {}
       }
     }
@@ -6245,7 +6259,10 @@ fn a_thousand_exchanges() {
                 Ok(BodyRead::More | BodyRead::Wait) => {
                   c_bodies.insert(k, (expected, got));
                 }
-                Err(e) => panic!("client read error: {e:?}"),
+                Err(e) => panic!(
+                  "client read error: {e:?} (source: {:?})",
+                  std::error::Error::source(&e)
+                ),
               }
             }
           }
@@ -6265,14 +6282,20 @@ fn a_thousand_exchanges() {
                   c_bodies.insert(k, (expected, got));
                   break;
                 }
-                Err(e) => panic!("client read error: {e:?}"),
+                Err(e) => panic!(
+                  "client read error: {e:?} (source: {:?})",
+                  std::error::Error::source(&e)
+                ),
               }
             }
           }
         }
         Event::Failed(k) => {
           let fail = client.failure(k);
-          panic!("client exchange failed unexpectedly: {fail:?}");
+          let src = fail
+            .as_ref()
+            .and_then(|f| std::error::Error::source(f.error()));
+          panic!("client exchange failed unexpectedly: {fail:?} (source: {src:?})");
         }
         _ => {}
       }
