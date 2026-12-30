@@ -354,8 +354,8 @@ impl Limits {
   /// frame answers [`Error::WouldBlock`]. So does the 257th control frame of ours
   /// that would wait, whatever this number is.
   ///
-  /// It is also the largest header block that can go out, counted as it would be
-  /// without compression. A larger one is [`Error::BufferTooSmall`].
+  /// It is also the largest header block that can go out, with the headers of its
+  /// frames. A larger one is [`Error::BufferTooSmall`].
   ///
   /// The connection keeps room for its replies on top of this, so that no frame
   /// of the peer has to wait for ours: 17 octets for each of

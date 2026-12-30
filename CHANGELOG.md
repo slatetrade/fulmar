@@ -1,5 +1,26 @@
 # UNRELEASED
 
+## `h2-proto` — each field is looked at once
+
+### Changed
+
+- **A head that goes out is checked and encoded in one walk.** `Headers::for_each` is called once for each head. It was
+  called twice, and an implementation had to say the same both times.
+- **A head that fails leaves everything as it was:** a wrong field, a list that is too long for the peer, and a queue
+  without room. The connection stays open in every case.
+- **What the tables of HPACK know is not checked again.** An entry says what its octets are, and only the place of the
+  field in its message is looked at. The verdicts are the same, but for a field with two faults: the other one of them
+  may be reported.
+- **Where a head is refused for two reasons, another one of them may be told.** `send_request` answers `NoMemory`, when
+  there is no place for the stream, before it looks at the fields. `HeaderListTooLarge` and a want of room for the head
+  (`WouldBlock`, `BufferTooSmall`, `NoMemory`) come before what an extended CONNECT is refused for, and before the
+  `InvalidState` of a head that its stream does not take. `send_trailers` looks for the stream before it looks at the
+  fields.
+- `EntryMeta` has 16 octets instead of 12. So the slices for `DynamicTable::from_buffers` are larger, and so is
+  `Limits::max_memory`.
+- The largest header block that can go out is `Limits::max_outbound_octets` as it is on the wire, and no longer as it
+  would be without compression.
+
 ## `http-semantics` and `h2-proto` — one Huffman code
 
 ### Added
