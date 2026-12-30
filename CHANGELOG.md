@@ -5,13 +5,16 @@
 ### Added
 
 - **The feature `h3`,** which is not in `default` and brings `h2`. `ClientOptions::with_http3_at` names the origins that
-  speak HTTP/3, and `with_h3` has what only HTTP/3 has, from the module `fulmar_http::h3`. The umbrella crate's `h3`
-  turns it on. Without an origin the client sends no UDP packet.
+  speak HTTP/3, and `with_h3` has what only HTTP/3 has, from the module `fulmar_http::h3`. Without an origin the client
+  sends no UDP packet.
+- **The umbrella crate's `h3` turns it on:** with `http` it brings HTTP/3 to the pooled client, and HTTP/2 with it, for
+  the client and for the server, since a client falls back to it.
 - **A connection to such an origin is made over HTTP/3 first.** TCP begins when that has failed, after 100 ms if nothing
-  has come back, or after 200 ms. The request goes over the one that is ready first. If that is TCP, HTTP/3 goes on
-  without a request, and its connection is for the next one.
+  has come back, or after 200 ms. It begins at once where the last request gave up waiting for HTTP/3. The request goes
+  over the one that is ready first. If that is TCP, HTTP/3 goes on without a request for as long as `connect` allows, or
+  for 10 s if that has no limit, and its connection is for the next one.
 - **One attempt over HTTP/3 at a time for each origin.** An origin where HTTP/3 has failed is left alone from then on, and
-  so is one whose server says `H3_VERSION_FALLBACK`.
+  so is one whose server says `H3_VERSION_FALLBACK`. A closed UDP port is asked again by each dial.
 
 ## `fulmar-h3` — the driver on smol
 

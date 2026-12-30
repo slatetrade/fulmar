@@ -347,11 +347,15 @@ impl ClientOptions {
   /// answer over TCP there.
   ///
   /// None by default, and then this client sends no UDP packet. An origin where HTTP/3 has failed is
-  /// left alone from then on.
+  /// left alone from then on. That does not hold for a closed UDP port: anybody can send the message
+  /// that says so, and each dial asks the port again.
   ///
   /// A connection is made over HTTP/3 first, and over TCP beside it if that has failed or takes too
-  /// long. [`with_versions`](Self::with_versions) says what is spoken over TCP, and does not name
-  /// HTTP/3. Nothing goes over UDP to an origin behind a proxy.
+  /// long. Both begin at once where the last request gave up waiting for HTTP/3. If TCP is ready
+  /// first, HTTP/3 goes on for as long as `connect` allows, or for 10 s if that has no limit, and is
+  /// there for the next request. Nothing goes over UDP to an origin behind a proxy.
+  ///
+  /// [`with_versions`](Self::with_versions) says what is spoken over TCP, and does not name HTTP/3.
   ///
   /// [`ClientHandle::new`](crate::ClientHandle::new) refuses an origin that is not https, and any on
   /// a network without HTTP/3. The blocking client has no HTTP/3, and does not look at them.
@@ -369,7 +373,8 @@ impl ClientOptions {
   /// What only HTTP/3 has: windows, keep-alive, the local address.
   ///
   /// The limits on messages, the timeouts and `max_queued` are those of this client. TLS too, unless
-  /// `options` has one.
+  /// `options` has one. `options` is checked only if [`with_http3_at`](Self::with_http3_at) names an
+  /// origin.
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   #[cfg_attr(
     docsrs,

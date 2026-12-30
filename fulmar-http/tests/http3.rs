@@ -2277,6 +2277,8 @@ fn the_options_are_checked() {
   let keep_alive = h3::ClientOptions::default().with_keep_alive(Some(Duration::ZERO));
   let windows = h3::Limits::client().with_connection_window(1);
   let windows = h3::ClientOptions::default().with_limits(windows);
+  let nowhere = ClientOptions::new().with_h3(keep_alive.clone());
+  assert!(ClientHandle::new(nowhere).is_ok());
   assert_eq!(refused(https().with_h3(keep_alive)), "keep_alive");
   assert_eq!(refused(https().with_h3(windows)), "connection_window");
   // It is the list for TCP.
