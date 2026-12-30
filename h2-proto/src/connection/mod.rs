@@ -73,7 +73,7 @@ mod tests;
 use core::{fmt, marker::PhantomData};
 use std::alloc::{Allocator, Global};
 
-use tx::{HeadRoom, Kind, TxEngine, build_data_header};
+use tx::{HeadRoom, Kind, TxEngine, build_data_header, framed_header_block_len};
 
 use crate::{
   CLIENT_CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
@@ -3734,8 +3734,11 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
     }
     let mut room = room?;
     if at == 0 {
-      // A block without a field still says what the size of the table is.
-      let out = tx.header_block_room(&mut room, 0, MOST_BESIDE_A_FIELD)?;
+      // A block without a field still has the header of its frame, and says what the size
+      // of the table is.
+      let len = encoder.pending_updates_len().map_err(hpack_encode_err)?;
+      tx.ask_room(framed_header_block_len(len, max_frag)?)?;
+      let out = tx.header_block_room(&mut room, 0, len)?;
       at = encoder
         .flush_table_size_updates(out)
         .map_err(hpack_encode_err)?;

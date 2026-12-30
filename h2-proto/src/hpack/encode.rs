@@ -401,6 +401,12 @@ cfg_heap! {
       self.state.set_peer_max_table_size(table, peer_max)
     }
 
+    /// How many octets [`flush_table_size_updates`](Self::flush_table_size_updates) would
+    /// write.
+    pub(crate) fn pending_updates_len(&self) -> Result<usize, HpackError> {
+      self.state.pending_updates_len()
+    }
+
     /// As [`Encoder::flush_table_size_updates`].
     pub(crate) fn flush_table_size_updates(&mut self, out: &mut [u8]) -> Result<usize, HpackError> {
       self.state.flush_table_size_updates(out)

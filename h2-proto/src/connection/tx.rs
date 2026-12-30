@@ -429,6 +429,9 @@ impl<A: Allocator> TxEngine<A> {
 
   /// Returns the room of a header block behind its first `at` octets: `more` at least, or
   /// all that it may still have if that is less.
+  ///
+  /// An empty one does not say whether the header of the first frame is within the bound. A
+  /// block without an octet has to ask [`TxEngine::ask_room`] for that.
   #[inline]
   pub(crate) fn header_block_room(
     &mut self,
