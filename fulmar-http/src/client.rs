@@ -87,13 +87,10 @@ impl<P: Wire> Client<P> {
     self.config.redirects
   }
 
-  /// Tells the protocol that a server does not serve a request over HTTP/3, before the request goes
-  /// anywhere else and before its caller hears of it.
-  fn note_other_version(&self, to: &Origin, over: Version, outcome: &Result<Response, SendError>) {
-    if over == Version::H3
-      && let Err(failed) = outcome
-      && failed.error().kind() == ErrorKind::OtherVersion
-    {
+  /// Tells the protocol if a server does not serve a request over HTTP/3. It is called before the
+  /// request goes anywhere else, and before its caller hears of it.
+  fn note_other_version(&self, to: &Origin, over: Version, error: &Error) {
+    if over == Version::H3 && error.kind() == ErrorKind::OtherVersion {
       self.pool.protocol().other_version(to);
     }
   }
@@ -159,7 +156,6 @@ impl<P: Wire> Client<P> {
     // Record the lease's version and reuse flag before handing ownership to the exchange.
     let (version, reused) = lease_meta(&lease);
     let outcome = P::exchange(lease, request, total).await;
-    self.note_other_version(&prepared.origin, version, &outcome);
 
     let (retry_req, retry_want, first_class) = match outcome {
       Ok(response) => {
@@ -189,6 +185,7 @@ impl<P: Wire> Client<P> {
         }
       }
       Err(send_err) => {
+        self.note_other_version(&prepared.origin, version, send_err.error());
         let first_class = send_err.error().retry_class();
         match decide_retry::<P>(
           send_err,
@@ -267,9 +264,7 @@ impl<P: Wire> Client<P> {
           };
 
           let (version, reused) = lease_meta(&lease);
-          let outcome = P::exchange(lease, request, total).await;
-          self.note_other_version(&origin, version, &outcome);
-          match outcome {
+          match P::exchange(lease, request, total).await {
             Ok(response) => {
               if attempt == 0
                 && let Some(retry_req) =
@@ -285,6 +280,7 @@ impl<P: Wire> Client<P> {
               break response;
             }
             Err(send_err) => {
+              self.note_other_version(&origin, version, send_err.error());
               let send_err = if attempt == 0 {
                 let err_class = send_err.error().retry_class();
                 match decide_retry::<P>(
@@ -379,11 +375,10 @@ impl<P: Wire> Client<P> {
         }
       };
       let (version, _) = lease_meta(&lease);
-      let outcome = P::exchange(lease, *request, total).await;
-      self.note_other_version(&prepared.origin, version, &outcome);
-      let response = match outcome {
+      let response = match P::exchange(lease, *request, total).await {
         Ok(response) => response,
         Err(send_err) => {
+          self.note_other_version(&prepared.origin, version, send_err.error());
           let (err, returned) = send_err.into_parts();
           return Err(finish_send_err(
             err.with_worse_class(first_class),
