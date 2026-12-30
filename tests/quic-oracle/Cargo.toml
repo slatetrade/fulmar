@@ -1,0 +1,13 @@
+[package]
+name = "quic-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+quic-proto = { workspace = true, features = ["std"] }
+s2n-quic-core = "0.94"
+s2n-codec = "0.94"
+
+[lints]
+workspace = true

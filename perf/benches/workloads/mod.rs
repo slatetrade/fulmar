@@ -23,6 +23,7 @@
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
 //! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_hpack_literals`, `h2_exchange`, `h2_upload`, `h2_download` | h2-proto framing, HPACK decoding, and a client and a server connection that exchange requests and bodies |
 //! | W11 | `proto_head_lent`, `proto_target_look`, `proto_field_look` | fulmar-proto builds a head out of checked parts, and is asked for its target and for fields |
+//! | W12 | `quic_short_header`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | quic-proto short header decode, STREAM frame decode, and ACK frame decode + range walk |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
 //! submodule's header says what its rows hold fixed and what their `n` counts.
@@ -61,6 +62,7 @@ mod h2;
 mod h3;
 mod proto;
 mod qpack;
+mod quic;
 mod semantics;
 mod uri;
 mod websocket;
@@ -99,6 +101,8 @@ pub enum Family {
   H2,
   /// W11: fulmar-proto's heads.
   Proto,
+  /// W12: quic-proto's wire-format decoders.
+  Quic,
 }
 
 impl Family {
@@ -116,6 +120,7 @@ impl Family {
       Self::Uri => "W9",
       Self::H2 => "W10",
       Self::Proto => "W11",
+      Self::Quic => "W12",
     }
   }
 }
@@ -645,6 +650,42 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 32,
     hi: 64,
     run: proto::field_look,
+  },
+  // ── W12: quic-proto, n packets or frames ──
+  Workload {
+    name: "quic_short_header",
+    family: Family::Quic,
+    lo: 32,
+    hi: 64,
+    run: quic::short_header,
+  },
+  Workload {
+    name: "quic_stream_frame",
+    family: Family::Quic,
+    lo: 32,
+    hi: 64,
+    run: quic::stream_frame,
+  },
+  Workload {
+    name: "quic_ack_1",
+    family: Family::Quic,
+    lo: 32,
+    hi: 64,
+    run: quic::ack_1,
+  },
+  Workload {
+    name: "quic_ack_8",
+    family: Family::Quic,
+    lo: 32,
+    hi: 64,
+    run: quic::ack_8,
+  },
+  Workload {
+    name: "quic_ack_64",
+    family: Family::Quic,
+    lo: 16,
+    hi: 32,
+    run: quic::ack_64,
   },
 ];
 

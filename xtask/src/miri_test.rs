@@ -373,7 +373,7 @@ const MIRI_JOBS: &[(&str, usize)] = &[
   ("miri-5", 1),
   ("miri-6", 1),
   ("miri-7", 1),
-  ("miri-8", 3),
+  ("miri-8", 4),
 ];
 
 /// The most crates one `miri` job may hold at [`CRATE_BUDGET`] each inside
@@ -1365,6 +1365,7 @@ jobs:
       "h1-proto",
       "h2-proto",
       "h3-proto",
+      "quic-proto",
       "formdata-proto",
       "jsonrpc-proto",
       "uri-proto",

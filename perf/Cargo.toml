@@ -52,6 +52,7 @@ http-semantics = { workspace = true, features = ["std"] }
 formdata-proto = { workspace = true, features = ["std"] }
 websocket-proto = { workspace = true, features = ["std", "deflate"] }
 h3-proto = { workspace = true, features = ["std"] }
+quic-proto = { workspace = true, features = ["std"] }
 jsonrpc-proto = { workspace = true, features = ["std"] }
 uri-proto = { workspace = true, features = ["std"] }
 fulmar-proto.workspace = true

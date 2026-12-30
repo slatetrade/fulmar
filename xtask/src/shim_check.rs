@@ -357,6 +357,11 @@ const PROOFS: &[Proof] = &[
     env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
     controls: &[LIE],
   },
+  Proof {
+    krate: "quic-proto",
+    env: &[("CARGO_PROFILE_RELEASE_LTO", "fat")],
+    controls: &[LIE],
+  },
 ];
 
 /// The file, under a crate root, this check reads.
