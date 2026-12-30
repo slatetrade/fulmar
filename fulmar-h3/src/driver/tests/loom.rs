@@ -1594,3 +1594,110 @@ fn loom_a_writer_never_sleeps_on_room() {
     start.elapsed().as_secs_f64()
   );
 }
+
+#[test]
+fn loom_the_last_shard_ends_the_queue() {
+  use crate::{
+    driver::{
+      served::{Next, ServerHubExtra, Shards},
+      server::ServerConn,
+    },
+    engine::{Server, ShardId},
+  };
+
+  let start = Instant::now();
+  let mut builder = loom::model::Builder::new();
+  builder.preemption_bound = Some(2);
+  builder.check(|| {
+    let hubs: Vec<_> = (0u8..2)
+      .map(|id| {
+        Arc::new(Hub::<Server, Threads>::new_server(
+          Stats::default(),
+          loom_clock,
+          ServerHubExtra {
+            left: core::sync::atomic::AtomicUsize::new(0),
+            max_interim: 4,
+            send_high_water: 64 * 1024,
+            drain: None,
+            shard: ShardId::new(id),
+            foreign: Inbox::new(),
+          },
+        ))
+      })
+      .collect();
+    let shards = Shards::new(hubs.clone());
+    let accepts = Arc::new(Inbox::<Next<ServerConn<Threads>>, Threads>::new());
+
+    let workers: Vec<_> = (0usize..2)
+      .map(|idx| {
+        let hub = hubs[idx].clone();
+        let shards = shards.clone();
+        let accepts = accepts.clone();
+        thread::spawn(move || {
+          let conn_id = ConnId {
+            index: idx,
+            generation: 1,
+          };
+          let conn = ServerConn::new(
+            hub,
+            conn_id,
+            Arc::new(Inbox::new()),
+            std::sync::Arc::new(ConnectInfo::new(None)),
+          );
+          let _ = accepts.push(Next::One(conn), None);
+          shards.leave(&accepts);
+        })
+      })
+      .collect();
+
+    let mut got = Vec::new();
+    let mut ends = 0usize;
+    let mut batch = Vec::new();
+    while ends == 0 {
+      accepts.take(&mut batch);
+      if batch.is_empty() {
+        let mut parked = false;
+        block_on(poll_fn(|cx| {
+          if !parked {
+            accepts.take(&mut batch);
+            if !batch.is_empty() {
+              return Poll::Ready(());
+            }
+            parked = true;
+            if accepts.poll_park(cx).is_ready() {
+              return Poll::Ready(());
+            }
+            return Poll::Pending;
+          }
+          Poll::Ready(())
+        }));
+        accepts.take(&mut batch);
+      }
+      for item in batch.drain(..) {
+        match item {
+          Next::One(conn) => {
+            assert_eq!(ends, 0, "no connection may follow Next::End");
+            got.push(conn);
+          }
+          Next::End(err) => {
+            assert!(err.is_none());
+            ends += 1;
+          }
+        }
+      }
+    }
+
+    for worker in workers {
+      worker.join().expect("shard worker panicked");
+    }
+    accepts.take(&mut batch);
+    assert!(batch.is_empty(), "extra items left in accepts behind End");
+    assert_eq!(got.len(), 2, "taker must receive both connections");
+    assert_eq!(ends, 1, "Next::End must be pushed exactly once");
+    drop(got);
+  });
+  eprintln!(
+    "loom_the_last_shard_ends_the_queue ok in {:.3}s",
+    start.elapsed().as_secs_f64()
+  );
+}

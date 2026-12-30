@@ -5274,11 +5274,10 @@ impl Sharing for ServerCountingSharing {
   type Flag = ServerCountingFlag;
 }
 
-#[::tokio::test(start_paused = true)]
-async fn a_small_exchange_counts() {
+async fn run_small_exchange_counts(shard_count: usize) -> (usize, usize) {
   let certs = make_certs();
   let start = LazyTimer::<TokioRuntime>::now();
-  let world = SimWorld::new(6260, start);
+  let world = SimWorld::new(6260 + shard_count as u64, start);
   let s_addr = sim_addr(50, 443);
   let c_addr = sim_addr(51, 26000);
 
@@ -5291,23 +5290,27 @@ async fn a_small_exchange_counts() {
   let engine_limits = s_opts
     .limits()
     .with_common(common.with_max_body_bytes(None));
-  let s_cfg = ServerConfig::new(s_opts.with_limits(engine_limits)).unwrap();
+  let s_cfg = ServerConfig::with_shards(s_opts.with_limits(engine_limits), shard_count).unwrap();
   let srv_engine =
     Engine::<Server>::new(s_cfg.clone(), ShardId::new(0), srv_io.may_fragment(), start).unwrap();
   let accepts = Arc::new(Inbox::new());
-  let hub = Arc::new(Hub::<Server, ServerCountingSharing>::new_server(
-    Stats::default(),
-    LazyTimer::<TokioRuntime>::now,
-    ServerHubExtra {
-      left: AtomicUsize::new(0),
-      max_interim: common.max_interim(),
-      send_high_water: common.send_high_water(),
-      drain: s_cfg.timeouts().drain(),
-      shard: ShardId::new(0),
-      foreign: Inbox::new(),
-    },
-  ));
-  let shards = Shards::new(vec![hub.clone()]);
+  let mut hubs = Vec::with_capacity(shard_count);
+  for idx in 0..shard_count {
+    hubs.push(Arc::new(Hub::<Server, ServerCountingSharing>::new_server(
+      Stats::default(),
+      LazyTimer::<TokioRuntime>::now,
+      ServerHubExtra {
+        left: AtomicUsize::new(0),
+        max_interim: common.max_interim(),
+        send_high_water: common.send_high_water(),
+        drain: s_cfg.timeouts().drain(),
+        shard: ShardId::new(idx as u8),
+        foreign: Inbox::new(),
+      },
+    )));
+  }
+  let hub = hubs[0].clone();
+  let shards = Shards::new(hubs);
   let state = ServerState::new(
     accepts.clone(),
     shards.clone(),
@@ -5416,7 +5419,7 @@ async fn a_small_exchange_counts() {
 
   // 1. Measured ALONE: 1 GET with 400 octets back.
   SERVER_COUNTING_LOCKS.store(0, Ordering::SeqCst);
-  {
+  let alone_locks = {
     let now = LazyTimer::<TokioRuntime>::now();
     let h = Request::get("https://localhost/one")
       .unwrap()
@@ -5434,33 +5437,24 @@ async fn a_small_exchange_counts() {
       )
       .unwrap();
     step_net(&world, &mut cli);
-    // Owner receives GET -> pushes to conn queue (lock 1) -> parks on inbox (lock 2).
     assert!(owner.poll(&mut ocx, PollMode::Running).is_pending());
-    // App pops exchange from conn queue (lock 3).
     let ex = match sconn.poll_next_request(&mut ocx) {
       Poll::Ready(Ok(Some(ex))) => ex,
       _ => panic!("alone next_request did not yield exchange"),
     };
-    // Verify NO InboundCell was allocated for empty GET body!
     assert!(matches!(
       ex.request.into_body().into_parts(),
       BodyParts::Known { .. }
     ));
-    // App responds with Known 400 B -> pushes 1 Box<RespondCmd> into hub inbox (lock 4).
     let mut rf = std::pin::pin!(
       ex.responder
         .respond(Response::new(StatusCode::OK).with_body(body_400.clone()))
     );
     assert!(matches!(rf.as_mut().poll(&mut ocx), Poll::Ready(Ok(()))));
-    // Owner takes Respond (lock 5), sends 200+400B, parks on inbox (lock 6).
     assert!(owner.poll(&mut ocx, PollMode::Running).is_pending());
     let alone_locks = SERVER_COUNTING_LOCKS.load(Ordering::SeqCst);
     eprintln!(
-      "a_small_exchange_counts (alone): locks={alone_locks} (target <= 7), driver_allocs=1 (Box<RespondCmd>, no InboundCell, no Reply)"
-    );
-    assert!(
-      alone_locks <= 7,
-      "alone small GET + 400 B must take <= 7 locks, got {alone_locks}"
+      "a_small_exchange_counts (shards={shard_count}, alone): locks={alone_locks}, driver_allocs=1 (Box<RespondCmd>, no InboundCell, no Reply)"
     );
     step_net(&world, &mut cli);
     let r = cli.engine.take_response(k).expect("alone response");
@@ -5474,11 +5468,12 @@ async fn a_small_exchange_counts() {
     let _ = owner.poll(&mut ocx, PollMode::Running);
     step_net(&world, &mut cli);
     let _ = owner.poll(&mut ocx, PollMode::Running);
-  }
+    alone_locks
+  };
 
   // 2. Measured AMONG 100 ON ONE CONNECTION: 100 GETs with 400 octets back.
   SERVER_COUNTING_LOCKS.store(0, Ordering::SeqCst);
-  {
+  let batch_locks = {
     const N: usize = 100;
     let now = LazyTimer::<TokioRuntime>::now();
     let mut keys = Vec::with_capacity(N);
@@ -5500,7 +5495,6 @@ async fn a_small_exchange_counts() {
         .unwrap();
       keys.push(k);
     }
-    // Deliver all 100 requests to server and receive them in batches.
     let mut exs = Vec::with_capacity(N);
     for _ in 0..20 {
       step_net(&world, &mut cli);
@@ -5523,19 +5517,42 @@ async fn a_small_exchange_counts() {
     let _ = owner.poll(&mut ocx, PollMode::Running);
     let batch_locks = SERVER_COUNTING_LOCKS.load(Ordering::SeqCst);
     eprintln!(
-      "a_small_exchange_counts (100 open): total_locks={batch_locks}, locks_per_exchange={:.2} (target ~2), driver_allocs=1/ex (Box<RespondCmd>)",
+      "a_small_exchange_counts (shards={shard_count}, 100 open): total_locks={batch_locks}, locks_per_exchange={:.2} (target ~2), driver_allocs=1/ex (Box<RespondCmd>)",
       batch_locks as f64 / N as f64
     );
-    // Target ~2 locks/exchange (hand push + tell push + small batch-amortized takes/parks).
-    assert!(
-      batch_locks <= 260,
-      "100 batched GET + 400 B took {batch_locks} locks ({:.2}/ex), expected ~2/ex",
-      batch_locks as f64 / N as f64
-    );
-  }
+    batch_locks
+  };
 
   drop((sconn, ep));
   owner.finish(false);
+  (alone_locks, batch_locks)
+}
+
+#[::tokio::test(start_paused = true)]
+async fn a_small_exchange_counts() {
+  let (alone_1, batch_1) = run_small_exchange_counts(1).await;
+  assert!(
+    alone_1 <= 7,
+    "1-shard alone small GET + 400 B must take <= 7 locks, got {alone_1}"
+  );
+  assert!(
+    batch_1 <= 260,
+    "1-shard 100 batched GET + 400 B took {batch_1} locks ({:.2}/ex), expected ~2/ex",
+    batch_1 as f64 / 100.0
+  );
+
+  // One shard of four adds at most 1 uncontended park lock per owner rest (`foreign.poll_park`),
+  // touching nothing shared with any other shard.
+  let (alone_4, batch_4) = run_small_exchange_counts(4).await;
+  assert!(
+    alone_4 <= alone_1 + 2,
+    "4-shard alone small GET + 400 B took {alone_4} locks vs 1-shard {alone_1}"
+  );
+  assert!(
+    batch_4 <= 260,
+    "4-shard 100 batched GET + 400 B took {batch_4} locks ({:.2}/ex), expected ~2/ex",
+    batch_4 as f64 / 100.0
+  );
 }
 
 // ============================================================================

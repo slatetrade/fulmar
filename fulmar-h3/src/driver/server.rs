@@ -1051,19 +1051,6 @@ impl EndpointHandle {
   }
 
   #[cfg(test)]
-  pub(crate) fn with_engine_on(
-    &self,
-    shard: usize,
-    f: impl FnOnce(&mut Engine<Server>, ConnId, std::time::Instant) + Send + 'static,
-  ) -> bool {
-    self
-      .shards
-      .hubs
-      .get(shard)
-      .is_some_and(|hub| tell(hub, Command::With(Box::new(f))).is_ok())
-  }
-
-  #[cfg(test)]
   pub(crate) fn arm_panic_on_begin(&self) -> bool {
     self
       .shards

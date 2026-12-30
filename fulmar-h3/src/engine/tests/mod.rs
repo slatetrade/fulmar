@@ -4164,3 +4164,30 @@ fn socket_is_empty_lifts_refused_send_hold() {
   assert_eq!(resp.head().status(), StatusCode::OK);
   client.release(net.now(), ck);
 }
+
+#[test]
+fn a_shard_that_does_not_exist() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let server_tls = Arc::new(certs.server);
+
+  for (shards, last_valid, first_invalid) in [(1usize, 0u8, 1u8), (4, 3, 4), (255, 254, 255)] {
+    let cfg =
+      ServerConfig::with_shards(ServerOptions::new(Arc::clone(&server_tls)), shards).unwrap();
+    assert_eq!(cfg.shards(), shards);
+    assert!(
+      Engine::<Server>::new(Arc::clone(&cfg), ShardId::new(last_valid), false, epoch()).is_ok(),
+      "shard {last_valid} of {shards} must be accepted"
+    );
+    let err = Engine::<Server>::new(cfg, ShardId::new(first_invalid), false, epoch())
+      .expect_err("shard at or above config.shards() must be rejected");
+    assert_eq!(
+      (err.kind(), err.retry_class()),
+      (ErrorKind::Internal, RetryClass::Unprocessed),
+      "shard {first_invalid} of {shards} must fail with Internal / Unprocessed"
+    );
+  }
+
+  let cfg_256 =
+    ServerConfig::with_shards(ServerOptions::new(Arc::clone(&server_tls)), 256).unwrap();
+  assert!(Engine::<Server>::new(cfg_256, ShardId::new(255), false, epoch()).is_ok());
+}
