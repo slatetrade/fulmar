@@ -86,7 +86,7 @@ fn simulate(
     may_send: true,
   };
 
-  let mut push = |at: u64, ev: Ev, q: &mut BinaryHeap<Reverse<(u64, u64, Ev)>>, seq: &mut u64| {
+  let push = |at: u64, ev: Ev, q: &mut BinaryHeap<Reverse<(u64, u64, Ev)>>, seq: &mut u64| {
     *seq += 1;
     q.push(Reverse((at, *seq, ev)));
   };
@@ -116,14 +116,14 @@ fn simulate(
     }
   };
 
-  let mut send_burst = |rec: &mut Recovery<u32>,
-                        now_ns: u64,
-                        free_ns: &mut u64,
-                        pace_wake: &mut Option<u64>,
-                        timer_gen: &mut u64,
-                        rng: &mut Rng,
-                        q: &mut BinaryHeap<Reverse<(u64, u64, Ev)>>,
-                        seq: &mut u64| {
+  let send_burst = |rec: &mut Recovery<u32>,
+                    now_ns: u64,
+                    free_ns: &mut u64,
+                    pace_wake: &mut Option<u64>,
+                    timer_gen: &mut u64,
+                    rng: &mut Rng,
+                    q: &mut BinaryHeap<Reverse<(u64, u64, Ev)>>,
+                    seq: &mut u64| {
     loop {
       match rec.room(Time::from_nanos(now_ns), Space::Data, true) {
         Room::Octets(_) => send_one(rec, now_ns, free_ns, rng, q, seq),

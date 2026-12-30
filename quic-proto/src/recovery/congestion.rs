@@ -270,6 +270,12 @@ impl Cubic {
     }
   }
 
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn window(&self) -> u64 {
+    self.window
+  }
+
   #[inline]
   fn in_recovery(&self, sent_at: Time) -> bool {
     self.recovery_start.is_some_and(|start| sent_at <= start)

@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-  super::{Fate, INITIAL_DATAGRAM, INITIAL_RTT, Owed, Recovery, Room, Sent, View},
+  super::{Fate, INITIAL_DATAGRAM, INITIAL_RTT, Owed, Recovery, Room, View},
   collect_fates, decode_ack_buf, encode_ack_buf, ms, pkt,
 };
 
@@ -937,6 +937,7 @@ fn sec3_point7_client_pto_count_not_reset_until_handshake_ack_or_confirmed() {
     Space::Handshake,
     pkt(1200, true),
   );
+  assert!(rec.deadline(&view).is_some());
   rec
     .handle_ack(
       d.saturating_add(Duration::from_millis(30)),

@@ -66,15 +66,34 @@ fn evicts_33rd_range_and_raises_floor() {
   assert!(!rx.is_new(0));
   assert!(rx.is_new(1));
 
-  // Inserting 1 below all 32 ranges [2..=64] drops it and raises floor to 2.
+  // Inserting 1 extends the lowest stored range [2, 2] to [1, 2] (still 32 ranges).
   assert!(rx.insert(t0, 1, false, EcnCodepoint::NotEct));
   assert_eq!(rx.range_count(), 32);
-  assert_eq!(rx.floor(), 2);
+  assert_eq!(rx.floor(), 1);
   assert!(!rx.is_new(1));
 
-  // Inserting 3 merges [2, 2] and [4, 4] -> 31 ranges.
+  // Inserting 66 evicts [1, 2] and raises floor to 3.
+  assert!(rx.insert(t0, 66, true, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 32);
+  assert_eq!(rx.floor(), 3);
+  assert!(!rx.is_new(2));
+
+  // Inserting 3 merges into [4, 4] -> [3, 4], still 32 ranges; inserting 5 merges
+  // [3, 4] and [6, 6] -> 31 ranges.
   assert!(rx.insert(t0, 3, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 32);
+  assert!(rx.insert(t0, 5, false, EcnCodepoint::NotEct));
   assert_eq!(rx.range_count(), 31);
+
+  // Inserting a disjoint singleton below all 32 ranges drops it and raises floor.
+  let mut rx2 = Received::new(Space::Data);
+  for i in 1..=32u64 {
+    assert!(rx2.insert(t0, i * 2, true, EcnCodepoint::NotEct)); // 2, 4, ..., 64
+  }
+  assert!(rx2.insert(t0, 0, false, EcnCodepoint::NotEct));
+  assert_eq!(rx2.range_count(), 32);
+  assert_eq!(rx2.floor(), 1);
+  assert!(!rx2.is_new(0));
 }
 
 #[test]
