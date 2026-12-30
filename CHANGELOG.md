@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `fulmar-h2` — tunnel timeouts, expect-continue, omit drain bound, and hub publication
+
+### Fixed
+
+- **`CONNECT` response-head timeout:** `open_tunnel`, `connect_to`, and `connect_websocket` now start the `response_head` clock as soon as the `CONNECT` header block is queued into the protocol core, timing out with `Timeout(ResponseHead)` (`RetryClass::Unknown`) and `RST_STREAM(CANCEL)` on silent servers while keeping the connection alive; once a `2xx` head arrives, tunnel streams remain without per-exchange clocks.
+- **`CONNECT` ignores `with_expect_continue(true)`:** `CONNECT` requests carry no message body, so `expect: 100-continue` is neither set internally nor emitted on the wire, preventing a `2xx` response from closing the client sending half.
+- **Bounded omitted-body draining on servers:** draining a `Body::channel` or `BodyWriter` attached to a `HEAD`, `204`, or `304` response is bounded to 32 KiB or 64 pieces per stream per owner round and requeued via the stream pull waker so a continuously writing handler cannot starve other streams on the connection.
+- **Hub state published ahead of answers:** the owner now publishes connection openness and stream capacity before handing over failed answers, so a pooled caller observing a failed answer on a draining connection immediately sees it as closed.
+
 ## `fulmar-h3` — QUIC and HTTP/3 interoperability matrix
 
 ### Added
