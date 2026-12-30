@@ -67,6 +67,15 @@ impl<R: RuntimeLite, Q, T, F: FnOnce() -> Dial<T>> Race<R, Q, T, F> {
       timer: LazyTimer::new(),
     }
   }
+
+  /// HTTP/3 has had its start already: TCP begins in the first poll.
+  pub(crate) fn without_start(mut self) -> Self {
+    // `None` if the clock itself is younger than that. Then HTTP/3 has a start once more.
+    if let Some(since) = self.since.checked_sub(HEARD) {
+      self.since = since;
+    }
+    self
+  }
 }
 
 pub(crate) enum Won<Q, T> {
