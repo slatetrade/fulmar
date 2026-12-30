@@ -5246,21 +5246,33 @@ async fn who_has_turned_resumption_off() {
     }
   }
 
-  // 1. `with_session_memory(Some(0))` is refused under `"session_memory"`.
+  // 1. `with_session_memory(Some(0))` and values above `1_048_576` are refused under `"session_memory"`,
+  //    while `Some(1_048_576)` is accepted.
   {
     let certs = make_certs();
-    let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-    let err = match ServerEndpoint::new::<TokioUdp>(
-      vec![sock],
-      ServerOptions::new(certs.server).with_session_memory(Some(0)),
-    ) {
-      Ok(_) => panic!("session_memory = Some(0) must be rejected"),
-      Err(err) => err,
-    };
-    match err {
-      ServerError::Options(oe) => assert_eq!(oe.option(), "session_memory"),
-      other => panic!("expected ServerError::Options(\"session_memory\"), got {other:?}"),
+    for bad in [0usize, 1_048_576 + 1, usize::MAX] {
+      let sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+      let err = match ServerEndpoint::new::<TokioUdp>(
+        vec![sock],
+        ServerOptions::new(certs.server.clone()).with_session_memory(Some(bad)),
+      ) {
+        Ok(_) => panic!("session_memory = Some({bad}) must be rejected"),
+        Err(err) => err,
+      };
+      match err {
+        ServerError::Options(oe) => assert_eq!(oe.option(), "session_memory"),
+        other => panic!("expected ServerError::Options(\"session_memory\"), got {other:?}"),
+      }
     }
+    let mut no_cache = (*certs.server).clone();
+    no_cache.session_storage = Arc::new(NoServerSessionStorage {});
+    assert!(
+      ServerConfig::new(
+        ServerOptions::new(Arc::new(no_cache)).with_session_memory(Some(1_048_576)),
+      )
+      .is_ok(),
+      "session_memory = Some(1_048_576) must be accepted"
+    );
   }
 
   async fn run_resumption_check(

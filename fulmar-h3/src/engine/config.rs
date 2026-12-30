@@ -124,6 +124,9 @@ pub struct ServerConfig {
 /// Maximum number of server shards addressable by [`ShardId`](crate::engine::ShardId).
 const MAX_SHARDS: usize = 256;
 
+/// Maximum TLS session count accepted by [`ServerOptions::with_session_memory`].
+const MAX_SESSION_MEMORY: usize = 1_048_576;
+
 impl ServerConfig {
   /// Validates `options` and constructs a single-shard server configuration.
   ///
@@ -151,7 +154,10 @@ impl ServerConfig {
       return Err(OptionsError::new("shards"));
     }
     let transport = build_transport(options.limits, options.timeouts)?;
-    if options.session_memory == Some(0) {
+    if options
+      .session_memory
+      .is_some_and(|n| n == 0 || n > MAX_SESSION_MEMORY)
+    {
       return Err(OptionsError::new("session_memory"));
     }
     let mut tls_config = options.tls;
