@@ -3,6 +3,7 @@
 mod client_suite;
 #[cfg(fulmar_loom)]
 mod loom;
+mod pool;
 mod sim;
 mod suite;
 
@@ -55,6 +56,7 @@ pub(super) enum NoOffloadUdp {}
 
 impl SealedUdp for NoOffloadUdp {
   type Runtime = agnostic_lite::tokio::TokioRuntime;
+  type Net = agnostic_net::tokio::Net;
   type Socket = NoOffloadSocket;
 }
 
@@ -138,6 +140,7 @@ pub(super) enum EnvUdp {}
 
 impl SealedUdp for EnvUdp {
   type Runtime = agnostic_lite::tokio::TokioRuntime;
+  type Net = agnostic_net::tokio::Net;
   type Socket = EnvSocket;
 }
 

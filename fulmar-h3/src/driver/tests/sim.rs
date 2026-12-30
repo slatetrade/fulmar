@@ -61,6 +61,8 @@ pub(super) struct EndpointSlot {
   pub(super) room_opened_at: Option<Instant>,
   pub(super) sent_after_open_at: Option<Instant>,
   pub(super) drop_outgoing_after: Option<usize>,
+  pub(super) refuse_every: Option<usize>,
+  pub(super) refuse_every_count: usize,
 }
 
 impl EndpointSlot {
@@ -96,6 +98,8 @@ impl EndpointSlot {
       room_opened_at: None,
       sent_after_open_at: None,
       drop_outgoing_after: None,
+      refuse_every: None,
+      refuse_every_count: 0,
     }
   }
 }
@@ -198,6 +202,7 @@ pub(super) enum SimUdp {}
 
 impl SealedUdp for SimUdp {
   type Runtime = agnostic_lite::tokio::TokioRuntime;
+  type Net = agnostic_net::tokio::Net;
   type Socket = SimSocket;
 }
 
@@ -365,6 +370,19 @@ impl UdpIo for SimSocket {
           wk.wake();
         }
         return Err(io::Error::other("simulated GSO EIO"));
+      }
+
+      if let Some(every) = slot.refuse_every
+        && every > 0
+      {
+        slot.refuse_every_count = slot.refuse_every_count.saturating_add(1);
+        if slot.refuse_every_count.is_multiple_of(every) {
+          drop(w);
+          for wk in wake_list {
+            wk.wake();
+          }
+          return Err(io::Error::from(io::ErrorKind::HostUnreachable));
+        }
       }
 
       if let Some(fault) = slot.scripted_send_faults.pop_front() {
