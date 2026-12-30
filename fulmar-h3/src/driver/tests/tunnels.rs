@@ -2353,44 +2353,46 @@ async fn it_does_not_count_as_a_body() {
     bare.pump_for(Duration::from_millis(100)).await;
 
     let first_data = pattern(0x61, 2048);
-    let req = Request::get("https://localhost/same-pkt")
-      .unwrap()
-      .with_upgrade("same-pkt")
-      .unwrap()
-      .with_max_body(Some(1024))
-      .with_total_timeout(Duration::from_secs(5))
-      .with_limit_for(Wait::Body, Some(Duration::from_secs(5)));
-    let mut fut = pin!(cli.open_tunnel(req));
-    let mut sent = false;
-    let mut sid_opt = None;
-    let mut tun = loop {
-      bare.step();
-      if sid_opt.is_none()
-        && let Some(id) = bare.peer.opened_bi.pop_front()
-      {
-        sid_opt = Some(id);
-      }
-      if let Some(id) = sid_opt
-        && !sent
-        && decode_h3_stream(&bare.peer.streams[&id].recv).0
-      {
-        // Write 200 OK HEADERS + 2 KiB DATA in one burst so they land in one QUIC packet.
-        let mut combined = encode_response_headers(b"200", None);
-        combined.extend_from_slice(&encode_data(&first_data));
-        bare.peer.write(id, &combined).unwrap();
-        bare.peer.finish(id);
-        sent = true;
+    let mut tun = {
+      let req = Request::get("https://localhost/same-pkt")
+        .unwrap()
+        .with_upgrade("same-pkt")
+        .unwrap()
+        .with_max_body(Some(1024))
+        .with_total_timeout(Duration::from_secs(5))
+        .with_limit_for(Wait::Body, Some(Duration::from_secs(5)));
+      let mut fut = pin!(cli.open_tunnel(req));
+      let mut sent = false;
+      let mut sid_opt = None;
+      loop {
         bare.step();
+        if sid_opt.is_none()
+          && let Some(id) = bare.peer.opened_bi.pop_front()
+        {
+          sid_opt = Some(id);
+        }
+        if let Some(id) = sid_opt
+          && !sent
+          && decode_h3_stream(&bare.peer.streams[&id].recv).0
+        {
+          // Write 200 OK HEADERS + 2 KiB DATA in one burst so they land in one QUIC packet.
+          let mut combined = encode_response_headers(b"200", None);
+          combined.extend_from_slice(&encode_data(&first_data));
+          bare.peer.write(id, &combined).unwrap();
+          bare.peer.finish(id);
+          sent = true;
+          bare.step();
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
+          let Switch::Switched(head, tun) = res.unwrap() else {
+            panic!("expected Switched");
+          };
+          assert_eq!(head.status(), StatusCode::OK);
+          break tun;
+        }
+        ::tokio::time::sleep(Duration::from_millis(5)).await;
       }
-      let mut cx = Context::from_waker(Waker::noop());
-      if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
-        let Switch::Switched(head, tun) = res.unwrap() else {
-          panic!("expected Switched");
-        };
-        assert_eq!(head.status(), StatusCode::OK);
-        break tun;
-      }
-      ::tokio::time::sleep(Duration::from_millis(5)).await;
     };
 
     let mut got = Vec::new();
@@ -2633,24 +2635,26 @@ async fn an_answer_that_never_comes() {
     // Deliberately do NOT open the server control stream / SETTINGS!
 
     let t0 = LazyTimer::<TokioRuntime>::now();
-    let mut open_fut = pin!(
-      cli.open_tunnel(
-        Request::get("https://localhost/wait-settings")
-          .unwrap()
-          .with_upgrade("wait-settings")
-          .unwrap(),
-      )
-    );
-    let err = loop {
-      bare.step();
-      let mut cx = Context::from_waker(Waker::noop());
-      if let Poll::Ready(res) = open_fut.as_mut().poll(&mut cx) {
-        break match res {
-          Ok(_) => panic!("expected PoolWait timeout"),
-          Err(err) => err,
-        };
+    let err = {
+      let mut open_fut = pin!(
+        cli.open_tunnel(
+          Request::get("https://localhost/wait-settings")
+            .unwrap()
+            .with_upgrade("wait-settings")
+            .unwrap(),
+        )
+      );
+      loop {
+        bare.step();
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(res) = open_fut.as_mut().poll(&mut cx) {
+          break match res {
+            Ok(_) => panic!("expected PoolWait timeout"),
+            Err(err) => err,
+          };
+        }
+        ::tokio::time::sleep(Duration::from_millis(50)).await;
       }
-      ::tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let elapsed = LazyTimer::<TokioRuntime>::now().duration_since(t0);
     assert!(
@@ -2839,63 +2843,65 @@ async fn a_server_without_the_setting() {
       .await;
 
     // Queue extended CONNECT first (waits for SETTINGS), then immediately send GET /fast behind it.
-    let mut ext_fut = pin!(
-      cli.open_tunnel(
-        Request::get("https://localhost/ext")
-          .unwrap()
-          .with_upgrade("custom")
-          .unwrap(),
-      )
-    );
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(ext_fut.as_mut().poll(&mut cx).is_pending());
-
-    let mut get_fut = pin!(cli.send_request(Request::get("https://localhost/fast").unwrap()));
-    let mut answered_get = false;
-    let get_resp = loop {
-      bare.step();
-      if !answered_get && let Some(sid) = bare.peer.opened_bi.pop_front() {
-        bare.peer.drain_stream(sid);
-        if bare.peer.streams[&sid].fin {
-          let mut ans = encode_response_headers(b"200", Some(2));
-          ans.extend_from_slice(&encode_data(b"ok"));
-          bare.peer.write(sid, &ans).unwrap();
-          bare.peer.finish(sid);
-          answered_get = true;
-          bare.step();
-        } else {
-          bare.peer.opened_bi.push_front(sid);
-        }
-      }
-      assert!(
-        ext_fut.as_mut().poll(&mut cx).is_pending(),
-        "extended CONNECT must still wait for SETTINGS"
+    let err = {
+      let mut ext_fut = pin!(
+        cli.open_tunnel(
+          Request::get("https://localhost/ext")
+            .unwrap()
+            .with_upgrade("custom")
+            .unwrap(),
+        )
       );
-      if let Poll::Ready(res) = get_fut.as_mut().poll(&mut cx) {
-        break res.unwrap();
-      }
-      ::tokio::time::sleep(Duration::from_millis(5)).await;
-    };
-    assert_eq!(get_resp.status(), StatusCode::OK);
-    assert_eq!(get_resp.into_body().collect(64).await.unwrap(), b"ok");
-    assert!(
-      bare.peer.opened_bi.is_empty(),
-      "extended CONNECT must NOT have opened a stream yet"
-    );
+      let mut cx = Context::from_waker(Waker::noop());
+      assert!(ext_fut.as_mut().poll(&mut cx).is_pending());
 
-    // Now send SETTINGS without ENABLE_CONNECT_PROTOCOL (`0x08`).
-    bare.peer.open_h3_critical(&[]);
-    bare.step();
+      let mut get_fut = pin!(cli.send_request(Request::get("https://localhost/fast").unwrap()));
+      let mut answered_get = false;
+      let get_resp = loop {
+        bare.step();
+        if !answered_get && let Some(sid) = bare.peer.opened_bi.pop_front() {
+          bare.peer.drain_stream(sid);
+          if bare.peer.streams[&sid].fin {
+            let mut ans = encode_response_headers(b"200", Some(2));
+            ans.extend_from_slice(&encode_data(b"ok"));
+            bare.peer.write(sid, &ans).unwrap();
+            bare.peer.finish(sid);
+            answered_get = true;
+            bare.step();
+          } else {
+            bare.peer.opened_bi.push_front(sid);
+          }
+        }
+        assert!(
+          ext_fut.as_mut().poll(&mut cx).is_pending(),
+          "extended CONNECT must still wait for SETTINGS"
+        );
+        if let Poll::Ready(res) = get_fut.as_mut().poll(&mut cx) {
+          break res.unwrap();
+        }
+        ::tokio::time::sleep(Duration::from_millis(5)).await;
+      };
+      assert_eq!(get_resp.status(), StatusCode::OK);
+      assert_eq!(get_resp.into_body().collect(64).await.unwrap(), b"ok");
+      assert!(
+        bare.peer.opened_bi.is_empty(),
+        "extended CONNECT must NOT have opened a stream yet"
+      );
 
-    let err = loop {
+      // Now send SETTINGS without ENABLE_CONNECT_PROTOCOL (`0x08`).
+      bare.peer.open_h3_critical(&[]);
       bare.step();
-      if let Poll::Ready(res) = ext_fut.as_mut().poll(&mut cx) {
-        break match res {
-          Ok(_) => panic!("expected InvalidMessage when server lacks setting"),
-          Err(err) => err,
-        };
+
+      loop {
+        bare.step();
+        if let Poll::Ready(res) = ext_fut.as_mut().poll(&mut cx) {
+          break match res {
+            Ok(_) => panic!("expected InvalidMessage when server lacks setting"),
+            Err(err) => err,
+          };
+        }
+        ::tokio::time::sleep(Duration::from_millis(5)).await;
       }
-      ::tokio::time::sleep(Duration::from_millis(5)).await;
     };
     let (error, req) = err.into_parts();
     assert_eq!(error.kind(), ErrorKind::InvalidMessage);
@@ -2974,7 +2980,7 @@ async fn a_server_without_the_setting() {
     };
     assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
     assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
-    assert!(err.into_request().is_some());
+    assert!(err.into_parts().1.is_some());
 
     let (head, mut tun) = bounded(cli.connect_to("target.example:443", Fields::new()))
       .await

@@ -369,7 +369,12 @@ async fn run_an_echo<R: TestRuntime>() {
       .unwrap()
       .with_upgrade("echo")
       .unwrap();
-    let Switch::Switched(head, tunnel) = R::timeout(Duration::from_secs(10), cli.open_tunnel(req))
+    let c = cli.clone();
+    let Switch::Switched(head, tunnel) =
+      R::timeout(
+        Duration::from_secs(10),
+        async move { c.open_tunnel(req).await },
+      )
       .await
       .unwrap()
       .unwrap()
@@ -478,7 +483,12 @@ async fn run_a_host_of_its_own<R: TestRuntime>() {
       .unwrap()
       .with_field("host", authority)
       .unwrap();
-    let Switch::Switched(head, mut tun) = R::timeout(Duration::from_secs(10), cli.open_tunnel(req))
+    let c = cli.clone();
+    let Switch::Switched(head, mut tun) =
+      R::timeout(
+        Duration::from_secs(10),
+        async move { c.open_tunnel(req).await },
+      )
       .await
       .unwrap()
       .unwrap()
