@@ -49,6 +49,8 @@ mod shared {
   };
 
   pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+  pub type H3CheckoutFut<'a> =
+    Pin<Box<dyn Future<Output = Result<H3ClientConnection, Error>> + Send + 'a>>;
 
   pub trait TestRt: Send + Sync + 'static {
     type Net: Net;
@@ -61,10 +63,10 @@ mod shared {
       options: H3ClientOptions,
     ) -> ClientPool<<Self::Net as Net>::Runtime, H3<Self::Udp>>;
 
-    fn checkout_h3(
-      pool: &ClientPool<<Self::Net as Net>::Runtime, H3<Self::Udp>>,
+    fn checkout_h3<'a>(
+      pool: &'a ClientPool<<Self::Net as Net>::Runtime, H3<Self::Udp>>,
       origin: &Origin,
-    ) -> Pin<Box<dyn Future<Output = Result<H3ClientConnection, Error>> + Send + '_>>;
+    ) -> H3CheckoutFut<'a>;
   }
 
   #[cfg(feature = "tokio")]
@@ -87,10 +89,10 @@ mod shared {
       ClientPool::new(proto, PoolLimits::default(), &Timeouts::client())
     }
 
-    fn checkout_h3(
-      pool: &ClientPool<agnostic_lite::tokio::TokioRuntime, H3<Self::Udp>>,
+    fn checkout_h3<'a>(
+      pool: &'a ClientPool<agnostic_lite::tokio::TokioRuntime, H3<Self::Udp>>,
       origin: &Origin,
-    ) -> Pin<Box<dyn Future<Output = Result<H3ClientConnection, Error>> + Send + '_>> {
+    ) -> H3CheckoutFut<'a> {
       let origin = origin.clone();
       Box::pin(async move {
         match pool.checkout(&origin, Want::new()).await? {
@@ -121,10 +123,10 @@ mod shared {
       ClientPool::new(proto, PoolLimits::default(), &Timeouts::client())
     }
 
-    fn checkout_h3(
-      pool: &ClientPool<agnostic_lite::smol::SmolRuntime, H3<Self::Udp>>,
+    fn checkout_h3<'a>(
+      pool: &'a ClientPool<agnostic_lite::smol::SmolRuntime, H3<Self::Udp>>,
       origin: &Origin,
-    ) -> Pin<Box<dyn Future<Output = Result<H3ClientConnection, Error>> + Send + '_>> {
+    ) -> H3CheckoutFut<'a> {
       let origin = origin.clone();
       Box::pin(async move {
         match pool.checkout(&origin, Want::new()).await? {

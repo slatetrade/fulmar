@@ -364,10 +364,10 @@ where
       return Some(endpoint);
     }
 
-    let (accepted, was_immediate) = {
+    let outcome = {
       let mut accept_fut = pin!(endpoint.accept());
       let mut polled_pending = false;
-      let outcome = poll_fn(|cx| {
+      let res = poll_fn(|cx| {
         if let Some(phase) = wait_sig.check_ready() {
           return Poll::Ready(Either::Right(phase));
         }
@@ -381,10 +381,14 @@ where
         Poll::Pending
       })
       .await;
-      match outcome {
-        Either::Left(opt) => (opt, !polled_pending),
-        Either::Right(_) => return Some(endpoint),
+      match res {
+        Either::Left(opt) => Either::Left((opt, !polled_pending)),
+        Either::Right(_) => Either::Right(()),
       }
+    };
+    let (accepted, was_immediate) = match outcome {
+      Either::Left(pair) => pair,
+      Either::Right(()) => return Some(endpoint),
     };
 
     ready_streak = if was_immediate {
