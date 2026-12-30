@@ -63,6 +63,9 @@ pub use time::Time;
 pub mod limits;
 pub use limits::{CongestionAlgorithm, DEFAULT_MAX_ITEMS, DEFAULT_MAX_PACKETS_IN_FLIGHT, Limits};
 
+#[allow(dead_code)]
+pub(crate) mod received;
+
 /// QUIC variable-length integer codec (RFC 9000 §16).
 pub mod varint;
 
