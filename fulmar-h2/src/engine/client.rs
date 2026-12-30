@@ -562,6 +562,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
               needs_ended = true;
             }
           }
+          if !end && slot.flag(FLAG_REQ_ANY_CONNECT) {
+            slot.response_head.start(now);
+            start_resp_head = slot.response_head.end();
+          }
         }
         self.clocks.note(start_resp_head);
         self.clocks.note(start_cont_wait);
