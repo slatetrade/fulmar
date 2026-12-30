@@ -4411,3 +4411,70 @@ async fn the_pool_on_two_networks() {
   })
   .await;
 }
+
+#[::tokio::test(start_paused = true)]
+async fn client_stats_publishes_answers_dropped() {
+  bounded(async {
+    let certs = make_certs();
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(9_201, start);
+    let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+
+    let s_addr = sim_addr(1, 443);
+    let c_addr = sim_addr(2, 50_201);
+    let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+    let (s_stop, s_task) = spawn_sim_server(Arc::clone(&world), s_addr, s_cfg, |_, _, _| {});
+
+    let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+    let c_io = SimSocket::bind(Arc::clone(&world), c_addr);
+    let (conn, drv) = Connecting::<SimUdp>::with_socket(s_addr, SERVER_NAME, c_cfg, c_io)
+      .await
+      .unwrap();
+    let drv_task = ::tokio::spawn(drv);
+    assert_eq!(conn.stats().answers_dropped(), 0);
+
+    // Block client socket sends so stateless-reset answers fill the 64-slot answer queue and drop.
+    let wakes = {
+      let mut w = world.lock().unwrap();
+      if let Some(slot) = w.endpoints.get_mut(&c_addr) {
+        slot.writable = false;
+      }
+      for i in 0..90u64 {
+        let mut pkt = [0x40u8; 64];
+        pkt[1..9].copy_from_slice(&(i + 1).to_be_bytes());
+        w.net.send(s_addr, c_addr, 0, None, &pkt);
+      }
+      w.wake_pump().into_iter().collect::<Vec<_>>()
+    };
+    for wk in wakes {
+      wk.wake();
+    }
+
+    ::tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+      conn.stats().answers_dropped() >= 20,
+      "client stats must publish dropped stateless-reset answers, got {}",
+      conn.stats().answers_dropped()
+    );
+
+    let write_wk = {
+      let mut w = world.lock().unwrap();
+      w.endpoints.get_mut(&c_addr).and_then(|slot| {
+        slot.writable = true;
+        slot.write_waker.take()
+      })
+    };
+    if let Some(wk) = write_wk {
+      wk.wake();
+    }
+
+    conn.shutdown();
+    drop(conn);
+    let _ = drv_task.await;
+    s_stop.store(true, Ordering::Release);
+    pump_stop.store(true, Ordering::Release);
+    s_task.abort();
+    pump_task.abort();
+  })
+  .await;
+}
