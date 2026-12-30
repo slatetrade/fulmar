@@ -134,12 +134,12 @@ fn server_peer_setup(
       &mut peer,
       dl,
       &mut evs,
-      |s, _, _| s.get(sid).is_some_and(|c| c.core.peer_settings().is_some()),
+      |s, _, _| s.get(sid).is_some_and(|c| c.core.peer_settings_received()),
     );
     assert!(
       server
         .get(sid)
-        .is_some_and(|c| c.core.peer_settings().is_some()),
+        .is_some_and(|c| c.core.peer_settings_received()),
       "server must receive peer SETTINGS before test body"
     );
     Some(ids)
@@ -1239,7 +1239,7 @@ fn h3spec_server_critical_streams_qpack_and_one_byte_chunking() {
     assert!(
       server
         .get(sid)
-        .is_some_and(|c| c.core.peer_settings().is_some())
+        .is_some_and(|c| c.core.peer_settings_received())
     );
 
     let req = peer.open_bi().unwrap();
@@ -1316,7 +1316,7 @@ fn h3spec_client_response_and_control_errors() {
       &mut evs,
       |c, _, _| {
         c.get(cid)
-          .is_some_and(|conn| conn.core.peer_settings().is_some())
+          .is_some_and(|conn| conn.core.peer_settings_received())
       },
     );
     (net, client, ca, peer, cid, crit)
@@ -1876,8 +1876,8 @@ fn qifs_netbsd_roundtrip_over_simnet() {
       settle,
       (&mut ce, &mut se),
       |c, s, _, _| {
-        c.get(cid).is_some_and(|x| x.core.peer_settings().is_some())
-          && s.get(sid).is_some_and(|x| x.core.peer_settings().is_some())
+        c.get(cid).is_some_and(|x| x.core.peer_settings_received())
+          && s.get(sid).is_some_and(|x| x.core.peer_settings_received())
       },
     );
 

@@ -275,6 +275,14 @@ impl H3Core {
       Self::Server(c) => c.goaway(),
     }
   }
+
+  #[cfg(test)]
+  pub(crate) fn peer_settings_received(&self) -> bool {
+    match self {
+      Self::Client(c) => c.peer_settings().is_some(),
+      Self::Server(c) => c.peer_settings().is_some(),
+    }
+  }
 }
 
 #[cfg(feature = "__interop")]
@@ -307,6 +315,14 @@ impl Core {
     match self {
       Self::H3(_) => 0,
       Self::Hq(c) => c.stream_count(),
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn peer_settings_received(&self) -> bool {
+    match self {
+      Self::H3(c) => c.peer_settings_received(),
+      Self::Hq(_) => false,
     }
   }
 
