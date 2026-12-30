@@ -104,7 +104,12 @@ fn alpn_says_the_version() {
   ];
   let ids = |versions| {
     let names = protocols(versions).unwrap();
-    names.into_iter().map(ApplicationProtocol::from).collect()
+    names
+      .as_slice()
+      .iter()
+      .copied()
+      .map(ApplicationProtocol::from)
+      .collect()
   };
   for suite in suites() {
     for (offer, list, expected) in cases {
@@ -163,8 +168,12 @@ struct Both {
 
 impl Both {
   fn meet(client: &TlsClient, server: &TlsServer) -> Self {
+    Self::meet_names(client, server, &[])
+  }
+
+  fn meet_names(client: &TlsClient, server: &TlsServer, offer: &[&[u8]]) -> Self {
     let (client_link, server_link) = (Link::new(), Link::new());
-    let mut connecting = pin!(client.connect(over(&client_link), "fulmar.example", &[]));
+    let mut connecting = pin!(client.connect_names(over(&client_link), "fulmar.example", offer));
     let mut accepting = pin!(server.accept(over(&server_link)));
     let (mut connected, mut accepted) = (None, None);
     for _ in 0..1_000 {
@@ -643,4 +652,384 @@ fn tls_over_tls() {
     exchange(&mut *inner);
     assert_eq!(inner.opened(), b"within");
   }
+}
+
+/// Arbitrary ALPN protocol names over in-memory test streams, mixed with HTTP names, `h3`,
+/// empty offers, duplicates, and mismatch (`OtherVersion`).
+#[test]
+fn alpn_names_over_test_streams() {
+  let echo: &[u8] = b"echo/1";
+  let h2: &[u8] = b"h2";
+  let h1: &[u8] = b"http/1.1";
+  let h3: &[u8] = b"h3";
+
+  type Case<'a> = (
+    &'a [&'a [u8]],
+    &'a [&'a [u8]],
+    Result<(Option<&'a [u8]>, Option<Version>), ()>,
+  );
+
+  let cases: [Case<'_>; 9] = [
+    (&[echo], &[echo], Ok((Some(echo), None))),
+    (&[echo, h2], &[echo, h2], Ok((Some(echo), None))),
+    (&[echo, h2], &[h2, echo], Ok((Some(h2), Some(Version::H2)))),
+    (&[echo, h2], &[h2], Ok((Some(h2), Some(Version::H2)))),
+    (&[echo, h2], &[h1], Err(())),
+    (&[], &[echo, h2], Ok((None, None))),
+    (&[h3], &[h3], Ok((Some(h3), None))),
+    (&[h1], &[h1], Ok((Some(h1), Some(Version::Http11)))),
+    (&[echo, echo], &[echo, echo], Ok((Some(echo), None))),
+  ];
+
+  for suite in suites() {
+    let client = TlsClient::from_config(Arc::new(
+      peer::client_config(suite.provider.clone()).unwrap(),
+    ));
+    for (offer, server_list, expected) in cases {
+      let cfg = peer::server_config(suite.provider.clone(), &[64]).unwrap();
+      let server = TlsServer::from_config_names(cfg, server_list).unwrap();
+      let both = Both::meet_names(&client, &server, offer);
+      match expected {
+        Ok((proto, ver)) => {
+          let c = both.client.unwrap();
+          let s = both.server.unwrap();
+          assert_eq!(c.info().version(), ver);
+          assert_eq!(s.info().version(), ver);
+          assert_eq!(c.info().tls().unwrap().protocol(), proto);
+          assert_eq!(s.info().tls().unwrap().protocol(), proto);
+        }
+        Err(()) => {
+          let ce = both.client.unwrap_err();
+          let se = both.server.unwrap_err();
+          assert_eq!(ce.kind(), ErrorKind::OtherVersion);
+          assert_eq!(ce.retry_class(), RetryClass::Unprocessed);
+          assert_eq!(se.kind(), ErrorKind::OtherVersion);
+          assert_eq!(se.retry_class(), RetryClass::Unprocessed);
+        }
+      }
+    }
+
+    // Duplicate names are deduplicated on both server config and client wire hello.
+    let cfg = peer::server_config(suite.provider.clone(), &[64]).unwrap();
+    let server = TlsServer::from_config_names(cfg, &[echo, h2, echo]).unwrap();
+    assert_eq!(
+      server.config().alpn_protocols,
+      vec![
+        ApplicationProtocol::from(echo.to_vec()),
+        ApplicationProtocol::Http2,
+      ]
+    );
+    let (_, hello) = ClientHandshake::new(&client, "fulmar.example", &[echo, echo])
+      .unwrap()
+      .start()
+      .unwrap();
+    let needle = b"\x06echo/1";
+    let occurrences = hello.windows(needle.len()).filter(|w| *w == needle).count();
+    assert_eq!(occurrences, 1, "duplicate ALPN name must go out once");
+
+    // Existing HTTP `connect`/`from_config` door also populates `TlsInfo::protocol`.
+    let cfg = peer::server_config(suite.provider.clone(), &[64]).unwrap();
+    let server = TlsServer::from_config(cfg, &[Version::H2, Version::Http11]).unwrap();
+    let (cl, sl) = (Link::new(), Link::new());
+    let mut c_fut = pin!(client.connect(over(&cl), "fulmar.example", &[Version::H2]));
+    let mut s_fut = pin!(server.accept(over(&sl)));
+    let (mut c_res, mut s_res) = (None, None);
+    for _ in 0..1_000 {
+      if c_res.is_none()
+        && let Poll::Ready(done) = c_fut.as_mut().poll(&mut context())
+      {
+        c_res = Some(done);
+      }
+      sl.deliver(&cl.take_sent());
+      if s_res.is_none()
+        && let Poll::Ready(done) = s_fut.as_mut().poll(&mut context())
+      {
+        s_res = Some(done);
+      }
+      cl.deliver(&sl.take_sent());
+      if c_res.is_some() && s_res.is_some() {
+        break;
+      }
+    }
+    let c = c_res.unwrap().unwrap();
+    let s = s_res.unwrap().unwrap();
+    assert_eq!(c.info().version(), Some(Version::H2));
+    assert_eq!(c.info().tls().unwrap().protocol(), Some(b"h2".as_slice()));
+    assert_eq!(s.info().version(), Some(Version::H2));
+    assert_eq!(s.info().tls().unwrap().protocol(), Some(b"h2".as_slice()));
+  }
+}
+
+/// Name lengths of 0, 1, 255, and 256 octets, plus lists at `MAX_ALPN_BYTES` and one octet over.
+#[test]
+fn alpn_name_lengths_and_list_bound() {
+  let suite = &suites()[0];
+  let client = TlsClient::from_config(Arc::new(
+    peer::client_config(suite.provider.clone()).unwrap(),
+  ));
+  let server_cfg = || peer::server_config(suite.provider.clone(), &[64]).unwrap();
+
+  let one = [b'a'; 1];
+  let max_name = [b'b'; 255];
+  let too_long = [b'c'; 256];
+
+  // Valid lengths: 1 and 255 octets negotiate cleanly.
+  for name in [&one[..], &max_name[..]] {
+    let server = TlsServer::from_config_names(server_cfg(), &[name]).unwrap();
+    let both = Both::meet_names(&client, &server, &[name]);
+    let c = both.client.unwrap();
+    let s = both.server.unwrap();
+    assert_eq!(c.info().tls().unwrap().protocol(), Some(name));
+    assert_eq!(s.info().tls().unwrap().protocol(), Some(name));
+    assert_eq!(c.info().version(), None);
+  }
+
+  // Invalid lengths: 0 and 256 octets are refused before sending a byte.
+  for bad in [b"".as_slice(), &too_long[..]] {
+    let srv_err = TlsServer::from_config_names(server_cfg(), &[bad]).unwrap_err();
+    assert_eq!(srv_err.option(), "names");
+
+    let link = Link::new();
+    let offer = [bad];
+    let fut = pin!(client.connect_names(over(&link), "127.0.0.1", &offer));
+    let cli_err = failed(fut.poll(&mut context()));
+    assert_eq!(cli_err.kind(), ErrorKind::InvalidMessage);
+    assert_eq!(cli_err.retry_class(), RetryClass::Unprocessed);
+    assert!(link.take_sent().is_empty());
+  }
+
+  // Encoded list bound: 4 distinct 254-byte names (4 * 255 = 1020) + "end" (4) = 1024.
+  let mut pads: [[u8; 254]; 4] = [[b'p'; 254]; 4];
+  for (idx, item) in pads.iter_mut().enumerate() {
+    item[0] = b'0' + idx as u8;
+  }
+  let at_bound: [&[u8]; 5] = [&pads[0], &pads[1], &pads[2], &pads[3], b"end"];
+  assert_eq!(
+    at_bound.iter().map(|n| n.len() + 1).sum::<usize>(),
+    fulmar_tls::MAX_ALPN_BYTES
+  );
+  let server = TlsServer::from_config_names(server_cfg(), &at_bound).unwrap();
+  let both = Both::meet_names(&client, &server, &at_bound);
+  let c = both.client.unwrap();
+  let s = both.server.unwrap();
+  assert_eq!(c.info().tls().unwrap().protocol(), Some(&pads[0][..]));
+  assert_eq!(s.info().tls().unwrap().protocol(), Some(&pads[0][..]));
+
+  // One octet above MAX_ALPN_BYTES (1025): refused on both client and server.
+  let over_bound: [&[u8]; 5] = [&pads[0], &pads[1], &pads[2], &pads[3], b"over"];
+  assert_eq!(
+    over_bound.iter().map(|n| n.len() + 1).sum::<usize>(),
+    fulmar_tls::MAX_ALPN_BYTES + 1
+  );
+  let srv_err = TlsServer::from_config_names(server_cfg(), &over_bound).unwrap_err();
+  assert_eq!(srv_err.option(), "names");
+
+  let link = Link::new();
+  let fut = pin!(client.connect_names(over(&link), "127.0.0.1", &over_bound));
+  let cli_err = failed(fut.poll(&mut context()));
+  assert_eq!(cli_err.kind(), ErrorKind::InvalidMessage);
+  assert_eq!(cli_err.retry_class(), RetryClass::Unprocessed);
+  assert!(link.take_sent().is_empty());
+}
+
+/// Resuming a session with the same ALPN name and with another one: records what rustls does on
+/// both TLS 1.3 and TLS 1.2 so a dependency update cannot change it silently.
+#[test]
+fn resumption_across_same_and_different_alpn_names() {
+  let authority = Authority::new("resumption alpn");
+  for version in versions() {
+    let provider = Arc::new(version.provider.clone());
+    let (identity, key) = authority.issue("fulmar.example");
+    let mut cfg = ServerConfig::builder_with_details(provider.clone(), Arc::new(SystemClock))
+      .with_no_client_auth()
+      .with_single_cert(identity, key)
+      .unwrap();
+    // Without tickets a TLS 1.2 client forgets its session immediately.
+    cfg.ticketer = Some(provider.ticketer_factory.ticketer().unwrap());
+    let server = TlsServer::from_config_names(cfg, &[b"echo/1", b"h2"]).unwrap();
+    let client = TlsClient::from_config(Arc::new(trusting(&version.provider, &authority)));
+
+    // 1. Full handshake under `echo/1`; drain TLS 1.3 NewSessionTicket(s).
+    let both = Both::meet_names(&client, &server, &[b"echo/1"]);
+    let (mut c1, s1) = (both.client.unwrap(), both.server.unwrap());
+    assert!(!c1.info().tls().unwrap().is_resumed());
+    assert!(!s1.info().tls().unwrap().is_resumed());
+    assert_eq!(
+      c1.info().tls().unwrap().protocol(),
+      Some(b"echo/1".as_slice())
+    );
+    assert_eq!(
+      s1.info().tls().unwrap().protocol(),
+      Some(b"echo/1".as_slice())
+    );
+    assert_eq!(c1.info().version(), None);
+    assert!(poll_fill(&mut c1).is_pending());
+
+    // 2. Second handshake with the same ALPN name resumes the session.
+    let both = Both::meet_names(&client, &server, &[b"echo/1"]);
+    let (mut c2, s2) = (both.client.unwrap(), both.server.unwrap());
+    assert!(c2.info().tls().unwrap().is_resumed());
+    assert!(s2.info().tls().unwrap().is_resumed());
+    assert_eq!(
+      c2.info().tls().unwrap().protocol(),
+      Some(b"echo/1".as_slice())
+    );
+    assert_eq!(
+      s2.info().tls().unwrap().protocol(),
+      Some(b"echo/1".as_slice())
+    );
+    assert_eq!(c2.info().version(), None);
+    assert!(poll_fill(&mut c2).is_pending());
+
+    // 3. Third handshake with another ALPN name (`h2`): rustls keys client sessions by server
+    //    name and negotiates ALPN freshly, so the session resumes under the new protocol.
+    let both = Both::meet_names(&client, &server, &[b"h2"]);
+    let (c3, s3) = (both.client.unwrap(), both.server.unwrap());
+    assert!(c3.info().tls().unwrap().is_resumed());
+    assert!(s3.info().tls().unwrap().is_resumed());
+    assert_eq!(c3.info().tls().unwrap().protocol(), Some(b"h2".as_slice()));
+    assert_eq!(s3.info().tls().unwrap().protocol(), Some(b"h2".as_slice()));
+    assert_eq!(c3.info().version(), Some(Version::H2));
+    assert_eq!(s3.info().version(), Some(Version::H2));
+  }
+}
+
+/// Real-socket ALPN negotiation for `Dialer::dial_names` and `Acceptor` across tokio and smol.
+#[cfg(any(feature = "tokio", feature = "smol"))]
+async fn alpn_names_over_socket<N: agnostic_net::Net>() {
+  use crate::{Acceptor, AcceptorOptions, DialOptions, Dialer, Origin, Resolve};
+  use agnostic_net::TcpListener as _;
+  use futures_util::{AsyncReadExt, AsyncWriteExt};
+  use std::net::SocketAddr;
+
+  let authority = Authority::new("socket alpn");
+  let provider = &versions()[0].provider;
+  let client_tls = TlsClient::from_config(Arc::new(trusting(provider, &authority)));
+  let dialer = Dialer::<N>::new(DialOptions::new().with_tls(client_tls.clone())).unwrap();
+
+  let make_acceptor = |names: &[&[u8]]| {
+    let cfg = showing(provider, authority.issue("127.0.0.1"));
+    let tls = TlsServer::from_config_names(cfg, names).unwrap();
+    Acceptor::<N>::new(AcceptorOptions::new().with_tls(tls)).unwrap()
+  };
+
+  type Case<'a> = (
+    &'a [&'a [u8]],
+    &'a [&'a [u8]],
+    Result<(Option<&'a [u8]>, Option<Version>), ()>,
+  );
+
+  let cases: [Case<'_>; 5] = [
+    (&[b"echo/1"], &[b"echo/1"], Ok((Some(b"echo/1"), None))),
+    (
+      &[b"echo/1", b"h2"],
+      &[b"echo/1", b"h2"],
+      Ok((Some(b"echo/1"), None)),
+    ),
+    (
+      &[b"echo/1", b"h2"],
+      &[b"h2"],
+      Ok((Some(b"h2"), Some(Version::H2))),
+    ),
+    (&[b"echo/1", b"h2"], &[b"http/1.1"], Err(())),
+    (&[], &[b"echo/1", b"h2"], Ok((None, None))),
+  ];
+
+  for (offer, server_names, expected) in cases {
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let listener = N::TcpListener::bind(any).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = Origin::parse(&format!("https://{addr}")).unwrap();
+    let acceptor = make_acceptor(server_names);
+
+    let srv_fut = async {
+      let (tcp, _) = listener.accept().await.unwrap();
+      acceptor.accept(tcp).await
+    };
+    let (srv_res, cli_res) =
+      futures_util::future::join(srv_fut, dialer.dial_names(&origin, offer)).await;
+
+    match expected {
+      Ok((proto, ver)) => {
+        let mut srv = srv_res.unwrap();
+        let mut cli = cli_res.unwrap();
+        assert_eq!(cli.info().version(), ver);
+        assert_eq!(srv.info().version(), ver);
+        assert_eq!(cli.info().tls().unwrap().protocol(), proto);
+        assert_eq!(srv.info().tls().unwrap().protocol(), proto);
+
+        if proto == Some(b"echo/1".as_slice()) {
+          let write_side = async {
+            cli.write_all(b"ping").await.unwrap();
+            cli.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            cli.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+          };
+          let read_side = async {
+            let mut got = [0u8; 4];
+            srv.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+            srv.write_all(b"pong").await.unwrap();
+            srv.flush().await.unwrap();
+          };
+          futures_util::future::join(write_side, read_side).await;
+        }
+      }
+      Err(()) => {
+        let ce = cli_res.unwrap_err();
+        let se = srv_res.unwrap_err();
+        assert_eq!(ce.kind(), ErrorKind::OtherVersion);
+        assert_eq!(ce.retry_class(), RetryClass::Unprocessed);
+        assert_eq!(se.kind(), ErrorKind::OtherVersion);
+        assert_eq!(se.retry_class(), RetryClass::Unprocessed);
+      }
+    }
+  }
+
+  // Plain `http` origin: `names` have no effect (even invalid names).
+  let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+  let listener = N::TcpListener::bind(any).await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let plain_origin = Origin::parse(&format!("http://{addr}")).unwrap();
+  let (accept_res, cli_res) =
+    futures_util::future::join(listener.accept(), dialer.dial_names(&plain_origin, &[b""])).await;
+  let _ = accept_res.unwrap();
+  let plain = cli_res.unwrap();
+  assert!(plain.info().tls().is_none());
+  assert_eq!(plain.info().version(), None);
+
+  // Invalid names on `https` fail before resolution.
+  struct PanicResolve;
+  impl Resolve for PanicResolve {
+    fn resolve(
+      &self,
+      _host: &str,
+      _port: u16,
+    ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>> {
+      panic!("resolver must not be called for invalid ALPN names")
+    }
+  }
+  let strict = Dialer::<N>::new(
+    DialOptions::new()
+      .with_tls(client_tls)
+      .with_resolver(Arc::new(PanicResolve)),
+  )
+  .unwrap();
+  let https_name = Origin::parse("https://never-resolved.example").unwrap();
+  let err = strict.dial_names(&https_name, &[b""]).await.unwrap_err();
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn alpn_names_over_socket_on_tokio() {
+  alpn_names_over_socket::<agnostic_net::tokio::Net>().await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn alpn_names_over_socket_on_smol() {
+  smol::block_on(alpn_names_over_socket::<agnostic_net::smol::Net>());
 }
