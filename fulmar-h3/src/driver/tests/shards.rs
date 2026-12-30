@@ -1048,12 +1048,13 @@ async fn a_retry_token_works_everywhere() {
     let drv0 = drivers.pop().unwrap();
 
     let (drop0_tx, drop0_rx) = ::tokio::sync::oneshot::channel::<()>();
-    let drv0_task = ::tokio::spawn(async move {
+    let mut drop0_tx = Some(drop0_tx);
+    let mut drv0_task = Some(::tokio::spawn(async move {
       ::tokio::select! {
         _ = drv0 => {}
         _ = drop0_rx => {}
       }
-    });
+    }));
     let drv1_task = ::tokio::spawn(drv1);
     let drv2_task = ::tokio::spawn(drv2);
     let drv3_task = ::tokio::spawn(drv3);
@@ -1096,8 +1097,12 @@ async fn a_retry_token_works_everywhere() {
         ::tokio::time::sleep(Duration::from_millis(5)).await;
       }
       // End shard 0 before letting the client see the Retry and send its answered Initial to shard 1.
-      let _ = drop0_tx.send(());
-      bounded(drv0_task).await.unwrap();
+      if let Some(tx) = drop0_tx.take() {
+        let _ = tx.send(());
+      }
+      if let Some(t) = drv0_task.take() {
+        bounded(t).await.unwrap();
+      }
 
       let wk = {
         let mut w = env.world.lock().unwrap();
@@ -1148,10 +1153,10 @@ async fn a_retry_token_works_everywhere() {
     bounded(cli_drv_task).await.unwrap().unwrap();
     assert_eq!(bounded(handle.shutdown(None)).await, 0);
     drop(ep);
-    if !first_gone {
-      bounded(drv0_task).await.unwrap();
-      drop(drop0_tx);
+    if let Some(t) = drv0_task.take() {
+      bounded(t).await.unwrap();
     }
+    drop(drop0_tx);
     bounded(drv1_task).await.unwrap();
     bounded(drv2_task).await.unwrap();
     bounded(drv3_task).await.unwrap();
@@ -1411,12 +1416,13 @@ async fn shutdown_reaches_all() {
 
     // Shard 0: runs briefly with 1 client, then ends before shutdown.
     let (drop0_tx, drop0_rx) = ::tokio::sync::oneshot::channel::<()>();
-    let drv0_task = ::tokio::spawn(async move {
+    let mut drop0_tx = Some(drop0_tx);
+    let mut drv0_task = Some(::tokio::spawn(async move {
       ::tokio::select! {
         _ = drv0 => {}
         _ = drop0_rx => {}
       }
-    });
+    }));
     // Shard 2: live.
     let drv2_task = ::tokio::spawn(drv2);
 

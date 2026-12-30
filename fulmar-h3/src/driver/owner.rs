@@ -166,7 +166,7 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   type ConnSlot: Copy + Send + Sync;
   type Config: Send + Sync;
   type PortRole: PortRoleFill;
-  type HubExtra: Send + Sync;
+  type HubExtra;
   type OwnerExtra;
 
   fn conn_id(slot: Self::ConnSlot) -> Option<ConnId>;

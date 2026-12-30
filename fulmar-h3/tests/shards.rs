@@ -483,8 +483,9 @@ mod linux_runtime {
       .unwrap();
     relay.shutdown();
 
+    let shut_handle = handle.clone();
     let left = R::timeout(Duration::from_secs(10), async move {
-      handle.shutdown(Some(Duration::from_secs(5))).await
+      shut_handle.shutdown(Some(Duration::from_secs(5))).await
     })
     .await
     .unwrap();
@@ -567,8 +568,9 @@ mod linux_runtime {
       }
     }
 
+    let shut_handle = handle.clone();
     let left = R::timeout(Duration::from_secs(10), async move {
-      handle.shutdown(Some(Duration::from_secs(5))).await
+      shut_handle.shutdown(Some(Duration::from_secs(5))).await
     })
     .await
     .unwrap();

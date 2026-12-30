@@ -798,7 +798,7 @@ impl<S: Sharing> Drop for ServerBodyWriter<S> {
 }
 
 enum BoundSocket<U: Udp> {
-  Std(std::net::UdpSocket),
+  Std(std::net::UdpSocket, core::marker::PhantomData<fn() -> U>),
   #[cfg(test)]
   Test(U::Socket),
 }
@@ -907,7 +907,10 @@ impl ServerEndpoint {
     let Some(local_addr) = local_addr else {
       return Err(ServerError::Options(OptionsError::new("sockets")));
     };
-    let bound = sockets.into_iter().map(BoundSocket::Std).collect();
+    let bound = sockets
+      .into_iter()
+      .map(|s| BoundSocket::Std(s, core::marker::PhantomData))
+      .collect();
     Self::build(bound, local_addr, options)
   }
 
@@ -1145,7 +1148,7 @@ impl<U: Udp> Driver<U> {
     };
 
     let io_res = match socket {
-      BoundSocket::Std(s) => U::Socket::from_std(s, SERVER_SOCKET_BUFFER_BYTES),
+      BoundSocket::Std(s, _) => U::Socket::from_std(s, SERVER_SOCKET_BUFFER_BYTES),
       #[cfg(test)]
       BoundSocket::Test(io) => Ok(io),
     };
