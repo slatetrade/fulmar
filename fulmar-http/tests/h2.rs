@@ -2195,3 +2195,456 @@ fn the_blocking_client_stays_with_http11() {
   assert_eq!(resp.into_body().collect(64).unwrap(), b"h1!");
   srv.join().unwrap();
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop() {
+  use agnostic_net::{TcpListener as _, TcpStream as _};
+  use fulmar_h2::{ClientConnection as H2ClientConnection, Options as H2Options};
+  use fulmar_http::{
+    AcceptorOptions, Body, Bytes, ConnectInfo, ErrorKind, Fields, Limit, Limits, Phase, Request,
+    Response, ServerConnection, ServerOptions, StatusCode, Timeouts, Wait,
+  };
+  use fulmar_net::NetStream;
+  use std::{
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+  };
+  use tokio::{sync::oneshot, time::timeout};
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .await
+      .unwrap();
+  let addr = listener.local_addr().unwrap();
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+    .unwrap()
+    .with_limits(
+      Limits::server()
+        .with_max_body_bytes(Some(8))
+        .with_max_interim(1),
+    )
+    .with_timeouts(Timeouts::server().with_body(Some(Duration::from_secs(30))));
+
+  let (tighten_tx, tighten_rx) = oneshot::channel::<()>();
+  let (pc_ready_tx, pc_ready_rx) = oneshot::channel::<()>();
+  let (pc_done_tx, pc_done_rx) = oneshot::channel::<()>();
+  let tighten_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tighten_tx)));
+  let pc_ready_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(pc_ready_tx)));
+  let pc_done_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(pc_done_tx)));
+
+  let srv = tokio::spawn({
+    let tighten_tx = std::sync::Arc::clone(&tighten_tx);
+    let pc_ready_tx = std::sync::Arc::clone(&pc_ready_tx);
+    let pc_done_tx = std::sync::Arc::clone(&pc_done_tx);
+    async move {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+      while let Some(mut ex) = conn.next_request().await.unwrap() {
+        let path = ex.request().head().path().to_owned();
+        let tighten_tx = std::sync::Arc::clone(&tighten_tx);
+        let pc_ready_tx = std::sync::Arc::clone(&pc_ready_tx);
+        let pc_done_tx = std::sync::Arc::clone(&pc_done_tx);
+        tokio::spawn(async move {
+          match path.as_str() {
+            "/tighten-inline" => {
+              ex.set_max_body(Some(4));
+              let err = ex
+                .request_mut()
+                .body_mut()
+                .collect(64)
+                .await
+                .expect_err("5-byte inlined body must exceed set_max_body(Some(4))");
+              assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
+              let (_req, resp) = ex.into_parts();
+              resp
+                .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
+                .await
+                .unwrap();
+            }
+            "/tighten" => {
+              ex.set_max_body(Some(4));
+              ex.set_limit_for(Wait::ResponseHead, Some(Duration::from_millis(1)));
+              if let Some(tx) = tighten_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+              }
+              let err = loop {
+                match ex.request_mut().body_mut().data().await {
+                  Some(Ok(_)) => {}
+                  Some(Err(err)) => break err,
+                  None => panic!("5-byte body must exceed set_max_body(Some(4))"),
+                }
+              };
+              assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
+              let (_req, resp) = ex.into_parts();
+              let _ = resp
+                .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
+                .await;
+            }
+            "/raise" => {
+              ex.set_max_body(None);
+              ex.set_limit_for(Wait::ResponseHead, Some(Duration::from_millis(1)));
+              let mut body = Vec::new();
+              while let Some(chunk) = ex.request_mut().body_mut().data().await {
+                body.extend_from_slice(&chunk.unwrap());
+              }
+              assert_eq!(body.len(), 32);
+              let (_req, resp) = ex.into_parts();
+              resp
+                .respond(Response::new(StatusCode::OK).with_body(format!("raised:{}", body.len())))
+                .await
+                .unwrap();
+            }
+            "/body-timeout" => {
+              ex.set_limit_for(Wait::Body, Some(Duration::from_millis(60)));
+              let mut saw_first = false;
+              let err = loop {
+                match ex.request_mut().body_mut().data().await {
+                  Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                      saw_first = true;
+                    }
+                  }
+                  Some(Err(err)) => break err,
+                  None => panic!("stalled H2 body must time out"),
+                }
+              };
+              assert!(saw_first);
+              assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
+              let (_req, resp) = ex.into_parts();
+              let _ = resp
+                .respond(Response::new(StatusCode::REQUEST_TIMEOUT))
+                .await;
+            }
+            "/inform" => {
+              let (_req, mut resp) = ex.into_parts();
+              let mut hints = Fields::new();
+              hints.append("link", "</a.css>; rel=preload").unwrap();
+              for bad in [
+                StatusCode::CONTINUE,
+                StatusCode::SWITCHING_PROTOCOLS,
+                StatusCode::OK,
+              ] {
+                let err = resp.inform(bad, &hints).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidMessage, "status {bad}");
+              }
+              resp
+                .inform(StatusCode::EARLY_HINTS, &hints)
+                .await
+                .expect("first 103 must succeed");
+              let err = resp
+                .inform(StatusCode::EARLY_HINTS, &hints)
+                .await
+                .expect_err("second 103 exceeds max_interim(1)");
+              assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+              resp
+                .respond(Response::new(StatusCode::OK).with_body("informed"))
+                .await
+                .unwrap();
+            }
+            "/peer-closed" => {
+              let (_req, mut resp) = ex.into_parts();
+              assert!(
+                timeout(Duration::from_millis(30), resp.peer_closed())
+                  .await
+                  .is_err(),
+                "peer_closed must remain pending while H2 stream is open"
+              );
+              if let Some(tx) = pc_ready_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+              }
+              timeout(Duration::from_secs(3), resp.peer_closed())
+                .await
+                .expect("peer_closed must resolve after client cancels stream");
+              if let Some(tx) = pc_done_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+              }
+            }
+            "/drop-exchange" => {
+              drop(ex);
+            }
+            "/drop-responder" => {
+              let (_req, resp) = ex.into_parts();
+              drop(resp);
+            }
+            "/after-500" => {
+              let (_req, resp) = ex.into_parts();
+              resp
+                .respond(Response::new(StatusCode::OK).with_body("still-alive"))
+                .await
+                .unwrap();
+            }
+            other => panic!("unexpected path {other}"),
+          }
+        });
+      }
+    }
+  });
+
+  let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+    .await
+    .unwrap();
+  let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+  let (client, driver) = H2ClientConnection::new::<TokioNet>(stream, &H2Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+
+  // 1a. Tighten max_body (4 vs 5 eagerly inlined bytes in one request).
+  {
+    let resp = client
+      .send_request(
+        Request::post(&format!("http://127.0.0.1:{}/tighten-inline", addr.port()))
+          .unwrap()
+          .with_body("hello"),
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
+  }
+
+  // 1b. Tighten max_body (4 vs 5 streamed bytes).
+  {
+    let (mut tx, body) = Body::channel(4);
+    let req_task = tokio::spawn({
+      let client = client.clone();
+      async move {
+        client
+          .send_request(
+            Request::post(&format!("http://127.0.0.1:{}/tighten", addr.port()))
+              .unwrap()
+              .with_body(body),
+          )
+          .await
+      }
+    });
+    tx.send(Bytes::from(b"he".to_vec())).await.unwrap();
+    tighten_rx.await.unwrap();
+    let _ = tx.send(Bytes::from(b"llo".to_vec())).await;
+    tx.finish(None);
+    let resp = req_task.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
+  }
+
+  // 2. Disable max_body (None vs 32 bytes) and read via request_mut().
+  let resp = client
+    .send_request(
+      Request::post(&format!("http://127.0.0.1:{}/raise", addr.port()))
+        .unwrap()
+        .with_body(vec![b'b'; 32]),
+    )
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"raised:32");
+
+  // 3. Per-exchange Wait::Body timeout (60 ms vs 30 s).
+  let (mut tx, body) = Body::channel(4);
+  let req_task = tokio::spawn({
+    let client = client.clone();
+    async move {
+      client
+        .send_request(
+          Request::post(&format!("http://127.0.0.1:{}/body-timeout", addr.port()))
+            .unwrap()
+            .with_body(body),
+        )
+        .await
+    }
+  });
+  tx.send(Bytes::from(b"hi".to_vec())).await.unwrap();
+  let resp = timeout(Duration::from_secs(3), req_task)
+    .await
+    .expect("body timeout response")
+    .unwrap()
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+  drop(tx);
+
+  // 4. Responder::inform (103 + rejections + max_interim).
+  let resp = client
+    .send_request(Request::get(&format!("http://127.0.0.1:{}/inform", addr.port())).unwrap())
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"informed");
+
+  // 5. Responder::peer_closed on client cancellation/reset.
+  {
+    let mut req_fut = Box::pin(client.send_request(
+      Request::get(&format!("http://127.0.0.1:{}/peer-closed", addr.port())).unwrap(),
+    ));
+    tokio::select! {
+      _ = &mut req_fut => panic!("server must not answer /peer-closed"),
+      res = pc_ready_rx => res.unwrap(),
+    }
+    drop(req_fut);
+    timeout(Duration::from_secs(3), pc_done_rx)
+      .await
+      .expect("server peer_closed must resolve")
+      .unwrap();
+  }
+
+  // 6. Unanswered Exchange drop and Responder drop both produce 500, and H2 connection continues.
+  for path in ["/drop-exchange", "/drop-responder"] {
+    let resp = client
+      .send_request(Request::get(&format!("http://127.0.0.1:{}{path}", addr.port())).unwrap())
+      .await
+      .unwrap();
+    assert_eq!(
+      resp.status(),
+      StatusCode::INTERNAL_SERVER_ERROR,
+      "unanswered {path} must yield 500"
+    );
+  }
+
+  let resp = client
+    .send_request(Request::get(&format!("http://127.0.0.1:{}/after-500", addr.port())).unwrap())
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"still-alive");
+
+  client.shutdown();
+  drop(client);
+  drv.await.unwrap().unwrap();
+  srv.await.unwrap();
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h2_upgrade_rewrites_101_strips_connection_fields_and_recovers_on_refusal() {
+  use agnostic_net::{TcpListener as _, TcpStream as _};
+  use fulmar_h2::{ClientConnection as H2ClientConnection, Options as H2Options, Switch};
+  use fulmar_http::{
+    AcceptorOptions, ConnectInfo, ErrorKind, Request, Response, ServerConnection, ServerOptions,
+    StatusCode, Version,
+  };
+  use fulmar_net::NetStream;
+  use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
+  use std::net::{Ipv4Addr, SocketAddr};
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .await
+      .unwrap();
+  let addr = listener.local_addr().unwrap();
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+    .unwrap()
+    .with_h2(H2Options::server().with_extended_connect(true))
+    .unwrap();
+
+  let srv = tokio::spawn(async move {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+    while let Some(ex) = conn.next_request().await.unwrap() {
+      let path = ex.request().head().path().to_owned();
+      tokio::spawn(async move {
+        let (_req, resp) = ex.into_parts();
+        match path.as_str() {
+          "/tunnel" => {
+            let reply = Response::new(StatusCode::SWITCHING_PROTOCOLS)
+              .with_field("upgrade", "echo")
+              .unwrap()
+              .with_field("connection", "upgrade")
+              .unwrap()
+              .with_field("x-keep", "yes")
+              .unwrap()
+              .map_body(|_| ());
+            let mut upgraded = resp.upgrade(reply).await.unwrap();
+            assert_eq!(upgraded.info().version(), Some(Version::H2));
+            let mut buf = [0u8; 5];
+            upgraded.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"h2-up");
+            upgraded.write_all(b"ok-h2").await.unwrap();
+            upgraded.close().await.unwrap();
+          }
+          "/recover" => {
+            let err = resp
+              .upgrade(Response::new(StatusCode::SWITCHING_PROTOCOLS).map_body(|_| ()))
+              .await
+              .expect_err("upgrade on GET must fail");
+            assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
+            let recovered = err
+              .into_responder()
+              .expect("refused upgrade on GET must return responder");
+            recovered
+              .respond(Response::new(StatusCode::OK).with_body("recovered"))
+              .await
+              .unwrap();
+          }
+          "/into-error" => {
+            let err = resp
+              .upgrade(Response::new(StatusCode::SWITCHING_PROTOCOLS).map_body(|_| ()))
+              .await
+              .expect_err("upgrade on GET must fail");
+            let inner = err.into_error();
+            assert_eq!(inner.kind(), ErrorKind::InvalidMessage);
+          }
+          other => panic!("unexpected path {other}"),
+        }
+      });
+    }
+  });
+
+  let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+    .await
+    .unwrap();
+  let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+  let (client, driver) = H2ClientConnection::new::<TokioNet>(stream, &H2Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+
+  // 1. Responder::upgrade on H2 rewrites 101 -> 200 and strips upgrade/connection while keeping x-keep.
+  let Switch::Switched(head, mut tun) = client
+    .open_tunnel(
+      Request::get(&format!("http://127.0.0.1:{}/tunnel", addr.port()))
+        .unwrap()
+        .with_upgrade("echo")
+        .unwrap(),
+    )
+    .await
+    .unwrap()
+  else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+  assert_eq!(head.fields().get("x-keep"), Some(b"yes".as_slice()));
+  assert!(
+    head.fields().get("upgrade").is_none(),
+    "H2 upgrade response must omit upgrade header: {:?}",
+    head.fields()
+  );
+  assert!(
+    head.fields().get("connection").is_none(),
+    "H2 upgrade response must omit connection header: {:?}",
+    head.fields()
+  );
+  tun.write_all(b"h2-up").await.unwrap();
+  tun.close().await.unwrap();
+  let mut reply = Vec::new();
+  tun.read_to_end(&mut reply).await.unwrap();
+  assert_eq!(reply, b"ok-h2");
+  drop(tun);
+
+  // 2. UpgradeError::into_responder recovers and sends 200 OK.
+  let resp = client
+    .send_request(Request::get(&format!("http://127.0.0.1:{}/recover", addr.port())).unwrap())
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"recovered");
+
+  // 3. UpgradeError::into_error returns InvalidMessage (and drops responder -> 500).
+  let resp = client
+    .send_request(Request::get(&format!("http://127.0.0.1:{}/into-error", addr.port())).unwrap())
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+  client.shutdown();
+  drop(client);
+  drv.await.unwrap().unwrap();
+  srv.await.unwrap();
+}
