@@ -165,7 +165,12 @@ pub(crate) fn handle_engine_step(
         Some(ClientEvent::Response(view)) => HandleOutcome::Response {
           consumed,
           length: view.length(),
-          head: build_response_head(view.version(), view.status(), view.fields()),
+          head: build_response_head(
+            view.version(),
+            view.status(),
+            view.head().field_count(),
+            view.fields(),
+          ),
         },
         Some(ClientEvent::Data(bytes)) => {
           let data_len = bytes.len();
@@ -202,6 +207,7 @@ pub(crate) fn handle_engine_step(
             head: build_response_head(
               Version::Http11,
               StatusCode::SWITCHING_PROTOCOLS,
+              head_view.field_count(),
               head_view.headers(),
             ),
           }
@@ -212,17 +218,51 @@ pub(crate) fn handle_engine_step(
   }
 }
 
-/// Builds a [`ResponseHead`] sized in a first pass so its fields allocate at most
-/// two blocks (the text buffer and the index).
+/// Builds a [`ResponseHead`] in a single header walk for typical heads by
+/// caching field slices on the stack, falling back to a second walk only past
+/// 64 headers.
 pub(crate) fn build_response_head<'a>(
+  version: Version,
+  status: StatusCode,
+  field_count: usize,
+  fields: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
+) -> Result<ResponseHead, ErrorKind> {
+  if field_count <= 16 {
+    build_response_head_cached::<16>(version, status, fields)
+  } else {
+    build_response_head_cached_large(version, status, fields)
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn build_response_head_cached_large<'a>(
   version: Version,
   status: StatusCode,
   fields: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
 ) -> Result<ResponseHead, ErrorKind> {
+  build_response_head_cached::<64>(version, status, fields)
+}
+
+#[inline]
+fn build_response_head_cached<'a, const N: usize>(
+  version: Version,
+  status: StatusCode,
+  fields: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
+) -> Result<ResponseHead, ErrorKind> {
+  let mut pairs: [(&[u8], &[u8]); N] = [(&[], &[]); N];
+  let mut cached = 0usize;
   let mut bytes = 0usize;
   let mut count = 0usize;
   for (name, value) in fields.clone() {
-    bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+    let name_bytes = name.as_bytes();
+    bytes = bytes
+      .saturating_add(name_bytes.len())
+      .saturating_add(value.len());
+    if let Some(slot) = pairs.get_mut(cached) {
+      *slot = (name_bytes, value);
+      cached = cached.saturating_add(1);
+    }
     count = count.saturating_add(1);
   }
   let mut builder = HeadBuilder::new(version).with_capacity(bytes, count);
@@ -242,8 +282,14 @@ pub(crate) fn build_response_head<'a>(
     b'0'.wrapping_add(ones),
   ];
   builder.status(&status_buf);
-  for (name, value) in fields {
-    builder.field(name.as_bytes(), value, false);
+  if cached == count {
+    for &(name, value) in pairs.get(..cached).unwrap_or_default() {
+      builder.field(name, value, false);
+    }
+  } else {
+    for (name, value) in fields {
+      builder.field(name.as_bytes(), value, false);
+    }
   }
   builder.take_response().map_err(|err| match err.kind() {
     InvalidRequestKind::NoMemory => ErrorKind::Refused(Limit::Head),

@@ -2085,14 +2085,38 @@ impl Headers for UpgradeHeaders<'_> {
   }
 }
 
-/// Builds a [`RequestHead`] with `HeadBuilder` in two passes so the fields text,
-/// fields index, and target buffer allocate at most three blocks total.
+/// Builds a [`RequestHead`] with `HeadBuilder` in a single `HeadView` pass for
+/// typical heads by caching field slices on the stack, falling back to a second
+/// pass only past 64 headers.
 fn build_request_head(view: &RequestView<'_>, is_tls: bool) -> Result<RequestHead, HeadBuildError> {
+  if view.head().field_count() <= 16 {
+    build_request_head_cached::<16>(view, is_tls)
+  } else {
+    build_request_head_cached_large(view, is_tls)
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn build_request_head_cached_large(
+  view: &RequestView<'_>,
+  is_tls: bool,
+) -> Result<RequestHead, HeadBuildError> {
+  build_request_head_cached::<64>(view, is_tls)
+}
+
+#[inline]
+fn build_request_head_cached<const N: usize>(
+  view: &RequestView<'_>,
+  is_tls: bool,
+) -> Result<RequestHead, HeadBuildError> {
   let method = view.method();
   if method.len() > 23 {
     return Err(HeadBuildError::MethodTooLong);
   }
 
+  let mut pairs: [(&[u8], &[u8]); N] = [(&[], &[]); N];
+  let mut cached = 0usize;
   let mut bytes = 0usize;
   let mut count = 0usize;
   let mut host: Option<&str> = None;
@@ -2100,14 +2124,29 @@ fn build_request_head(view: &RequestView<'_>, is_tls: bool) -> Result<RequestHea
   let mut first_upgrade_proto: Option<&[u8]> = None;
 
   for (name, value) in view.fields() {
-    bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+    let name_bytes = name.as_bytes();
+    bytes = bytes
+      .saturating_add(name_bytes.len())
+      .saturating_add(value.len());
+    if let Some(slot) = pairs.get_mut(cached) {
+      *slot = (name_bytes, value);
+      cached = cached.saturating_add(1);
+    }
     count = count.saturating_add(1);
-    if host.is_none() && name.eq_ignore_ascii_case("host") {
-      host = std::str::from_utf8(value).ok();
-    } else if name.eq_ignore_ascii_case("connection") && token_list_contains(value, "upgrade") {
-      conn_has_upgrade = true;
-    } else if first_upgrade_proto.is_none() && name.eq_ignore_ascii_case("upgrade") {
-      first_upgrade_proto = first_comma_element(value);
+    match name_bytes.len() {
+      4 if host.is_none() && name.eq_ignore_ascii_case("host") => {
+        host = std::str::from_utf8(value).ok();
+      }
+      7 if first_upgrade_proto.is_none() && name.eq_ignore_ascii_case("upgrade") => {
+        first_upgrade_proto = first_comma_element(value);
+      }
+      10 if !conn_has_upgrade
+        && name.eq_ignore_ascii_case("connection")
+        && token_list_contains(value, "upgrade") =>
+      {
+        conn_has_upgrade = true;
+      }
+      _ => {}
     }
   }
 
@@ -2157,8 +2196,14 @@ fn build_request_head(view: &RequestView<'_>, is_tls: bool) -> Result<RequestHea
     builder.protocol(proto);
   }
 
-  for (name, value) in view.fields() {
-    builder.field(name.as_bytes(), value, false);
+  if cached == count {
+    for &(name, value) in pairs.get(..cached).unwrap_or_default() {
+      builder.field(name, value, false);
+    }
+  } else {
+    for (name, value) in view.fields() {
+      builder.field(name.as_bytes(), value, false);
+    }
   }
 
   builder.take_request().map_err(|err| match err.kind() {
