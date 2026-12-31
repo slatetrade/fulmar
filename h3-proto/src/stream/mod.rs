@@ -427,7 +427,7 @@ pub(crate) enum AdvanceError {
 pub(crate) struct DynamicDecodeCtx<'q> {
   pub(crate) stream_id: crate::event::StreamId,
   pub(crate) decoder: &'q mut qpack::QpackDecoder,
-  pub(crate) decoded: &'q mut Vec<qpack::OwnedHeaderField>,
+  pub(crate) decoded: &'q mut qpack::DecodedSection,
   pub(crate) replay_prefix: &'q mut Option<qpack::DynamicPrefix>,
   pub(crate) second_initial_illegal: bool,
 }
