@@ -737,7 +737,7 @@ mod tests {
     // 2-byte extended encoding for length 125 (fits in 7-bit base field -> minimal_bytes = 0).
     let err = FrameHeader::decode(&[0x82, 126, 0x00, 125]).unwrap_err();
     match err {
-      DecodeError::NonMinimalLength(detail) => {
+      DecodeError::NonCanonicalLength(detail) => {
         assert_eq!(detail.value(), 125);
         assert_eq!(detail.used_bytes(), 2);
         assert_eq!(detail.minimal_bytes(), 0);
@@ -748,7 +748,7 @@ mod tests {
     // 8-byte extended encoding for length 125 (minimal_bytes = 0).
     let err = FrameHeader::decode(&[0x82, 127, 0, 0, 0, 0, 0, 0, 0, 125]).unwrap_err();
     match err {
-      DecodeError::NonMinimalLength(detail) => {
+      DecodeError::NonCanonicalLength(detail) => {
         assert_eq!(detail.value(), 125);
         assert_eq!(detail.used_bytes(), 8);
         assert_eq!(detail.minimal_bytes(), 0);
@@ -759,7 +759,7 @@ mod tests {
     // 8-byte extended encoding for length 65_535 (fits in 16-bit extended field -> minimal_bytes = 2).
     let err = FrameHeader::decode(&[0x82, 127, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]).unwrap_err();
     match err {
-      DecodeError::NonMinimalLength(detail) => {
+      DecodeError::NonCanonicalLength(detail) => {
         assert_eq!(detail.value(), 65_535);
         assert_eq!(detail.used_bytes(), 8);
         assert_eq!(detail.minimal_bytes(), 2);

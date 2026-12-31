@@ -1105,7 +1105,7 @@ fn blocking_net_stream_window_progress_and_abort_contracts() {
       }
       assert_eq!(got, b"hi");
       let want_end = if send_close_notify {
-        InputEnd::CloseNotify
+        InputEnd::Clean
       } else {
         InputEnd::Truncated
       };

@@ -2691,7 +2691,7 @@ async fn split_write_half_compressed_sends_and_unnegotiated_errors() {
     assert_eq!(cread.next().await.unwrap().unwrap(), Message::text("a"));
     assert_eq!(
       cread.next().await.unwrap().unwrap(),
-      Message::text(big_text)
+      Message::text(&big_text)
     );
     assert_eq!(
       cread.next().await.unwrap().unwrap(),

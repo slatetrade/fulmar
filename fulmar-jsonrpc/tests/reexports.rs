@@ -24,7 +24,7 @@ fn root_and_proto_reexports_round_trip() {
   assert!(Ping::IS_IDEMPOTENT);
 
   let mut out = Vec::new();
-  encode_call::<Ping, SerdeJson>(id, None, &mut out).expect("encodes call");
+  encode_call::<Ping, SerdeJson>(id, &(), &mut out).expect("encodes call");
   match classify(&out, &Limits::new()).expect("classifies call") {
     Inbound::Single(Message::Request {
       id: decoded_id,
