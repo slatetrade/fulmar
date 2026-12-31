@@ -214,13 +214,12 @@ impl Received {
     // Fast path: in-order packet extending the highest range.
     if self.len > 0
       && let Some(first) = self.ranges.first_mut()
+      && first.largest().saturating_add(1) == number
     {
-      if first.largest().saturating_add(1) == number {
-        if let Ok(merged) = AckRange::new(first.smallest(), number) {
-          *first = merged;
-        }
-        return;
+      if let Ok(merged) = AckRange::new(first.smallest(), number) {
+        *first = merged;
       }
+      return;
     }
 
     let mut pos = 0usize;

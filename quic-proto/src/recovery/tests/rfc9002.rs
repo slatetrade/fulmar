@@ -269,10 +269,12 @@ impl Rfc9002Model {
           // If any acked packet sits between prev_n and p.number, the gap broke.
           if acked_between.iter().any(|&a| a > prev_n && a < p.number) {
             run_first = None;
-          } else if p.eliciting && !p.path_probe && p.sent_ns > first_rtt {
-            if p.sent_ns - first_at > pc_dur {
-              persistent = true;
-            }
+          } else if p.eliciting
+            && !p.path_probe
+            && p.sent_ns > first_rtt
+            && p.sent_ns - first_at > pc_dur
+          {
+            persistent = true;
           }
         }
         if p.eliciting && !p.path_probe && p.sent_ns > first_rtt {

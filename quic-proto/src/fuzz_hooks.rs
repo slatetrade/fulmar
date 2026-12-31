@@ -115,7 +115,6 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
   let mut now_ns: u64 = 1_000_000;
   let mut confirmed = false;
   let mut keys = [true, (cfg & 8) != 0, (cfg & 16) != 0];
-  let mut may_send = true;
   let mut next_item = 1u32;
   let mut tracker = FuzzTracker::new();
   let mut sent_pns: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -233,7 +232,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
       }
       8 => {
         let Some(b) = cur.u8() else { break };
-        may_send = (b & 1) != 0;
+        let may_send = (b & 1) != 0;
         let waiting = [((b & 2) != 0).then_some(now), ((b & 4) != 0).then_some(now)];
         let view = View {
           client,

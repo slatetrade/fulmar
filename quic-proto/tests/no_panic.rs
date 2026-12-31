@@ -674,12 +674,11 @@ no_panic_shim! {
     now_ns: u64,
     pn0: u64,
     pn1: u64,
-    eliciting: bool,
-    ecn: u8,
+    flags: u8,
     room: usize,
     out: &mut [u8],
   ) -> usize {
-    received_insert_and_write(space, now_ns, pn0, pn1, eliciting, ecn, room, out)
+    received_insert_and_write(space, now_ns, pn0, pn1, flags, room, out)
   }
 }
 
@@ -690,12 +689,9 @@ no_panic_shim! {
     now_ns: u64,
     space: u8,
     size: u16,
-    eliciting: bool,
-    padded: bool,
-    ecn: bool,
-    path_probe: bool,
+    flags: u8,
   ) -> u64 {
-    recovery_sent(rec, now_ns, space, size, eliciting, padded, ecn, path_probe)
+    recovery_sent(rec, now_ns, space, size, flags)
   }
 }
 
@@ -761,8 +757,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(10_000_000),
       black_box(0),
       black_box(1),
-      black_box(true),
-      black_box(1),
+      black_box(0b011),
       black_box(64),
       black_box(out.as_mut_slice()),
     ) > 0
@@ -773,8 +768,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(u64::MAX),
       black_box(u64::MAX),
       black_box(0),
-      black_box(false),
-      black_box(3),
+      black_box(0b110),
       black_box(2),
       black_box(tiny.as_mut_slice()),
     ) < usize::MAX
@@ -791,10 +785,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(10_000_000),
       black_box(2),
       black_box(1_200),
-      black_box(true),
-      black_box(false),
-      black_box(true),
-      black_box(false),
+      black_box(0b0101),
     ) > 0
   );
   assert!(
@@ -803,10 +794,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(20_000_000),
       black_box(2),
       black_box(40),
-      black_box(false),
-      black_box(false),
-      black_box(false),
-      black_box(false),
+      black_box(0),
     ) > 0
   );
 

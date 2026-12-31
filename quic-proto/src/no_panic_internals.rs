@@ -59,11 +59,12 @@ pub fn received_insert_and_write(
   now_ns: u64,
   pn0: u64,
   pn1: u64,
-  eliciting: bool,
-  ecn: u8,
+  flags: u8,
   room: usize,
   out: &mut [u8],
 ) -> usize {
+  let eliciting = (flags & 1) != 0;
+  let ecn = flags >> 1;
   let mut rx = Received::new(space_of(space));
   let t0 = Time::from_nanos(now_ns);
   let t1 = t0.saturating_add(Duration::from_millis(2));
@@ -88,20 +89,17 @@ pub fn recovery_sent(
   now_ns: u64,
   space: u8,
   size: u16,
-  eliciting: bool,
-  padded: bool,
-  ecn: bool,
-  path_probe: bool,
+  flags: u8,
 ) -> u64 {
   let pn = rec.0.sent(
     Time::from_nanos(now_ns),
     space_of(space),
     Sent {
       size,
-      eliciting,
-      padded,
-      ecn,
-      path_probe,
+      eliciting: (flags & 1) != 0,
+      padded: (flags & 2) != 0,
+      ecn: (flags & 4) != 0,
+      path_probe: (flags & 8) != 0,
     },
   );
   pn.wrapping_add(rec.0.in_flight())

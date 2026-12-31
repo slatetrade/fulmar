@@ -48,16 +48,24 @@ impl PartialOrd for Ev {
   }
 }
 
-fn simulate(
-  alg: CongestionAlgorithm,
+struct LineSpec {
   rate_bps: u64,
   rtt_ms: u64,
   buf_pkts: u64,
   loss_prob: f64,
   secs: u64,
-  seed: u64,
   skip_secs: u64,
-) -> f64 {
+}
+
+fn simulate(alg: CongestionAlgorithm, line: LineSpec, seed: u64) -> f64 {
+  let LineSpec {
+    rate_bps,
+    rtt_ms,
+    buf_pkts,
+    loss_prob,
+    secs,
+    skip_secs,
+  } = line;
   let mut rng = Rng::new(seed ^ 0x1a11_0000_a11e_0001);
   let mut rec = Recovery::<u32>::new(true, Limits::new().with_congestion(alg));
   rec.set_datagram(D);
@@ -257,7 +265,18 @@ fn simulate(
 #[test]
 fn a_line_lossless_100mbit_reaches_90_percent_for_both_algorithms() {
   if cfg!(miri) {
-    let bps = simulate(CongestionAlgorithm::Cubic, 10_000_000, 10, 64, 0.0, 2, 1, 1);
+    let bps = simulate(
+      CongestionAlgorithm::Cubic,
+      LineSpec {
+        rate_bps: 10_000_000,
+        rtt_ms: 10,
+        buf_pkts: 64,
+        loss_prob: 0.0,
+        secs: 2,
+        skip_secs: 1,
+      },
+      1,
+    );
     assert!(bps > 0.0);
     return;
   }
@@ -265,7 +284,18 @@ fn a_line_lossless_100mbit_reaches_90_percent_for_both_algorithms() {
   let rtt_ms = 40u64;
   let bdp_pkts = rate * rtt_ms / 8_000 / D;
   for alg in [CongestionAlgorithm::NewReno, CongestionAlgorithm::Cubic] {
-    let bps = simulate(alg, rate, rtt_ms, bdp_pkts, 0.0, 20, 1, 5);
+    let bps = simulate(
+      alg,
+      LineSpec {
+        rate_bps: rate,
+        rtt_ms,
+        buf_pkts: bdp_pkts,
+        loss_prob: 0.0,
+        secs: 20,
+        skip_secs: 5,
+      },
+      1,
+    );
     let util = bps / (rate as f64);
     assert!(
       util >= 0.90,
@@ -280,12 +310,14 @@ fn a_line_newreno_random_loss_matches_mathis_formula_within_30_percent() {
   if cfg!(miri) {
     let bps = simulate(
       CongestionAlgorithm::NewReno,
-      10_000_000,
-      10,
-      64,
-      0.01,
-      2,
-      1,
+      LineSpec {
+        rate_bps: 10_000_000,
+        rtt_ms: 10,
+        buf_pkts: 64,
+        loss_prob: 0.01,
+        secs: 2,
+        skip_secs: 1,
+      },
       1,
     );
     assert!(bps > 0.0);
@@ -298,13 +330,15 @@ fn a_line_newreno_random_loss_matches_mathis_formula_within_30_percent() {
     for seed in 1..=3u64 {
       sum += simulate(
         CongestionAlgorithm::NewReno,
-        rate,
-        rtt_ms,
-        1_000_000,
-        p,
-        40,
+        LineSpec {
+          rate_bps: rate,
+          rtt_ms,
+          buf_pkts: 1_000_000,
+          loss_prob: p,
+          secs: 40,
+          skip_secs: 10,
+        },
         seed,
-        10,
       );
     }
     let avg = sum / 3.0;
