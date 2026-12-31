@@ -59,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "POST /items failed (kind={:?}, safe_to_retry={safe}): {err}",
         err.kind()
       );
-      return Err(Box::new(err));
+      return Err(err.into());
     }
   }
 
