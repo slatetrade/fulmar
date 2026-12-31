@@ -505,9 +505,11 @@ pub const DEFAULT_DIR: &str = ".rfc-cache";
 /// of it against. `http-semantics` reads that field, so the rule it implements
 /// is RFC 4647 §2.1's `language-range   = (1*8ALPHA *("-" 1*8alphanum)) / "*"`
 /// and is gradeable only against RFC 4647.
+/// `http-semantics::alt_svc` reads RFC 7838's `Alt-Svc` field, so RFC 7838 is
+/// fetched here for quotations of its rules.
 const FETCHED: &[u32] = &[
-  822, 1950, 1951, 1952, 2045, 2046, 2183, 3986, 4647, 5322, 6454, 6455, 7578, 7692, 8187, 8259,
-  8441, 8470, 9110, 9111, 9112, 9113, 9114, 9220,
+  822, 1950, 1951, 1952, 2045, 2046, 2183, 3986, 4647, 5322, 6454, 6455, 7578, 7692, 7838, 8187,
+  8259, 8441, 8470, 9110, 9111, 9112, 9113, 9114, 9220,
 ];
 
 /// The untriaged backlog, per file, as it stands — and the whole of what makes
