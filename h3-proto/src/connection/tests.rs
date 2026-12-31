@@ -403,9 +403,14 @@ enum Side {
 
 impl<Mo: Mode> Harness<Mo> {
   fn new() -> Self {
+    Self::with(Limits::new())
+  }
+
+  /// Both sides with these limits.
+  fn with(limits: Limits) -> Self {
     Self {
-      client: Driven::new(Limits::new()),
-      server: Driven::new(Limits::new()),
+      client: Driven::new(limits),
+      server: Driven::new(limits),
       next_client_uni: 2,
       next_server_uni: 3,
       next_request: 0,
@@ -16698,6 +16703,9 @@ fn h3_connect_ip_capsule_fallback_over_data_stream() {
 
 // ── RFC 9114 Server Push ─────────────────────────────────────────────────────
 
+/// The default limits, with as many pushes as there can be.
+const WITH_PUSH: Limits = Limits::new().with_max_pushes(64);
+
 const PUSH_PROMISE_GET: &[(&str, &str)] = &[
   (":method", "GET"),
   (":scheme", "https"),
@@ -16736,8 +16744,8 @@ fn push_promise_frame(push_id: u64, headers: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn setup_general_pair_for_push() -> (Connection<Client, General>, Connection<Server, General>) {
-  let mut client = Connection::<Client, General>::new(Limits::new());
-  let mut server = Connection::<Server, General>::new(Limits::new());
+  let mut client = Connection::<Client, General>::new(WITH_PUSH);
+  let mut server = Connection::<Server, General>::new(WITH_PUSH);
   client.start().unwrap();
   server.start().unwrap();
   let mut sc = [0u8; 512];
@@ -18233,8 +18241,8 @@ fn qpack_dynamic_goaway_promise_rollback_and_fair_stall_scheduling() {
   // Withdrawing an unstarted dynamic PUSH_PROMISE on peer GOAWAY must roll
   // back ONLY that promise's encoder record while keeping the later queued
   // dynamic response on the same request stream aligned with SectionAck.
-  let mut client = Connection::<Client, General>::new(Limits::new().with_qpack(4096, 4, 4096));
-  let mut server = Connection::<Server, General>::new(Limits::new().with_qpack(4096, 4, 4096));
+  let mut client = Connection::<Client, General>::new(WITH_PUSH.with_qpack(4096, 4, 4096));
+  let mut server = Connection::<Server, General>::new(WITH_PUSH.with_qpack(4096, 4, 4096));
   client.start().unwrap();
   server.start().unwrap();
 
@@ -18497,7 +18505,7 @@ fn qpack_dynamic_stale_unblock_rejected_cancel_and_deferred_fin_parity() {
   // No stale StreamUnblocked after a direct replay and the push FIN; an ignored push
   // emits StreamCancellation; and an errored deferred FIN on a client push stream
   // retires the push and frees its uni slot without STOP_SENDING.
-  let mut client = Connection::<Client, General>::new(Limits::new().with_qpack(4096, 4, 4096));
+  let mut client = Connection::<Client, General>::new(WITH_PUSH.with_qpack(4096, 4, 4096));
   client.start().unwrap();
   let c_ctrl = StreamId::new(2);
   let c_enc = StreamId::new(6);
@@ -18638,7 +18646,7 @@ fn qpack_dynamic_split_push_reset_wrap_replay_and_untransmitted_section_ack() {
   let mut sc = [0u8; 4096];
 
   // 1) Reset during a split Push ID varint must emit QPACK StreamCancellation.
-  let mut client = Connection::<Client, General>::new(Limits::new().with_qpack(4096, 4, 4096));
+  let mut client = Connection::<Client, General>::new(WITH_PUSH.with_qpack(4096, 4, 4096));
   client.start().unwrap();
   let c_ctrl = StreamId::new(2);
   let c_enc = StreamId::new(6);
@@ -18933,7 +18941,7 @@ fn qpack_dynamic_purge_completion_deferred_fin_push_leak_and_fairness() {
   // with NO STOP_SENDING,
   // and untracked server uni reset before first byte emits StreamCancellation!
   {
-    let mut cli = Connection::<Client, General>::new(Limits::new().with_qpack(4096, 4, 4096));
+    let mut cli = Connection::<Client, General>::new(WITH_PUSH.with_qpack(4096, 4, 4096));
     cli.start().unwrap();
     let c_ctrl = StreamId::new(2);
     let c_enc = StreamId::new(6);
@@ -19483,8 +19491,8 @@ fn blocked_stream_returns_blocked_and_replays_200kib_body() {
 fn unrelated_stream_reset_and_cancel_push_preserve_provisional_ack() {
   let mut sc = [0u8; 4096];
   let setup_pair = || {
-    let mut cli = Connection::<Client, General>::new(Limits::new().with_qpack(4096, 4, 4096));
-    let mut svr = Connection::<Server, General>::new(Limits::new().with_qpack(4096, 4, 4096));
+    let mut cli = Connection::<Client, General>::new(WITH_PUSH.with_qpack(4096, 4, 4096));
+    let mut svr = Connection::<Server, General>::new(WITH_PUSH.with_qpack(4096, 4, 4096));
     cli.start().unwrap();
     svr.start().unwrap();
     cli.provide_stream(StreamRole::ControlOut, StreamId::new(2));
@@ -21496,7 +21504,7 @@ fn drop_path_and_qpack_blocked_stream_enforce_content_length() {
 
 #[test]
 fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses() {
-  let mut h = Harness::<General>::new();
+  let mut h = Harness::<General>::with(WITH_PUSH);
   h.exchange_settings();
 
   // 1) Outbound request: duplicate/bad CL refused; short trailers/finish & long DATA refused.
@@ -22571,7 +22579,7 @@ mod qpack_loop_properties {
 /// A client with dynamic QPACK and push enabled up to 8 that has read the server's
 /// control SETTINGS (stream 3) and encoder stream preamble (stream 7).
 fn fin_verdict_dynamic_client() -> Connection<Client, General> {
-  let mut c = Connection::<Client, General>::new(Limits::new().with_qpack(4096, 4, 4096));
+  let mut c = Connection::<Client, General>::new(WITH_PUSH.with_qpack(4096, 4, 4096));
   c.start().unwrap();
   c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
   c.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
@@ -23025,7 +23033,7 @@ fn withdrawn_last_promise_cancels_its_push_id_and_credit_moves_on() {
   }
   assert!(!client.is_failed());
   assert_eq!(
-    client.set_max_push_id(crate::MAX_TRACKED_PUSHES as u64),
+    client.set_max_push_id(crate::limits::MAX_PUSHES as u64),
     Ok(())
   );
 }

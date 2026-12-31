@@ -292,7 +292,7 @@ fn no_call_waits_in_silence() {
   let get = &GET_REQUEST[..];
   let mut out = Vec::new();
   let at = |n: u64| StreamId::new(4 * n);
-  let mut c = Connection::<Client, General>::new(Limits::new());
+  let mut c = Connection::<Client, General>::new(WITH_PUSH);
   c.enable_h3_datagram(1200).expect("before start");
   let _ = start_and_open_setup(&mut c, 2);
   c.set_peer_max_datagram_size(Some(1200));
@@ -339,7 +339,7 @@ fn no_call_waits_in_silence() {
     ]
   );
 
-  let mut s = alone::<Server, General>(Limits::new());
+  let mut s = alone::<Server, General>(WITH_PUSH);
   see_request(&mut s, at(0), get);
   see_request(&mut s, at(1), get);
   let ok = &[(":status", "200")][..];

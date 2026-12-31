@@ -77,9 +77,6 @@ pub use origin::{OriginError, OriginIter, PeerOrigins};
 /// RFC 9114 §4.6 / §6.2.2 / §7.2.3 / §7.2.5 / §7.2.7 Server Push state tracking.
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 pub(crate) mod push;
-cfg_heap! {
-  pub use push::MAX_TRACKED_PUSHES;
-}
 
 /// RFC 9297 HTTP Datagrams over HTTP/3 and Quarter Stream ID framing.
 pub mod datagram;

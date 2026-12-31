@@ -360,7 +360,9 @@ enables it:
 
 ### Server Push
 
-Server Push is opt-in and available on `General` connections:
+Server Push is opt-in and available on `General` connections whose limits allow it:
+`Limits::with_max_pushes` says how many may be under way at once, up to 64, and none by
+default.
 
 - **Client**: call `set_max_push_id(max_push_id)` after `start()` to permit
   pushes `0..=max_push_id` (monotonic — values cannot decrease). Inbound
@@ -369,10 +371,9 @@ Server Push is opt-in and available on `General` connections:
   unidirectional push streams (`0x01`) surface as `Event::PushStream(stream_id)`
   (query `push_id_of(stream_id)` / `push_stream_of(push_id)`). Call
   `cancel_push(push_id)` to send `CANCEL_PUSH` and abort any matching inbound
-  push stream. At most `MAX_TRACKED_PUSHES` (64) concurrent push entries are
-  tracked; push streams leave the table once their header has been parsed, and
-  excess concurrent streams are refused with `H3_REQUEST_CANCELLED` rather than
-  closing the connection.
+  push stream. Push streams leave the table of unidirectional streams once their header
+  has been parsed, and excess concurrent streams are refused with
+  `H3_REQUEST_CANCELLED` rather than closing the connection.
 - **Server**: watch `Event::MaxPushId(id)` / `peer_max_push_id()`, send
   promises on open client request streams via `send_push_promise`, open each
   promised unidirectional stream via `open_push_stream(stream_id, push_id)`,

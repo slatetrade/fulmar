@@ -3,6 +3,9 @@
 
 use crate::qpack::{MAX_DYNAMIC_TABLE_CAPACITY, MAX_QPACK_BLOCKED_STREAMS, SectionLimits};
 
+/// The most pushes that can be under way at once.
+pub(crate) const MAX_PUSHES: usize = 64;
+
 /// The bounds of a [`Connection`](crate::Connection), given to it when it is made.
 ///
 /// Every `with_` function takes a number that cannot be for the nearest one that can.
@@ -20,13 +23,14 @@ pub struct Limits {
   qpack_blocked: u64,
   qpack_encoder: usize,
   max_streams: u32,
+  max_pushes: usize,
   max_events: usize,
   max_aborts: usize,
 }
 
 impl Limits {
   /// Field sections of up to 65,536 octets and 512 lines, no dynamic table, 100 streams,
-  /// 8 events and 4 aborts.
+  /// no server push, 8 events and 4 aborts.
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -35,6 +39,7 @@ impl Limits {
       qpack_blocked: 0,
       qpack_encoder: 0,
       max_streams: 100,
+      max_pushes: 0,
       max_events: 8,
       max_aborts: 4,
     }
@@ -97,6 +102,21 @@ impl Limits {
     self
   }
 
+  /// How many server pushes may be under way at once (RFC 9114 §4.6), up to 64. Without a
+  /// number there is no push: it is 0, a client cannot allow one with
+  /// [`set_max_push_id`](crate::Connection::set_max_push_id), and a server cannot promise
+  /// one with [`send_push_promise`](crate::Connection::send_push_promise).
+  ///
+  /// A client allows push IDs up to so many above those that are over, and a server has so
+  /// many promised that are not over. One more is
+  /// [`H3Error::ExcessiveLoad`](crate::H3Error::ExcessiveLoad) for the caller. Pushes do not
+  /// count as [streams](Self::with_max_streams).
+  #[inline]
+  pub const fn with_max_pushes(mut self, pushes: usize) -> Self {
+    self.max_pushes = between(pushes, 0, MAX_PUSHES);
+    self
+  }
+
   /// How many events may wait for [`poll_event`](crate::Connection::poll_event), at least
   /// one. A connection stops in front of a frame whose event finds no place, and takes it
   /// when the driver has made one (see [`Frames::taken`](crate::Frames::taken)).
@@ -152,6 +172,12 @@ impl Limits {
   #[inline]
   pub const fn max_streams(&self) -> u32 {
     self.max_streams
+  }
+
+  /// How many server pushes may be under way at once.
+  #[inline]
+  pub const fn max_pushes(&self) -> usize {
+    self.max_pushes
   }
 
   /// How many events may wait.

@@ -451,7 +451,10 @@ struct Sim {
 impl Sim {
   fn new(seed: u64, dynamic: bool) -> Self {
     let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ u64::from(dynamic));
-    let mut limits = [Limits::new(); 2];
+    let mut limits = [(); 2].map(|()| {
+      let pushes = rng.pick(&[64, 64, 64, 3, 1, 0]);
+      Limits::new().with_max_pushes(pushes)
+    });
     if dynamic {
       for side in &mut limits {
         if rng.chance(4, 5) {

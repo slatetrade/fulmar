@@ -200,10 +200,11 @@ impl HeapExtras {
     self.push.as_deref()
   }
 
-  fn push_mut(&mut self) -> &mut crate::push::PushTracker {
+  /// The tracker, made for up to `places` pushes if it is not here yet.
+  fn push_mut(&mut self, places: usize) -> &mut crate::push::PushTracker {
     self
       .push
-      .get_or_insert_with(|| Box::new(crate::push::PushTracker::new()))
+      .get_or_insert_with(|| Box::new(crate::push::PushTracker::new(places)))
   }
 
   fn qpack_ref(&self) -> Option<&qpack::DynamicQpack> {
@@ -3713,6 +3714,8 @@ pub struct Connection<Ro: Role, Mo: Mode = Tunnel> {
   tunnel_id: Option<StreamId>,
   /// The largest field section that is taken from the peer.
   section_limits: SectionLimits,
+  /// [`Limits::with_max_pushes`].
+  max_pushes: usize,
   /// Role → stream id for the streams *we* open (outbound uni streams) and the
   /// bidirectional request stream; index by [`StreamRole::index`]. Inbound uni
   /// streams the peer opens are tracked in `uni` instead.
@@ -3924,6 +3927,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       settings_local,
       settings_peer: None,
       section_limits: limits.section(),
+      max_pushes: limits.max_pushes(),
       streams: Streams::new(limits.max_streams()),
       tunnel_id: None,
       roles: [None; ROLE_COUNT],
@@ -4050,10 +4054,11 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// Lazily allocates and returns a mutable reference to the Server Push
   /// tracker.
   fn push_mut(&mut self) -> &mut crate::push::PushTracker {
+    let places = self.max_pushes;
     self
       .extras
       .get_or_insert_with(|| Box::new(HeapExtras::new()))
-      .push_mut()
+      .push_mut(places)
   }
 
   /// Clears any active/unflushed push-stream binding for `id` in the push
@@ -6176,10 +6181,10 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// push streams never occupy the 16-slot unknown/critical `uni` table.
   /// Returns `Ok(true)` when a live push stream entry was inserted (caller
   /// should drive remaining bytes via `handle_request`), `Ok(false)` when the
-  /// push was already cancelled / post-GOAWAY / over the 64-stream cap (late
-  /// bytes absorbed via `ignored_push_streams` and
-  /// `STOP_SENDING(H3_REQUEST_CANCELLED)` recorded), or `Err(H3Error)` on a
-  /// connection-fatal violation (`H3_ID_ERROR`).
+  /// push was already cancelled / post-GOAWAY / over the cap for open streams (late
+  /// bytes absorbed via `ignored_push_streams`, and
+  /// `STOP_SENDING(H3_REQUEST_CANCELLED)` recorded while there is a place for it), or
+  /// `Err(H3Error)` on a connection-fatal violation (`H3_ID_ERROR`).
   fn open_inbound_push_stream(&mut self, id: StreamId, push_id: u64) -> Result<bool, H3Error> {
     let _ = self.take_uni_state(id);
     let prov_max = self.last_tx == LastTransmit::Ring && self.tx.provisional_front_max_push_id();
@@ -6199,18 +6204,15 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       .local_goaway
       .get()
       .is_some_and(|limit| push_id >= limit);
-    let at_open_cap = self
-      .push_ref()
-      .is_some_and(|p| p.active_push_stream_count() >= crate::push::MAX_TRACKED_PUSHES);
-    let outcome = self.push_mut().record_client_push_stream_with_limit(
-      push_id,
-      id,
-      accepted && !at_open_cap,
-      max_push_id,
-    )?;
+    let push = self.push_mut();
+    let has_room = push.has_room_for_stream();
+    let outcome =
+      push.record_client_push_stream_with_limit(push_id, id, accepted && has_room, max_push_id)?;
     if outcome == crate::push::PushStreamOutcome::AlreadyCancelled {
-      self.push_mut().record_ignored_push_stream(id);
-      self.queue_push_abort(id, true);
+      push.record_ignored_push_stream(id);
+      if push.may_stop_late() {
+        self.queue_push_abort(id, true);
+      }
       if let Some(q) = self.qpack_mut() {
         q.decoder.on_stream_cancelled(id)?;
       }
@@ -6810,8 +6812,8 @@ impl<Ro: Role> Connection<Ro, General> {
   ///   `push_id` exceeds the active `MAX_PUSH_ID`;
   /// - [`Error::WouldBlock`] until `ControlOut` is provided or while the
   ///   transmit ring is full;
-  /// - [`Error::Protocol`]`(`[`H3Error::ExcessiveLoad`]`)` if the push tracker
-  ///   has reached `MAX_TRACKED_PUSHES`.
+  /// - [`Error::Protocol`]`(`[`H3Error::ExcessiveLoad`]`)` if there are as many pushes
+  ///   under way as [`Limits::with_max_pushes`] allows.
   pub fn cancel_push(&mut self, push_id: u64) -> Result<(), Error> {
     self.reconcile_qpack_decoder_error();
     self.reconcile_pending_resets();
@@ -8969,11 +8971,11 @@ impl Connection<Client, General> {
   /// (`<= varint::MAX`); a smaller value is rejected locally with
   /// [`Error::Protocol`]`(`[`H3Error::IdError`]`)`.
   ///
-  /// The tracker maintains a rolling window of [`MAX_TRACKED_PUSHES`](crate::MAX_TRACKED_PUSHES)
-  /// (64) unretired Push IDs above the retired watermark. Raising `max_push_id`
-  /// past that 64-ID window (or while 64 push events/aborts await polling)
+  /// There is a window of [`Limits::with_max_pushes`] push IDs above those that are over.
+  /// Raising `max_push_id` past it (or while as many push events or aborts await polling)
   /// returns [`Error::Protocol`]`(`[`H3Error::ExcessiveLoad`]`)`; retry once
-  /// earlier pushes finish or are cancelled and events/transmits are drained.
+  /// earlier pushes finish or are cancelled and events/transmits are drained. **The limits
+  /// allow none unless they are given a number,** and then every call fails like this.
   ///
   /// Returns [`Error::Closed`] before `start` or once closing/failed, and
   /// [`Error::WouldBlock`] until `ControlOut` is provided or while the transmit
@@ -8988,7 +8990,7 @@ impl Connection<Client, General> {
         .check_local_max_push_id(max_push_id)
         .map_err(Error::Protocol)?;
     } else {
-      let window = u64::try_from(crate::push::MAX_TRACKED_PUSHES).unwrap_or(u64::MAX);
+      let window = u64::try_from(self.max_pushes).unwrap_or(u64::MAX);
       if max_push_id > varint::MAX {
         return Err(Error::Protocol(H3Error::IdError));
       }
@@ -9456,6 +9458,10 @@ impl Connection<Server, General> {
   /// A promise that is withdrawn before it was written has spent its push ID:
   /// if a reset of `request_stream` discards the only promise of `push_id`, that
   /// ID cannot be promised again.
+  ///
+  /// With as many pushes under way as [`Limits::with_max_pushes`] allows, which is none
+  /// unless it is given a number, a new `push_id` is
+  /// [`Error::Protocol`]`(`[`H3Error::ExcessiveLoad`]`)`.
   pub fn send_push_promise<H: Headers + ?Sized>(
     &mut self,
     request_stream: StreamId,
@@ -9494,6 +9500,10 @@ impl Connection<Server, General> {
     };
     if push_id > max_push_id {
       return Err(Error::Protocol(H3Error::IdError));
+    }
+    // The first promise makes the tracker, which has a place for it if there may be one.
+    if self.max_pushes == 0 {
+      return Err(Error::Protocol(H3Error::ExcessiveLoad));
     }
     if self.push_ref().is_some_and(|p| p.is_cancelled(push_id)) {
       return Err(Error::Closed);

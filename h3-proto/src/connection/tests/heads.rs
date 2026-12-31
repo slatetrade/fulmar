@@ -681,7 +681,7 @@ fn other_sections_stay_as_they_are() {
   );
   assert!(!s.is_failed());
   // A promise.
-  let mut c = started::<Client>(Limits::new(), &[]);
+  let mut c = started::<Client>(WITH_PUSH, &[]);
   c.set_max_push_id(4).expect("push is on");
   c.open_request(REQUEST, &GET_REQUEST[..])
     .expect("a request");
