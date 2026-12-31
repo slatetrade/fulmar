@@ -75,7 +75,7 @@ static BODY: [u8; SMALL_BODY] = [b'b'; SMALL_BODY];
 /// The answer of a call that a core does not have.
 struct Absent;
 
-/// The calls that a core may not have. One that the connection has itself comes before these.
+/// The calls that a core may not have. One that a type has itself comes before these.
 trait Missing {
   fn configure_qpack(&mut self, _: usize, _: u64, _: usize) -> Absent {
     Absent
@@ -97,6 +97,13 @@ trait Missing {
 
   fn taken(&self) -> Option<usize> {
     None
+  }
+
+  fn with_max_streams(self, _: u32) -> Self
+  where
+    Self: Sized,
+  {
+    self
   }
 }
 
@@ -208,7 +215,9 @@ macro_rules! started {
     let bounds = {
       #[allow(unused_imports, clippy::wildcard_imports)]
       use h3_proto::*;
-      Limits::new().with_qpack($table, $blocked, $encoder)
+      Limits::new()
+        .with_qpack($table, $blocked, $encoder)
+        .with_max_streams(1_000)
     };
     let mut conn: Connection<$role, General> = (Connection::<$role, General>::new).make(bounds);
     let _ = conn.configure_qpack($table, $blocked, $encoder).there();
@@ -424,6 +433,9 @@ pub(super) fn streams(n: usize, region: &mut Region<'_>) {
     next = first + 4 * n as u64;
     read
   };
+  // A hash map of which less than half is used makes room in place. Else it would ask for more
+  // at some moment, which its keys decide.
+  run(4 * n);
   assert_eq!(run(n), n * octets, "perf: every head is read");
   region(&mut || {
     black_box(run(black_box(n)));
