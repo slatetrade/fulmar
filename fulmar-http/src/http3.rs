@@ -227,9 +227,7 @@ impl Http3 {
     .await;
     let now = LazyTimer::<R>::now();
     match end {
-      Ok(connection)
-        if self.known.is_blocked(&to, now) || self.known.network() != target.network =>
-      {
+      Ok(connection) if !self.known.still_same_place(&to, now, target) => {
         drop(connection);
       }
       Ok(connection) => {

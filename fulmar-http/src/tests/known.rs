@@ -443,3 +443,24 @@ fn the_memory_is_bounded() {
     assert!(known.has_entry(o), "recent {o} must remain");
   }
 }
+
+#[test]
+fn still_same_place_rejects_clear_and_new_port() {
+  let known = Known::new(Vec::new());
+  let to = origin("https://one.example");
+  let t0 = Instant::now();
+
+  known.learn(&to, &fields(&[("alt-svc", r#"h3=":8443"; ma=3600"#)]), t0);
+  let target = known.place(&to, t0).unwrap();
+  assert!(known.still_same_place(&to, t0, target));
+
+  // Changing to a different port invalidates the old target.
+  known.learn(&to, &fields(&[("alt-svc", r#"h3=":9443"; ma=3600"#)]), t0);
+  assert!(!known.still_same_place(&to, t0, target));
+  let target2 = known.place(&to, t0).unwrap();
+  assert!(known.still_same_place(&to, t0, target2));
+
+  // `clear` invalidates the active target.
+  known.learn(&to, &fields(&[("alt-svc", "clear")]), t0);
+  assert!(!known.still_same_place(&to, t0, target2));
+}

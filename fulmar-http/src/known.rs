@@ -316,6 +316,27 @@ impl Known {
     }
   }
 
+  /// Returns whether `Known` still names the exact same active, unblocked `target` for `to`.
+  pub(crate) fn still_same_place(&self, to: &Origin, now: Instant, target: Target) -> bool {
+    let entries = self.lock();
+    if entries.network != target.network {
+      return false;
+    }
+    let Some(entry) = entries.map.get(to) else {
+      return false;
+    };
+    if entry.is_blocked(now) {
+      return false;
+    }
+    let Some(place) = entry.place.as_ref() else {
+      return false;
+    };
+    if place.said.as_ref().is_some_and(|s| now >= s.until) {
+      return false;
+    }
+    place.port == target.port && place.said.is_some() == target.is_alternative
+  }
+
   pub(crate) fn is_blocked(&self, to: &Origin, now: Instant) -> bool {
     self.lock().map.get(to).is_some_and(|e| e.is_blocked(now))
   }

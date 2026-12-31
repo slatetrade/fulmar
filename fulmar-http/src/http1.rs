@@ -404,10 +404,17 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
       return Box::pin(async move {
         let (connection, other) = match race.await? {
           Won::Quic(connection) => {
-            return Ok(Established::Shared(SharedClient::H3(
-              connection,
-              Found::new(&to, target),
-            )));
+            if h3
+              .known
+              .still_same_place(&to, LazyTimer::<N::Runtime>::now(), target)
+            {
+              return Ok(Established::Shared(SharedClient::H3(
+                connection,
+                Found::new(&to, target),
+              )));
+            }
+            drop(connection);
+            return Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed));
           }
           Won::Tcp(connection, other) => (connection, other),
         };

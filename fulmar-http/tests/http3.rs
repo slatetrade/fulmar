@@ -733,6 +733,7 @@ impl Tcp {
     let (dies, delay, closes) = (setup.tcp == OverTcp::Dies, setup.tcp_delay, setup.closes);
     let tcp_status = setup.tcp_status;
     let custom_alt_svc = setup.alt_svc.clone();
+    let dynamic_alt_svc = setup.dynamic_alt_svc.clone();
     let alt_svc_once = setup.alt_svc_once;
     let hold_tcp = setup.hold_tcp.clone();
     let alt_svc_sent = Arc::new(AtomicBool::new(false));
@@ -742,6 +743,7 @@ impl Tcp {
       let handler = move |exchange: Exchange<TokioNet>| {
         let (book, dead) = (Arc::clone(&book), Arc::clone(&dead));
         let custom_alt_svc = custom_alt_svc.clone();
+        let dynamic_alt_svc = dynamic_alt_svc.clone();
         let hold_tcp = hold_tcp.clone();
         let alt_svc_sent = Arc::clone(&alt_svc_sent);
         async move {
@@ -788,6 +790,11 @@ impl Tcp {
           let mut answer = Response::new(tcp_status).with_body(number.to_string());
           if let Some(alt) = custom_alt_svc
             && (!alt_svc_once || !alt_svc_sent.swap(true, Ordering::AcqRel))
+          {
+            answer = answer.with_field("alt-svc", alt).unwrap();
+          }
+          if let Some(ref dynamic) = dynamic_alt_svc
+            && let Some(alt) = dynamic.lock().unwrap().clone()
           {
             answer = answer.with_field("alt-svc", alt).unwrap();
           }
@@ -958,6 +965,9 @@ struct Setup {
   advertise_alt_svc: bool,
   /// Explicit `alt-svc` header appended by TCP handler (may contain `{port}` placeholder).
   alt_svc: Option<String>,
+  /// Dynamic `Alt-Svc` header read on each TCP answer (tests can switch it mid-flight, e.g. to
+  /// `"clear"` or another port while a QUIC dial is paused).
+  dynamic_alt_svc: Option<Arc<Mutex<Option<String>>>>,
   /// Send `alt_svc` only on the first TCP answer.
   alt_svc_once: bool,
   /// Hold the body of this request number open on TCP until notified.
@@ -981,6 +991,7 @@ impl Default for Setup {
       alt_port: false,
       advertise_alt_svc: false,
       alt_svc: None,
+      dynamic_alt_svc: None,
       alt_svc_once: false,
       hold_tcp: None,
       goaway_on_connect: false,
@@ -3880,4 +3891,69 @@ async fn a_burst_behind_http1_alt_svc() {
   }))
   .await;
   assert_eq!(burst3, [answer(200, Version::H3); 10]);
+}
+
+/// A dial that was already under way when `Alt-Svc: clear` or a newer port arrived must not be
+/// offered into the pool once it finishes.
+#[tokio::test]
+async fn in_flight_dial_dropped_after_clear_or_new_place() {
+  for replacement in ["clear".to_owned(), r#"h3=":9999"; ma=3600"#.to_owned()] {
+    let dynamic_alt_svc = Arc::new(Mutex::new(None));
+    let world = World::new(Setup {
+      alt_port: true,
+      dynamic_alt_svc: Some(Arc::clone(&dynamic_alt_svc)),
+      ..Setup::default()
+    });
+    let udp_port = world.udp_port;
+    *dynamic_alt_svc.lock().unwrap() = Some(format!(r#"h3=":{udp_port}"; ma=3600"#));
+
+    let client = ClientHandle::new(world.alt_svc_options()).unwrap();
+    // 1. Learn `udp_port` over HTTP/2.
+    let n1 = world.number();
+    assert_eq!(
+      hear(n1, client.send_request(world.get(n1)).await).await,
+      answer(200, Version::H2)
+    );
+
+    // 2. Pause QUIC handshakes in the relay, then make request 2 start a background dial to
+    // `udp_port` while switching the TCP answer to `clear` (or a newer port).
+    world.path.set_gate(Gate::Hold);
+    *dynamic_alt_svc.lock().unwrap() = None;
+    let n2 = world.number();
+    assert_eq!(
+      hear(n2, client.send_request(world.get(n2)).await).await,
+      answer(200, Version::H2)
+    );
+    eventually("background QUIC dial started and paused", || {
+      world.path.arrived() > 0
+    })
+    .await;
+
+    // 3. Deliver `clear` (or the newer port) over TCP while the old dial is still in flight.
+    *dynamic_alt_svc.lock().unwrap() = Some(replacement.clone());
+    let n3 = world.number();
+    assert_eq!(
+      hear(n3, client.send_request(world.get(n3)).await).await,
+      answer(200, Version::H2)
+    );
+
+    // 4. Release the relay so the old QUIC dial finishes its handshake: `late` must discard it
+    // instead of offering it into the pool.
+    world.path.set_gate(Gate::Open);
+    eventually("old QUIC handshake completed at server", || {
+      world.book.connected() >= 1
+    })
+    .await;
+    sleep(ms(100)).await;
+    assert_eq!(
+      client.stats().shared(),
+      1,
+      "only the HTTP/2 connection may sit in the pool after `{replacement}`"
+    );
+    let n4 = world.number();
+    assert_eq!(
+      hear(n4, client.send_request(world.get(n4)).await).await,
+      answer(200, Version::H2)
+    );
+  }
 }
