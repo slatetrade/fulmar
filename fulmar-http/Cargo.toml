@@ -36,7 +36,7 @@ smol = [
 ]
 blocking = ["fulmar-h1/blocking", "fulmar-net/blocking"]
 h2 = ["dep:fulmar-h2"]
-# For a client, and with one of the TLS features below: QUIC cannot run without one.
+# With one of the TLS features below: QUIC cannot run without one.
 h3 = ["h2", "dep:fulmar-h3"]
 # TLS, with the crypto provider aws-lc-rs or ring. With both on, the default
 # configurations choose aws-lc-rs.
@@ -60,7 +60,12 @@ platform-roots = [
   "fulmar-reactor?/platform-roots",
 ]
 decompress = ["http-semantics/decompress"]
-websocket = ["fulmar-h1/websocket", "fulmar-h2?/websocket", "dep:fulmar-reactor"]
+websocket = [
+  "fulmar-h1/websocket",
+  "fulmar-h2?/websocket",
+  "fulmar-h3?/websocket",
+  "dep:fulmar-reactor",
+]
 http = ["fulmar-proto/http"]
 tracing = [
   "fulmar-trace/tracing",

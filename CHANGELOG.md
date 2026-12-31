@@ -43,6 +43,7 @@
 - **`CONNECT` ignores `with_expect_continue(true)`:** `CONNECT` requests carry no message body, so `expect: 100-continue` is neither set internally nor emitted on the wire, preventing a `2xx` response from closing the client sending half.
 - **Bounded omitted-body draining on servers:** draining a `Body::channel` or `BodyWriter` attached to a `HEAD`, `204`, or `304` response is bounded to 32 KiB or 64 pieces per stream per owner round and requeued via the stream pull waker so a continuously writing handler cannot starve other streams on the connection.
 - **Hub state published ahead of answers:** the owner now publishes connection openness and stream capacity before handing over failed answers, so a pooled caller observing a failed answer on a draining connection immediately sees it as closed.
+
 ## `fulmar-h3` — sharded HTTP/3 server on several sockets
 
 ### Added
@@ -55,6 +56,15 @@
 
 - `Engine::<Server>::new` now rejects `shard >= config.shards()` with `ErrorKind::Internal` (`RetryClass::Unprocessed`), and `Engine::one` drops foreign datagrams longer than the endpoint's `max_udp_payload_size` (counting them in `Stats::foreign_dropped`).
 - `h3_engine_datagrams` fuzz target runs with two server shards to exercise `poll_foreign` and forwarded datagrams.
+
+## `fulmar-http` — serve HTTP/3 beside HTTP/2 and HTTP/1.1
+
+### Added
+
+- Opt-in `h3` feature on `fulmar-http` (and `fulmar-http?/h3` forwarding from `fulmar/h3`), adding HTTP/3 server support behind the existing `ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, `UpgradeError`, and `Upgraded` types without changing HTTP/1.1 or HTTP/2 builds when `h3` is off.
+- `serve_with_http3` to serve TCP (HTTP/1.1 and HTTP/2) and HTTP/3 side by side with one handler, one `stop`, one connection count (`max_connections` and `max_per_address`), and one `drain`, plus `From<fulmar_h3::ServerConnection> for ServerConnection<N>` for direct accept loops.
+- `ServerOptions::with_alt_svc` and `ServerOptions::alt_svc` to append `alt-svc: h3=":<port>"; ma=<seconds>` to HTTP/1.1 and HTTP/2 `respond`/`start` answers when not already present (omitted over HTTP/3, in `upgrade`/`inform`, and when port is `0`).
+- HTTP/3 endpoint support in `examples/http-serve.rs` and an `--alt-svc` upgrade check (`HTTP/2` -> `HTTP/3`) against `http-serve` in the `curl-h3` interoperability job.
 
 ## `fulmar-h3` — tunnels, and WebSocket over HTTP/3
 

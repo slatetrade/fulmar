@@ -86,6 +86,12 @@ pub use fulmar_proto::{
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
 pub use fulmar_reactor::{AcceptOptions, ServerRole, WebSocket};
 pub use options::ClientOptions;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+)]
+pub use server::serve_with_http3;
 pub use server::{
   BodyWriter, Exchange, Responder, ServeOptions, ServerConnection, ServerOptions, UpgradeError,
   Upgraded, serve,
