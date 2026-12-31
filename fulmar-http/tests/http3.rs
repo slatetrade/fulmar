@@ -2808,12 +2808,11 @@ async fn no_udp() {
 /// early has its answer when one has it that does not.
 #[tokio::test]
 async fn a_path_that_loses_large_packets() {
-  // On both ways, and on the way back alone. There the server has the first copy. Its answer is
-  // small and cannot be read before the handshake is over, but the race hears it, and gives HTTP/3
-  // its other 100 ms.
-  for (there, copies, more) in [
-    (1_000, &[Version::H2][..], ms(100)),
-    (usize::MAX, &[Version::H3, Version::H2], ms(200)),
+  // On both ways, and on the way back alone. There the server has the first copy, and the race
+  // hears small packets of it, with the mark and without. So HTTP/3 has its other 100 ms.
+  for (there, copies) in [
+    (1_000, &[Version::H2][..]),
+    (usize::MAX, &[Version::H3, Version::H2]),
   ] {
     let world = World::new(Setup {
       early: EarlyData::SafeOnly,
@@ -2834,7 +2833,7 @@ async fn a_path_that_loses_large_packets() {
     );
     assert_eq!(heard, answer(200, Version::H2), "{there}");
     assert_eq!(heard_plain, answer(200, Version::H2), "{there}");
-    assert!(took < took_plain + more, "{took:?}, {took_plain:?}");
+    assert!(took < took_plain + ms(100), "{took:?}, {took_plain:?}");
     assert_eq!(world.book.versions(first), copies, "{there}");
     assert_eq!(world.book.versions(second), [Version::H2], "{there}");
   }
