@@ -554,6 +554,25 @@ enum PlannedLine {
   Literal { never_index: bool },
 }
 
+/// Byte offsets of one header field staged inside [`QpackEncoder`]'s reusable
+/// staging buffers.
+#[derive(Clone, Copy)]
+struct StagedField {
+  name_start: usize,
+  name_end: usize,
+  val_start: usize,
+  val_end: usize,
+  never_index: bool,
+}
+
+/// Capacity ceiling kept warm on [`QpackEncoder`]'s reusable staging and scratch
+/// buffers so one oversized field section does not pin memory permanently.
+const MAX_SCRATCH_CAP: usize = 16_384;
+
+/// Maximum `free_refs` vector capacity kept warm for recycling across
+/// [`UnackedSection`] lifetimes.
+const MAX_RECYCLED_REFS_CAP: usize = 64;
+
 /// Contiguous outbound byte queue for a single QPACK unidirectional stream
 /// (`QpackEncOut` or `QpackDecOut`) matching `GoAwayTx`'s poll-advances and
 /// `consume_transmit` partial-write contract.
@@ -764,6 +783,15 @@ pub(crate) struct QpackEncoder {
   /// Bounded FIFO of peer-cancelled stream IDs remembered so subsequent encodes
   /// on those streams fall back to static-only encoding (RFC 9204 §2.2.2.2).
   cancelled_streams: VecDeque<StreamId>,
+  /// Reusable contiguous header staging and per-section scratch buffers to
+  /// avoid per-field and per-section heap allocations during dynamic encoding.
+  staged_names: std::string::String,
+  staged_values: Vec<u8>,
+  staged_fields: Vec<StagedField>,
+  plan_buf: Vec<PlannedLine>,
+  refs_buf: Vec<u64>,
+  enc_tmp: Vec<u8>,
+  free_refs: Vec<u64>,
   pub(crate) out: QpackOutBuf,
 }
 
@@ -790,6 +818,13 @@ impl QpackEncoder {
       pending_decoder_inc: 0,
       deferred_decoder_error: None,
       cancelled_streams: VecDeque::new(),
+      staged_names: std::string::String::new(),
+      staged_values: Vec::new(),
+      staged_fields: Vec::new(),
+      plan_buf: Vec::new(),
+      refs_buf: Vec::new(),
+      enc_tmp: Vec::new(),
+      free_refs: Vec::new(),
       out: QpackOutBuf::new(),
     }
   }
@@ -982,14 +1017,22 @@ impl QpackEncoder {
     };
     self.total_unacked_sections = self.total_unacked_sections.saturating_sub(1);
     self.total_unacked_refs = self.total_unacked_refs.saturating_sub(sec.refs.len());
-    for abs in sec.refs {
+    for &abs in &sec.refs {
       self.table.release_ref(abs);
     }
+    self.recycle_refs(sec.refs);
     self.table.note_acknowledged_ric(sec.ric);
     if queue.is_empty() {
       let _ = self.unacked.swap_remove(pos);
     }
     Ok(())
+  }
+
+  fn recycle_refs(&mut self, mut refs: Vec<u64>) {
+    if self.free_refs.capacity() == 0 && refs.capacity() <= MAX_RECYCLED_REFS_CAP {
+      refs.clear();
+      self.free_refs = refs;
+    }
   }
 
   fn apply_stream_cancellation(&mut self, id: StreamId, on_cancel: &mut impl FnMut(StreamId)) {
@@ -998,9 +1041,10 @@ impl QpackEncoder {
       self.total_unacked_sections = self.total_unacked_sections.saturating_sub(queue.len());
       for sec in queue {
         self.total_unacked_refs = self.total_unacked_refs.saturating_sub(sec.refs.len());
-        for abs in sec.refs {
+        for &abs in &sec.refs {
           self.table.release_ref(abs);
         }
+        self.recycle_refs(sec.refs);
       }
     }
     if !self.cancelled_streams.contains(&id) {
@@ -1222,9 +1266,10 @@ impl QpackEncoder {
     if let Some(sec) = queue.remove(sec_idx) {
       self.total_unacked_sections = self.total_unacked_sections.saturating_sub(1);
       self.total_unacked_refs = self.total_unacked_refs.saturating_sub(sec.refs.len());
-      for abs in sec.refs {
+      for &abs in &sec.refs {
         self.table.release_ref(abs);
       }
+      self.recycle_refs(sec.refs);
     }
     if queue.is_empty() {
       let _ = self.unacked.swap_remove(pos);
@@ -1285,19 +1330,109 @@ impl QpackEncoder {
     self.risky_stream_count() < self.peer_max_blocked_streams
   }
 
-  /// Whether inserting one more entry into the dynamic table respects the RFC
-  /// 9204 §4.5.1.1 `MaxEntries` wrap-around window (`insert_count - krc < MaxEntries`).
-  fn can_insert_within_window(&self) -> bool {
-    let wire_max_entries = self.peer_wire_max_cap.wrapping_shr(5);
-    let max_entries = self.table.max_entries().min(wire_max_entries);
-    if max_entries == 0 {
-      return false;
+  /// Stages a [`Headers`](crate::headers::Headers) supplier in a single traversal
+  /// into the encoder's reusable contiguous buffers while enforcing `max_decoded`
+  /// (`MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2) and our own ceiling.
+  pub(crate) fn stage_headers_with_limit<H: crate::headers::Headers + ?Sized>(
+    &mut self,
+    headers: &H,
+    max_decoded: Option<usize>,
+  ) -> Result<usize, EncodeError> {
+    let byte_ceiling = max_decoded.map_or(MAX_SENT_FIELD_SECTION_BYTES, |l| {
+      l.min(MAX_SENT_FIELD_SECTION_BYTES)
+    });
+    self.staged_names.clear();
+    self.staged_values.clear();
+    self.staged_fields.clear();
+    let mut decoded_size = 0usize;
+    let mut enc_err: Option<EncodeError> = None;
+    let staged_names = &mut self.staged_names;
+    let staged_values = &mut self.staged_values;
+    let staged_fields = &mut self.staged_fields;
+    let res = headers.for_each(&mut |field| {
+      if enc_err.is_some() {
+        return;
+      }
+      let n = field.name();
+      let v = field.value();
+      let Some(cost) = entry_size(n.len(), v.len()) else {
+        enc_err = Some(EncodeError::TooLarge);
+        return;
+      };
+      let Some(next) = decoded_size.checked_add(cost) else {
+        enc_err = Some(EncodeError::TooLarge);
+        return;
+      };
+      if next > byte_ceiling {
+        enc_err = Some(EncodeError::TooLarge);
+        return;
+      }
+      decoded_size = next;
+      let name_start = staged_names.len();
+      staged_names.push_str(n);
+      let name_end = staged_names.len();
+      let val_start = staged_values.len();
+      staged_values.extend_from_slice(v);
+      let val_end = staged_values.len();
+      staged_fields.push(StagedField {
+        name_start,
+        name_end,
+        val_start,
+        val_end,
+        never_index: field.never_index(),
+      });
+    });
+    if let Err(err) = res {
+      self.clear_and_trim_staging();
+      return Err(EncodeError::Supplier(err));
     }
-    self
-      .table
-      .insert_count()
-      .saturating_sub(self.table.known_received_count())
-      < max_entries
+    if let Some(err) = enc_err {
+      self.clear_and_trim_staging();
+      return Err(err);
+    }
+    Ok(decoded_size)
+  }
+
+  /// Conservative upper bound on the wire bytes needed to encode the currently
+  /// staged field section (a literal for every line plus the prefix).
+  pub(crate) fn staged_max_wire_len(&self) -> usize {
+    self.staged_fields.iter().fold(24usize, |room, field| {
+      room
+        .saturating_add(field.name_end.saturating_sub(field.name_start))
+        .saturating_add(field.val_end.saturating_sub(field.val_start))
+        .saturating_add(24)
+    })
+  }
+
+  fn clear_and_trim_staging(&mut self) {
+    self.staged_names.clear();
+    self.staged_values.clear();
+    self.staged_fields.clear();
+    if self.staged_names.capacity() > MAX_SCRATCH_CAP {
+      self.staged_names.shrink_to(MAX_SCRATCH_CAP);
+    }
+    if self.staged_values.capacity() > MAX_SCRATCH_CAP {
+      self.staged_values.shrink_to(MAX_SCRATCH_CAP);
+    }
+    if self.staged_fields.capacity() > 256 {
+      self.staged_fields.shrink_to(256);
+    }
+  }
+
+  fn trim_scratch(&mut self) {
+    self.clear_and_trim_staging();
+    self.plan_buf.clear();
+    self.refs_buf.clear();
+    self.enc_tmp.clear();
+    if self.plan_buf.capacity() > 256 {
+      self.plan_buf.shrink_to(256);
+    }
+    if self.refs_buf.capacity() > 256 {
+      self.refs_buf.shrink_to(256);
+    }
+    if self.enc_tmp.capacity() > MAX_SCRATCH_CAP {
+      self.enc_tmp.shrink_to(MAX_SCRATCH_CAP);
+    }
   }
 
   /// Encodes a pre-validated slice of [`OwnedHeaderField`]s into `out` using
@@ -1309,48 +1444,84 @@ impl QpackEncoder {
     pairs: &[OwnedHeaderField],
     out: &mut [u8],
   ) -> Result<usize, EncodeError> {
-    let (written, _) = self.encode_pairs_inner(stream_id, pairs, out, true)?;
+    self.staged_names.clear();
+    self.staged_values.clear();
+    self.staged_fields.clear();
+    for f in pairs {
+      let name_start = self.staged_names.len();
+      self.staged_names.push_str(&f.name);
+      let name_end = self.staged_names.len();
+      let val_start = self.staged_values.len();
+      self.staged_values.extend_from_slice(&f.value);
+      let val_end = self.staged_values.len();
+      self.staged_fields.push(StagedField {
+        name_start,
+        name_end,
+        val_start,
+        val_end,
+        never_index: f.never_index,
+      });
+    }
+    let (written, _) = self.encode_staged_inner(stream_id, out, true)?;
     Ok(written)
   }
 
-  /// Internal tracked twin returning `(bytes_written, rollback_token)` (`0`
-  /// when no dynamic section was committed, non-zero when an unstarted
-  /// `UnackedSection` awaiting `TxRing` completion was appended for `stream_id`).
-  pub(crate) fn encode_pairs_tracked(
+  /// Internal tracked twin encoding headers previously staged via
+  /// [`stage_headers_with_limit`](Self::stage_headers_with_limit), returning
+  /// `(bytes_written, rollback_token)` (`0` when no dynamic section was
+  /// committed, non-zero when an unstarted `UnackedSection` awaiting `TxRing`
+  /// completion was appended for `stream_id`).
+  pub(crate) fn encode_staged_tracked(
     &mut self,
     stream_id: Option<StreamId>,
-    pairs: &[OwnedHeaderField],
     out: &mut [u8],
   ) -> Result<(usize, u16), EncodeError> {
-    self.encode_pairs_inner(stream_id, pairs, out, false)
+    self.encode_staged_inner(stream_id, out, false)
   }
 
-  fn encode_pairs_inner(
+  fn encode_staged_static(&self, out: &mut [u8]) -> Result<(usize, u16), EncodeError> {
+    let map_q = |e: QpackError| match e {
+      QpackError::Buffer(_) => EncodeError::BufferExhausted,
+      other => EncodeError::Qpack(other),
+    };
+    let mut at = super::encode::encode_prefix(out).map_err(map_q)?;
+    for f in &self.staged_fields {
+      let name = self
+        .staged_names
+        .get(f.name_start..f.name_end)
+        .unwrap_or("");
+      let value = self
+        .staged_values
+        .get(f.val_start..f.val_end)
+        .unwrap_or(&[]);
+      at = super::encode::encode_line(out, at, name, value, f.never_index).map_err(map_q)?;
+    }
+    Ok((at, 0u16))
+  }
+
+  fn encode_staged_inner(
     &mut self,
     stream_id: Option<StreamId>,
-    pairs: &[OwnedHeaderField],
     out: &mut [u8],
     initially_transmitted: bool,
   ) -> Result<(usize, u16), EncodeError> {
-    let encode_static = |out: &mut [u8]| -> Result<(usize, u16), EncodeError> {
-      let map_q = |e: QpackError| match e {
-        QpackError::Buffer(_) => EncodeError::BufferExhausted,
-        other => EncodeError::Qpack(other),
-      };
-      let mut at = super::encode::encode_prefix(out).map_err(map_q)?;
-      for f in pairs {
-        at =
-          super::encode::encode_line(out, at, &f.name, &f.value, f.never_index).map_err(map_q)?;
-      }
-      Ok((at, 0u16))
-    };
+    let res = self.encode_staged_body(stream_id, out, initially_transmitted);
+    self.trim_scratch();
+    res
+  }
 
+  fn encode_staged_body(
+    &mut self,
+    stream_id: Option<StreamId>,
+    out: &mut [u8],
+    initially_transmitted: bool,
+  ) -> Result<(usize, u16), EncodeError> {
     let Some(id) = stream_id.filter(|id| {
       self.table.capacity() > 0
         && self.deferred_decoder_error.is_none()
         && !self.cancelled_streams.contains(id)
     }) else {
-      return encode_static(out);
+      return self.encode_staged_static(out);
     };
 
     // Enforce both per-stream and connection-wide unacked bounds; fall back
@@ -1358,7 +1529,7 @@ impl QpackEncoder {
     if self.total_unacked_sections >= MAX_TOTAL_UNACKED_SECTIONS
       || self.total_unacked_refs >= MAX_TOTAL_UNACKED_REFS
     {
-      return encode_static(out);
+      return self.encode_staged_static(out);
     }
     let existing_len = self
       .unacked
@@ -1370,7 +1541,7 @@ impl QpackEncoder {
       None => self.unacked.len() >= MAX_UNACKED_STREAMS,
     };
     if stream_saturated {
-      return encode_static(out);
+      return self.encode_staged_static(out);
     }
 
     let ref_budget = MAX_TOTAL_UNACKED_REFS.saturating_sub(self.total_unacked_refs);
@@ -1380,6 +1551,7 @@ impl QpackEncoder {
     } else {
       self.table.known_received_count()
     };
+    let peer_wire_max_cap = self.peer_wire_max_cap;
 
     // Stage dynamic table insertions and encoder-stream bytes so any Pass 2
     // framing failure (e.g. BufferExhausted) leaves encoder state unchanged.
@@ -1389,14 +1561,31 @@ impl QpackEncoder {
 
     // Pass 1: choose representation per line and optionally insert/duplicate
     // worthwhile non-static pairs into the dynamic table.
-    let mut plan: Vec<PlannedLine> = Vec::with_capacity(pairs.len());
-    let mut referenced_abs: Vec<u64> = Vec::new();
-    let half_cap = self.table.capacity().wrapping_shr(1);
+    let Self {
+      table,
+      out: enc_out,
+      pending_insert_ends,
+      staged_names,
+      staged_values,
+      staged_fields,
+      plan_buf,
+      refs_buf,
+      enc_tmp,
+      free_refs,
+      ..
+    } = self;
+    plan_buf.clear();
+    refs_buf.clear();
+    let half_cap = table.capacity().wrapping_shr(1);
 
-    for field in pairs {
-      let name = field.name.as_str();
+    for field in staged_fields.iter() {
+      let name = staged_names
+        .get(field.name_start..field.name_end)
+        .unwrap_or("");
       let nb = name.as_bytes();
-      let vb = field.value.as_slice();
+      let vb = staged_values
+        .get(field.val_start..field.val_end)
+        .unwrap_or(&[]);
       let static_name = static_table::find_name(name);
       let no_index = field.never_index || is_sensitive_header(name);
 
@@ -1404,21 +1593,21 @@ impl QpackEncoder {
         // RFC 9204 §7.1.3: never-indexed fields and built-in sensitive names
         // MUST use a literal representation with N=1 and MUST NOT be inserted.
         if let Some(sidx) = static_name {
-          plan.push(PlannedLine::StaticNameRef {
+          plan_buf.push(PlannedLine::StaticNameRef {
             idx: sidx,
             never_index: true,
           });
-        } else if referenced_abs.len() < ref_budget
-          && let Some(abs) = self.table.find_name(nb, max_ref_exclusive)
-          && !self.table.is_draining(abs)
+        } else if refs_buf.len() < ref_budget
+          && let Some(abs) = table.find_name(nb, max_ref_exclusive)
+          && !table.is_draining(abs)
         {
-          plan.push(PlannedLine::DynamicNameRef {
+          plan_buf.push(PlannedLine::DynamicNameRef {
             abs,
             never_index: true,
           });
-          referenced_abs.push(abs);
+          refs_buf.push(abs);
         } else {
-          plan.push(PlannedLine::Literal { never_index: true });
+          plan_buf.push(PlannedLine::Literal { never_index: true });
         }
         continue;
       }
@@ -1426,57 +1615,51 @@ impl QpackEncoder {
       if let Ok(val_str) = core::str::from_utf8(vb)
         && let Some(sidx) = static_table::find_name_value(name, val_str)
       {
-        plan.push(PlannedLine::StaticIndexed(sidx));
+        plan_buf.push(PlannedLine::StaticIndexed(sidx));
         continue;
       }
 
       // Check the entire live table first (without the known_received_count
       // limit) so an already-present unacknowledged pair is NOT re-inserted.
-      if let Some(abs) = self.table.find_name_value(nb, vb, u64::MAX) {
+      if let Some(abs) = table.find_name_value(nb, vb, u64::MAX) {
         if abs < max_ref_exclusive {
-          if !self.table.is_draining(abs) {
-            if referenced_abs.len() < ref_budget {
-              plan.push(PlannedLine::DynamicIndexed(abs));
-              referenced_abs.push(abs);
+          if !table.is_draining(abs) {
+            if refs_buf.len() < ref_budget {
+              plan_buf.push(PlannedLine::DynamicIndexed(abs));
+              refs_buf.push(abs);
               continue;
             }
           } else {
             // RFC 9204 §2.1.1.1: entry is in the oldest quarter of active
             // capacity. Duplicate it so the old slot can drain and be evicted,
             // instead of extending its reference lifetime and freezing the table.
-            let can_dup = self
-              .table
-              .entry_size_at(abs)
-              .is_some_and(|sz| sz <= half_cap)
-              && self.can_insert_within_window()
-              && self.out.has_room(16);
+            let can_dup = table.entry_size_at(abs).is_some_and(|sz| sz <= half_cap)
+              && can_insert_within_window(peer_wire_max_cap, table)
+              && enc_out.has_room(16);
             let mut dup_abs: Option<u64> = None;
             if can_dup
-              && let Some(rel) = self
-                .table
+              && let Some(rel) = table
                 .insert_count()
                 .checked_sub(1)
                 .and_then(|top| top.checked_sub(abs))
             {
-              let mut dup_tmp = Vec::with_capacity(10);
-              if push_duplicate(&mut dup_tmp, rel).is_ok()
-                && self.out.has_room(dup_tmp.len())
-                && let Ok(new_abs) = self.table.duplicate_staged(rel, &mut journal)
+              enc_tmp.clear();
+              if push_duplicate(enc_tmp, rel).is_ok()
+                && enc_out.has_room(enc_tmp.len())
+                && let Ok(new_abs) = table.duplicate_staged(rel, &mut journal)
               {
-                if self.out.extend(&dup_tmp) {
-                  self
-                    .pending_insert_ends
-                    .push_back(self.out.total_enqueued());
+                if enc_out.extend(enc_tmp) {
+                  pending_insert_ends.push_back(enc_out.total_enqueued());
                 }
                 dup_abs = Some(new_abs);
               }
             }
             if let Some(new_abs) = dup_abs
               && allow_risky
-              && referenced_abs.len() < ref_budget
+              && refs_buf.len() < ref_budget
             {
-              plan.push(PlannedLine::DynamicIndexed(new_abs));
-              referenced_abs.push(new_abs);
+              plan_buf.push(PlannedLine::DynamicIndexed(new_abs));
+              refs_buf.push(new_abs);
               continue;
             }
           }
@@ -1485,21 +1668,21 @@ impl QpackEncoder {
         // or draining without immediate risky ref): emit a literal without
         // re-inserting a duplicate.
         if let Some(sidx) = static_name {
-          plan.push(PlannedLine::StaticNameRef {
+          plan_buf.push(PlannedLine::StaticNameRef {
             idx: sidx,
             never_index: false,
           });
-        } else if referenced_abs.len() < ref_budget
-          && let Some(name_abs) = self.table.find_name(nb, max_ref_exclusive)
-          && !self.table.is_draining(name_abs)
+        } else if refs_buf.len() < ref_budget
+          && let Some(name_abs) = table.find_name(nb, max_ref_exclusive)
+          && !table.is_draining(name_abs)
         {
-          plan.push(PlannedLine::DynamicNameRef {
+          plan_buf.push(PlannedLine::DynamicNameRef {
             abs: name_abs,
             never_index: false,
           });
-          referenced_abs.push(name_abs);
+          refs_buf.push(name_abs);
         } else {
-          plan.push(PlannedLine::Literal { never_index: false });
+          plan_buf.push(PlannedLine::Literal { never_index: false });
         }
         continue;
       }
@@ -1507,29 +1690,25 @@ impl QpackEncoder {
       // Pair is not in the table: consider inserting if it fits comfortably
       // (`<= capacity / 2` to avoid thrashing single-entry evictions).
       let can_try_insert = entry_size(nb.len(), vb.len()).is_some_and(|sz| sz <= half_cap)
-        && self.can_insert_within_window()
-        && self
-          .out
-          .has_room(nb.len().saturating_add(vb.len()).saturating_add(24));
+        && can_insert_within_window(peer_wire_max_cap, table)
+        && enc_out.has_room(nb.len().saturating_add(vb.len()).saturating_add(24));
 
       let mut inserted_abs: Option<u64> = None;
       if can_try_insert {
-        let mut enc_tmp = Vec::with_capacity(nb.len().saturating_add(vb.len()).saturating_add(16));
+        enc_tmp.clear();
         let wire_ok = if let Some(sidx) = static_name {
           u64::try_from(sidx)
             .ok()
-            .is_some_and(|idx| push_insert_name_ref(&mut enc_tmp, true, idx, vb).is_ok())
+            .is_some_and(|idx| push_insert_name_ref(enc_tmp, true, idx, vb).is_ok())
         } else {
-          push_insert_literal(&mut enc_tmp, nb, vb).is_ok()
+          push_insert_literal(enc_tmp, nb, vb).is_ok()
         };
         if wire_ok
-          && self.out.has_room(enc_tmp.len())
-          && let Ok(abs) = self.table.insert_staged(nb, vb, &mut journal)
+          && enc_out.has_room(enc_tmp.len())
+          && let Ok(abs) = table.insert_staged(nb, vb, &mut journal)
         {
-          if self.out.extend(&enc_tmp) {
-            self
-              .pending_insert_ends
-              .push_back(self.out.total_enqueued());
+          if enc_out.extend(enc_tmp) {
+            pending_insert_ends.push_back(enc_out.total_enqueued());
           }
           inserted_abs = Some(abs);
         }
@@ -1537,28 +1716,28 @@ impl QpackEncoder {
 
       if let Some(abs) = inserted_abs
         && allow_risky
-        && referenced_abs.len() < ref_budget
+        && refs_buf.len() < ref_budget
       {
-        plan.push(PlannedLine::DynamicIndexed(abs));
-        referenced_abs.push(abs);
+        plan_buf.push(PlannedLine::DynamicIndexed(abs));
+        refs_buf.push(abs);
         continue;
       }
       if let Some(sidx) = static_name {
-        plan.push(PlannedLine::StaticNameRef {
+        plan_buf.push(PlannedLine::StaticNameRef {
           idx: sidx,
           never_index: false,
         });
-      } else if referenced_abs.len() < ref_budget
-        && let Some(abs) = self.table.find_name(nb, max_ref_exclusive)
-        && !self.table.is_draining(abs)
+      } else if refs_buf.len() < ref_budget
+        && let Some(abs) = table.find_name(nb, max_ref_exclusive)
+        && !table.is_draining(abs)
       {
-        plan.push(PlannedLine::DynamicNameRef {
+        plan_buf.push(PlannedLine::DynamicNameRef {
           abs,
           never_index: false,
         });
-        referenced_abs.push(abs);
+        refs_buf.push(abs);
       } else {
-        plan.push(PlannedLine::Literal { never_index: false });
+        plan_buf.push(PlannedLine::Literal { never_index: false });
       }
     }
 
@@ -1567,15 +1746,20 @@ impl QpackEncoder {
     // in the same section — if so, degrade that line safely to static/literal,
     // preserving its `never_index` flag).
     let mut final_max_abs: Option<u64> = None;
-    let mut final_refs: Vec<u64> = Vec::with_capacity(referenced_abs.len());
-    for (idx, item) in plan.iter_mut().enumerate() {
+    let mut final_refs = core::mem::take(free_refs);
+    final_refs.clear();
+    for (idx, item) in plan_buf.iter_mut().enumerate() {
       match *item {
         PlannedLine::DynamicIndexed(abs) => {
-          if self.table.get_abs(abs).is_ok() {
+          if table.get_abs(abs).is_ok() {
             final_refs.push(abs);
             final_max_abs = Some(final_max_abs.map_or(abs, |m| m.max(abs)));
-          } else if let Some(field) = pairs.get(idx)
-            && let Some(sidx) = static_table::find_name(&field.name)
+          } else if let Some(field) = staged_fields.get(idx)
+            && let Some(sidx) = static_table::find_name(
+              staged_names
+                .get(field.name_start..field.name_end)
+                .unwrap_or(""),
+            )
           {
             *item = PlannedLine::StaticNameRef {
               idx: sidx,
@@ -1586,11 +1770,15 @@ impl QpackEncoder {
           }
         }
         PlannedLine::DynamicNameRef { abs, never_index } => {
-          if self.table.get_abs(abs).is_ok() {
+          if table.get_abs(abs).is_ok() {
             final_refs.push(abs);
             final_max_abs = Some(final_max_abs.map_or(abs, |m| m.max(abs)));
-          } else if let Some(field) = pairs.get(idx)
-            && let Some(sidx) = static_table::find_name(&field.name)
+          } else if let Some(field) = staged_fields.get(idx)
+            && let Some(sidx) = static_table::find_name(
+              staged_names
+                .get(field.name_start..field.name_end)
+                .unwrap_or(""),
+            )
           {
             *item = PlannedLine::StaticNameRef {
               idx: sidx,
@@ -1614,8 +1802,14 @@ impl QpackEncoder {
     };
 
     let write_res: Result<usize, EncodeError> = (|| {
-      let mut at = write_dynamic_prefix(out, ric, base, self.peer_wire_max_cap).map_err(map_err)?;
-      for (item, field) in plan.iter().zip(pairs.iter()) {
+      let mut at = write_dynamic_prefix(out, ric, base, peer_wire_max_cap).map_err(map_err)?;
+      for (item, field) in plan_buf.iter().zip(staged_fields.iter()) {
+        let name = staged_names
+          .get(field.name_start..field.name_end)
+          .unwrap_or("");
+        let value = staged_values
+          .get(field.val_start..field.val_end)
+          .unwrap_or(&[]);
         at = match *item {
           PlannedLine::StaticIndexed(sidx) => {
             let idx =
@@ -1641,7 +1835,7 @@ impl QpackEncoder {
               0b0101_0000
             };
             let at = encode_int(out, at, idx, 4, flags).map_err(map_err)?;
-            encode_raw_bytes(out, at, &field.value, 7, 0x00).map_err(map_err)?
+            encode_raw_bytes(out, at, value, 7, 0x00).map_err(map_err)?
           }
           PlannedLine::DynamicNameRef { abs, never_index } => {
             let rel = base
@@ -1654,7 +1848,7 @@ impl QpackEncoder {
               0b0100_0000
             };
             let at = encode_int(out, at, rel, 4, flags).map_err(map_err)?;
-            encode_raw_bytes(out, at, &field.value, 7, 0x00).map_err(map_err)?
+            encode_raw_bytes(out, at, value, 7, 0x00).map_err(map_err)?
           }
           PlannedLine::Literal { never_index } => {
             let flags = if never_index {
@@ -1662,8 +1856,8 @@ impl QpackEncoder {
             } else {
               0b0010_0000
             };
-            let at = encode_raw_bytes(out, at, field.name.as_bytes(), 3, flags).map_err(map_err)?;
-            encode_raw_bytes(out, at, &field.value, 7, 0x00).map_err(map_err)?
+            let at = encode_raw_bytes(out, at, name.as_bytes(), 3, flags).map_err(map_err)?;
+            encode_raw_bytes(out, at, value, 7, 0x00).map_err(map_err)?
           }
         };
       }
@@ -1675,6 +1869,7 @@ impl QpackEncoder {
         self.table.rollback_staged(journal);
         self.out.rollback_to(out_snap);
         self.pending_insert_ends.truncate(pending_ends_before);
+        self.recycle_refs(final_refs);
         return Err(err);
       }
     };
@@ -1703,10 +1898,25 @@ impl QpackEncoder {
       }
       tok
     } else {
+      self.recycle_refs(final_refs);
       0
     };
     Ok((at, token))
   }
+}
+
+/// Whether inserting one more entry into the dynamic table respects the RFC
+/// 9204 §4.5.1.1 `MaxEntries` wrap-around window (`insert_count - krc < MaxEntries`).
+fn can_insert_within_window(peer_wire_max_cap: u64, table: &DynamicTable) -> bool {
+  let wire_max_entries = peer_wire_max_cap.wrapping_shr(5);
+  let max_entries = table.max_entries().min(wire_max_entries);
+  if max_entries == 0 {
+    return false;
+  }
+  table
+    .insert_count()
+    .saturating_sub(table.known_received_count())
+    < max_entries
 }
 
 /// A stream blocked waiting for `insert_count >= ric`. The stream itself holds the
@@ -2181,6 +2391,7 @@ pub(crate) const MAX_SENT_FIELD_SECTION_BYTES: usize = 1_048_576;
 /// Collects a [`Headers`](crate::headers::Headers) supplier in a single traversal into `(fields, decoded_size)`
 /// while enforcing `max_decoded` (`MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2) and our own
 /// ceiling before cloning each field.
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) fn collect_headers_with_limit<H: crate::headers::Headers + ?Sized>(
   headers: &H,
   max_decoded: Option<usize>,
