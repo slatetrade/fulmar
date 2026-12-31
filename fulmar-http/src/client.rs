@@ -150,7 +150,7 @@ impl<P: Wire> Client<P> {
     let outcome = P::exchange(lease, request, total).await;
     let ended = self.pool.protocol().end(&prepared.origin, beside, &outcome);
 
-    let (retry_req, retry_want, first_class) = match outcome {
+    let (retry_req, retry_want, first_class, held_response) = match outcome {
       Ok(response) => {
         if let Some((retry_req, retry_want, first_class)) = maybe_retry_response::<P>(
           &response,
@@ -160,8 +160,13 @@ impl<P: Wire> Client<P> {
           total,
           backup,
         ) {
-          drop(response);
-          (retry_req, retry_want, first_class)
+          let held = if version == Version::Http11 {
+            drop(response);
+            None
+          } else {
+            Some(response)
+          };
+          (retry_req, retry_want, first_class, held)
         } else {
           #[cfg(feature = "decompress")]
           let response = if prepared.asked_decompress {
@@ -189,7 +194,7 @@ impl<P: Wire> Client<P> {
           reused || ended == Ended::Lost,
           total,
         ) {
-          Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class),
+          Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class, None),
           Err(send_err) => {
             let (err, returned) = send_err.into_parts();
             return Err(finish_send_err(err, returned, prepared.asked_decompress));
@@ -199,15 +204,16 @@ impl<P: Wire> Client<P> {
     };
 
     self
-      .send_retry(
+      .send_retry(RetryAttempt {
         prepared,
         #[cfg(feature = "decompress")]
         method_kind,
         total,
-        retry_want,
-        retry_req,
+        want: retry_want,
+        request: retry_req,
         first_class,
-      )
+        held_response,
+      })
       .await
   }
 
@@ -238,11 +244,18 @@ impl<P: Wire> Client<P> {
 
         let mut want = Want::new().with_lane(lane);
         let mut attempt: u32 = 0;
+        let mut held_response: Option<Response> = None;
 
         let response = loop {
           let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
-            Ok(lease) => lease,
+            Ok(lease) => {
+              drop(held_response.take());
+              lease
+            }
             Err(err) => {
+              if let Some(prev) = held_response.take() {
+                break prev;
+              }
               let err = err.with_worse_class(worst_class);
               let returned = (followed == 0).then(|| Box::new(request));
               return Err(finish_send_err(err, returned, asked_decompress));
@@ -270,7 +283,13 @@ impl<P: Wire> Client<P> {
                   backup,
                 )
               {
-                drop(response);
+                // Keep the first answer until the retry obtains a connection; drop an exclusive
+                // HTTP/1.1 response first so it does not pin the only connection permit itself.
+                if version == Version::Http11 {
+                  drop(response);
+                } else {
+                  held_response = Some(response);
+                }
                 worst_class = worse_class(worst_class, class);
                 request = *retry_req;
                 redirect_backup.options = request.options().clone();
@@ -356,36 +375,47 @@ impl<P: Wire> Client<P> {
   #[inline(never)]
   fn send_retry<'a>(
     &'a self,
-    prepared: PreparedRequest,
-    #[cfg(feature = "decompress")] method_kind: PlanMethod,
-    total: Option<Instant>,
-    want: Want,
-    request: Box<Request>,
-    first_class: RetryClass,
+    attempt: RetryAttempt,
   ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
     Box::pin(async move {
-      let lease = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
-        Ok(lease) => lease,
-        Err(err) => {
-          return Err(finish_send_err(
-            err.with_worse_class(first_class),
-            Some(request),
-            prepared.asked_decompress,
-          ));
+      let RetryAttempt {
+        prepared,
+        #[cfg(feature = "decompress")]
+        method_kind,
+        total,
+        want,
+        request,
+        first_class,
+        mut held_response,
+      } = attempt;
+      let response = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
+        Ok(lease) => {
+          drop(held_response.take());
+          let beside = self.pool.protocol().begin(&prepared.origin, &lease, false);
+          let outcome = P::exchange(lease, *request, total).await;
+          let _ = self.pool.protocol().end(&prepared.origin, beside, &outcome);
+          match outcome {
+            Ok(response) => response,
+            Err(send_err) => {
+              let (err, returned) = send_err.into_parts();
+              return Err(finish_send_err(
+                err.with_worse_class(first_class),
+                returned,
+                prepared.asked_decompress,
+              ));
+            }
+          }
         }
-      };
-      let beside = self.pool.protocol().begin(&prepared.origin, &lease, false);
-      let outcome = P::exchange(lease, *request, total).await;
-      let _ = self.pool.protocol().end(&prepared.origin, beside, &outcome);
-      let response = match outcome {
-        Ok(response) => response,
-        Err(send_err) => {
-          let (err, returned) = send_err.into_parts();
-          return Err(finish_send_err(
-            err.with_worse_class(first_class),
-            returned,
-            prepared.asked_decompress,
-          ));
+        Err(err) => {
+          if let Some(prev) = held_response.take() {
+            prev
+          } else {
+            return Err(finish_send_err(
+              err.with_worse_class(first_class),
+              Some(request),
+              prepared.asked_decompress,
+            ));
+          }
         }
       };
       #[cfg(feature = "decompress")]
@@ -405,6 +435,18 @@ impl<P: Wire> Client<P> {
       Ok(response)
     })
   }
+}
+
+/// Bundled arguments for [`Client::send_retry`].
+struct RetryAttempt {
+  prepared: PreparedRequest,
+  #[cfg(feature = "decompress")]
+  method_kind: PlanMethod,
+  total: Option<Instant>,
+  want: Want,
+  request: Box<Request>,
+  first_class: RetryClass,
+  held_response: Option<Response>,
 }
 
 /// Cleans internal client state off a returned request before surfacing [`SendError`] to the

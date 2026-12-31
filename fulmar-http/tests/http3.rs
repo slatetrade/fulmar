@@ -3957,3 +3957,53 @@ async fn in_flight_dial_dropped_after_clear_or_new_place() {
     );
   }
 }
+
+/// When `max_connections = 1` and the HTTP/3 connection that just answered 421 holds the only
+/// permit, the retry cannot obtain a TCP connection and the caller receives the 421 instead of
+/// `PoolFull`.
+#[tokio::test]
+async fn a_421_returns_421_when_retry_has_no_permit() {
+  for redirects in [0u32, 2] {
+    let world = World::new(Setup {
+      alt_port: true,
+      advertise_alt_svc: true,
+      closes: true,
+      tcp_delay: ms(40),
+      script: Arc::new(|_| &[Step::Answer(421)]),
+      ..Setup::default()
+    });
+    let pool = PoolLimits::default()
+      .with_max_connections(1)
+      .with_max_idle_per_origin(1);
+    let timeouts = clocks().with_pool_wait(Some(ms(150)));
+    let opts = world
+      .alt_svc_options()
+      .with_pool(pool)
+      .with_timeouts(timeouts)
+      .with_redirects(redirects)
+      .with_versions(&[Version::Http11]);
+    let client = ClientHandle::new(opts).unwrap();
+
+    // 1. Learn Alt-Svc over HTTP/1.1 (`Connection: close` leaves 0 connections in the pool).
+    let n1 = world.number();
+    assert_eq!(
+      hear(n1, client.send_request(world.get(n1)).await).await,
+      answer(200, Version::Http11)
+    );
+    eventually("closed H1 leaves pool empty", || {
+      client.stats().idle() == 0 && client.stats().busy() == 0
+    })
+    .await;
+
+    // 2. Request 2 races QUIC vs TCP (delayed 40 ms): QUIC wins the single permit and answers 421.
+    // While the H3 connection still holds the sole permit in the pool, the TCP retry gets no
+    // permit (pool_wait / PoolFull), so the caller receives the original 421 response.
+    let n2 = world.number();
+    assert_eq!(
+      hear(n2, client.send_request(world.get(n2)).await).await,
+      answer(421, Version::H3),
+      "redirects={redirects}: must return 421 when retry cannot obtain a connection permit"
+    );
+    assert_eq!(world.book.versions(n2), [Version::H3]);
+  }
+}
