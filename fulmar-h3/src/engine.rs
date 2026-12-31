@@ -226,6 +226,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) why: Option<Error>,
   on_work: bool,
   on_send: bool,
+  /// The client's address has changed, and nothing has gone out to the new one.
+  moved: bool,
   #[cfg(feature = "__interop")]
   forced_key_update: bool,
   role: PhantomData<fn() -> Ro>,
@@ -1337,6 +1339,9 @@ impl<Ro: Role> Engine<Ro> {
       match polled {
         Ok(Some(qt)) => {
           if let Some(conn) = conn_mut(&mut self.conns, id) {
+            if qt.destination == conn.quic.remote_address() {
+              conn.moved = false;
+            }
             if let Some(d) = conn.doubt.as_mut() {
               if d.given.is_none() {
                 d.given = Some(now);
@@ -1465,10 +1470,21 @@ impl<Ro: Role> Engine<Ro> {
         {
           conn.timeout_hits = conn.timeout_hits.saturating_add(1);
         }
-        wall(isolate, || {
-          #[cfg(test)]
-          conn.maybe_panic(PanicAt::HandleTimeout);
-          conn.quic.handle_timeout(now);
+        #[cfg(test)]
+        let injected = wall(isolate, || conn.maybe_panic(PanicAt::HandleTimeout));
+        #[cfg(not(test))]
+        let injected: Result<(), Fell> = Ok(());
+        injected.and_then(|()| {
+          let handled = wall(isolate || conn.moved, || conn.quic.handle_timeout(now));
+          // When a client moves, quinn-proto 0.11.19 lets the probe clock of the old path run on,
+          // and a debug assertion ends on it while nothing is out on the new one. It has stopped
+          // that clock by then, so the second call does the rest. This goes when `migrate` sets
+          // the clock again.
+          if handled.is_err() && mem::take(&mut conn.moved) {
+            wall(isolate, || conn.quic.handle_timeout(now))
+          } else {
+            handled
+          }
         })
       };
       if handled.is_err() {
@@ -2195,13 +2211,13 @@ impl<Ro: Role> Engine<Ro> {
           let Some(conn) = self.get_mut(id) else {
             return;
           };
-          wall(isolate, || {
+          let before = conn.quic.remote_address();
+          let fed = wall(isolate, || {
             #[cfg(test)]
             conn.maybe_panic(PanicAt::HandleEvent);
             // Flush a due QUIC clock before a server peer migration: `quinn-proto 0.11.19`'s
             // `Connection::migrate` leaves `Timer::LossDetection` armed with zero in-flight
-            // ack-eliciting packets; remove this once `migrate` resets the clock (a clock expiring
-            // later while nothing can be transmitted remains open).
+            // ack-eliciting packets; remove this once `migrate` resets the clock.
             if !Ro::IS_CLIENT
               && meta.remote() != conn.quic.remote_address()
               && conn.quic.poll_timeout().is_some_and(|at| at <= now)
@@ -2209,7 +2225,11 @@ impl<Ro: Role> Engine<Ro> {
               conn.quic.handle_timeout(now);
             }
             conn.quic.handle_event(event);
-          })
+          });
+          if !Ro::IS_CLIENT && conn.quic.remote_address() != before {
+            conn.moved = true;
+          }
+          fed
         };
         if fed.is_err() {
           self.fell(id, "handle_event");
@@ -2428,6 +2448,7 @@ impl<Ro: Role> Engine<Ro> {
       why: None,
       on_work: false,
       on_send: false,
+      moved: false,
       #[cfg(feature = "__interop")]
       forced_key_update: false,
       role: PhantomData,
