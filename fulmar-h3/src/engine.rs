@@ -783,14 +783,17 @@ impl Engine<Server> {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Internal`] ([`RetryClass::Unprocessed`]) if seeding the random generator
-  /// from the TLS provider fails.
+  /// Returns [`ErrorKind::Internal`] ([`RetryClass::Unprocessed`]) if `shard` is at or above
+  /// [`ServerConfig::shards`] or if seeding the random generator from the TLS provider fails.
   pub fn new(
     config: Arc<ServerConfig>,
     shard: ShardId,
     may_fragment: bool,
     now: Instant,
   ) -> Result<Self, Error> {
+    if usize::from(shard.get()) >= config.shards {
+      return Err(Error::new(ErrorKind::Internal, RetryClass::Unprocessed));
+    }
     let cid_seed = match config.rng_seed {
       Some(seed) => derive_seed(seed, 4, shard.get()),
       None => {
@@ -895,6 +898,13 @@ impl Engine<Server> {
       RoleState::Server { foreign, .. } => foreign.pop_front(),
       RoleState::Client { .. } => None,
     }
+  }
+
+  /// Counts a foreign datagram dropped by the driver when the target shard's forwarding queue was
+  /// full or missing.
+  #[cfg(feature = "net")]
+  pub(crate) fn foreign_lost(&mut self) {
+    self.stats.foreign_dropped = self.stats.foreign_dropped.saturating_add(1);
   }
 
   /// Stops accepting new incoming connections; subsequent attempts are refused while existing
@@ -2021,7 +2031,9 @@ impl<Ro: Role> Engine<Ro> {
       && usize::from(target) < config.shards
       && target != shard.get()
     {
-      if foreign.len() < MAX_FOREIGN {
+      let max_udp =
+        usize::try_from(self.endpoint.config().get_max_udp_payload_size()).unwrap_or(usize::MAX);
+      if datagram.len() <= max_udp && foreign.len() < MAX_FOREIGN {
         foreign.push_back((ShardId::new(target), meta.with_stride(0), datagram.to_vec()));
         self.stats.foreign = self.stats.foreign.saturating_add(1);
       } else {
@@ -2072,6 +2084,16 @@ impl<Ro: Role> Engine<Ro> {
           wall(isolate, || {
             #[cfg(test)]
             conn.maybe_panic(PanicAt::HandleEvent);
+            // Flush a due QUIC clock before a server peer migration: `quinn-proto 0.11.19`'s
+            // `Connection::migrate` leaves `Timer::LossDetection` armed with zero in-flight
+            // ack-eliciting packets; remove this once `migrate` resets the clock (a clock expiring
+            // later while nothing can be transmitted remains open).
+            if !Ro::IS_CLIENT
+              && meta.remote() != conn.quic.remote_address()
+              && conn.quic.poll_timeout().is_some_and(|at| at <= now)
+            {
+              conn.quic.handle_timeout(now);
+            }
             conn.quic.handle_event(event);
           })
         };

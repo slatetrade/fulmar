@@ -732,6 +732,9 @@ pub struct Stats {
 
 impl Stats {
   /// Individual UDP datagrams processed by `handle_datagrams`.
+  ///
+  /// When summed across server shards, a datagram forwarded from another shard counts once on the
+  /// shard that received it and once on the shard that handled it.
   pub const fn datagrams_in(&self) -> u64 {
     self.datagrams_in
   }
@@ -742,6 +745,9 @@ impl Stats {
   }
 
   /// Total inbound UDP payload octets processed.
+  ///
+  /// When summed across server shards, a datagram forwarded from another shard counts in both
+  /// shards.
   pub const fn bytes_in(&self) -> u64 {
     self.bytes_in
   }
@@ -786,7 +792,9 @@ impl Stats {
     self.foreign
   }
 
-  /// Foreign-shard datagrams dropped because the 256-slot forwarding queue was full.
+  /// Foreign-shard datagrams dropped because the datagram exceeded the endpoint's maximum UDP
+  /// payload size, the engine's 256-slot forwarding queue was full, or the target shard's
+  /// forwarding queue was full or absent.
   pub const fn foreign_dropped(&self) -> u64 {
     self.foreign_dropped
   }
@@ -849,6 +857,39 @@ impl Stats {
   /// Unexpected QUIC or HTTP/3 core state transitions caught defensively.
   pub const fn surprises(&self) -> u64 {
     self.surprises
+  }
+
+  /// Sums every counter in `self` and `other` with saturating addition.
+  #[cfg(feature = "net")]
+  pub(crate) const fn plus(self, other: Self) -> Self {
+    Self {
+      datagrams_in: self.datagrams_in.saturating_add(other.datagrams_in),
+      datagrams_out: self.datagrams_out.saturating_add(other.datagrams_out),
+      bytes_in: self.bytes_in.saturating_add(other.bytes_in),
+      bytes_out: self.bytes_out.saturating_add(other.bytes_out),
+      connections: self.connections.saturating_add(other.connections),
+      accepted: self.accepted.saturating_add(other.accepted),
+      retried: self.retried.saturating_add(other.retried),
+      refused: self.refused.saturating_add(other.refused),
+      ignored: self.ignored.saturating_add(other.ignored),
+      handshakes_failed: self
+        .handshakes_failed
+        .saturating_add(other.handshakes_failed),
+      foreign: self.foreign.saturating_add(other.foreign),
+      foreign_dropped: self.foreign_dropped.saturating_add(other.foreign_dropped),
+      answers_dropped: self.answers_dropped.saturating_add(other.answers_dropped),
+      panics: self.panics.saturating_add(other.panics),
+      endpoint_panics: self.endpoint_panics.saturating_add(other.endpoint_panics),
+      unreachable: self.unreachable.saturating_add(other.unreachable),
+      resets_withheld: self.resets_withheld.saturating_add(other.resets_withheld),
+      streams: self.streams.saturating_add(other.streams),
+      opened: self.opened.saturating_add(other.opened),
+      failed: self.failed.saturating_add(other.failed),
+      queued: self.queued.saturating_add(other.queued),
+      body_in: self.body_in.saturating_add(other.body_in),
+      body_out: self.body_out.saturating_add(other.body_out),
+      surprises: self.surprises.saturating_add(other.surprises),
+    }
   }
 }
 
