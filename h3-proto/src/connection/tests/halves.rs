@@ -95,7 +95,7 @@ type Sent = (StreamKind, Vec<u8>, bool);
 fn sent<Ro: Role, Mo: Mode>(c: &mut Connection<Ro, Mo>) -> Vec<Sent> {
   let mut out = Vec::new();
   while let Some(t) = c.poll_transmit() {
-    out.push((t.kind(), transmit_all_bytes(&t), t.fin()));
+    out.push((t.kind(), t.bytes().to_vec(), t.fin()));
   }
   out
 }
@@ -135,10 +135,7 @@ fn no_send_follows<Ro: Role>(
   id: StreamId,
   answer: &Result<(), Error>,
 ) {
-  assert_eq!(
-    &c.send_data_on(id, bytes::Bytes::from_static(b"more")),
-    answer
-  );
+  assert_eq!(&c.start_data(id, 4, false).map(|_| ()), answer);
   assert_eq!(&c.send_trailers(id, &[("x-check", "ok")][..]), answer);
   assert_eq!(&c.finish(id), answer);
 }
@@ -148,7 +145,7 @@ fn no_send_follows<Ro: Role>(
 enum Upto {
   Nothing,
   Head,
-  Body,
+  Trailers,
   Fin,
   /// The first transmit of the stream is written in part.
   HalfWritten,
@@ -158,7 +155,7 @@ enum Upto {
 const EACH_POINT: [Upto; 6] = [
   Upto::Nothing,
   Upto::Head,
-  Upto::Body,
+  Upto::Trailers,
   Upto::Fin,
   Upto::HalfWritten,
   Upto::Written,
@@ -202,9 +199,8 @@ fn a_stop_ends_one_half() {
         if upto >= Upto::Head {
           s.send_response(REQUEST, &ANSWER[..], true).expect("head");
         }
-        if upto >= Upto::Body {
-          s.send_data_on(REQUEST, bytes::Bytes::from_static(b"answer"))
-            .expect("body");
+        if upto >= Upto::Trailers {
+          s.send_trailers(REQUEST, &TRAILERS[..]).expect("trailers");
         }
         if upto >= Upto::Fin {
           s.finish(REQUEST).expect("end");
@@ -307,10 +303,9 @@ fn a_stopped_client_still_gets_its_answer() {
     for upto in EACH_POINT {
       let case = std::format!("dynamic={dynamic} upto={upto:?}");
       let mut c = started::<Client>(dynamic);
-      c.open_request(REQUEST, &UPLOAD[..]).expect("head");
-      if upto >= Upto::Body {
-        c.send_data_on(REQUEST, bytes::Bytes::from_static(b"abcde"))
-          .expect("body");
+      c.open_request(REQUEST, &OPEN_UPLOAD[..]).expect("head");
+      if upto >= Upto::Trailers {
+        c.send_trailers(REQUEST, &TRAILERS[..]).expect("trailers");
       }
       if upto >= Upto::Fin {
         c.finish(REQUEST).expect("end");
@@ -470,8 +465,7 @@ fn stop_receiving_leaves_our_half() {
     assert_eq!(sent_on(&mut s, REQUEST), Vec::new());
 
     s.send_response(REQUEST, &ANSWER[..], true).expect("head");
-    s.send_data_on(REQUEST, bytes::Bytes::from_static(b"answer"))
-      .expect("body");
+    s.send_trailers(REQUEST, &TRAILERS[..]).expect("trailers");
     assert!(s.streams.get(REQUEST).is_some(), "our half goes on");
     s.finish(REQUEST).expect("end");
     assert!(s.streams.get(REQUEST).is_none(), "{at:?}");
@@ -495,10 +489,9 @@ fn a_client_stops_an_answer_and_finishes_its_upload() {
   drain_transmits(&mut c);
   c.stop_receiving(REQUEST, CODE);
   assert_eq!(sent_on(&mut c, REQUEST), std::vec![stop(REQUEST, CODE)]);
-  c.send_data_on(REQUEST, bytes::Bytes::from_static(b"abcde"))
-    .expect("body");
+  c.start_data(REQUEST, 5, false).expect("body");
   c.finish(REQUEST).expect("end");
-  assert_eq!(sent_on(&mut c, REQUEST).len(), 2);
+  assert_eq!(sent_on(&mut c, REQUEST).len(), 1);
   assert!(c.streams.get(REQUEST).is_none());
   // An answer that was under way when the server heard of it.
   assert_eq!(
@@ -750,15 +743,13 @@ fn both_halves_end_in_either_order() {
   fn server() -> Connection<Server, General> {
     let mut s = server_in_a_body(false);
     s.send_response(REQUEST, &ANSWER[..], true).expect("head");
-    s.send_data_on(REQUEST, bytes::Bytes::from_static(b"answer"))
-      .expect("body");
+    s.send_trailers(REQUEST, &TRAILERS[..]).expect("trailers");
     s
   }
   fn client() -> Connection<Client, General> {
     let mut c = started::<Client>(false);
     c.open_request(REQUEST, &OPEN_UPLOAD[..]).expect("head");
-    c.send_data_on(REQUEST, bytes::Bytes::from_static(b"ab"))
-      .expect("body");
+    c.send_trailers(REQUEST, &TRAILERS[..]).expect("trailers");
     assert_eq!(
       feed(&mut c, REQUEST, &request_headers_frame(&ANSWER)),
       Ok(std::vec![Got::Head])
@@ -877,16 +868,20 @@ fn a_stopped_tunnel_stays_connected() {
   let mut h = Harness::new();
   h.run_until_established();
   let id = h.request_id.expect("the tunnel's stream");
-  h.server.send_data(b"queued").expect("open");
+  fill_ring(&mut h.server, id);
   h.server.handle_stop_sending(id);
-  assert_eq!(h.server.send_data(b"more"), Err(Error::Closed));
+  assert_eq!(
+    sent_on(&mut h.server, id),
+    Vec::new(),
+    "what was queued is gone"
+  );
+  assert_eq!(h.server.start_data(4), Err(Error::Closed));
   assert_eq!(h.server.poll_event(), None, "no Reset");
   assert!(h.server.is_established());
   // The client's half goes on.
   h.client.send_data(b"up").expect("open");
   h.pump();
   assert_eq!(h.server_rx, b"up");
-  assert_eq!(h.client_rx, b"", "what was queued is gone");
   // And no FIN follows on a half that is over.
   h.server.close();
   assert_eq!(sent_on(&mut h.server, id), Vec::new());
@@ -956,10 +951,8 @@ fn a_stopped_push_ends_as_a_reset_one_without_the_reset() {
     if upto >= Upto::Head {
       server.send_response(push, PUSH_RESPONSE_200, true).unwrap();
     }
-    if upto >= Upto::Body {
-      server
-        .send_data_on(push, bytes::Bytes::from_static(b"pushed"))
-        .unwrap();
+    if upto >= Upto::Trailers {
+      server.send_trailers(push, &TRAILERS[..]).unwrap();
     }
     if upto >= Upto::Fin {
       server.finish(push).unwrap();

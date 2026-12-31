@@ -2605,9 +2605,7 @@ impl<Ro: Role> Conn<Ro> {
             crit_overflow = true;
           } else {
             let before = crit.queued;
-            for seg in t.segments() {
-              crit.push(seg);
-            }
+            crit.push(t.bytes());
             if crit.queued > before {
               added_critical = true;
             }

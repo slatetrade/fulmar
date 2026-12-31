@@ -5,7 +5,25 @@
 use std::{collections::VecDeque, vec::Vec};
 
 use super::QpackError;
-use crate::backend::{self, DataBuf};
+
+/// The octets of a name or of a value, which entries can share.
+#[cfg(any(feature = "alloc", feature = "std"))]
+type Octets = bytes::Bytes;
+
+/// The octets of a name or of a value, which entries can share, for a target without
+/// native atomics.
+#[cfg(all(feature = "no-atomic", not(any(feature = "alloc", feature = "std"))))]
+type Octets = portable_atomic_util::Arc<[u8]>;
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+fn copied(octets: &[u8]) -> Octets {
+  Octets::copy_from_slice(octets)
+}
+
+#[cfg(all(feature = "no-atomic", not(any(feature = "alloc", feature = "std"))))]
+fn copied(octets: &[u8]) -> Octets {
+  Octets::from(octets)
+}
 
 /// Per-entry fixed overhead defined by RFC 9204 §3.2.1 (32 octets).
 pub(crate) const ENTRY_OVERHEAD: usize = 32;
@@ -19,8 +37,8 @@ pub const MAX_DYNAMIC_TABLE_CAPACITY: usize = 65_536;
 /// and §4.3.2 Insert with Name Reference clones the referenced name, in O(1) without
 /// copying bytes; plus its active reference count on the encoder.
 struct DynamicEntry {
-  name: DataBuf,
-  value: DataBuf,
+  name: Octets,
+  value: Octets,
   /// Number of unacknowledged encoded field sections currently referencing this
   /// entry (encoder side only; always 0 on the decoder).
   refs: usize,
@@ -32,18 +50,15 @@ impl DynamicEntry {
       .len()
       .checked_add(value.len())
       .ok_or(QpackError::EntryTooLarge)?;
-    Ok(Self::with_shared_name(
-      backend::copy_from_slice(name),
-      value,
-    ))
+    Ok(Self::with_shared_name(copied(name), value))
   }
 
   /// An entry that shares the buffer `name` (a handle cloned from a live entry)
   /// and copies only `value`.
-  fn with_shared_name(name: DataBuf, value: &[u8]) -> Self {
+  fn with_shared_name(name: Octets, value: &[u8]) -> Self {
     Self {
       name,
-      value: backend::copy_from_slice(value),
+      value: copied(value),
       refs: 0,
     }
   }

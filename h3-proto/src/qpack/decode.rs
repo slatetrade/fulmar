@@ -12,25 +12,6 @@ use super::{
 };
 use crate::error::TruncatedDetail;
 
-/// Scratch storage for Huffman-decoded names/values: a caller-supplied slice
-/// (no-alloc) or an internally-owned buffer.
-enum Scratch<'a> {
-  Borrowed(&'a mut [u8]),
-  #[cfg(any(feature = "std", feature = "alloc"))]
-  Owned(std::vec::Vec<u8>),
-}
-
-impl Scratch<'_> {
-  #[inline]
-  fn buf(&mut self) -> &mut [u8] {
-    match self {
-      Self::Borrowed(b) => b,
-      #[cfg(any(feature = "std", feature = "alloc"))]
-      Self::Owned(v) => v.as_mut_slice(),
-    }
-  }
-}
-
 /// Maximum number of decoded field lines stored inline per [`SectionCache`].
 /// Sections with more lines fall back transparently to streaming QPACK decode.
 pub(crate) const SECTION_CACHE_CAP: usize = 64;
@@ -330,7 +311,7 @@ enum FieldLinesInner<'a> {
   Stream {
     input: &'a [u8],
     pos: usize,
-    scratch: Scratch<'a>,
+    scratch: &'a mut [u8],
     failed: Option<QpackError>,
   },
   Cached {
@@ -348,18 +329,13 @@ enum FieldLinesInner<'a> {
 
 /// A lending iterator over the field lines of a QPACK field section.
 ///
-/// Construct with [`decode_field_section_into`] (no-alloc, caller scratch) or
-/// `decode_field_section` (owned scratch). Call [`FieldLines::next`] until it
+/// Construct with [`decode_field_section_into`]. Call [`FieldLines::next`] until it
 /// returns `Ok(None)`.
 ///
 /// Once a wire QPACK error is returned, every subsequent [`FieldLines::next`]
 /// call returns that same error. Local limits ([`QpackError::Buffer`] and
 /// [`QpackError::InvalidString`]) remain resumable so callers can continue
 /// scanning for later wire errors.
-///
-/// The owned-scratch constructor is named in plain code rather than linked: it
-/// exists only under `alloc`/`std`, and an intra-doc link to a gated item is a
-/// rustdoc error in every build without it. This type is not gated.
 pub struct FieldLines<'a> {
   inner: FieldLinesInner<'a>,
 }
@@ -367,8 +343,8 @@ pub struct FieldLines<'a> {
 impl FieldLines<'_> {
   /// Decodes the next field line, or `Ok(None)` at the end of the section.
   ///
-  /// The returned [`Pair`] borrows either the input (raw / static) or the
-  /// internal scratch (Huffman) and is invalidated by the next call.
+  /// The returned [`Pair`] borrows either the input (raw / static) or the scratch
+  /// (Huffman) and is invalidated by the next call.
   // This is a lending iterator: each `Pair` borrows `self` (the per-call scratch
   // is reused), so the borrow `next` returns outlives no `self`-distinct
   // `Item` and `std::iter::Iterator` cannot be implemented.
@@ -381,7 +357,7 @@ impl FieldLines<'_> {
         pos,
         scratch,
         failed,
-      } => next_stream(input, pos, scratch.buf(), failed),
+      } => next_stream(input, pos, scratch, failed),
       FieldLinesInner::Cached {
         input,
         scratch,
@@ -1163,24 +1139,7 @@ pub fn decode_field_section_into<'a>(
     inner: FieldLinesInner::Stream {
       input,
       pos,
-      scratch: Scratch::Borrowed(scratch),
-      failed: None,
-    },
-  })
-}
-
-/// Decodes a field section, Huffman-decoding into an internally-owned buffer.
-///
-/// Errors if the 2-byte prefix is malformed or references the dynamic table.
-#[cfg(any(feature = "std", feature = "alloc"))]
-pub fn decode_field_section(input: &[u8]) -> Result<FieldLines<'_>, QpackError> {
-  let pos = read_prefix(input)?;
-  let cap = input.len().saturating_mul(2).saturating_add(16);
-  Ok(FieldLines {
-    inner: FieldLinesInner::Stream {
-      input,
-      pos,
-      scratch: Scratch::Owned(std::vec![0u8; cap]),
+      scratch,
       failed: None,
     },
   })

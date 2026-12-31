@@ -21,24 +21,17 @@ use crate::{
   varint,
 };
 
-/// Maximum number of unretired Push IDs tracked concurrently.
-pub const MAX_TRACKED_PUSHES: usize = 64;
-
 const NONE_U64: u64 = u64::MAX;
 
-/// Upper bound on retired client Push IDs that were cancelled before any
-/// server `0x01` push stream arrived (so the first late `0x01` gets
-/// `STOP_SENDING(H3_REQUEST_CANCELLED)` while a second gets `H3_ID_ERROR`,
-/// without blocking client `MAX_PUSH_ID` credit replenishment).
-const MAX_CANCELLED_AWAITING_STREAM: usize = MAX_TRACKED_PUSHES * 4;
+/// What has to be remembered of pushes that are over, for each place that the tracker has:
+/// Push IDs that were cancelled before their push stream arrived (so the first late `0x01`
+/// gets `STOP_SENDING(H3_REQUEST_CANCELLED)` while a second gets `H3_ID_ERROR`, without
+/// blocking client `MAX_PUSH_ID` credit replenishment), and refused push streams whose
+/// bytes may still arrive before the server's FIN or RESET_STREAM.
+const REMEMBERED: usize = 4;
 
-/// Upper bound on closed/refused client push stream IDs remembered while late
-/// peer bytes may still arrive before the server's FIN or RESET_STREAM.
-const MAX_IGNORED_PUSH_STREAMS: usize = MAX_TRACKED_PUSHES * 4;
-
-/// Pending push-stream abort signal owned by [`PushTracker`] so cancelling up
-/// to `MAX_TRACKED_PUSHES` active pushes in a single control-stream read never
-/// overflows the 4-slot inline `PendingResets` channel.
+/// Pending push-stream abort signal owned by [`PushTracker`], so that cancelling every
+/// push in a single control-stream read never overflows the `PendingResets` channel.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) struct PendingPushAbort {
   pub(crate) id: StreamId,
@@ -180,11 +173,12 @@ impl CancelPushTx {
     }
   }
 
-  fn queue(&mut self, push_id: u64) {
+  /// Queues the frame for `push_id`, in place of the oldest if `places` are taken.
+  fn queue(&mut self, push_id: u64, places: usize) {
     if self.active_id == push_id || self.queue.contains(&push_id) {
       return;
     }
-    if self.queue.len() >= MAX_IGNORED_PUSH_STREAMS {
+    if self.queue.len() >= places {
       let _ = self.queue.pop_front();
     }
     self.queue.push_back(push_id);
@@ -292,7 +286,9 @@ pub(crate) struct PushTracker {
   /// below this watermark is refused with `STOP_SENDING` rather than failing
   /// the connection with `H3_ID_ERROR`.
   forgotten_cancelled_upto: u64,
-  slots: [PushSlot; MAX_TRACKED_PUSHES],
+  /// A place for each push that can be under way. Every other bound follows from how many
+  /// there are.
+  slots: std::vec::Vec<PushSlot>,
   /// Client only: FIFO of queued (not-yet-transmitted) `MAX_PUSH_ID` values
   /// matching `TxRing` slots tagged `is_max_push_id`.
   queued_max_push_ids: std::collections::VecDeque<u64>,
@@ -311,7 +307,13 @@ pub(crate) struct PushTracker {
   /// `is_push_promise`.
   queued_promises: std::collections::VecDeque<(u64, StreamId)>,
   /// Push-owned FIFO of pending push-stream aborts (`STOP_SENDING` / `RESET_STREAM`),
-  /// deduplicated by `StreamId` and drained by `Connection::poll_transmit`.
+  /// deduplicated by `StreamId` and drained by `Connection::poll_transmit`. A server has
+  /// one for each place at most ([`can_open_server_push_stream`]), and a client two:
+  /// while one for each place waits, no Push ID retires, none can be added, and only the
+  /// streams of the IDs in the window can still be given up ([`may_stop_late`]).
+  ///
+  /// [`can_open_server_push_stream`]: Self::can_open_server_push_stream
+  /// [`may_stop_late`]: Self::may_stop_late
   pending_aborts: std::collections::VecDeque<PendingPushAbort>,
   /// Push-owned `CANCEL_PUSH` frame transmitter on `ControlOut` (used when
   /// refusing unpushable/malformed promises or resetting server push streams).
@@ -336,8 +338,9 @@ pub(crate) struct PushTracker {
 }
 
 impl PushTracker {
-  /// Fresh tracker with server push disabled (no `MAX_PUSH_ID` set).
-  pub(crate) fn new() -> Self {
+  /// Fresh tracker for up to `places` pushes at once, with server push disabled (no
+  /// `MAX_PUSH_ID` set).
+  pub(crate) fn new(places: usize) -> Self {
     Self {
       queued_local_max_push_id: NONE_U64,
       local_max_push_id: NONE_U64,
@@ -347,7 +350,7 @@ impl PushTracker {
       prefer_push_abort: false,
       retired_below: 0,
       forgotten_cancelled_upto: NONE_U64,
-      slots: [PushSlot::EMPTY; MAX_TRACKED_PUSHES],
+      slots: std::vec![PushSlot::EMPTY; places],
       queued_max_push_ids: std::collections::VecDeque::new(),
       cancelled_awaiting_stream: std::collections::VecDeque::new(),
       cancelled_retired: std::collections::VecDeque::new(),
@@ -359,6 +362,11 @@ impl PushTracker {
       closed_polled_push_ids: std::collections::VecDeque::new(),
       ignored_push_streams: std::collections::VecDeque::new(),
     }
+  }
+
+  /// How much is remembered of pushes that are over.
+  const fn remembered(&self) -> usize {
+    self.slots.len().saturating_mul(REMEMBERED)
   }
 
   /// Client's queued/requested `MAX_PUSH_ID`, or `None` if push has not been enabled.
@@ -431,19 +439,18 @@ impl PushTracker {
     self.retired_below
   }
 
-  /// Whether undrained push lifecycle events or push aborts have reached their
-  /// backpressure threshold (`MAX_TRACKED_PUSHES`), pausing slot retirement and
-  /// credit expansion until the driver drains `poll_event()` / `poll_transmit()`.
+  /// Whether as many push lifecycle events or push aborts wait as there are places,
+  /// pausing slot retirement and credit expansion until the driver drains
+  /// `poll_event()` / `poll_transmit()`.
   #[inline]
   fn queues_backpressured(&self) -> bool {
-    self.pending_events.len() >= MAX_TRACKED_PUSHES
-      || self.pending_aborts.len() >= MAX_TRACKED_PUSHES
+    self.pending_events.len() >= self.slots.len() || self.pending_aborts.len() >= self.slots.len()
   }
 
   /// Client: validates a candidate `MAX_PUSH_ID` before putting it on the wire:
   /// enforces 62-bit varint range, RFC 9114 §7.2.7 monotonicity (`new_max >= prev`),
-  /// undrained event/abort backpressure, and guarantees every admitted unretired
-  /// Push ID in `[retired_below..=new_max]` fits within [`MAX_TRACKED_PUSHES`].
+  /// undrained event/abort backpressure, and guarantees that there is a place for every
+  /// admitted unretired Push ID in `[retired_below..=new_max]`.
   pub(crate) fn check_local_max_push_id(&self, new_max: u64) -> Result<(), H3Error> {
     if new_max > varint::MAX {
       return Err(H3Error::IdError);
@@ -454,7 +461,7 @@ impl PushTracker {
     if self.queues_backpressured() {
       return Err(H3Error::ExcessiveLoad);
     }
-    let window = u64::try_from(MAX_TRACKED_PUSHES).unwrap_or(u64::MAX);
+    let window = u64::try_from(self.slots.len()).unwrap_or(u64::MAX);
     if new_max >= self.retired_below.saturating_add(window) {
       return Err(H3Error::ExcessiveLoad);
     }
@@ -565,7 +572,7 @@ impl PushTracker {
       *last_end = target;
       return;
     }
-    if self.cancelled_retired.len() >= MAX_CANCELLED_AWAITING_STREAM {
+    if self.cancelled_retired.len() >= self.remembered() {
       let _ = self.cancelled_retired.pop_front();
     }
     self.cancelled_retired.push_back((target, target));
@@ -618,7 +625,7 @@ impl PushTracker {
           {
             *last_end = target;
           } else {
-            if self.cancelled_awaiting_stream.len() >= MAX_CANCELLED_AWAITING_STREAM
+            if self.cancelled_awaiting_stream.len() >= self.remembered()
               && let Some((_, old_end)) = self.cancelled_awaiting_stream.pop_front()
             {
               self.note_forgotten_cancelled(old_end);
@@ -797,7 +804,7 @@ impl PushTracker {
         slot.stream_done = true;
       }
       if newly_cancelled {
-        self.cancel_tx.queue(push_id);
+        self.queue_cancel_push(push_id);
       }
       if bound_stream.is_none() {
         self.compact_retired(false);
@@ -894,7 +901,7 @@ impl PushTracker {
             range.1 = e.saturating_sub(1);
           }
         } else {
-          if self.cancelled_awaiting_stream.len() >= MAX_CANCELLED_AWAITING_STREAM {
+          if self.cancelled_awaiting_stream.len() >= self.remembered() {
             if let Some((_, old_end)) = self.cancelled_awaiting_stream.pop_front() {
               self.note_forgotten_cancelled(old_end);
             }
@@ -1261,6 +1268,11 @@ impl PushTracker {
     false
   }
 
+  /// Client: whether one more push stream may be open.
+  pub(crate) fn has_room_for_stream(&self) -> bool {
+    self.active_push_stream_count() < self.slots.len()
+  }
+
   /// Number of currently open push streams bound to active slots.
   #[inline]
   pub(crate) fn active_push_stream_count(&self) -> usize {
@@ -1278,7 +1290,7 @@ impl PushTracker {
     if self.ignored_push_streams.contains(&id) {
       return;
     }
-    if self.ignored_push_streams.len() >= MAX_IGNORED_PUSH_STREAMS {
+    if self.ignored_push_streams.len() >= self.remembered() {
       let _ = self.ignored_push_streams.pop_front();
     }
     self.ignored_push_streams.push_back(id);
@@ -1300,15 +1312,24 @@ impl PushTracker {
   }
 
   /// Server: reserves abort-queue capacity before opening a new push stream so
-  /// `active_push_streams + pending_aborts` stays strictly bounded by
-  /// [`MAX_TRACKED_PUSHES`], preventing unbounded `pending_aborts` growth across
-  /// repeated orphan-withdrawal cycles.
+  /// `active_push_streams + pending_aborts` never exceeds the number of places,
+  /// preventing unbounded `pending_aborts` growth across repeated orphan-withdrawal
+  /// cycles.
   pub(crate) fn can_open_server_push_stream(&self) -> bool {
     self
       .pending_aborts
       .len()
       .saturating_add(self.active_push_stream_count())
-      < MAX_TRACKED_PUSHES
+      < self.slots.len()
+  }
+
+  /// Client: whether a `STOP_SENDING` may be queued for a push stream that arrives after
+  /// its push was given up. A server can open any number of these. One that is not
+  /// stopped is absorbed like the others
+  /// ([`record_ignored_push_stream`](Self::record_ignored_push_stream)), and RFC 9114
+  /// §7.2.3 asks for the `STOP_SENDING` with a SHOULD.
+  pub(crate) fn may_stop_late(&self) -> bool {
+    self.pending_aborts.len() < self.slots.len()
   }
 
   /// Whether at least one push-stream abort is pending in `pending_aborts`.
@@ -1326,9 +1347,8 @@ impl PushTracker {
     take
   }
 
-  /// Records a push-stream abort signal in the push-owned FIFO (deduplicated by
-  /// `StreamId` so cancelling all `MAX_TRACKED_PUSHES` pushes in one read never
-  /// overflows `PendingResets`).
+  /// Records a push-stream abort signal in the push-owned FIFO, deduplicated by
+  /// `StreamId`.
   pub(crate) fn queue_abort(&mut self, id: StreamId, is_stop: bool) {
     if self.pending_aborts.iter().any(|a| a.id == id) {
       return;
@@ -1391,7 +1411,7 @@ impl PushTracker {
           .iter()
           .any(|s| !s.is_empty() && s.stream_id == raw);
         if !still_active {
-          if self.closed_polled_push_ids.len() >= MAX_TRACKED_PUSHES {
+          if self.closed_polled_push_ids.len() >= self.slots.len() {
             let _ = self.closed_polled_push_ids.pop_front();
           }
           self.closed_polled_push_ids.push_back((stream_id, push_id));
@@ -1405,7 +1425,8 @@ impl PushTracker {
   /// Queues a connection-generated `CANCEL_PUSH(push_id)` frame on `ControlOut`
   /// (used for unpushable/malformed inbound promises and server push stream resets).
   pub(crate) fn queue_cancel_push(&mut self, push_id: u64) {
-    self.cancel_tx.queue(push_id);
+    let places = self.remembered();
+    self.cancel_tx.queue(push_id, places);
   }
 
   /// Whether at least one connection-generated `CANCEL_PUSH` frame awaits transmission.
@@ -1458,6 +1479,23 @@ impl PushTracker {
   /// Pops the next deferred push stream ID to remove from `Connection::streams`.
   pub(crate) fn pop_deferred_remove_stream(&mut self) -> Option<StreamId> {
     self.deferred_remove_streams.pop_front()
+  }
+
+  /// How much waits or is remembered: events, aborts, `CANCEL_PUSH` frames, cancelled Push
+  /// IDs whose stream may come, those whose promise may come, refused streams, streams to
+  /// remove, and closed ones.
+  #[cfg(test)]
+  pub(crate) fn held(&self) -> [usize; 8] {
+    [
+      self.pending_events.len(),
+      self.pending_aborts.len(),
+      self.cancel_tx.queue.len(),
+      self.cancelled_awaiting_stream.len(),
+      self.cancelled_retired.len(),
+      self.ignored_push_streams.len(),
+      self.deferred_remove_streams.len(),
+      self.closed_polled_push_ids.len(),
+    ]
   }
 
   /// Clears queued aborts, events, and pending transmit queues when the

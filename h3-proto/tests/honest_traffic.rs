@@ -3,8 +3,9 @@
 //! Streams overtake each other, every read and write has a random size, drivers
 //! write a transmit whole, partly, or not at all (and sometimes leave a whole write
 //! unreported), readers come late, the client cancels requests and pushes, the
-//! server pushes, and both sides send GOAWAY at the end. The dynamic QPACK table is
-//! off in one test and on (with random limits per side) in the other.
+//! server pushes, and both sides send GOAWAY at the end. Each side has its own number of
+//! buffers for heads, from one on. The dynamic QPACK table is off in one test and on
+//! (with random limits per side) in the other.
 //!
 //! Everybody is honest, so at the end: no connection error, every message that
 //! nobody cancelled arrived whole on the other side (the core said so at its end of
@@ -236,10 +237,7 @@ fn write_one<Ro: Role>(conn: &mut Conn<Ro>, side: usize, whole: bool, ctx: &mut 
   };
   let kind = tx.kind();
   let fin = tx.fin();
-  let mut flat = Vec::with_capacity(tx.len());
-  for seg in tx.segments() {
-    flat.extend_from_slice(seg);
-  }
+  let flat = tx.bytes().to_vec();
   match kind {
     StreamKind::Existing(id) => {
       let len = flat.len();
@@ -454,7 +452,13 @@ struct Sim {
 impl Sim {
   fn new(seed: u64, dynamic: bool) -> Self {
     let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ u64::from(dynamic));
-    let mut limits = [Limits::new(); 2];
+    let mut limits = [(); 2].map(|()| {
+      let pushes = rng.pick(&[64, 64, 64, 3, 1, 0]);
+      let heads = rng.pick(&[1, 2, 4, 16]);
+      Limits::new()
+        .with_max_pushes(pushes)
+        .with_max_held_heads(heads)
+    });
     if dynamic {
       for side in &mut limits {
         if rng.chance(4, 5) {
@@ -748,11 +752,18 @@ impl Sim {
       let sid = StreamId::new(id);
       let res = match &self.todo[side][i] {
         Act::Data(_, d) => {
-          if side == CLIENT {
-            self.client.send_data_on(sid, d.clone())
+          let start = if side == CLIENT {
+            self.client.start_data(sid, d.len(), false)
           } else {
-            self.server.send_data_on(sid, d.clone())
-          }
+            self.server.start_data(sid, d.len(), false)
+          };
+          start.map(|start| {
+            let h = self.ctx.wire.half(side, id);
+            if !h.stopped && h.reset.is_none() {
+              h.buf.extend(start.header());
+              h.buf.extend(d);
+            }
+          })
         }
         Act::Trailers(_, t) => {
           let t = as_pairs(t);

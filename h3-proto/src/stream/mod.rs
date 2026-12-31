@@ -4,9 +4,12 @@
 //! (RFC 9114 §7.1/§7.2), and yielding placement-tagged decoded headers + data
 //! chunks. Read-side only; the connection builds the outbound frames.
 
+pub(crate) mod heads;
+
 use std::vec::Vec;
 
 use derive_more::IsVariant;
+use heads::{HeadBuffer, HeadBuffers, Slot};
 
 use crate::{
   HeaderSet,
@@ -76,7 +79,8 @@ enum Cur {
   None,
   /// Taking a HEADERS field section, of which `remaining` octets are still to come. Those
   /// of earlier calls are in [`Stream::held`]. A section that waits for the peer's QPACK
-  /// encoder stream lies there whole, with `remaining` 0.
+  /// encoder stream lies there whole, with `remaining` 0. Of one that waits for a buffer
+  /// nothing has been taken.
   /// `trailers` records whether the placement match classified this section as a
   /// trailing HEADERS (after the body, or after the leading message completed with no
   /// DATA — bodyless trailers), so the completion arm reports the right [`HeadersKind`]
@@ -143,6 +147,9 @@ pub(crate) struct Stream {
   /// one that waits for the peer's QPACK encoder stream. It grows with what arrives, never
   /// with what a frame header announces, and holds no memory while no section is under way.
   held: Vec<u8>,
+  /// What the stream has of the buffers that the streams share: `held` has octets only with
+  /// one of them.
+  buffer: HeadBuffer,
 }
 
 /// The items produced by one [`Stream::handle`] call. Drive it with
@@ -154,6 +161,7 @@ pub(crate) struct Items<'a> {
   scratch: &'a mut [u8],
   hdr_cache: qpack::SectionCache,
   limits: SectionLimits,
+  heads: &'a mut HeadBuffers,
 }
 
 /// Where the octets of a completed field section lie until the next
@@ -420,6 +428,10 @@ pub(crate) enum AdvanceError {
   /// be decoded (RFC 9204 §2.1.2). The stream holds the section, and the cursor stands
   /// behind it.
   Blocked(u64),
+  /// A field section that does not lie in the input whole, or that would be
+  /// [`Blocked`](Self::Blocked), finds no buffer. Nothing of it is taken: the cursor stands
+  /// in front of its first octet. `leading` as in [`TooLarge`](Self::TooLarge).
+  NoBuffer { leading: bool },
 }
 
 /// Dynamic QPACK decoding context passed by a `Connection` whose `Limits` ask for a
@@ -476,15 +488,59 @@ fn decode_static(
   })
 }
 
+/// Where the octets of a field section go that have to wait for others.
+struct Hold<'s> {
+  held: &'s mut Vec<u8>,
+  buffer: &'s mut HeadBuffer,
+  heads: &'s mut HeadBuffers,
+}
+
+impl Hold<'_> {
+  /// Puts `octets` behind those that are held. Returns `false`, with nothing changed, if
+  /// there is no buffer for them.
+  fn keep(&mut self, octets: &[u8]) -> bool {
+    let has_one = self.heads.take(self.buffer);
+    if has_one {
+      self.held.extend_from_slice(octets);
+    }
+    has_one
+  }
+
+  /// Sees to it that the whole `payload`, which has to wait, is held. Returns `false`, with
+  /// nothing changed, if there is no buffer for it.
+  fn keep_whole(&mut self, input: &[u8], payload: Section) -> bool {
+    match payload {
+      Section::Input { .. } => self.keep(payload.octets(input, &[])),
+      Section::Held { .. } => true,
+    }
+  }
+
+  /// The section has been read: gives the buffer back, also one that was not needed.
+  fn let_go(&mut self) {
+    if !matches!(self.buffer, HeadBuffer::None) {
+      *self.held = Vec::new();
+      self
+        .heads
+        .give_back(core::mem::replace(self.buffer, HeadBuffer::None));
+    }
+  }
+}
+
+/// What [`take_section`] has found of a frame payload.
+enum Taken {
+  /// All of it, there.
+  Whole(Section),
+  /// More has to come.
+  Part,
+  /// More has to come, and there is no buffer for what is here, none of which is taken.
+  NoBuffer,
+}
+
 /// Takes from `input` what has arrived of the frame payload under way, `remaining` octets
 /// of which are still to come. Once it is whole, says where it lies: in the input, if all
-/// of it is there; else in `held`, which gets every octet that has to wait for others.
-fn take_section(
-  held: &mut Vec<u8>,
-  input: &[u8],
-  pos: &mut usize,
-  remaining: &mut u64,
-) -> Option<Section> {
+/// of it is there; else in what `hold` has, which gets every octet that has to wait for
+/// others.
+fn take_section(hold: &mut Hold<'_>, input: &[u8], pos: &mut usize, remaining: &mut u64) -> Taken {
   let start = *pos;
   let arrived = input.get(start..).unwrap_or(&[]);
   let whole = usize::try_from(*remaining)
@@ -492,27 +548,32 @@ fn take_section(
     .and_then(|len| arrived.get(..len));
   let octets = whole.unwrap_or(arrived);
   let end = start.saturating_add(octets.len());
-  *pos = end;
-  if whole.is_some() && held.is_empty() {
-    *remaining = 0;
-    return Some(Section::Input { start, end });
+  if hold.held.is_empty() {
+    if whole.is_some() {
+      *pos = end;
+      *remaining = 0;
+      return Taken::Whole(Section::Input { start, end });
+    }
+    // The header of a frame alone needs no buffer.
+    if octets.is_empty() {
+      return Taken::Part;
+    }
   }
-  held.extend_from_slice(octets);
+  if !hold.keep(octets) {
+    return Taken::NoBuffer;
+  }
+  *pos = end;
   *remaining = remaining.saturating_sub(u64::try_from(octets.len()).unwrap_or(u64::MAX));
-  whole.map(|_| Section::Held { start: 0 })
+  if whole.is_some() {
+    Taken::Whole(Section::Held { start: 0 })
+  } else {
+    Taken::Part
+  }
 }
 
 /// Whether a payload of `length` octets is longer than `bytes`.
 fn is_longer(length: u64, bytes: usize) -> bool {
   !usize::try_from(length).is_ok_and(|length| length <= bytes)
-}
-
-/// Sees to it that `held` has the octets of `payload`, which has to wait.
-fn hold(held: &mut Vec<u8>, input: &[u8], payload: Section) {
-  if let Section::Input { .. } = payload {
-    held.clear();
-    held.extend_from_slice(payload.octets(input, &[]));
-  }
 }
 
 impl Stream {
@@ -527,13 +588,26 @@ impl Stream {
       hdr_buf: [0u8; MAX_HEADER_LEN],
       hdr_len: 0,
       held: Vec::new(),
+      buffer: HeadBuffer::None,
     }
   }
 
   /// Gives back the memory of a field section under way, for a stream that is not read any
-  /// more.
-  pub(crate) fn release(&mut self) {
+  /// more. The answer is what the stream had of the buffers for heads, which the caller
+  /// gives back.
+  #[must_use]
+  pub(crate) fn release(&mut self) -> HeadBuffer {
     self.held = Vec::new();
+    core::mem::replace(&mut self.buffer, HeadBuffer::None)
+  }
+
+  /// What the stream has of the buffers for heads.
+  pub(crate) const fn buffer(&self) -> HeadBuffer {
+    self.buffer
+  }
+
+  pub(crate) const fn buffer_mut(&mut self) -> &mut HeadBuffer {
+    &mut self.buffer
   }
 
   /// Feed inbound stream bytes, those of `bytes` from `at` on. Returns a lending iterator
@@ -544,7 +618,8 @@ impl Stream {
   /// name+value here. What has to be kept of a section is held by the FSM, so `scratch`
   /// need NOT be preserved across calls — it MAY be a fresh (even zeroed) buffer on every
   /// call. It must outlive the returned [`Items`] and be large enough for the longest
-  /// single field line's decoded name+value. A section over `limits` is refused.
+  /// single field line's decoded name+value. A section over `limits` is refused, and one
+  /// that has to be held takes a buffer of `heads`.
   #[inline]
   pub(crate) fn handle<'a>(
     &'a mut self,
@@ -552,6 +627,7 @@ impl Stream {
     at: usize,
     scratch: &'a mut [u8],
     limits: SectionLimits,
+    heads: &'a mut HeadBuffers,
   ) -> Items<'a> {
     Items {
       fsm: self,
@@ -560,6 +636,7 @@ impl Stream {
       scratch,
       hdr_cache: qpack::SectionCache::empty(),
       limits,
+      heads,
     }
   }
 
@@ -684,7 +761,19 @@ impl<'a> Items<'a> {
   pub(crate) fn give_up(&mut self) {
     self.pos = self.input.len();
     self.hdr_cache.clear();
-    self.fsm.release();
+    let buffer = self.fsm.release();
+    self.heads.give_back(buffer);
+  }
+
+  /// The stream, which lies in `slot`, waits for a buffer, since
+  /// [`advance`](Self::advance) has found none. Its place in the line it gets later: from
+  /// here the others are out of reach.
+  pub(crate) fn wait(&mut self, slot: Slot) {
+    self.fsm.buffer = HeadBuffer::Waits {
+      before: None,
+      behind: None,
+    };
+    self.heads.newcomer = Some(slot);
   }
 
   /// Signal the driven FSM that the leading message is complete (see
@@ -773,7 +862,7 @@ impl<'a> Items<'a> {
     }
     let res = self.advance_step(connect_tunnel_open, allow_push_promise, dyn_ctx.as_mut());
     let latched = match res {
-      Ok(_) | Err(AdvanceError::Blocked(_)) => return res,
+      Ok(_) | Err(AdvanceError::Blocked(_) | AdvanceError::NoBuffer { .. }) => return res,
       Err(AdvanceError::Protocol(e)) => e,
       Err(AdvanceError::PushPromise) => H3Error::IdError,
       Err(AdvanceError::TooLarge { .. }) => H3Error::ExcessiveLoad,
@@ -799,6 +888,7 @@ impl<'a> Items<'a> {
       scratch,
       hdr_cache,
       limits,
+      heads,
     } = self;
     let Stream {
       phase,
@@ -808,15 +898,19 @@ impl<'a> Items<'a> {
       hdr_buf,
       hdr_len,
       held,
+      buffer,
     } = &mut **fsm;
     let (input, limits) = (*input, *limits);
+    let mut hold = Hold {
+      held,
+      buffer,
+      heads,
+    };
     loop {
       match *cur {
         Cur::None => {
           // The section before has been read.
-          if held.capacity() > 0 {
-            *held = Vec::new();
-          }
+          hold.let_go();
           // Assemble a frame header byte-by-byte into `hdr_buf` so a header
           // straddling two reads reassembles and we never over-consume the
           // payload that follows it.
@@ -990,21 +1084,29 @@ impl<'a> Items<'a> {
           trailers,
         } => {
           hdr_cache.clear();
-          let Some(section) = take_section(held, input, pos, &mut remaining) else {
-            *cur = Cur::Headers {
-              remaining,
-              trailers,
-            };
-            return Ok(None); // need more
+          let start = *pos;
+          let section = match take_section(&mut hold, input, pos, &mut remaining) {
+            Taken::Whole(section) => section,
+            Taken::Part => {
+              *cur = Cur::Headers {
+                remaining,
+                trailers,
+              };
+              return Ok(None); // need more
+            }
+            Taken::NoBuffer => return Err(AdvanceError::NoBuffer { leading: !trailers }),
           };
-          let fs = section.octets(input, held);
+          let fs = section.octets(input, hold.held);
           if let Some(ctx) = dyn_ctx.as_deref_mut()
             && (trailers || !ctx.second_initial_illegal)
             && !is_static_qpack_prefix(fs)
           {
             if let Err(e) = decode_dynamic(ctx, fs, !trailers) {
               if matches!(e, AdvanceError::Blocked(_)) {
-                hold(held, input, section);
+                if !hold.keep_whole(input, section) {
+                  *pos = start;
+                  return Err(AdvanceError::NoBuffer { leading: !trailers });
+                }
                 *cur = Cur::Headers {
                   remaining: 0,
                   trailers,
@@ -1064,18 +1166,26 @@ impl<'a> Items<'a> {
         }
         Cur::PushPromise { mut remaining } => {
           hdr_cache.clear();
-          let Some(payload) = take_section(held, input, pos, &mut remaining) else {
-            *cur = Cur::PushPromise { remaining };
-            return Ok(None);
+          let start = *pos;
+          let payload = match take_section(&mut hold, input, pos, &mut remaining) {
+            Taken::Whole(payload) => payload,
+            Taken::Part => {
+              *cur = Cur::PushPromise { remaining };
+              return Ok(None);
+            }
+            Taken::NoBuffer => return Err(AdvanceError::NoBuffer { leading: false }),
           };
-          let octets = payload.octets(input, held);
+          let octets = payload.octets(input, hold.held);
           let (push_id, fs) = frame::split_push_promise(octets).map_err(AdvanceError::Protocol)?;
           if let Some(ctx) = dyn_ctx.as_deref_mut()
             && !is_static_qpack_prefix(fs)
           {
             if let Err(e) = decode_dynamic(ctx, fs, false) {
               if matches!(e, AdvanceError::Blocked(_)) {
-                hold(held, input, payload);
+                if !hold.keep_whole(input, payload) {
+                  *pos = start;
+                  return Err(AdvanceError::NoBuffer { leading: false });
+                }
                 *cur = Cur::PushPromise { remaining: 0 };
               }
               return Err(e);

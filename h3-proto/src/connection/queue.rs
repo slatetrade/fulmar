@@ -5,7 +5,6 @@
 use core::ops::Range;
 use std::{collections::VecDeque, vec::Vec};
 
-use crate::backend::DataBuf;
 use crate::event::{Event, StreamId, StreamKind, StreamRole, Transmit};
 use http_semantics::priority::Priority;
 
@@ -107,9 +106,8 @@ pub(crate) struct PendingReset {
   /// The peer's sending half still awaits a `STOP_SENDING` with this code, signalled
   /// after the reset.
   stop: Option<u64>,
-  /// A best-effort abort: a server's rejection of a request stream at or above its
-  /// GOAWAY, which the GOAWAY has already announced. A required abort that finds the
-  /// channel full takes its place.
+  /// A best-effort abort: a new request stream was turned away. A required abort that
+  /// finds the channel full takes its place.
   best_effort: bool,
   /// Whether store removal and transmit purge have already run for this entry. Deferred
   /// carrier resets start `false` and flip `true` on their single reconciliation pass,
@@ -121,9 +119,9 @@ pub(crate) struct PendingReset {
 /// channel, the SOLE source of `RESET_STREAM` and `STOP_SENDING`.
 ///
 /// It has a place for as many distinct streams as `Limits::with_max_aborts` says, and
-/// [`poll_transmit`] empties it, one signal per call. A best-effort GOAWAY rejection that
-/// finds it full is skipped, and a required abort that finds it full displaces one of
-/// those. Only a channel full of required aborts is pathological (a flood of distinct
+/// [`poll_transmit`] empties it, one signal per call. The best-effort abort of a stream that
+/// is turned away is skipped when it is full, and a required abort that finds it full
+/// displaces one of those. Only a channel full of required aborts is pathological (a flood of distinct
 /// streams reset without a single intervening `poll_transmit`): then the connection fails
 /// closed ([`H3Error::ExcessiveLoad`]) rather than silently dropping a reset.
 ///
@@ -135,8 +133,9 @@ pub(crate) struct PendingReset {
 /// stranded behind a held front transmit. Three sources feed it: the lending `Frames`
 /// carrier records a stream-scoped error it cannot reset in place, `reset_stream`,
 /// `stop_receiving` and the stream-scoped errors that the connection finds by itself
-/// record theirs, and a server that sent GOAWAY records a best-effort rejection — `RESET_STREAM` then
-/// `STOP_SENDING` — for each request stream at or above its identifier.
+/// record theirs, and a best-effort one — `RESET_STREAM` then `STOP_SENDING` — comes for
+/// each new request stream that is turned away: behind our GOAWAY, or beyond the bound for
+/// streams.
 ///
 /// Recording is DEDUPED by stream id ([`record`](Self::record)): at most one entry per
 /// stream, the FIRST code wins (exactly-once per RFC 9114 §4.1.2). Only the two halves
@@ -193,9 +192,9 @@ impl PendingResets {
   /// Records a deferred REQUIRED abort for `id` with `code` — `RESET_STREAM` followed by
   /// `STOP_SENDING` (RFC 9114 §4.1.1) — DEDUPED by id (FIRST code wins): a no-op
   /// returning `true` if `id` is already recorded. Marked unreconciled so the next
-  /// `&mut self` entry frees the stream slot and purges its DATA once (and suppresses
+  /// `&mut self` entry frees the stream slot and purges its transmits once (and suppresses
   /// `STOP_SENDING` if the peer's sending half has already ended via FIN or RESET). A
-  /// full channel gives up a best-effort GOAWAY rejection to make room. Returns `false`
+  /// full channel gives up a best-effort abort to make room. Returns `false`
   /// only when the channel is full of distinct required aborts.
   pub(crate) fn record(&mut self, id: StreamId, code: u64) -> bool {
     self.insert(PendingReset {
@@ -207,9 +206,9 @@ impl PendingResets {
     })
   }
 
-  /// Records a REQUIRED abort whose store removal / DATA purge bookkeeping has already
+  /// Records a REQUIRED abort whose store removal and transmit purge have already
   /// run synchronously (`reset_stream`). DEDUPED by id (FIRST code wins); displaces a
-  /// best-effort GOAWAY rejection when full.
+  /// best-effort abort when full.
   ///
   /// If the `STOP_SENDING` of a live stream (`stop_receiving`) still waits, the reset
   /// joins it in its place, and both go out, each with its own code. The caller knows
@@ -255,7 +254,7 @@ impl PendingResets {
     })
   }
 
-  /// Records a server's best-effort rejection of request stream `id` after its GOAWAY:
+  /// Records the best-effort abort of request stream `id`, which is turned away:
   /// `RESET_STREAM` then `STOP_SENDING`, both with `code`, so both directions of the
   /// unprocessed request are aborted (RFC 9114 §4.1.1). DEDUPED by id like
   /// [`record`](Self::record). Returns `false`, recording nothing, when the channel is
@@ -291,13 +290,13 @@ impl PendingResets {
   }
 
   /// The next REQUIRED abort signal (`RESET_STREAM`) to emit, or `None` if none is
-  /// queued. Required aborts always preempt best-effort GOAWAY rejections and byte
+  /// queued. Required aborts always preempt best-effort ones and byte
   /// transmits.
   pub(crate) fn pop_required(&mut self) -> Option<StreamKind> {
     self.pop_matching(false)
   }
 
-  /// The next best-effort GOAWAY rejection signal to emit (`RESET_STREAM`, then
+  /// The next best-effort signal to emit (`RESET_STREAM`, then
   /// `STOP_SENDING` on the next call), or `None` if none is queued.
   pub(crate) fn pop_best_effort(&mut self) -> Option<StreamKind> {
     self.pop_matching(true)
@@ -541,36 +540,28 @@ impl EarlyPriorities {
   }
 }
 
-/// The byte capacity of a single transmit slot. A queued transmit must fit it, but for
-/// the payload of a DATA frame, which the slot holds beside these bytes: of that frame
-/// only the header counts.
+/// The byte capacity of a single transmit slot. A queued transmit must fit it.
 pub(crate) const TX_CAP: usize = 2048;
 
-/// The room for a transmit that is known to be short: the header of a frame, a stream's
-/// first octets, a frame whose payload is an integer or two, our SETTINGS.
+/// The room for a transmit that is known to be short: a stream's first octets, a frame
+/// whose payload is an integer or two, our SETTINGS.
 pub(crate) const TX_SMALL: usize = 96;
 
 /// The number of in-flight transmit slots the ring holds.
 pub(crate) const TX_N: usize = 8;
 
-/// Metadata for one queued transmit slot.
-///
-/// A DATA slot is **vectored**: the byte-ring slot holds only the DATA frame header
-/// (`len` bytes) and the refcounted body lives in `body` (segment 1), held zero-copy
-/// via a cheap clone. Every other transmit keeps the whole framed bytes in the byte
-/// ring with `body == None` (a single segment).
-#[derive(Clone)]
+/// Metadata for one queued transmit slot, whose octets lie in the ring's storage.
+#[derive(Clone, Copy)]
 struct TxMeta {
   /// Where the slot's octets begin in the ring's storage, and how many there are.
   start: usize,
   len: usize,
   kind: StreamKind,
   fin: bool,
-  body: Option<DataBuf>,
-  /// A purged slot ([`purge_stream`](TxRing::purge_stream)): its held body is freed
-  /// and [`poll`](TxRing::poll) skips it. Used to drop a reset stream's already-queued
-  /// `Existing(id)` DATA/FIN so no ordinary same-stream transmit precedes its
-  /// `RESET_STREAM`, without moving the bytes of the others.
+  /// A purged slot ([`purge_stream`](TxRing::purge_stream)), which [`poll`](TxRing::poll)
+  /// skips. Used to drop what a reset stream has queued already (its `Existing(id)` heads
+  /// and FIN), so no ordinary same-stream transmit precedes its `RESET_STREAM`, without
+  /// moving the bytes of the others.
   tombstone: bool,
   /// Non-`None` for the three connection-setup transmits (`ControlOut`, `QpackEncOut`,
   /// `QpackDecOut`), preserved even after `bind_open_uni` rebinds `kind` from
@@ -594,20 +585,19 @@ struct TxMeta {
   qpack_token: u16,
 }
 
-fn empty_tx_meta() -> TxMeta {
-  TxMeta {
+impl TxMeta {
+  const EMPTY: Self = Self {
     start: 0,
     len: 0,
     kind: StreamKind::OpenRequest,
     fin: false,
-    body: None,
     tombstone: false,
     setup_role: None,
     is_push_promise: false,
     is_push_preamble: false,
     is_max_push_id: false,
     qpack_token: 0,
-  }
+  };
 }
 
 /// Completion summary returned by [`TxRing::reclaim`] and
@@ -652,15 +642,15 @@ pub(crate) struct PurgeSummary {
 }
 
 /// Cursor for the transmit currently being written by the driver. The slot itself
-/// stays at the ring's head (so its bytes / held body remain valid and a later
-/// enqueue cannot reuse the slot); this only records how many bytes the driver has
-/// already written (`consumed`) so a partial QUIC `writev` can resume from there.
+/// stays at the ring's head (so its bytes remain valid and a later enqueue cannot
+/// reuse the slot); this only records how many bytes the driver has already written
+/// (`consumed`) so a partial QUIC write can resume from there.
 ///
 /// `consume_seen` means "a [`consume`](TxRing::consume) happened SINCE THE LAST
 /// `poll`". It distinguishes "the driver re-polled without acking a partial write"
-/// (treated as a full write of the previously yielded segments — the
-/// poll-advances model) from "the driver reported a partial write via
-/// [`consume`](TxRing::consume)" (re-yield the remaining segments). `poll` clears
+/// (treated as a full write of the bytes yielded before — the poll-advances model)
+/// from "the driver reported a partial write via
+/// [`consume`](TxRing::consume)" (re-yield the remaining bytes). `poll` clears
 /// it the moment it re-yields the remainder, so the cleared-then-re-polled state is
 /// exactly the "advance" case: a partial write is re-yielded EXACTLY ONCE per
 /// `consume`, never duplicated.
@@ -680,7 +670,7 @@ struct TxFront {
 /// "driver re-polls" model: a `poll` with no intervening
 /// [`consume`](TxRing::consume) acknowledges the previously polled transmit as
 /// fully written and advances to the next; a `consume(n)` records a partial write
-/// so the next `poll` re-yields the remaining segments (re-sliced by `consumed`).
+/// so the next `poll` re-yields the remaining bytes (re-sliced by `consumed`).
 ///
 /// The octets of the queued transmits lie one behind the other in one storage, which is as
 /// large as the most that has waited there at once.
@@ -696,26 +686,25 @@ pub(crate) struct TxRing {
 
 impl TxRing {
   /// An empty transmit ring. It takes no memory yet.
-  pub(crate) fn new() -> Self {
+  pub(crate) const fn new() -> Self {
     Self {
       bytes: Vec::new(),
       tail: 0,
-      slots: core::array::from_fn(|_| empty_tx_meta()),
+      slots: [TxMeta::EMPTY; TX_N],
       head: 0,
       len: 0,
       front: None,
     }
   }
 
-  /// Lends the front transmit (borrowing its bytes / held body), or `None` if the
-  /// ring is empty. The borrow is valid until the next call.
+  /// Lends the front transmit (borrowing its bytes), or `None` if the ring is empty.
+  /// The borrow is valid until the next call.
   ///
   /// Under the "driver re-polls" model: a `poll` not preceded by a
   /// [`consume`](Self::consume) since the last `poll` acknowledges the previously
   /// polled transmit as fully written and advances to the next; after a *partial*
   /// `consume(n)` the same transmit is re-yielded with its already-written prefix
-  /// dropped (segments re-sliced by `consumed`), so a partial QUIC `writev`
-  /// resumes exactly where it left off.
+  /// dropped, so a partial QUIC write resumes exactly where it left off.
   pub(crate) fn poll(&mut self) -> Option<Transmit<'_>> {
     let head = self.head;
     let consumed = match self.front {
@@ -744,7 +733,7 @@ impl TxRing {
     };
     if self.front.is_none() {
       // Drop any purged (tombstoned) slots now at the head before lending the next
-      // transmit, so a reset stream's superseded `Existing(id)` DATA/FIN is never
+      // transmit, so a reset stream's superseded `Existing(id)` head or FIN is never
       // yielded. A still-in-flight slot (front set above) is never tombstoned —
       // `purge_stream` clears `front` when it tombstones the head — so this only
       // runs on a fresh head.
@@ -888,8 +877,8 @@ impl TxRing {
     front.consumed > 0 && self.front_targets_stream(target)
   }
 
-  /// Advances the head past any leading tombstoned slots (freeing each held body),
-  /// so [`poll`](Self::poll) lands on the next live transmit or empties the ring.
+  /// Advances the head past any leading tombstoned slots, so [`poll`](Self::poll) lands
+  /// on the next live transmit or empties the ring.
   fn drop_head_tombstones(&mut self) {
     while self.len > 0 {
       let head = self.head;
@@ -901,38 +890,32 @@ impl TxRing {
     }
   }
 
-  /// The total byte length (header + any held body) of the slot at `index`.
+  /// How many bytes the slot at `index` has.
   fn front_total(&self, index: usize) -> usize {
-    match self.slots.get(index) {
-      Some(slot) => slot_total(slot),
-      None => 0,
-    }
+    self.slots.get(index).map_or(0, |slot| slot.len)
   }
 
-  /// Drops the fully-written head slot: free any held body and advance the ring.
-  fn advance_head(&mut self, head: usize) {
-    if let Some(slot) = self.slots.get_mut(head) {
-      clear_slot_body(slot);
-    }
+  /// Drops the head slot, which is fully written or purged.
+  const fn advance_head(&mut self, head: usize) {
     self.head = wrap_add(head, 1, TX_N);
     self.len = self.len.saturating_sub(1);
   }
 
-  /// Builds the lent [`Transmit`] for the head slot, skipping the first `consumed`
-  /// bytes across its (header, body) segments.
+  /// Builds the lent [`Transmit`] for the head slot, without its first `consumed` bytes.
   fn build_transmit(&self, head: usize, consumed: usize) -> Option<Transmit<'_>> {
     let slot = self.slots.get(head)?;
-    let header = self.bytes.get(slot_range(slot)?)?;
-    transmit_for_slot(slot, header, consumed)
+    let octets = self.bytes.get(slot_range(slot)?)?;
+    let rest = octets.get(consumed.min(octets.len())..)?;
+    Some(Transmit::new(slot.kind, rest, slot.fin))
   }
 
   /// Reports that the driver wrote `n` bytes of the transmit last returned by
-  /// [`poll`](Self::poll) (a partial QUIC `writev`). The next `poll` re-yields the
-  /// remaining segments; the slot is freed once every byte is written. A `consume`
+  /// [`poll`](Self::poll) (a partial QUIC write). The next `poll` re-yields the
+  /// remaining bytes; the slot is freed once every byte is written. A `consume`
   /// with no transmit in flight is a no-op.
   pub(crate) fn consume(&mut self, n: usize) {
     if let Some(front) = self.front.as_mut() {
-      let total = self.slots.get(self.head).map_or(0, slot_total);
+      let total = self.slots.get(self.head).map_or(0, |slot| slot.len);
       front.consumed = front.consumed.saturating_add(n).min(total);
       front.consume_seen = true;
       front.stalled = n == 0 && front.consumed < total;
@@ -966,7 +949,7 @@ impl TxRing {
     !slot.tombstone
       && slot.setup_role == Some(StreamRole::ControlOut)
       && front.consume_seen
-      && front.consumed >= slot_total(slot)
+      && front.consumed >= slot.len
   }
 
   /// Consumes and returns any FIN or `PUSH_PROMISE` completion on the in-flight
@@ -983,7 +966,7 @@ impl TxRing {
     let mut completion = TxCompletion::default();
     if !slot.tombstone
       && front.consume_seen
-      && front.consumed >= slot_total(slot)
+      && front.consumed >= slot.len
       && let StreamKind::Existing(sid) = slot.kind
     {
       if slot.fin {
@@ -1014,7 +997,7 @@ impl TxRing {
     let slot = self.slots.get(self.head)?;
     if !slot.tombstone
       && slot.is_push_promise
-      && (!front.consume_seen || front.consumed >= slot_total(slot))
+      && (!front.consume_seen || front.consumed >= slot.len)
       && let StreamKind::Existing(sid) = slot.kind
     {
       Some(sid)
@@ -1033,9 +1016,7 @@ impl TxRing {
     let Some(slot) = self.slots.get(self.head) else {
       return false;
     };
-    !slot.tombstone
-      && slot.is_max_push_id
-      && (!front.consume_seen || front.consumed >= slot_total(slot))
+    !slot.tombstone && slot.is_max_push_id && (!front.consume_seen || front.consumed >= slot.len)
   }
 
   /// Pure read of `(stream_id, qpack_token)` if the in-flight head slot carries
@@ -1046,7 +1027,7 @@ impl TxRing {
     let slot = self.slots.get(self.head)?;
     if !slot.tombstone
       && slot.qpack_token != 0
-      && (!front.consume_seen || front.consumed >= slot_total(slot))
+      && (!front.consume_seen || front.consumed >= slot.len)
       && let StreamKind::Existing(sid) = slot.kind
     {
       Some((sid, slot.qpack_token))
@@ -1094,7 +1075,6 @@ impl TxRing {
       return false;
     }
     slot.tombstone = true;
-    clear_slot_body(slot);
     self.front = None;
     true
   }
@@ -1159,7 +1139,6 @@ impl TxRing {
         && slot.kind == StreamKind::OpenRequest
       {
         slot.tombstone = true;
-        clear_slot_body(slot);
         withdrawn = withdrawn.saturating_add(1);
       }
     }
@@ -1167,17 +1146,17 @@ impl TxRing {
   }
 
   /// Tombstones every queued ordinary transmit targeting request stream `id`
-  /// ([`StreamKind::Existing`] DATA / FIN), freeing each held [`DataBuf`] body so a
-  /// reset SUPERSEDES — not leaves behind — its stream's stale bytes.
+  /// ([`StreamKind::Existing`] heads and FIN), so a reset SUPERSEDES — not leaves
+  /// behind — its stream's stale bytes.
   /// [`poll`](Self::poll) then skips the tombstones, so no `Existing(id)` transmit is
   /// ever yielded once the stream is reset (RFC 9114 §4.1.2: the reset abandons the
   /// stream's data).
   ///
-  /// This is the DATA-purge half of a reset and is DECOUPLED from emitting the
+  /// This is the purge half of a reset and is DECOUPLED from emitting the
   /// `RESET_STREAM`: the abort is emitted directly from the dedicated reset channel
   /// (never from this byte ring), so it reaches the wire regardless of whether/when
-  /// these tombstones drain. The purge only guarantees no stale same-stream DATA is
-  /// yielded; it does not gate, and is not gated by, the abort.
+  /// these tombstones drain. The purge only guarantees that no stale transmit of the
+  /// stream is yielded; it does not gate, and is not gated by, the abort.
   ///
   /// Tombstone-and-skip rather than compaction: the queued transmits lie one behind the
   /// other, so removing an interior slot would mean moving survivors' bytes; marking it
@@ -1185,8 +1164,8 @@ impl TxRing {
   /// them (a no-op to the driver: `poll` skips straight past them to the next live
   /// transmit or to empty).
   ///
-  /// Held-front edge case: if the in-flight front transmit (a partial `writev` recorded
-  /// via [`consume`](Self::consume)) is `id`'s data, it is tombstoned too and `front` is
+  /// Held-front edge case: if the in-flight front transmit (a partial write recorded
+  /// via [`consume`](Self::consume)) is `id`'s, it is tombstoned too and `front` is
   /// cleared — the already-written prefix is on the wire, but the reset abandons the
   /// stream, so the queue must yield no further `id` bytes.
   ///
@@ -1206,7 +1185,7 @@ impl TxRing {
         let head_completed = offset == 0
           && matches!(
             self.front,
-            Some(f) if !f.consume_seen || f.consumed >= slot_total(slot)
+            Some(f) if !f.consume_seen || f.consumed >= slot.len
           );
         let head_started = offset == 0
           && matches!(
@@ -1241,7 +1220,6 @@ impl TxRing {
           }
         }
         slot.tombstone = true;
-        clear_slot_body(slot);
         if !head_completed {
           summary.purged_uncompleted = true;
         }
@@ -1309,13 +1287,12 @@ impl TxRing {
   }
 
   /// Takes the next free slot for what `fill` writes into at most `room` octets (it returns
-  /// how many), with `body` behind them. Errors if the ring is full or `fill` errors.
+  /// how many). Errors if the ring is full or `fill` errors.
   fn enqueue_slot<E>(
     &mut self,
     kind: StreamKind,
     fin: bool,
     room: usize,
-    body: Option<DataBuf>,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
   ) -> Result<(), TxError<E>> {
     if self.len >= TX_N {
@@ -1337,8 +1314,7 @@ impl TxRing {
         StreamKind::OpenUni(role) => Some(role),
         _ => None,
       },
-      body,
-      ..empty_tx_meta()
+      ..TxMeta::EMPTY
     };
     self.tail = start.saturating_add(written);
     self.len = self.len.saturating_add(1);
@@ -1356,7 +1332,7 @@ impl TxRing {
     fin: bool,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
   ) -> Result<(), TxError<E>> {
-    self.enqueue_slot(kind, fin, TX_CAP, None, fill)
+    self.enqueue_slot(kind, fin, TX_CAP, fill)
   }
 
   /// [`enqueue`](Self::enqueue) for a transmit that is known to be short: `fill` receives a
@@ -1368,7 +1344,7 @@ impl TxRing {
     fin: bool,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
   ) -> Result<(), TxError<E>> {
-    self.enqueue_slot(kind, fin, TX_SMALL, None, fill)
+    self.enqueue_slot(kind, fin, TX_SMALL, fill)
   }
 
   /// Enqueues an outbound server `PUSH_PROMISE` frame on `request_stream`,
@@ -1457,7 +1433,6 @@ impl TxRing {
           let token = slot.qpack_token;
           slot.qpack_token = 0;
           slot.tombstone = true;
-          clear_slot_body(slot);
           if offset == 0 {
             purged_head = true;
           }
@@ -1471,74 +1446,11 @@ impl TxRing {
       self.front = None;
     }
   }
-
-  /// Enqueues a **vectored** DATA transmit: `fill` writes just the DATA frame
-  /// header into the ring (returning its length) and `body` is held zero-copy as
-  /// segment 1 (a cheap clone of the caller's [`DataBuf`], not a memcpy into the ring).
-  /// [`poll`](Self::poll) then yields `[header, body]`.
-  pub(crate) fn enqueue_data<E>(
-    &mut self,
-    kind: StreamKind,
-    fin: bool,
-    body: DataBuf,
-    fill: impl FnOnce(&mut [u8]) -> Result<usize, E>,
-  ) -> Result<(), TxError<E>> {
-    self.enqueue_slot(kind, fin, TX_SMALL, Some(body), fill)
-  }
 }
 
 /// Where the octets of `slot` lie in the ring's storage.
 fn slot_range(slot: &TxMeta) -> Option<Range<usize>> {
   Some(slot.start..slot.start.checked_add(slot.len)?)
-}
-
-/// The total byte length (header in the ring + any held body) of `slot`.
-fn slot_total(slot: &TxMeta) -> usize {
-  slot.len.saturating_add(body_len(slot))
-}
-
-/// The length of `slot`'s held DATA body (`0` when there is none).
-fn body_len(slot: &TxMeta) -> usize {
-  use core::ops::Deref;
-  slot.body.as_ref().map_or(0, |b| b.deref().len())
-}
-
-/// Drops any held DATA body, so a reused slot does not pin a stale buffer.
-fn clear_slot_body(slot: &mut TxMeta) {
-  slot.body = None;
-}
-
-/// Builds the lent [`Transmit`] for `slot`, with `header` its frame-header /
-/// single-segment bytes from the ring, skipping the first `consumed` bytes across
-/// the (header, body) segments.
-///
-/// A DATA slot is two segments (`[header, body]`); `consumed` trims the header first,
-/// then the body, so a partial write resumes mid-body once the header is fully
-/// written. Every other slot is one segment trimmed by `consumed`.
-fn transmit_for_slot<'a>(
-  slot: &'a TxMeta,
-  header: &'a [u8],
-  consumed: usize,
-) -> Option<Transmit<'a>> {
-  use core::ops::Deref;
-  match slot.body.as_ref() {
-    Some(body) => {
-      let body = body.deref();
-      let hdr_rem = header.get(consumed.min(header.len())..).unwrap_or(&[]);
-      let body_skip = consumed.saturating_sub(header.len());
-      let body_rem = body.get(body_skip.min(body.len())..).unwrap_or(&[]);
-      Some(Transmit::with_segments(
-        slot.kind,
-        [hdr_rem, body_rem],
-        2,
-        slot.fin,
-      ))
-    }
-    None => {
-      let rem = header.get(consumed.min(header.len())..).unwrap_or(&[]);
-      Some(Transmit::new(slot.kind, rem, slot.fin))
-    }
-  }
 }
 
 /// An error enqueuing a transmit: the ring was full, or the fill closure failed.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::limits::MAX_PUSHES;
 
 fn fp_for(pairs: &[(&str, &str)]) -> FieldFingerprint {
   let mut fp = FieldFingerprint::new();
@@ -10,7 +11,7 @@ fn fp_for(pairs: &[(&str, &str)]) -> FieldFingerprint {
 
 #[test]
 fn max_push_id_monotonicity_and_bounds() {
-  let mut t = PushTracker::new();
+  let mut t = PushTracker::new(MAX_PUSHES);
   assert_eq!(t.local_max_push_id(), None);
   assert_eq!(t.peer_max_push_id(), None);
   assert_eq!(t.client_goaway_id(), Some(0));
@@ -26,7 +27,7 @@ fn max_push_id_monotonicity_and_bounds() {
   );
   // Advertising beyond the guaranteed unretired tracking window is rejected locally.
   assert_eq!(
-    t.set_local_max_push_id(MAX_TRACKED_PUSHES as u64),
+    t.set_local_max_push_id(MAX_PUSHES as u64),
     Err(H3Error::ExcessiveLoad)
   );
 
@@ -38,7 +39,7 @@ fn max_push_id_monotonicity_and_bounds() {
 
 #[test]
 fn promise_consistency_duplicate_stream_rejection_and_cancel() {
-  let mut t = PushTracker::new();
+  let mut t = PushTracker::new(MAX_PUSHES);
   let fp1 = fp_for(&[(":method", "GET"), (":path", "/a.css")]);
   let fp2 = fp_for(&[(":method", "GET"), (":path", "/b.css")]);
 
@@ -122,11 +123,11 @@ fn promise_consistency_duplicate_stream_rejection_and_cancel() {
 
 #[test]
 fn retired_compaction_fin_before_promise_and_credit_renewal_after_cancel() {
-  let mut client = PushTracker::new();
-  let mut server = PushTracker::new();
+  let mut client = PushTracker::new(MAX_PUSHES);
+  let mut server = PushTracker::new(MAX_PUSHES);
   let fp = fp_for(&[(":method", "GET"), (":path", "/seq")]);
   let req = StreamId::new(0);
-  let total = (MAX_TRACKED_PUSHES as u64) + 20;
+  let total = (MAX_PUSHES as u64) + 20;
   assert_eq!(server.accept_peer_max_push_id(total), Ok(true));
 
   // Push 0 and Push 1 on server: promise, transmit, stream/cancel, and retire
@@ -155,7 +156,7 @@ fn retired_compaction_fin_before_promise_and_credit_renewal_after_cancel() {
   // not), and a delayed PUSH_PROMISE arriving later is still delivered without
   // the digest comparison.
   client
-    .set_local_max_push_id((MAX_TRACKED_PUSHES as u64) - 1)
+    .set_local_max_push_id((MAX_PUSHES as u64) - 1)
     .unwrap();
   assert_eq!(
     client.record_client_push_stream(0, StreamId::new(3), true),
@@ -187,9 +188,9 @@ fn retired_compaction_fin_before_promise_and_credit_renewal_after_cancel() {
   );
   assert_eq!(client.retired_below(), 2);
 
-  // Continue through > MAX_TRACKED_PUSHES sequential pushes on both client and server.
+  // Continue through > MAX_PUSHES sequential pushes on both client and server.
   for i in 2..total {
-    let window_top = client.retired_below() + (MAX_TRACKED_PUSHES as u64) - 1;
+    let window_top = client.retired_below() + (MAX_PUSHES as u64) - 1;
     client.set_local_max_push_id(window_top).unwrap();
     let sid = StreamId::new(3 + i * 4);
     server.queue_server_promise(req, i, fp, false).unwrap();
@@ -224,7 +225,7 @@ fn range_coalesced_cancels_queued_max_push_id_and_cancel_before_rollback() {
   let req = StreamId::new(0);
 
   // A queued MAX_PUSH_ID does not grant inbound credit until acked on wire.
-  let mut c = PushTracker::new();
+  let mut c = PushTracker::new(MAX_PUSHES);
   c.queue_local_max_push_id(5).unwrap();
   assert_eq!(c.queued_local_max_push_id(), Some(5));
   assert_eq!(c.local_max_push_id(), None);
@@ -239,11 +240,10 @@ fn range_coalesced_cancels_queued_max_push_id_and_cancel_before_rollback() {
 
   // 350 consecutive no-stream server cancellations renew credit indefinitely
   // via coalesced ranges, accepting 1st late 0x01 and rejecting 2nd as H3_ID_ERROR.
-  let mut c2 = PushTracker::new();
-  c2.set_local_max_push_id((MAX_TRACKED_PUSHES as u64) - 1)
-    .unwrap();
+  let mut c2 = PushTracker::new(MAX_PUSHES);
+  c2.set_local_max_push_id((MAX_PUSHES as u64) - 1).unwrap();
   for i in 0..350u64 {
-    let window_top = c2.retired_below() + (MAX_TRACKED_PUSHES as u64) - 1;
+    let window_top = c2.retired_below() + (MAX_PUSHES as u64) - 1;
     c2.set_local_max_push_id(window_top).unwrap();
     assert_eq!(
       c2.record_client_promise(i, fp),
@@ -277,7 +277,7 @@ fn range_coalesced_cancels_queued_max_push_id_and_cancel_before_rollback() {
   );
 
   // Cancelling a queued server promise before request rollback retires cleanly.
-  let mut s = PushTracker::new();
+  let mut s = PushTracker::new(MAX_PUSHES);
   assert_eq!(s.accept_peer_max_push_id(10), Ok(true));
   s.queue_server_promise(req, 0, fp, false).unwrap();
   assert_eq!(
@@ -320,13 +320,12 @@ fn range_coalesced_cancels_queued_max_push_id_and_cancel_before_rollback() {
 fn alternating_cancels_forget_oldest_run_and_refuse_late_stream() {
   // Cancel every odd push ID
   // (non-consecutive runs) while even push IDs complete normally, well past
-  // 2 * MAX_CANCELLED_AWAITING_STREAM (600 pushes -> 300 disjoint cancelled runs).
-  let mut t = PushTracker::new();
-  t.set_local_max_push_id((MAX_TRACKED_PUSHES as u64) - 1)
-    .unwrap();
+  // more than is remembered (600 pushes -> 300 disjoint cancelled runs).
+  let mut t = PushTracker::new(MAX_PUSHES);
+  t.set_local_max_push_id((MAX_PUSHES as u64) - 1).unwrap();
   for p in 0..600u64 {
     if p > t.local_max_push_id().unwrap() {
-      let next_max = (t.retired_below() + (MAX_TRACKED_PUSHES as u64) - 1).min(599);
+      let next_max = (t.retired_below() + (MAX_PUSHES as u64) - 1).min(599);
       t.set_local_max_push_id(next_max).unwrap();
     }
     let fp = fp_for(&[(":method", "GET"), (":path", "/alt")]);
@@ -382,7 +381,7 @@ fn schedule_with_lost_promises_and_server_cancel_on_lost_header_retires_all() {
   }
 
   for _seed in 0..40usize {
-    let mut t = PushTracker::new();
+    let mut t = PushTracker::new(MAX_PUSHES);
     let init_max = next_u64() % 21;
     t.set_local_max_push_id(init_max).unwrap();
     let mut next_pid = 0u64;

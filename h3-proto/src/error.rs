@@ -63,8 +63,9 @@ pub enum H3Error {
   #[error("H3_GENERAL_PROTOCOL_ERROR")]
   GeneralProtocol,
   /// `H3_INTERNAL_ERROR` (0x0102, RFC 9114 §8.1): the HTTP stack that sends it failed
-  /// by itself. For a driver to close or to reset with; the connection does not report
-  /// it.
+  /// by itself. For a driver to close or to reset with. A `Tunnel` connection reports it
+  /// when it cannot hold the head of its one stream, and the driver has dropped the
+  /// `Frames` that would say so.
   #[error("H3_INTERNAL_ERROR")]
   InternalError,
   /// `H3_FRAME_UNEXPECTED` (0x0105).
@@ -120,9 +121,10 @@ pub enum H3Error {
   #[error("H3_ID_ERROR")]
   IdError,
   /// `H3_REQUEST_REJECTED` (0x010b): the request was rejected without being
-  /// processed. Used by a server after GOAWAY: a request stream at or above the
-  /// identifier it sent is reset with this code (RFC 9114 §4.1.1 / §8.1) without
-  /// failing the connection.
+  /// processed (RFC 9114 §4.1.1 / §8.1). A server resets a request stream with it, and the
+  /// connection goes on: one at or above the identifier of its GOAWAY, one more than it
+  /// has places for (`Limits::with_max_streams`), and one whose head has to wait for a
+  /// buffer when the driver has dropped the `Frames` that would say so.
   #[error("H3_REQUEST_REJECTED")]
   RequestRejected,
   /// `H3_REQUEST_CANCELLED` (0x010c): the request or its response is no longer
@@ -255,6 +257,10 @@ pub enum Error {
   /// connection. Not terminal, and not retriable on this connection.
   #[error("connection is going away (GOAWAY); open new requests on a new connection")]
   GoingAway,
+  /// This client has as many requests open as `Limits::with_max_streams` allows. Nothing
+  /// has changed; try again when one of them is over.
+  #[error("as many requests are open as the limits allow")]
+  TooManyStreams,
   /// HTTP datagrams (RFC 9297 / RFC 9221) are not negotiated for sending on this
   /// connection (the peer has not advertised both `SETTINGS_H3_DATAGRAM` enabled
   /// and a non-zero QUIC `max_datagram_frame_size`).
@@ -265,12 +271,13 @@ pub enum Error {
   /// is too small.
   #[error("HTTP datagram exceeds maximum datagram frame size")]
   DatagramTooLarge,
-  /// The stream is currently blocked waiting for RFC 9204 QPACK encoder-stream
-  /// inserts, so `handle_stream` consumed no bytes, or `handle_stream_fin` did not
+  /// A field section on the stream waits: for RFC 9204 QPACK encoder-stream inserts, or
+  /// for one of the buffers that heads have (`Limits::with_max_held_heads`). So
+  /// `handle_stream` consumed no bytes, or `handle_stream_fin` did not
   /// take the FIN. Leave the unread bytes (and the FIN) in QUIC's receive buffer and
   /// retry once [`Event::StreamUnblocked`](crate::Event::StreamUnblocked) arrives for
   /// this stream: the bytes first, then the FIN.
-  #[error("stream is blocked waiting for QPACK encoder-stream inserts")]
+  #[error("stream is blocked waiting for QPACK encoder-stream inserts or for a buffer")]
   Blocked,
   /// A connection-level HTTP/3 protocol violation (terminal).
   #[error(transparent)]

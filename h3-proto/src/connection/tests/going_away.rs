@@ -193,8 +193,8 @@ fn nothing_is_announced_once_the_identifiers_are_spent() {
 
 #[test]
 fn a_client_that_announces_goes_on() {
-  let mut c = started::<Client>(Limits::new(), &[]);
-  let mut s = started::<Server>(Limits::new(), &[]);
+  let mut c = started::<Client>(WITH_PUSH, &[]);
+  let mut s = started::<Server>(WITH_PUSH, &[]);
   c.set_max_push_id(3).expect("pushes are welcome");
   let frame = sent(&mut c).remove(0).1;
   assert_eq!(feed_control(&mut s, &frame), Ok(()));

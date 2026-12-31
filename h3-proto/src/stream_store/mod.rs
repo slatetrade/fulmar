@@ -1,7 +1,6 @@
 //! The connection's request/response and push streams, keyed by [`StreamId`].
 //!
-//! HTTP/3 has no `SETTINGS_MAX_CONCURRENT_STREAMS`; the bound is QUIC's
-//! `MAX_STREAMS`, which the driver sets.
+//! It has no bound of its own: the connection asks for one before a stream comes.
 
 use crate::event::StreamId;
 
@@ -33,11 +32,13 @@ impl<S> SlabStore<S> {
 
   /// A shared reference to the stream stored under `id`, if any.
   pub(crate) fn get(&self, id: StreamId) -> Option<&S> {
-    self
-      .index
-      .get(&id)
-      .and_then(|&k| self.slab.get(k))
-      .map(|(_, s)| s)
+    self.get_indexed(id).map(|(_, s)| s)
+  }
+
+  /// The slot index of the stream stored under `id`, and the stream.
+  pub(crate) fn get_indexed(&self, id: StreamId) -> Option<(usize, &S)> {
+    let k = *self.index.get(&id)?;
+    self.slab.get(k).map(|(_, s)| (k, s))
   }
 
   /// A mutable reference to the stream stored under `id`, if any.
@@ -51,19 +52,16 @@ impl<S> SlabStore<S> {
     self.slab.get_mut(k).map(|(_, s)| (k, s))
   }
 
-  /// A mutable reference to the stream in slot `index`, if any.
-  pub(crate) fn get_at_mut(&mut self, index: usize) -> Option<&mut S> {
-    self.slab.get_mut(index).map(|(_, s)| s)
+  /// The stream in slot `index`, if any, and its id.
+  pub(crate) fn get_at_mut(&mut self, index: usize) -> Option<(StreamId, &mut S)> {
+    self.slab.get_mut(index).map(|(id, s)| (*id, s))
   }
 
-  /// Stores `s` under `id`, in place of a stream that is there already.
-  pub(crate) fn insert(&mut self, id: StreamId, s: S) {
-    if let Some(slot) = self.get_mut(id) {
-      *slot = s;
-      return;
-    }
+  /// Stores `s` under `id`, and returns the stream that was there.
+  pub(crate) fn insert(&mut self, id: StreamId, s: S) -> Option<S> {
     let k = self.slab.insert((id, s));
-    self.index.insert(id, k);
+    let before = self.index.insert(id, k)?;
+    self.slab.try_remove(before).map(|(_, s)| s)
   }
 
   /// Removes and returns the stream stored under `id`, freeing its slot.

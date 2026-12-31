@@ -22,16 +22,17 @@ fn insert_lookup_remove() {
 }
 
 #[test]
-fn an_id_that_is_stored_keeps_its_slot() {
+fn a_stream_takes_the_place_of_the_one_with_its_id() {
   let mut store: SlabStore<u32> = SlabStore::new();
   let a = StreamId::new(0);
   let b = StreamId::new(4);
   store.insert(a, 10);
   store.insert(b, 20);
-  let (slot, _) = store.get_mut_indexed(a).unwrap();
-  store.insert(a, 99);
+  assert_eq!(store.insert(a, 99), Some(10));
   assert_eq!(store.len(), 2);
-  assert_eq!(store.get_at_mut(slot).copied(), Some(99));
+  let (slot, stream) = store.get_indexed(a).unwrap();
+  assert_eq!(stream, &99);
+  assert_eq!(store.get_at_mut(slot), Some((a, &mut 99)));
   assert_eq!(store.get(b), Some(&20));
 }
 

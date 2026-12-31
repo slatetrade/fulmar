@@ -777,9 +777,7 @@ impl FulmarH3Pair {
       let kind = tx.kind();
       let fin = tx.fin();
       self.tx_stage.clear();
-      for seg in tx.segments() {
-        self.tx_stage.extend_from_slice(seg);
-      }
+      self.tx_stage.extend_from_slice(tx.bytes());
       let sid = match kind {
         StreamKind::OpenUni(role) => {
           let id = StreamId::new(self.client_next_uni);
@@ -842,9 +840,7 @@ impl FulmarH3Pair {
       let kind = tx.kind();
       let fin = tx.fin();
       self.tx_stage.clear();
-      for seg in tx.segments() {
-        self.tx_stage.extend_from_slice(seg);
-      }
+      self.tx_stage.extend_from_slice(tx.bytes());
       let sid = match kind {
         StreamKind::OpenUni(role) => {
           let id = StreamId::new(self.server_next_uni);
@@ -855,38 +851,8 @@ impl FulmarH3Pair {
         StreamKind::Existing(id) => id,
         other => panic!("unexpected server transmit kind: {other:?}"),
       };
-      if !self.tx_stage.is_empty() {
-        let mut frames = self
-          .client
-          .handle_stream(sid, &self.tx_stage, &mut self.scratch)
-          .expect("client handle_stream");
-        while let Some(frame) = frames.next().expect("client frames next") {
-          match frame {
-            Frame::Response {
-              headers: mut hs, ..
-            } => {
-              while let Some(p) = hs.next().expect("client resp header") {
-                let n = p.name().as_bytes();
-                let v = p.value();
-                acc = acc.wrapping_add(n.len() as u64 + v.len() as u64);
-                if record {
-                  rec_hdrs.push((n.to_vec(), v.to_vec()));
-                }
-              }
-            }
-            Frame::Data(d) => {
-              let d = d.payload();
-              if !d.is_empty() {
-                acc = acc.wrapping_add(d[0] as u64 + d.len() as u64);
-              }
-              if record {
-                rec_body.extend_from_slice(d);
-              }
-            }
-            _ => {}
-          }
-        }
-      }
+      let read = self.client_reads(sid, record, rec_hdrs, rec_body);
+      acc = acc.wrapping_add(read);
       if fin {
         self
           .client
@@ -896,6 +862,51 @@ impl FulmarH3Pair {
     }
     while self.client.poll_event().is_some() {}
     (moved, acc)
+  }
+
+  /// The client reads what is staged for it on stream `sid`.
+  fn client_reads(
+    &mut self,
+    sid: StreamId,
+    record: bool,
+    rec_hdrs: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    rec_body: &mut Vec<u8>,
+  ) -> u64 {
+    let mut acc = 0u64;
+    if self.tx_stage.is_empty() {
+      return acc;
+    }
+    let mut frames = self
+      .client
+      .handle_stream(sid, &self.tx_stage, &mut self.scratch)
+      .expect("client handle_stream");
+    while let Some(frame) = frames.next().expect("client frames next") {
+      match frame {
+        Frame::Response {
+          headers: mut hs, ..
+        } => {
+          while let Some(p) = hs.next().expect("client resp header") {
+            let n = p.name().as_bytes();
+            let v = p.value();
+            acc = acc.wrapping_add(n.len() as u64 + v.len() as u64);
+            if record {
+              rec_hdrs.push((n.to_vec(), v.to_vec()));
+            }
+          }
+        }
+        Frame::Data(d) => {
+          let d = d.payload();
+          if !d.is_empty() {
+            acc = acc.wrapping_add(d[0] as u64 + d.len() as u64);
+          }
+          if record {
+            rec_body.extend_from_slice(d);
+          }
+        }
+        _ => {}
+      }
+    }
+    acc
   }
 
   /// Runs one complete request -> response (+ optional body) exchange and retires the stream.
@@ -933,10 +944,17 @@ impl FulmarH3Pair {
       .send_response(sid, &OwnedSliceHeaders(resp), true)
       .expect("server send_response");
     if let Some(body) = resp_body {
-      self
+      // The head goes out before the body, whose payload the driver carries itself.
+      let (_, head) = self.pump_server_to_client(record, resp_out, body_out);
+      let start = self
         .server
-        .send_data_on(sid, body)
-        .expect("server send_data_on");
+        .start_data(sid, body.len(), false)
+        .expect("server start_data");
+      self.tx_stage.clear();
+      self.tx_stage.extend_from_slice(start.header());
+      self.tx_stage.extend_from_slice(&body);
+      let read = self.client_reads(sid, record, resp_out, body_out);
+      acc = acc.wrapping_add(head).wrapping_add(read);
     }
     self.server.finish(sid).expect("server finish");
 

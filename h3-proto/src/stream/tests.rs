@@ -13,10 +13,52 @@ enum StreamItem<'a> {
   Data(&'a [u8]),
 }
 
-impl Stream {
+/// A stream that shares its buffers for heads with nobody.
+struct Alone {
+  fsm: Stream,
+  heads: HeadBuffers,
+}
+
+impl Alone {
+  const fn new() -> Self {
+    Self::with(1)
+  }
+
+  /// With so many buffers.
+  const fn with(buffers: u32) -> Self {
+    Self {
+      fsm: Stream::new(),
+      heads: HeadBuffers::new(buffers),
+    }
+  }
+
   /// All of `bytes`, under the limits that a connection has unless told otherwise.
   fn feed<'a>(&'a mut self, bytes: &'a [u8], scratch: &'a mut [u8]) -> Items<'a> {
-    self.handle(bytes, 0, scratch, SectionLimits::DEFAULT)
+    self.under(SectionLimits::DEFAULT, bytes, scratch)
+  }
+
+  /// All of `bytes`, under `limits`.
+  fn under<'a>(
+    &'a mut self,
+    limits: SectionLimits,
+    bytes: &'a [u8],
+    scratch: &'a mut [u8],
+  ) -> Items<'a> {
+    self.fsm.handle(bytes, 0, scratch, limits, &mut self.heads)
+  }
+}
+
+impl core::ops::Deref for Alone {
+  type Target = Stream;
+
+  fn deref(&self) -> &Stream {
+    &self.fsm
+  }
+}
+
+impl core::ops::DerefMut for Alone {
+  fn deref_mut(&mut self) -> &mut Stream {
+    &mut self.fsm
   }
 }
 
@@ -46,6 +88,7 @@ impl Items<'_> {
         Err(AdvanceError::InvalidFieldName | AdvanceError::Blocked(_)) => {
           return Err(H3Error::QpackDecompressionFailed);
         }
+        Err(AdvanceError::NoBuffer { .. }) => panic!("nobody else has a buffer"),
       }
     };
     match advanced {
@@ -82,7 +125,7 @@ fn data_frame(payload: &[u8]) -> std::vec::Vec<u8> {
 #[test]
 fn reads_headers_then_data() {
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT"), (":protocol", "websocket")]);
   {
     let mut items = s.feed(&req, &mut scratch);
@@ -115,7 +158,7 @@ fn reads_headers_then_data() {
 #[test]
 fn split_reads_reassemble() {
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   let mut saw = false;
   for b in &req {
@@ -150,7 +193,7 @@ fn fragmented_headers_decode_with_fresh_scratch_each_call() {
     (":protocol", "websocket"),
   ];
   let req = headers_frame(&expected);
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   // Each decoded (name, value) pair must match `expected` in order. We compare
   // borrowed `&str`s directly (no owned String) so this works on the alloc tier
   // too. Collect into a fixed-size record of "did pair i match" flags.
@@ -194,7 +237,7 @@ fn fragmented_huffman_headers_decode_with_fresh_scratch_each_call() {
     .unwrap();
   frame.extend_from_slice(&hdr[..hn]);
   frame.extend_from_slice(&fs);
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut saw = false;
   for b in &frame {
     let mut scratch = [0u8; 512]; // fresh per call
@@ -231,9 +274,9 @@ fn a_section_over_the_limit_is_refused_at_its_header() {
   };
   let mut scratch = [0u8; 512];
   for len in [1025, 16_384, 1 << 60] {
-    let mut s = Stream::new();
+    let mut s = Alone::new();
     let bytes = header(len);
-    let mut items = s.handle(&bytes, 0, &mut scratch, limits);
+    let mut items = s.under(limits, &bytes, &mut scratch);
     assert!(matches!(
       items.step(),
       Err(AdvanceError::TooLarge { leading: true })
@@ -241,16 +284,16 @@ fn a_section_over_the_limit_is_refused_at_its_header() {
     assert_eq!(s.held_capacity(), 0);
     assert_eq!(s.fin(), Err(H3Error::ExcessiveLoad));
   }
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut bytes = header(1024);
   assert!(matches!(
-    s.handle(&bytes, 0, &mut scratch, limits).step(),
+    s.under(limits, &bytes, &mut scratch).step(),
     Ok(None)
   ));
   assert_eq!(s.held_capacity(), 0, "a length is no promise");
   bytes = std::vec![0u8; 100];
   assert!(matches!(
-    s.handle(&bytes, 0, &mut scratch, limits).step(),
+    s.under(limits, &bytes, &mut scratch).step(),
     Ok(None)
   ));
   assert!((100..=200).contains(&s.held_capacity()));
@@ -276,7 +319,7 @@ fn malformed_later_field_line_errors_without_draining_headers() {
   frame.extend_from_slice(&hdr[..hn]);
   frame.extend_from_slice(&fs);
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut items = s.feed(&frame, &mut scratch);
   // The very first `next()` must be the error — NOT a `Headers` item the caller
   // would then have to drain to discover the fault.
@@ -289,7 +332,7 @@ fn malformed_later_field_line_errors_without_draining_headers() {
 #[test]
 fn data_before_headers_is_unexpected() {
   let mut scratch = [0u8; 64];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let data = data_frame(b"");
   let mut items = s.feed(&data, &mut scratch);
   assert!(matches!(
@@ -306,7 +349,7 @@ fn second_leading_headers_is_a_second_initial_section() {
   // "only one final response" decision to the connection/validator (decided by
   // `:status`).
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
     let mut items = s.feed(&req, &mut scratch);
@@ -326,7 +369,7 @@ fn second_leading_headers_is_a_second_initial_section() {
 #[test]
 fn settings_on_request_stream_is_unexpected() {
   let mut scratch = [0u8; 64];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut hdr = [0u8; 16];
   let hn = encode_header(FrameType::Settings, 0, &mut hdr).unwrap();
   let mut items = s.feed(&hdr[..hn], &mut scratch);
@@ -341,7 +384,7 @@ fn reserved_frame_on_request_stream_is_unexpected() {
   // An HTTP/2-reserved frame type (0x02, length 0) is forbidden on HTTP/3
   // (RFC 9114 §7.2.8): H3_FRAME_UNEXPECTED, not silently skipped.
   let mut scratch = [0u8; 64];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut items = s.feed(&[0x02, 0x00], &mut scratch);
   assert!(matches!(
     items.next(),
@@ -354,7 +397,7 @@ fn goaway_frame_on_request_stream_is_unexpected() {
   // GOAWAY (0x07) is a control-stream frame; on the request stream it is
   // misplaced (RFC 9114 §7.2.6): H3_FRAME_UNEXPECTED.
   let mut scratch = [0u8; 64];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut items = s.feed(&[0x07, 0x00], &mut scratch);
   assert!(matches!(
     items.next(),
@@ -369,7 +412,7 @@ fn push_promise_on_request_stream_is_id_error() {
   // stays 0). The push id was never granted, so this is H3_ID_ERROR (RFC 9114
   // §7.2.5 / §8.1) — distinct from the FrameUnexpected placement errors.
   let mut scratch = [0u8; 64];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut items = s.feed(&[0x05, 0x00], &mut scratch);
   assert!(matches!(items.next(), Err(crate::error::H3Error::IdError)));
 }
@@ -377,7 +420,7 @@ fn push_promise_on_request_stream_is_id_error() {
 #[test]
 fn unknown_frame_is_skipped() {
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut buf = std::vec::Vec::new();
   buf.extend_from_slice(&[0x21, 0x02, 0xaa, 0xbb]); // GREASE type 0x21, len 2, payload
   buf.extend_from_slice(&headers_frame(&[(":method", "CONNECT")]));
@@ -401,7 +444,7 @@ fn fin_after_leading_headers_without_complete_signal_is_request_incomplete() {
   // is `RequestIncomplete`, NOT a clean half-close. The clean case requires the signal;
   // see `complete_leading_then_fin_is_clean_half_close`.
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
     let mut items = s.feed(&req, &mut scratch);
@@ -417,7 +460,7 @@ fn fin_after_leading_headers_without_complete_signal_is_request_incomplete() {
 #[test]
 fn fin_mid_frame_is_error() {
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
     let mut items = s.feed(&req[..1], &mut scratch);
@@ -431,14 +474,14 @@ fn fin_before_headers_is_request_incomplete() {
   // A clean frame-boundary FIN that arrives BEFORE the mandatory CONNECT HEADERS
   // (the FSM never left AwaitingHeaders) is an incomplete request, not a graceful
   // half-close: the field section never arrived (RFC 9114 §8.1).
-  let s = Stream::new();
+  let s = Alone::new();
   assert_eq!(s.fin(), Err(H3Error::RequestIncomplete));
 }
 
 #[test]
 fn zero_length_data_frame_yields_one_empty_occurrence() {
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
     let mut items = s.feed(&req, &mut scratch);
@@ -473,7 +516,7 @@ fn zero_length_then_nonempty_data_yields_both_occurrences() {
   // a non-empty one yields the empty occurrence first, then the non-empty chunk — so a
   // connection skipping the empty still reaches the next real frame.
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
     let mut items = s.feed(&req, &mut scratch);
@@ -502,7 +545,7 @@ fn zero_length_then_nonempty_data_yields_both_occurrences() {
 #[test]
 fn multiple_data_frames_in_one_buffer() {
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
     let mut items = s.feed(&req, &mut scratch);
@@ -524,7 +567,7 @@ fn multiple_data_frames_in_one_buffer() {
 #[test]
 fn data_frame_split_across_calls() {
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let req = headers_frame(&[(":method", "CONNECT")]);
   {
     let mut items = s.feed(&req, &mut scratch);
@@ -565,7 +608,7 @@ fn decodes_huffman_value_through_fsm() {
   frame.extend_from_slice(&hdr[..hn]);
   frame.extend_from_slice(&fs);
   let mut scratch = [0u8; 512];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut items = s.feed(&frame, &mut scratch);
   match items.next().unwrap().unwrap() {
     StreamItem::Headers {
@@ -587,7 +630,7 @@ fn headers_then_data_then_trailers_are_tagged() {
   // HEADERS(0x01) len=3 [0x00,0x00,0xd1 = :method: GET], DATA(0x00) len=2 [b"hi"],
   // HEADERS(0x01) len=3 [trailers field section: indexed static :status not valid
   // for trailers, but the FSM only checks PLACEMENT here, so reuse 0x00,0x00,0xd1].
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let bytes = [
     0x01, 0x03, 0x00, 0x00, 0xd1, // HEADERS (final, per placement = first)
     0x00, 0x02, b'h', b'i', // DATA
@@ -617,7 +660,7 @@ fn headers_then_data_then_trailers_are_tagged() {
 // the connection/validator decide interim-vs-final by status.
 #[test]
 fn repeated_initial_headers_before_data_are_allowed() {
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let bytes = [
     0x01, 0x03, 0x00, 0x00, 0xd1, // HEADERS #1 (interim candidate)
     0x01, 0x03, 0x00, 0x00, 0xd1, // HEADERS #2 (final candidate)
@@ -648,7 +691,7 @@ fn repeated_initial_headers_before_data_are_allowed() {
 // so this pins that the signal is what flips the second to trailers.
 #[test]
 fn complete_leading_makes_next_headers_bodyless_trailers() {
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   // First feed: the leading HEADERS section (tagged Initial).
   {
     let bytes = [0x01, 0x03, 0x00, 0x00, 0xd1]; // HEADERS (leading)
@@ -688,7 +731,7 @@ fn complete_leading_makes_next_headers_bodyless_trailers() {
 // is complete), not `RequestIncomplete`.
 #[test]
 fn complete_leading_then_fin_is_clean_half_close() {
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   {
     let bytes = [0x01, 0x03, 0x00, 0x00, 0xd1]; // HEADERS (leading)
     let mut scratch = [0u8; 256];
@@ -707,7 +750,7 @@ fn complete_leading_then_fin_is_clean_half_close() {
 // existing body/trailers path identically.
 #[test]
 fn complete_leading_then_data_then_trailers() {
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   {
     let bytes = [0x01, 0x03, 0x00, 0x00, 0xd1]; // HEADERS (leading)
     let mut scratch = [0u8; 256];
@@ -738,7 +781,7 @@ fn complete_leading_then_data_then_trailers() {
 // A HEADERS after trailers is a frame-placement error (nothing follows trailers).
 #[test]
 fn data_after_trailers_is_frame_unexpected() {
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let bytes = [
     0x01, 0x03, 0x00, 0x00, 0xd1, // HEADERS (initial)
     0x00, 0x01, b'x', // DATA
@@ -760,7 +803,7 @@ fn unknown_frame_is_skipped_in_leading_done_body_and_after_trailers() {
   // Exclusion: GREASE / unknown extension frames (e.g. type 0x21) are skipped in every
   // phase — including LeadingDone (after complete_leading, before DATA), Body, and
   // Trailers (where DATA and HEADERS are forbidden).
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut scratch = [0u8; 256];
 
   // Leading HEADERS -> complete_leading() puts FSM in Phase::LeadingDone.
@@ -817,7 +860,7 @@ fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
 
   // Control: as the FIRST HEADERS section, `advance` rejects it eagerly.
   {
-    let mut s = Stream::new();
+    let mut s = Alone::new();
     let mut items = s.feed(&bad_headers, &mut scratch);
     assert!(matches!(
       items.step(),
@@ -827,7 +870,7 @@ fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
 
   // Excluded case 1: repeated leading HEADERS (second Initial) defers QPACK decode.
   {
-    let mut s = Stream::new();
+    let mut s = Alone::new();
     let mut wire = std::vec::Vec::new();
     wire.extend_from_slice(&[0x01, 0x03, 0x00, 0x00, 0xd1]); // valid first Initial
     wire.extend_from_slice(&bad_headers); // malformed second Initial
@@ -854,7 +897,7 @@ fn non_first_headers_excluded_from_eager_qpack_validation_in_advance() {
 
   // Excluded case 2: trailing HEADERS after DATA also defers QPACK decode past advance.
   {
-    let mut s = Stream::new();
+    let mut s = Alone::new();
     let mut wire = std::vec::Vec::new();
     wire.extend_from_slice(&[0x01, 0x03, 0x00, 0x00, 0xd1]); // valid Initial
     wire.extend_from_slice(&[0x00, 0x01, b'a']); // DATA
@@ -900,7 +943,7 @@ fn buffered_headers_cached_on_first_section_and_invalidated_on_next_headers() {
   wire.extend_from_slice(trailers_qpack);
 
   let mut scratch = [0u8; 256];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut items = s.feed(&wire, &mut scratch);
 
   let first = match items.step() {
@@ -960,7 +1003,7 @@ fn stream_handles_cumulative_scratch_fallback_and_over_cap_headers() {
   wire.extend_from_slice(huff_qpack);
 
   let mut small_scratch = [0u8; 8];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   {
     let mut items = s.feed(&wire, &mut small_scratch);
     match items.next().expect("fallback ok").expect("headers") {
@@ -990,7 +1033,7 @@ fn stream_handles_cumulative_scratch_fallback_and_over_cap_headers() {
   many_wire.extend_from_slice(&many_qpack);
 
   let mut scratch = [0u8; 64];
-  let mut s2 = Stream::new();
+  let mut s2 = Alone::new();
   let mut items = s2.feed(&many_wire, &mut scratch);
   match items
     .next()
@@ -1024,7 +1067,7 @@ fn stream_cache_stays_empty_on_fragmented_headers_and_data_only_reads() {
 
   let data_wire = data_frame(b"hello");
 
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   let mut scratch = [0u8; 64];
 
   // Fragmented first HEADERS: cache stays empty (`None`) while incomplete.
@@ -1081,7 +1124,7 @@ fn stream_latches_first_wire_error_across_next_handle_and_fin() {
   // `fin()` must all return that latched FrameUnexpected rather than parsing
   // the DATA payload `01 02 00 00` as a HEADERS frame.
   let mut scratch = [0u8; 64];
-  let mut s = Stream::new();
+  let mut s = Alone::new();
   {
     let mut items = s.feed(&[0x00, 0x04, 0x01, 0x02, 0x00, 0x00], &mut scratch);
     assert!(matches!(items.next(), Err(H3Error::FrameUnexpected)));
@@ -1095,7 +1138,7 @@ fn stream_latches_first_wire_error_across_next_handle_and_fin() {
 
   // Refused first HEADERS section also latches its error so subsequent bytes
   // are never appended to the refused section.
-  let mut s2 = Stream::new();
+  let mut s2 = Alone::new();
   let bad_hdr = [0x01u8, 0x02, 0x01, 0x00]; // RIC=1 -> QpackDecompressionFailed
   {
     let mut items = s2.feed(&bad_hdr, &mut scratch);
@@ -1116,4 +1159,64 @@ fn stream_latches_first_wire_error_across_next_handle_and_fin() {
       Err(H3Error::QpackDecompressionFailed)
     ));
   }
+}
+
+#[test]
+fn a_section_has_a_buffer_while_it_is_under_way() {
+  let frame = headers_frame(&[(":status", "200")]);
+  let mut scratch = [0u8; 64];
+  let mut s = Alone::new();
+  // The header of a frame alone needs none, nor does a section that comes whole behind it.
+  let (header, section) = frame.split_at(2);
+  assert!(matches!(s.feed(header, &mut scratch).step(), Ok(None)));
+  assert_eq!((s.buffer(), s.heads.away()), (HeadBuffer::None, 0));
+  let mut items = s.feed(section, &mut scratch);
+  assert!(matches!(
+    items.step(),
+    Ok(Some(Advanced::Headers {
+      section: Section::Input { .. },
+      ..
+    }))
+  ));
+  assert!(matches!(items.step(), Ok(None)));
+  assert_eq!((s.buffer(), s.heads.away()), (HeadBuffer::None, 0));
+  // One that comes in pieces has one from its first octet on, until it has been read.
+  let (first, last) = frame.split_at(3);
+  assert!(matches!(s.feed(first, &mut scratch).step(), Ok(None)));
+  assert_eq!((s.buffer(), s.heads.away()), (HeadBuffer::Held, 1));
+  let mut items = s.feed(last, &mut scratch);
+  assert!(matches!(
+    items.step(),
+    Ok(Some(Advanced::Headers {
+      section: Section::Held { .. },
+      ..
+    }))
+  ));
+  assert!(matches!(items.step(), Ok(None)));
+  assert_eq!((s.buffer(), s.heads.away()), (HeadBuffer::None, 0));
+}
+
+#[test]
+fn without_a_buffer_the_cursor_stays_in_front_of_the_section() {
+  let frame = headers_frame(&[(":status", "200")]);
+  let mut scratch = [0u8; 64];
+  let mut s = Alone::with(0);
+  let mut items = s.feed(&frame[..frame.len() - 1], &mut scratch);
+  for _ in 0..2 {
+    assert!(matches!(
+      items.step(),
+      Err(AdvanceError::NoBuffer { leading: true })
+    ));
+    assert_eq!(items.taken(), 2, "the header of the frame alone");
+  }
+  assert_eq!((s.held_capacity(), s.fin()), (0, Err(H3Error::FrameError)));
+  // Nothing is latched: with one the section is read.
+  s.heads = HeadBuffers::new(1);
+  let mut items = s.feed(&frame[2..4], &mut scratch);
+  assert!(matches!(items.step(), Ok(None)));
+  assert_eq!(items.taken(), 2);
+  assert!(matches!(
+    s.feed(&frame[4..], &mut scratch).step(),
+    Ok(Some(Advanced::Headers { .. }))
+  ));
 }
