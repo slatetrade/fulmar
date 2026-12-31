@@ -276,11 +276,16 @@ impl Known {
     entry.broken_until = now.checked_add(Duration::from_secs(secs));
   }
 
-  pub(crate) fn refused(&self, to: &Origin, now: Instant) {
+  pub(crate) fn refused(&self, to: &Origin, now: Instant, clear_place: bool) {
     let mut entries = self.lock();
     let until = now.checked_add(Duration::from_secs(TWO_DAYS));
     match entries.get_mut(to) {
-      Some(entry) => entry.refused_until = until,
+      Some(entry) => {
+        if clear_place && matches!(entry.place, Some(Place { said: Some(_), .. })) {
+          entry.place = None;
+        }
+        entry.refused_until = until;
+      }
       None => entries.insert_and_make_room(
         to.clone(),
         Entry {

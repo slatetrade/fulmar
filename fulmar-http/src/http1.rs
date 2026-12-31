@@ -584,7 +584,7 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
         Ended::AsIt
       }
       Ok(_) if b.found.alt_used.is_some() => {
-        b.known.refused(to, now);
+        b.known.refused(to, now, true);
         if b.found.is_answered() {
           Ended::AsIt
         } else {
@@ -592,7 +592,7 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
         }
       }
       Err(e) if e.error().kind() == ErrorKind::OtherVersion => {
-        b.known.refused(to, now);
+        b.known.refused(to, now, false);
         Ended::AsIt
       }
       Err(_) if !b.found.is_answered() && !b.connection.is_open() => {

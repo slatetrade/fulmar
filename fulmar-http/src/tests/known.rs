@@ -322,8 +322,8 @@ fn the_servers_own_word() {
   );
   assert_eq!(known.place(&to, t0).map(|t| t.port), Some(8443));
 
-  // Server refuses HTTP/3: 2 days at once.
-  known.refused(&to, t0);
+  // Server refuses HTTP/3 (OtherVersion): 2 days at once, keeps place.
+  known.refused(&to, t0, false);
   assert!(known.place(&to, t0).is_none());
   assert_eq!(known.highest(&to, t0), Version::H2);
 
@@ -345,10 +345,37 @@ fn the_servers_own_word() {
   );
   assert_eq!(known.highest(&to, t0 + secs(two_days)), Version::H3);
 
+  // A 421 on a learned alternative removes the learned place (RFC 7838 §6) AND refuses for 2 days,
+  // so it does NOT come back after 2 days unless re-advertised.
+  known.refused(&to, t0 + secs(two_days), true);
+  assert!(known.place(&to, t0 + secs(two_days)).is_none());
+  assert_eq!(known.highest(&to, t0 + secs(two_days)), Version::H2);
+  assert!(
+    known.place(&to, t0 + secs(2 * two_days)).is_none(),
+    "421 must remove the learned place so it stays gone after two days"
+  );
+  assert_eq!(known.highest(&to, t0 + secs(2 * two_days)), Version::H3);
+
+  // A 421 on a pinned origin keeps its pinned place behind the 2-day refusal.
+  let pinned = origin("https://pinned-421.example");
+  let known_pinned = Known::new(vec![pinned.clone()]);
+  known_pinned.refused(&pinned, t0, true);
+  assert!(
+    known_pinned
+      .place(&pinned, t0 + secs(two_days - 1))
+      .is_none()
+  );
+  assert_eq!(
+    known_pinned
+      .place(&pinned, t0 + secs(two_days))
+      .map(|t| t.port),
+    Some(443)
+  );
+
   // An entry that has gone (evicted) is made again by `refused`.
   let gone = origin("https://gone.example");
   assert!(!known.has_entry(&gone));
-  known.refused(&gone, t0);
+  known.refused(&gone, t0, false);
   assert!(known.has_entry(&gone));
   assert_eq!(known.highest(&gone, t0), Version::H2);
   known.learn(
