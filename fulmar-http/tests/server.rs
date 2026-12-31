@@ -1419,7 +1419,7 @@ async fn h1_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
         assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
         let (_req, resp) = ex.into_parts();
         let _ = resp
-          .respond(Response::new(StatusCode::PAYLOAD_TOO_LARGE))
+          .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
           .await;
       }
 

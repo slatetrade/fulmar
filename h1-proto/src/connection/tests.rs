@@ -8248,6 +8248,31 @@ fn zero_body_and_chunk_framing_limits_follow_documented_contracts() {
   // 2. Client with `with_max_body_bytes(0)`: HEAD/204/304/CL:0 responses succeed; a 1-octet
   //    close-delimited response is refused with `limit: 0`.
   {
+    fn drain_client(c: &mut Connection<Client, General>, input: &[u8]) -> usize {
+      let mut pos = 0;
+      while pos < input.len() {
+        let n = c
+          .handle_bytes(&input[pos..], |_| {})
+          .expect("client handle_bytes");
+        if n == 0 {
+          break;
+        }
+        pos += n;
+      }
+      pos
+    }
+
+    fn drain_client_until_error(c: &mut Connection<Client, General>, input: &[u8]) -> Error {
+      let mut pos = 0;
+      loop {
+        match c.handle_bytes(&input[pos..], |_| {}) {
+          Ok(0) => panic!("expected client error, stalled at {pos}"),
+          Ok(n) => pos += n,
+          Err(err) => return err,
+        }
+      }
+    }
+
     let mut c = Connection::<Client, General>::with_limits(
       Connection::<Client, General>::default_limits().with_max_body_bytes(0),
     );
@@ -8257,30 +8282,30 @@ fn zero_body_and_chunk_framing_limits_follow_documented_contracts() {
       .open_request("HEAD", &ORIGIN, HOST, BodyPlan::None, &mut out)
       .expect("HEAD");
     const HEAD_RESP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
-    assert_eq!(drain(&mut c, HEAD_RESP), HEAD_RESP.len());
+    assert_eq!(drain_client(&mut c, HEAD_RESP), HEAD_RESP.len());
 
     let _ = c
       .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
       .expect("GET 204");
     const RESP_204: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
-    assert_eq!(drain(&mut c, RESP_204), RESP_204.len());
+    assert_eq!(drain_client(&mut c, RESP_204), RESP_204.len());
 
     let _ = c
       .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
       .expect("GET 304");
     const RESP_304: &[u8] = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n";
-    assert_eq!(drain(&mut c, RESP_304), RESP_304.len());
+    assert_eq!(drain_client(&mut c, RESP_304), RESP_304.len());
 
     let _ = c
       .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
       .expect("GET CL0");
     const RESP_CL0: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-    assert_eq!(drain(&mut c, RESP_CL0), RESP_CL0.len());
+    assert_eq!(drain_client(&mut c, RESP_CL0), RESP_CL0.len());
 
     let _ = c
       .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
       .expect("GET close-delimited");
-    let err_close = drain_until_error(&mut c, b"HTTP/1.1 200 OK\r\n\r\nx");
+    let err_close = drain_client_until_error(&mut c, b"HTTP/1.1 200 OK\r\n\r\nx");
     assert!(matches!(
       err_close,
       Error::Refused(Refusal::BodyTooLarge { limit: 0, .. })

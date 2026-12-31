@@ -3525,15 +3525,17 @@ async fn new_at_anchors_first_request_head_timeout_to_accepted_at() {
   tokio::task::yield_now().await;
   assert!(next.as_mut().poll(&mut cx).is_pending());
 
-  // At +10.1 s from `accepted_at` (6.1 s after `new_at`), the 408 fires and `next_request` errors.
+  // At +10.1 s from `accepted_at` (6.1 s after `new_at`), the 408 fires immediately and
+  // closing the client side ends staged close without waiting for the 5 s close linger.
   tokio::time::advance(Duration::from_millis(200)).await;
-  let err = next
-    .await
-    .expect_err("head timeout must anchor to accepted_at");
+  let (next_res, ans) = tokio::join!(next, async {
+    let ans = caller.answer(false).await.unwrap();
+    drop(caller);
+    ans
+  });
+  let err = next_res.expect_err("head timeout must anchor to accepted_at");
   assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
   assert_eq!(accepted_at.elapsed(), Duration::from_millis(10_100));
-
-  let ans = caller.answer(false).await.unwrap();
   assert_eq!(ans.status(), 408);
 }
 

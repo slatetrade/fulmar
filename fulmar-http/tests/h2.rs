@@ -2202,8 +2202,8 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
   use agnostic_net::{TcpListener as _, TcpStream as _};
   use fulmar_h2::{ClientConnection as H2ClientConnection, Options as H2Options};
   use fulmar_http::{
-    AcceptorOptions, Body, BodyLength, Bytes, ConnectInfo, ErrorKind, Fields, Limit, Limits, Phase,
-    Request, Response, ServerConnection, ServerOptions, StatusCode, Timeouts, Wait,
+    AcceptorOptions, Body, Bytes, ConnectInfo, ErrorKind, Fields, Limit, Limits, Phase, Request,
+    Response, ServerConnection, ServerOptions, StatusCode, Timeouts, Wait,
   };
   use fulmar_net::NetStream;
   use std::{
@@ -2258,7 +2258,7 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
               assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
               let (_req, resp) = ex.into_parts();
               let _ = resp
-                .respond(Response::new(StatusCode::PAYLOAD_TOO_LARGE))
+                .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
                 .await;
             }
             "/raise" => {
@@ -2377,7 +2377,7 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
     )
     .await
     .unwrap();
-  assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+  assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
 
   // 2. Disable max_body (None vs 32 bytes) and read via request_mut().
   let resp = client
@@ -2392,7 +2392,7 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
   assert_eq!(resp.into_body().collect(64).await.unwrap(), b"raised:32");
 
   // 3. Per-exchange Wait::Body timeout (60 ms vs 30 s).
-  let (mut tx, body) = Body::channel(BodyLength::Unknown, 4);
+  let (mut tx, body) = Body::channel(4);
   let req_task = tokio::spawn({
     let client = client.clone();
     async move {
@@ -2405,7 +2405,7 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
         .await
     }
   });
-  tx.send(Bytes::from_static(b"hi")).await.unwrap();
+  tx.send(Bytes::from(b"hi".to_vec())).await.unwrap();
   let resp = timeout(Duration::from_secs(3), req_task)
     .await
     .expect("body timeout response")

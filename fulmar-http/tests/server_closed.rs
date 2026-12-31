@@ -491,9 +491,9 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
       w.send(Bytes::new())
         .await
         .expect("empty send must be a no-op");
-      w.send(Bytes::from_static(b"abc")).await.unwrap();
+      w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
       let err = w
-        .send(Bytes::from_static(b"def"))
+        .send(Bytes::from(b"def".to_vec()))
         .await
         .expect_err("writing past Exact(5) must fail");
       assert_eq!(err.kind(), ErrorKind::InvalidMessage);
@@ -512,7 +512,7 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
         )
         .await
         .unwrap();
-      w.send(Bytes::from_static(b"ab")).await.unwrap();
+      w.send(Bytes::from(b"ab".to_vec())).await.unwrap();
       let err = w
         .finish(None)
         .await
@@ -534,8 +534,8 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
         .await
         .unwrap();
       w.send(Bytes::new()).await.unwrap();
-      w.send(Bytes::from_static(b"hello ")).await.unwrap();
-      w.send(Bytes::from_static(b"world")).await.unwrap();
+      w.send(Bytes::from(b"hello ".to_vec())).await.unwrap();
+      w.send(Bytes::from(b"world".to_vec())).await.unwrap();
       let mut trailers = Fields::new();
       trailers.append("x-checksum", "ok").unwrap();
       w.finish(Some(&trailers)).await.unwrap();
@@ -551,7 +551,7 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
         .start(Response::new(StatusCode::OK).map_body(|_| ()), length)
         .await
         .unwrap();
-      w.send(Bytes::from_static(b"abc")).await.unwrap();
+      w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
       drop(w);
     }
   });
@@ -652,8 +652,8 @@ async fn body_writer_empty_send_trailers_and_drop_cut_http2() {
               .await
               .unwrap();
             let _ = w.send(Bytes::new()).await;
-            let _ = w.send(Bytes::from_static(b"abc")).await;
-            let _ = w.send(Bytes::from_static(b"def")).await;
+            let _ = w.send(Bytes::from(b"abc".to_vec())).await;
+            let _ = w.send(Bytes::from(b"def".to_vec())).await;
             let _ = w.finish(None).await;
           }
           "/underrun" => {
@@ -664,7 +664,7 @@ async fn body_writer_empty_send_trailers_and_drop_cut_http2() {
               )
               .await
               .unwrap();
-            let _ = w.send(Bytes::from_static(b"ab")).await;
+            let _ = w.send(Bytes::from(b"ab".to_vec())).await;
             let _ = w.finish(None).await;
           }
           "/trailers" => {
@@ -678,8 +678,8 @@ async fn body_writer_empty_send_trailers_and_drop_cut_http2() {
             w.send(Bytes::new())
               .await
               .expect("empty send must be a no-op");
-            w.send(Bytes::from_static(b"hello ")).await.unwrap();
-            w.send(Bytes::from_static(b"world")).await.unwrap();
+            w.send(Bytes::from(b"hello ".to_vec())).await.unwrap();
+            w.send(Bytes::from(b"world".to_vec())).await.unwrap();
             let mut trailers = Fields::new();
             trailers.append("x-checksum", "ok").unwrap();
             w.finish(Some(&trailers)).await.unwrap();
@@ -692,7 +692,7 @@ async fn body_writer_empty_send_trailers_and_drop_cut_http2() {
               )
               .await
               .unwrap();
-            w.send(Bytes::from_static(b"abc")).await.unwrap();
+            w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
             drop(w);
           }
           "/drop-unknown" => {
@@ -703,7 +703,7 @@ async fn body_writer_empty_send_trailers_and_drop_cut_http2() {
               )
               .await
               .unwrap();
-            w.send(Bytes::from_static(b"abc")).await.unwrap();
+            w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
             drop(w);
           }
           other => panic!("unexpected path {other}"),

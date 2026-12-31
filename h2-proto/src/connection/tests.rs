@@ -5698,20 +5698,20 @@ fn settings_param_count_cap_closes_connection_with_enhance_your_calm() {
 
   // Explicit custom cap via `Limits::with_max_settings_params_per_frame`.
   {
-    let s_limits = Limits::for_server().with_max_settings_params_per_frame(3);
-    assert_eq!(s_limits.max_settings_params_per_frame(), 3);
+    let s_limits = Limits::for_server().with_max_settings_params_per_frame(10);
+    assert_eq!(s_limits.max_settings_params_per_frame(), 10);
     let (_client, mut server) = handshake_pair(Limits::for_client(), s_limits, 4096);
 
-    let ok_params = [Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 64); 3];
-    let mut ok_frame = [0u8; FRAME_HEADER_LEN + 3 * 6];
-    let ok_len = encode_settings_params(&ok_params, &mut ok_frame).expect("encode 3");
+    let ok_params = [Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 64); 10];
+    let mut ok_frame = [0u8; FRAME_HEADER_LEN + 10 * 6];
+    let ok_len = encode_settings_params(&ok_params, &mut ok_frame).expect("encode 10");
     assert_eq!(server.handle_bytes(&ok_frame[..ok_len], |_| {}), Ok(ok_len));
     assert!(!server.is_closed());
     let _ = drain_tx(&mut server, usize::MAX);
 
-    let bad_params = [Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 64); 4];
-    let mut bad_frame = [0u8; FRAME_HEADER_LEN + 4 * 6];
-    let bad_len = encode_settings_params(&bad_params, &mut bad_frame).expect("encode 4");
+    let bad_params = [Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 64); 11];
+    let mut bad_frame = [0u8; FRAME_HEADER_LEN + 11 * 6];
+    let bad_len = encode_settings_params(&bad_params, &mut bad_frame).expect("encode 11");
     assert_eq!(
       server.handle_bytes(&bad_frame[..bad_len], |_| {}),
       Err(Error::Protocol(H2Error::EnhanceYourCalm))

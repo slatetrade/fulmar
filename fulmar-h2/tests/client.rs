@@ -4477,7 +4477,7 @@ fn request_settings_with_limit_for_overrides_per_wait_timeouts() {
       .with_idle(None),
   );
 
-  // 1. Wait::ResponseHead: shortened to 2 s vs disabled (None), plus Wait::RequestHead no-op.
+  // 1. Wait::ResponseHead: shortened to 2 s vs disabled (None).
   {
     let mut eng = Engine::<Client, Bytes>::new(&opts, t0).expect("eng");
     let mut peer = Peer::new();
@@ -4490,9 +4490,7 @@ fn request_settings_with_limit_for_overrides_per_wait_timeouts() {
         get_head("https://a.example/rh-short"),
         BodyLength::Exact(0),
         true,
-        RequestSettings::default()
-          .with_limit_for(Wait::ResponseHead, Some(Duration::from_secs(2)))
-          .with_limit_for(Wait::RequestHead, Some(Duration::from_millis(1))),
+        RequestSettings::default().with_limit_for(Wait::ResponseHead, Some(Duration::from_secs(2))),
       )
       .expect("short");
     let k_none = eng
@@ -4611,7 +4609,7 @@ fn request_settings_with_limit_for_overrides_per_wait_timeouts() {
 
     // Shrink peer's initial stream window to 16 bytes so each 32-byte upload stalls on its own
     // stream window while the connection window remains wide open.
-    let small_win = raw_settings(&[(SETTING_INITIAL_WINDOW_SIZE, 16)]);
+    let small_win = raw_settings(&[Setting::new(SETTING_INITIAL_WINDOW_SIZE, 16)]);
     eng.receive(t0, &small_win, |_| {}).expect("recv small win");
     let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
 

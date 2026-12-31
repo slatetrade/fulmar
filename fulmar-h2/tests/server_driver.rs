@@ -4771,7 +4771,7 @@ async fn server_connection_respond_on_task_error_contracts_and_request_mut() {
     .unwrap()
     .expect("source exchange");
   let (_req_src, responder_src) = ex_src.into_parts();
-  let (src, abandoned) = StepSource::new(vec![Bytes::from_static(b"chunk")]);
+  let (src, abandoned) = StepSource::new(vec![Bytes::from(b"chunk".to_vec())]);
   let err = server_a
     .respond(
       responder_src,
