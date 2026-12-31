@@ -4806,3 +4806,233 @@ async fn set_max_body_rejects_inlined_body_and_honors_exact_and_wider_limits() {
   assert_eq!(ended, expected_total);
   srv_task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error() {
+  let (c_end, s_end) = link(1804, Plan::new());
+  let mut cli = H2Client::new(c_end);
+  let mut server = ServerConnection::<TokioNet>::new(
+    NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None)),
+    &Options::server(),
+  )
+  .unwrap();
+
+  let (abc_sent_tx, abc_sent_rx) = tokio::sync::oneshot::channel::<()>();
+  let abc_sent_rx = Arc::new(tokio::sync::Mutex::new(Some(abc_sent_rx)));
+
+  let srv_task = tokio::spawn({
+    let abc_sent_rx = Arc::clone(&abc_sent_rx);
+    async move {
+      while let Some(ex) = server.next_request().await.unwrap() {
+        let path = ex.request().head().path().to_owned();
+        let abc_sent_rx = Arc::clone(&abc_sent_rx);
+        tokio::spawn(async move {
+          let (_req, resp) = ex.into_parts();
+          match path.as_str() {
+            "/overrun" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::new()).await.unwrap();
+              w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
+              // Wait until peer has observed the valid first chunk before sending the overrun.
+              if let Some(rx) = abc_sent_rx.lock().await.take() {
+                let _ = rx.await;
+              }
+              let err = w
+                .send(Bytes::from(b"def".to_vec()))
+                .await
+                .expect_err("writing 6 bytes into Exact(5) must fail");
+              assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+              // Every subsequent call after overrun must also fail.
+              assert!(w.send(Bytes::new()).await.is_err());
+              assert!(w.send(Bytes::from(b"a".to_vec())).await.is_err());
+              assert!(w.finish(None).await.is_err());
+            }
+            "/underrun" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from(b"ab".to_vec())).await.unwrap();
+              let err = w
+                .finish(None)
+                .await
+                .expect_err("finishing 2 bytes for Exact(5) must fail");
+              assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+            }
+            "/exact-ok" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::new()).await.unwrap();
+              w.send(Bytes::from(b"ab".to_vec())).await.unwrap();
+              w.send(Bytes::from(b"cde".to_vec())).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            "/head-omitted" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from(b"abcdef".to_vec())).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            "/unknown-ok" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Unknown,
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from(b"hello".to_vec())).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            other => panic!("unexpected path {other}"),
+          }
+        });
+      }
+    }
+  });
+
+  let sid_over = cli
+    .send_request("GET", "http", "sim.test", "/overrun", &[], Vec::new(), None)
+    .unwrap();
+  let sid_under = cli
+    .send_request(
+      "GET",
+      "http",
+      "sim.test",
+      "/underrun",
+      &[],
+      Vec::new(),
+      None,
+    )
+    .unwrap();
+  let sid_exact = cli
+    .send_request(
+      "GET",
+      "http",
+      "sim.test",
+      "/exact-ok",
+      &[],
+      Vec::new(),
+      None,
+    )
+    .unwrap();
+  let sid_head = cli
+    .send_request(
+      "HEAD",
+      "http",
+      "sim.test",
+      "/head-omitted",
+      &[],
+      Vec::new(),
+      None,
+    )
+    .unwrap();
+  let sid_unknown = cli
+    .send_request(
+      "GET",
+      "http",
+      "sim.test",
+      "/unknown-ok",
+      &[],
+      Vec::new(),
+      None,
+    )
+    .unwrap();
+
+  let mut abc_sent_tx = Some(abc_sent_tx);
+  let mut over_reset = false;
+  let mut under_reset = false;
+  let mut over_data = Vec::new();
+  let mut under_ended = false;
+  let mut exact_done = false;
+  let mut head_done = false;
+  let mut unknown_done = false;
+
+  cli
+    .run_script(|peer, ev| {
+      match ev {
+        PeerEvent::Data { stream_id, .. } if stream_id == sid_over => {
+          if peer.stream(stream_id).is_some_and(|st| st.data == b"abc")
+            && let Some(tx) = abc_sent_tx.take()
+          {
+            let _ = tx.send(());
+          }
+        }
+        PeerEvent::Reset { stream_id, code } => {
+          assert_eq!(
+            code,
+            H2Error::InternalError,
+            "stream {stream_id:?} must reset with INTERNAL_ERROR"
+          );
+          if stream_id == sid_over {
+            over_data = peer.stream(stream_id).expect("over").data.clone();
+            over_reset = true;
+          } else if stream_id == sid_under {
+            under_reset = true;
+          } else {
+            panic!("unexpected reset on {stream_id:?}");
+          }
+        }
+        PeerEvent::StreamEnded(stream_id) => {
+          let st = peer.stream(stream_id).expect("stream");
+          if stream_id == sid_under {
+            under_ended = true;
+          } else if stream_id == sid_exact {
+            assert_eq!(st.status(), Some("200"));
+            assert_eq!(st.data, b"abcde");
+            exact_done = true;
+          } else if stream_id == sid_head {
+            assert_eq!(st.status(), Some("200"));
+            assert!(st.data.is_empty());
+            head_done = true;
+          } else if stream_id == sid_unknown {
+            assert_eq!(st.status(), Some("200"));
+            assert_eq!(st.data, b"hello");
+            unknown_done = true;
+          }
+        }
+        _ => {}
+      }
+      if over_reset && under_reset && exact_done && head_done && unknown_done {
+        ScriptControl::FlushAndClose
+      } else {
+        ScriptControl::Continue
+      }
+    })
+    .await;
+
+  assert!(over_reset, "overrun must reset stream with INTERNAL_ERROR");
+  assert_eq!(
+    over_data, b"abc",
+    "prior valid chunk 'abc' must stay sent while overrun 'def' never goes on wire"
+  );
+  assert!(
+    under_reset,
+    "underrun must reset stream with INTERNAL_ERROR"
+  );
+  assert!(
+    !under_ended,
+    "underrun must never deliver a complete END_STREAM body"
+  );
+  assert!(exact_done && head_done && unknown_done);
+  srv_task.await.unwrap();
+}

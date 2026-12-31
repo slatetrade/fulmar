@@ -363,3 +363,34 @@ async fn omit_feed_bounds_pieces_and_bytes_per_round_and_requeues_in_pulls() {
     pump(&mut server, &mut client);
   }
 }
+
+/// Saturating past `u64::MAX` in `ServerBodyWriter::send` counts as an exact-length overrun and
+/// resets the stream with `INTERNAL_ERROR`.
+#[tokio::test(start_paused = true)]
+async fn body_writer_checked_add_overflow_counts_as_overrun() {
+  let (mut server, mut client) = connect(73_009, &Options::server());
+  let sid = request(&mut client, "GET");
+  let (_, responder) = pull(&mut server, &mut client).into_parts();
+  let mut writer = responder
+    .start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Exact(u64::MAX),
+    )
+    .await
+    .unwrap();
+  pump(&mut server, &mut client);
+
+  writer.inner.sent = u64::MAX - 2;
+  let err = writer
+    .send(Bytes::copy_from_slice(b"abc"))
+    .await
+    .expect_err("checked_add overflow must be treated as overrun");
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  assert!(writer.send(Bytes::new()).await.is_err());
+  assert!(writer.finish(None).await.is_err());
+
+  pump(&mut server, &mut client);
+  let st = client.stream(sid).expect("stream");
+  assert_eq!(st.reset_code, Some(H2Error::InternalError));
+  assert!(st.data.is_empty());
+}

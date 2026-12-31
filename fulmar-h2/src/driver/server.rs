@@ -2972,6 +2972,14 @@ impl<S: Sharing> ServerResponder<S> {
       return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
     }
     let (head, (), _info) = response.into_parts();
+    let expected = if self.is_head
+      || head.status() == StatusCode::NO_CONTENT
+      || head.status() == StatusCode::NOT_MODIFIED
+    {
+      BodyLength::Unknown
+    } else {
+      length
+    };
     let (sender, ch_body) = Body::channel(self.hub.send_high_water);
     let BodyParts::Channel(receiver) = ch_body.into_parts() else {
       return Err(Error::new(ErrorKind::Internal, RetryClass::Unknown));
@@ -2997,6 +3005,8 @@ impl<S: Sharing> ServerResponder<S> {
       hub: self.hub.clone(),
       key: self.key,
       sender: Some(sender),
+      expected,
+      sent: 0,
       clean: false,
       watch,
       peer_gone,
@@ -3128,6 +3138,8 @@ pub(crate) struct ServerBodyWriter<S: Sharing> {
   hub: S::Ref<Hub<Server, S>>,
   key: StreamKey,
   sender: Option<BodySender>,
+  expected: BodyLength,
+  sent: u64,
   clean: bool,
   watch: Option<S::Ref<Reply<(), S>>>,
   peer_gone: bool,
@@ -3138,17 +3150,58 @@ impl<S: Sharing> ServerBodyWriter<S> {
     wait_peer_closed::<S>(&self.hub, self.key, &mut self.watch, &mut self.peer_gone).await;
   }
 
+  fn fail_length(&mut self) -> Error {
+    let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+    if let Some(sender) = self.sender.take() {
+      // Failing the channel preserves any chunks already queued ahead of this error, then causes
+      // the owner's `feed` to reset the stream with `Reason::InternalError`.
+      sender.fail(err.clone());
+    }
+    self.clean = true;
+    err
+  }
+
   pub(crate) async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
+    if self.sender.is_none() {
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    }
+    let data = data.into();
+    if data.is_empty() {
+      return Ok(());
+    }
+    let next = if let BodyLength::Exact(max) = self.expected {
+      match u64::try_from(data.len())
+        .ok()
+        .and_then(|len| self.sent.checked_add(len))
+      {
+        Some(next) if next <= max => Some(next),
+        _ => return Err(self.fail_length()),
+      }
+    } else {
+      None
+    };
     let Some(sender) = self.sender.as_mut() else {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     };
-    sender
-      .send(data.into())
-      .await
-      .map_err(|_| Error::new(ErrorKind::Closed, RetryClass::Unknown))
+    if sender.send(data).await.is_err() {
+      let _ = self.sender.take();
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    }
+    if let Some(next) = next {
+      self.sent = next;
+    }
+    Ok(())
   }
 
   pub(crate) async fn finish(mut self, trailers: Option<&Fields>) -> Result<(), Error> {
+    if self.sender.is_none() {
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    }
+    if let BodyLength::Exact(max) = self.expected
+      && self.sent < max
+    {
+      return Err(self.fail_length());
+    }
     let Some(sender) = self.sender.as_mut() else {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     };
@@ -3636,7 +3689,9 @@ impl BodyWriter {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
+  /// Returns [`ErrorKind::InvalidMessage`] if `data` would exceed an exact [`BodyLength`] (before
+  /// queueing `data` and resetting the stream with [`Reason::InternalError`]), or
+  /// [`ErrorKind::Closed`] when the exchange or connection is over.
   pub async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
     self.inner.send(data).await
   }
@@ -3645,7 +3700,9 @@ impl BodyWriter {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
+  /// Returns [`ErrorKind::InvalidMessage`] if fewer octets than an exact [`BodyLength`] were sent
+  /// (resetting the stream with [`Reason::InternalError`]), or [`ErrorKind::Closed`] when the
+  /// exchange or connection is over.
   pub async fn finish(self, trailers: Option<&Fields>) -> Result<(), Error> {
     self.inner.finish(trailers).await
   }
