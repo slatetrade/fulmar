@@ -54,6 +54,30 @@ impl<'a> Cursor<'a> {
   }
 }
 
+struct FuzzTracker {
+  live_items: BTreeSet<u32>,
+  settled_items: BTreeSet<u32>,
+  invariant_err: Option<&'static str>,
+}
+
+impl FuzzTracker {
+  fn new() -> Self {
+    Self {
+      live_items: BTreeSet::new(),
+      settled_items: BTreeSet::new(),
+      invariant_err: None,
+    }
+  }
+
+  fn settle(&mut self, id: u32) {
+    if !self.live_items.remove(&id) {
+      self.invariant_err = Some("settled an item that was not live");
+    } else if !self.settled_items.insert(id) {
+      self.invariant_err = Some("settled an item more than once");
+    }
+  }
+}
+
 /// Drives every operation of `Recovery` and `Received` from raw fuzz bytes,
 /// verifying item-settlement and wire-decoding invariants.
 pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
@@ -93,18 +117,8 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
   let mut keys = [true, (cfg & 8) != 0, (cfg & 16) != 0];
   let mut may_send = true;
   let mut next_item = 1u32;
-  let mut live_items: BTreeSet<u32> = BTreeSet::new();
-  let mut settled_items: BTreeSet<u32> = BTreeSet::new();
+  let mut tracker = FuzzTracker::new();
   let mut sent_pns: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-  let mut invariant_err: Option<&'static str> = None;
-
-  let mut record_settle = |id: u32, _fate: crate::recovery::Fate| {
-    if !live_items.remove(&id) {
-      invariant_err = Some("settled an item that was not live");
-    } else if !settled_items.insert(id) {
-      invariant_err = Some("settled an item more than once");
-    }
-  };
 
   while let Some(op) = cur.u8() {
     let dt_ms = u64::from(op >> 4);
@@ -131,7 +145,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
               let id = next_item;
               if rec.item(sp, id) {
                 next_item = next_item.saturating_add(1);
-                live_items.insert(id);
+                tracker.live_items.insert(id);
               }
             }
           }
@@ -202,7 +216,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
           && let Some(slice) = wire.get(..len)
           && let Ok((_, Frame::Ack(ack))) = decode_frame(slice)
         {
-          let _ = rec.handle_ack(now, sp, &ack, delay, confirmed, &mut record_settle);
+          let _ = rec.handle_ack(now, sp, &ack, delay, confirmed, |id, _| tracker.settle(id));
         }
       }
       6 => {
@@ -215,7 +229,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
       }
       7 => {
         let Some(b) = cur.u8() else { break };
-        rec.probe(space_of(b), (b & 0x80) != 0, &mut record_settle);
+        rec.probe(space_of(b), (b & 0x80) != 0, |id, _| tracker.settle(id));
       }
       8 => {
         let Some(b) = cur.u8() else { break };
@@ -236,19 +250,19 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
           } else {
             now
           };
-          let _ = rec.handle_deadline(fire_at, &view, &mut record_settle);
+          let _ = rec.handle_deadline(fire_at, &view, |id, _| tracker.settle(id));
         }
       }
       9 => {
         let Some(b) = cur.u8() else { break };
         let sp = space_of(b);
-        rec.discard(sp, &mut record_settle);
+        rec.discard(sp, |id, _| tracker.settle(id));
         if let Some(list) = sent_pns.get_mut(sp.index()) {
           list.clear();
         }
       }
       10 => {
-        rec.retry(&mut record_settle);
+        rec.retry(|id, _| tracker.settle(id));
         for list in &mut sent_pns {
           list.clear();
         }
@@ -308,7 +322,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
       _ => {}
     }
 
-    if let Some(err) = invariant_err {
+    if let Some(err) = tracker.invariant_err {
       return Err(err);
     }
     let _ = (
@@ -321,12 +335,12 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
   }
 
   for sp in Space::ALL {
-    rec.discard(sp, &mut record_settle);
+    rec.discard(sp, |id, _| tracker.settle(id));
   }
-  if let Some(err) = invariant_err {
+  if let Some(err) = tracker.invariant_err {
     return Err(err);
   }
-  if !live_items.is_empty() {
+  if !tracker.live_items.is_empty() {
     return Err("leaked unsettled items after draining all spaces");
   }
   if rec.in_flight() != 0 {
