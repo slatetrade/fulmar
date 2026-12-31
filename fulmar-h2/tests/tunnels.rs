@@ -3443,3 +3443,198 @@ async fn connect_ignores_expect_continue_and_transfers_100kb_both_ways() {
   srv_task.await.unwrap();
   drv.await.unwrap().unwrap();
 }
+
+// =========================================================================
+// 24. connect_websocket_error_paths_and_bad_200_reset
+// =========================================================================
+
+#[cfg(feature = "websocket")]
+#[tokio::test(start_paused = true)]
+async fn connect_websocket_error_paths_and_bad_200_reset() {
+  use fulmar_reactor::ClientOptions;
+
+  type TokioRt = agnostic_lite::tokio::TokioRuntime;
+
+  // Part 1: invalid URIs, invalid extra headers, and peer without SETTINGS_ENABLE_CONNECT_PROTOCOL.
+  {
+    let (c_end, s_end) = link(1705, Plan::new());
+    let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+    let drv = tokio::spawn(driver);
+
+    let mut srv = H2Server::with_limits(s_end, CoreLimits::for_server());
+    let srv_task = tokio::spawn(async move {
+      srv.run_script(|_, _| ScriptControl::Continue).await;
+    });
+
+    for bad_uri in ["not a uri", "http://sim.test/ws", "https://sim.test/ws"] {
+      let err = match conn
+        .connect_websocket::<TokioRt>(bad_uri, ClientOptions::new())
+        .await
+      {
+        Ok(_) => panic!("non-ws or malformed URI must fail"),
+        Err(err) => err,
+      };
+      assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
+      assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
+      assert!(err.into_parts().1.is_none());
+    }
+
+    for (name, value) in [("bad\r\nname", "v"), ("connection", "upgrade")] {
+      let err = match conn
+        .connect_websocket::<TokioRt>(
+          "ws://sim.test/bad-extra",
+          ClientOptions::new().with_extra_header(name, value),
+        )
+        .await
+      {
+        Ok(_) => panic!("forbidden or malformed extra header must fail"),
+        Err(err) => err,
+      };
+      assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
+      assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
+    }
+
+    let err = match conn
+      .connect_websocket::<TokioRt>("ws://sim.test/no-ext-connect", ClientOptions::new())
+      .await
+    {
+      Ok(_) => panic!("peer without SETTINGS_ENABLE_CONNECT_PROTOCOL must fail"),
+      Err(err) => err,
+    };
+    assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
+    assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
+    assert_eq!(conn.stats().open(), 0);
+
+    conn.shutdown();
+    drop(conn);
+    drv.await.unwrap().unwrap();
+    srv_task.await.unwrap();
+  }
+
+  // Part 2: non-2xx refusal and invalid 200 OK response (resets tunnel with CANCEL, connection stays alive).
+  {
+    let (c_end, s_end) = link(1706, Plan::new());
+    let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+    let drv = tokio::spawn(driver);
+
+    let mut srv = H2Server::with_limits(
+      s_end,
+      CoreLimits::for_server().with_enable_connect_protocol(true),
+    );
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let saw_cancel_srv = Arc::clone(&saw_cancel);
+    let srv_task = tokio::spawn(async move {
+      let mut bad_ws_sid: Option<StreamId> = None;
+      srv
+        .run_script(|peer, ev| match ev {
+          PeerEvent::Headers {
+            stream_id,
+            is_trailers: false,
+            ..
+          } => {
+            let st = peer.stream(stream_id).expect("stream");
+            let path = st.path().unwrap_or("");
+            match path {
+              "/refused" => {
+                peer
+                  .send_response(
+                    stream_id,
+                    403,
+                    &[("x-reason", "denied")],
+                    b"no".to_vec(),
+                    None,
+                  )
+                  .unwrap();
+              }
+              "/bad-200" => {
+                bad_ws_sid = Some(stream_id);
+                peer
+                  .send_response_head(
+                    stream_id,
+                    200,
+                    &[("sec-websocket-protocol", "rogue")],
+                    false,
+                  )
+                  .unwrap();
+              }
+              "/alive" => {
+                peer
+                  .send_response(stream_id, 200, &[], b"still-ok".to_vec(), None)
+                  .unwrap();
+              }
+              other => panic!("unexpected path {other}"),
+            }
+            ScriptControl::Continue
+          }
+          PeerEvent::Reset { stream_id, code } => {
+            if Some(stream_id) == bad_ws_sid && code == H2Error::Cancel {
+              saw_cancel_srv.store(true, Ordering::SeqCst);
+            }
+            ScriptControl::Continue
+          }
+          _ => ScriptControl::Continue,
+        })
+        .await;
+    });
+
+    // Non-2xx refusal carries the response head in Error::head().
+    let err = match conn
+      .connect_websocket::<TokioRt>("ws://sim.test/refused", ClientOptions::new())
+      .await
+    {
+      Ok(_) => panic!("403 must fail connect_websocket"),
+      Err(err) => err,
+    };
+    assert_eq!(err.error().kind(), ErrorKind::Protocol);
+    assert_eq!(err.error().retry_class(), RetryClass::Unknown);
+    let head = err
+      .error()
+      .head()
+      .expect("refusal must carry response head");
+    assert_eq!(head.status(), StatusCode::FORBIDDEN);
+    assert_eq!(head.fields().get("x-reason"), Some(b"denied".as_slice()));
+
+    // 200 OK carrying an unrequested subprotocol fails with Protocol + head and resets with CANCEL.
+    let err = match conn
+      .connect_websocket::<TokioRt>(
+        "ws://sim.test/bad-200",
+        ClientOptions::new().with_subprotocols(["chat"]),
+      )
+      .await
+    {
+      Ok(_) => panic!("unrequested subprotocol must fail connect_websocket"),
+      Err(err) => err,
+    };
+    assert_eq!(err.error().kind(), ErrorKind::Protocol);
+    assert_eq!(err.error().retry_class(), RetryClass::Unknown);
+    let head = err
+      .error()
+      .head()
+      .expect("invalid 200 must carry response head");
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+      head.fields().get("sec-websocket-protocol"),
+      Some(b"rogue".as_slice())
+    );
+
+    // Connection remains healthy after both failures and resets the rejected tunnel cleanly.
+    let resp = conn
+      .send_request(Request::get("http://sim.test/alive").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"still-ok");
+    assert_eq!(conn.stats().open(), 0);
+
+    conn.shutdown();
+    drop(conn);
+    drv.await.unwrap().unwrap();
+    srv_task.await.unwrap();
+    assert!(
+      saw_cancel.load(Ordering::SeqCst),
+      "invalid 200 OK must reset the opened tunnel with Reason::Cancel"
+    );
+  }
+}

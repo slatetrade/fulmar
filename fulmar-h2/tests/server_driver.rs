@@ -3168,10 +3168,22 @@ async fn slow_and_hostile() {
           batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
           sid = sid.saturating_add(2);
         }
-        if tcp.write_all(&batch).is_err() {
-          return;
+        match tcp.write_all(&batch) {
+          Ok(()) => {}
+          Err(err)
+            if matches!(
+              err.kind(),
+              std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+          {
+            // Keep the socket open without reading while buffers are saturated so
+            // the server's write timeout fires instead of observing a clean FIN.
+            std::thread::sleep(Duration::from_millis(50));
+          }
+          Err(_) => return,
         }
       }
+      std::thread::sleep(Duration::from_secs(1));
     })
     .await;
     assert!(
@@ -3269,10 +3281,22 @@ async fn slow_and_hostile() {
           batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
           sid = sid.saturating_add(2);
         }
-        if tcp.write_all(&batch).is_err() {
-          return;
+        match tcp.write_all(&batch) {
+          Ok(()) => {}
+          Err(err)
+            if matches!(
+              err.kind(),
+              std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+          {
+            // Keep the socket open without reading while buffers are saturated so
+            // the server's write timeout fires instead of observing a clean FIN.
+            std::thread::sleep(Duration::from_millis(50));
+          }
+          Err(_) => return,
         }
       }
+      std::thread::sleep(Duration::from_secs(1));
     });
 
     let (tcp, _) = listener.accept().await.expect("accept rapid reset");
@@ -4642,4 +4666,582 @@ async fn endless_head_writer_on_other_thread_does_not_starve_other_requests() {
   drop(conn);
   drv.await.unwrap().unwrap();
   srv_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_max_body_rejects_inlined_body_and_honors_exact_and_wider_limits() {
+  let (c_end, s_end) = link(1803, Plan::new());
+  let mut cli = H2Client::new(c_end);
+  let mut server = ServerConnection::<TokioNet>::new(
+    NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None)),
+    &Options::server().with_limits(Limits::server().with_max_body_bytes(Some(64))),
+  )
+  .unwrap();
+
+  let srv_task = tokio::spawn(async move {
+    let mut handlers = Vec::new();
+    while let Some(mut ex) = server.next_request().await.unwrap() {
+      let path = ex.request().head().path().to_owned();
+      handlers.push(tokio::spawn(async move {
+        match path.as_str() {
+          "/tighten-data" => {
+            ex.set_max_body(Some(4));
+            let (mut req, resp) = ex.into_parts();
+            let err = req
+              .body_mut()
+              .data()
+              .await
+              .expect("must yield error")
+              .expect_err("5-byte inlined body must fail under set_max_body(Some(4))");
+            assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
+            assert!(
+              req.body_mut().trailers().is_none(),
+              "trailers must be dropped immediately when set_max_body rejects an inlined body"
+            );
+            let err2 = req
+              .body_mut()
+              .data()
+              .await
+              .expect("error must persist")
+              .expect_err("second read must also return Refused(Limit::Body)");
+            assert_eq!(err2.kind(), ErrorKind::Refused(Limit::Body));
+            resp
+              .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
+              .await
+              .unwrap();
+          }
+          "/tighten-collect" => {
+            ex.set_max_body(Some(4));
+            let (req, resp) = ex.into_parts();
+            let err = req
+              .into_body()
+              .collect(64)
+              .await
+              .expect_err("collect must fail with Refused(Limit::Body)");
+            assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
+            resp
+              .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
+              .await
+              .unwrap();
+          }
+          "/exact-limit" => {
+            ex.set_max_body(Some(5));
+            let (req, resp) = ex.into_parts();
+            let mut body = req.into_body();
+            let mut out = Vec::new();
+            while let Some(chunk) = body.data().await {
+              out.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(out, b"hello");
+            let trailers = body.trailers().expect("trailers preserved at exact limit");
+            assert_eq!(trailers.get("x-tr"), Some(b"1".as_slice()));
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("exact-ok"))
+              .await
+              .unwrap();
+          }
+          "/wider-limit" => {
+            ex.set_max_body(Some(10));
+            let (req, resp) = ex.into_parts();
+            assert_eq!(req.into_body().collect(64).await.unwrap(), b"hello");
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("wider-ok"))
+              .await
+              .unwrap();
+          }
+          "/none-limit" => {
+            ex.set_max_body(None);
+            let (req, resp) = ex.into_parts();
+            assert_eq!(req.into_body().collect(64).await.unwrap(), b"hello");
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("none-ok"))
+              .await
+              .unwrap();
+          }
+          "/no-body" => {
+            ex.set_max_body(Some(0));
+            let (req, resp) = ex.into_parts();
+            assert!(req.into_body().collect(64).await.unwrap().is_empty());
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("empty-ok"))
+              .await
+              .unwrap();
+          }
+          other => panic!("unexpected path {other}"),
+        }
+      }));
+    }
+    for h in handlers {
+      h.await.unwrap();
+    }
+  });
+
+  // Queue all 6 requests with complete bodies + trailers in one shot so the server reads HEADERS,
+  // DATA, and trailers together and takes the `inline_ok` path.
+  let mut sent = Vec::new();
+  let trailers = || Some(vec![("x-tr".to_owned(), "1".to_owned())]);
+  for (path, expected_status, expected_body, with_body) in [
+    ("/tighten-data", "413", b"" as &[u8], true),
+    ("/tighten-collect", "413", b"", true),
+    ("/exact-limit", "200", b"exact-ok", true),
+    ("/wider-limit", "200", b"wider-ok", true),
+    ("/none-limit", "200", b"none-ok", true),
+    ("/no-body", "200", b"empty-ok", false),
+  ] {
+    let sid = if with_body {
+      cli
+        .send_request(
+          "POST",
+          "http",
+          "sim.test",
+          path,
+          &[],
+          b"hello".to_vec(),
+          trailers(),
+        )
+        .unwrap()
+    } else {
+      cli
+        .send_request("GET", "http", "sim.test", path, &[], Vec::new(), None)
+        .unwrap()
+    };
+    sent.push((sid, path, expected_status, expected_body));
+  }
+
+  let mut ended = 0usize;
+  let expected_total = sent.len();
+  cli
+    .run_script(|peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        let st = peer.stream(sid).expect("stream");
+        let (_, path, want_status, want_body) = sent
+          .iter()
+          .find(|(s, ..)| *s == sid)
+          .copied()
+          .expect("known stream");
+        assert_eq!(st.status(), Some(want_status), "path {path}");
+        assert_eq!(st.data.as_slice(), want_body, "path {path}");
+        ended += 1;
+        if ended == expected_total {
+          return ScriptControl::FlushAndClose;
+        }
+      }
+      ScriptControl::Continue
+    })
+    .await;
+  assert_eq!(ended, expected_total);
+  srv_task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error() {
+  let (c_end, s_end) = link(1804, Plan::new());
+  let mut cli = H2Client::new(c_end);
+  let mut server = ServerConnection::<TokioNet>::new(
+    NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None)),
+    &Options::server(),
+  )
+  .unwrap();
+
+  let (abc_sent_tx, abc_sent_rx) = tokio::sync::oneshot::channel::<()>();
+  let abc_sent_rx = Arc::new(tokio::sync::Mutex::new(Some(abc_sent_rx)));
+
+  let srv_task = tokio::spawn({
+    let abc_sent_rx = Arc::clone(&abc_sent_rx);
+    async move {
+      let mut handlers = Vec::new();
+      while let Some(ex) = server.next_request().await.unwrap() {
+        let path = ex.request().head().path().to_owned();
+        let abc_sent_rx = Arc::clone(&abc_sent_rx);
+        handlers.push(tokio::spawn(async move {
+          let (_req, resp) = ex.into_parts();
+          match path.as_str() {
+            "/overrun" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::new()).await.unwrap();
+              w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
+              // Wait until peer has observed the valid first chunk before sending the overrun.
+              if let Some(rx) = abc_sent_rx.lock().await.take() {
+                let _ = rx.await;
+              }
+              let err = w
+                .send(Bytes::from(b"def".to_vec()))
+                .await
+                .expect_err("writing 6 bytes into Exact(5) must fail");
+              assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+              // Every subsequent call after overrun must also fail.
+              assert!(w.send(Bytes::new()).await.is_err());
+              assert!(w.send(Bytes::from(b"a".to_vec())).await.is_err());
+              assert!(w.finish(None).await.is_err());
+            }
+            "/underrun" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from(b"ab".to_vec())).await.unwrap();
+              let err = w
+                .finish(None)
+                .await
+                .expect_err("finishing 2 bytes for Exact(5) must fail");
+              assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+            }
+            "/exact-ok" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::new()).await.unwrap();
+              w.send(Bytes::from(b"ab".to_vec())).await.unwrap();
+              w.send(Bytes::from(b"cde".to_vec())).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            "/head-omitted" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from(b"abcdef".to_vec())).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            "/unknown-ok" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Unknown,
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from(b"hello".to_vec())).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            other => panic!("unexpected path {other}"),
+          }
+        }));
+      }
+      for h in handlers {
+        h.await.unwrap();
+      }
+    }
+  });
+
+  let sid_over = cli
+    .send_request("GET", "http", "sim.test", "/overrun", &[], Vec::new(), None)
+    .unwrap();
+  let sid_under = cli
+    .send_request(
+      "GET",
+      "http",
+      "sim.test",
+      "/underrun",
+      &[],
+      Vec::new(),
+      None,
+    )
+    .unwrap();
+  let sid_exact = cli
+    .send_request(
+      "GET",
+      "http",
+      "sim.test",
+      "/exact-ok",
+      &[],
+      Vec::new(),
+      None,
+    )
+    .unwrap();
+  let sid_head = cli
+    .send_request(
+      "HEAD",
+      "http",
+      "sim.test",
+      "/head-omitted",
+      &[],
+      Vec::new(),
+      None,
+    )
+    .unwrap();
+  let sid_unknown = cli
+    .send_request(
+      "GET",
+      "http",
+      "sim.test",
+      "/unknown-ok",
+      &[],
+      Vec::new(),
+      None,
+    )
+    .unwrap();
+
+  let mut abc_sent_tx = Some(abc_sent_tx);
+  let mut over_reset = false;
+  let mut under_reset = false;
+  let mut over_data = Vec::new();
+  let mut under_ended = false;
+  let mut exact_done = false;
+  let mut head_done = false;
+  let mut unknown_done = false;
+
+  cli
+    .run_script(|peer, ev| {
+      match ev {
+        PeerEvent::Data { stream_id, .. } if stream_id == sid_over => {
+          if peer.stream(stream_id).is_some_and(|st| st.data == b"abc")
+            && let Some(tx) = abc_sent_tx.take()
+          {
+            let _ = tx.send(());
+          }
+        }
+        PeerEvent::Reset { stream_id, code } => {
+          assert_eq!(
+            code,
+            H2Error::InternalError,
+            "stream {stream_id:?} must reset with INTERNAL_ERROR"
+          );
+          if stream_id == sid_over {
+            over_data = peer.stream(stream_id).expect("over").data.clone();
+            over_reset = true;
+          } else if stream_id == sid_under {
+            under_reset = true;
+          } else {
+            panic!("unexpected reset on {stream_id:?}");
+          }
+        }
+        PeerEvent::StreamEnded(stream_id) => {
+          let st = peer.stream(stream_id).expect("stream");
+          if stream_id == sid_under {
+            under_ended = true;
+          } else if stream_id == sid_exact {
+            assert_eq!(st.status(), Some("200"));
+            assert_eq!(st.data, b"abcde");
+            exact_done = true;
+          } else if stream_id == sid_head {
+            assert_eq!(st.status(), Some("200"));
+            assert!(st.data.is_empty());
+            head_done = true;
+          } else if stream_id == sid_unknown {
+            assert_eq!(st.status(), Some("200"));
+            assert_eq!(st.data, b"hello");
+            unknown_done = true;
+          }
+        }
+        _ => {}
+      }
+      if over_reset && under_reset && exact_done && head_done && unknown_done {
+        ScriptControl::FlushAndClose
+      } else {
+        ScriptControl::Continue
+      }
+    })
+    .await;
+
+  assert!(over_reset, "overrun must reset stream with INTERNAL_ERROR");
+  assert_eq!(
+    over_data, b"abc",
+    "prior valid chunk 'abc' must stay sent while overrun 'def' never goes on wire"
+  );
+  assert!(
+    under_reset,
+    "underrun must reset stream with INTERNAL_ERROR"
+  );
+  assert!(
+    !under_ended,
+    "underrun must never deliver a complete END_STREAM body"
+  );
+  assert!(exact_done && head_done && unknown_done);
+  srv_task.await.unwrap();
+}
+
+// =========================================================================
+// ServerConnection::respond error contracts & Exchange::request_mut
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn server_connection_respond_on_task_error_contracts_and_request_mut() {
+  let (ca_end, sa_end) = link(1801, Plan::new());
+  let (cb_end, sb_end) = link(1802, Plan::new());
+
+  let (client_a, driver_a) = ClientConnection::new::<TokioNet>(
+    NetStream::<TokioTcp>::boxed(ca_end, ConnectInfo::new(None)),
+    &Options::client(),
+  )
+  .unwrap();
+  let drv_a = tokio::spawn(driver_a);
+  let mut server_a = ServerConnection::<TokioNet>::new(
+    NetStream::<TokioTcp>::boxed(sa_end, ConnectInfo::new(None)),
+    &Options::server(),
+  )
+  .unwrap();
+
+  let (client_b, driver_b) = ClientConnection::new::<TokioNet>(
+    NetStream::<TokioTcp>::boxed(cb_end, ConnectInfo::new(None)),
+    &Options::client(),
+  )
+  .unwrap();
+  let drv_b = tokio::spawn(driver_b);
+  let mut server_b = ServerConnection::<TokioNet>::new(
+    NetStream::<TokioTcp>::boxed(sb_end, ConnectInfo::new(None)),
+    &Options::server(),
+  )
+  .unwrap();
+
+  // Send one request on connection B so we have a foreign Responder.
+  let b_req = tokio::spawn({
+    let client_b = client_b.clone();
+    async move {
+      client_b
+        .send_request(Request::get("http://sim.test/foreign").unwrap())
+        .await
+    }
+  });
+  let ex_b = server_b
+    .next_request()
+    .await
+    .unwrap()
+    .expect("connection B exchange");
+  let (_req_b, foreign_responder) = ex_b.into_parts();
+
+  // Keep driving server B in the background so dropping `foreign_responder` transmits its 500.
+  let srv_b_task = tokio::spawn(async move {
+    let _ = server_b.next_request().await;
+  });
+
+  // 1. Exchange::request_mut + cross-connection responder rejection.
+  let a_req_echo = tokio::spawn({
+    let client_a = client_a.clone();
+    async move {
+      client_a
+        .send_request(
+          Request::post("http://sim.test/echo")
+            .unwrap()
+            .with_body("from-mut"),
+        )
+        .await
+    }
+  });
+  let mut ex_echo = server_a
+    .next_request()
+    .await
+    .unwrap()
+    .expect("echo exchange");
+  let received = tokio::select! {
+    body = async {
+      let mut out = Vec::new();
+      while let Some(chunk) = ex_echo.request_mut().body_mut().data().await {
+        out.extend_from_slice(&chunk.unwrap());
+      }
+      out
+    } => body,
+    _ = server_a.next_request() => panic!("server_a ended unexpectedly while reading echo body"),
+  };
+  assert_eq!(received, b"from-mut");
+  let (_req_echo, responder_echo) = ex_echo.into_parts();
+
+  // Passing server B's responder to server A must return InvalidMessage and drop the foreign
+  // responder (producing a 500 on connection B) without disturbing server A.
+  let err = server_a
+    .respond(foreign_responder, Response::new(StatusCode::OK))
+    .expect_err("foreign responder must fail with InvalidMessage");
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  let resp_b = b_req.await.unwrap().unwrap();
+  assert_eq!(resp_b.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+  server_a
+    .respond(
+      responder_echo,
+      Response::new(StatusCode::OK).with_body("echoed:from-mut"),
+    )
+    .expect("server A remains usable after foreign responder rejection");
+  let (echo_status, echo_body) = tokio::select! {
+    res = async {
+      let resp = a_req_echo.await.unwrap().unwrap();
+      let status = resp.status();
+      let body = resp.into_body().collect(64).await.unwrap();
+      (status, body)
+    } => res,
+    _ = server_a.next_request() => panic!("server_a ended unexpectedly while flushing echo"),
+  };
+  assert_eq!(echo_status, StatusCode::OK);
+  assert_eq!(echo_body, b"echoed:from-mut");
+
+  // 2. Body::from_source passed to ServerConnection::respond -> InvalidMessage + abandon + 500.
+  let a_req_src = tokio::spawn({
+    let client_a = client_a.clone();
+    async move {
+      client_a
+        .send_request(Request::get("http://sim.test/source").unwrap())
+        .await
+    }
+  });
+  let ex_src = server_a
+    .next_request()
+    .await
+    .unwrap()
+    .expect("source exchange");
+  let (_req_src, responder_src) = ex_src.into_parts();
+  let (src, abandoned) = StepSource::new(vec![Bytes::from(b"chunk".to_vec())]);
+  let err = server_a
+    .respond(
+      responder_src,
+      Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))),
+    )
+    .expect_err("Body::from_source must fail on ServerConnection::respond");
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  assert!(
+    abandoned.load(Ordering::SeqCst),
+    "rejected Body::from_source must be abandoned"
+  );
+  // Pump server A so the 500 answer flushes to client A.
+  let resp_src = tokio::select! {
+    r = a_req_src => r.unwrap().unwrap(),
+    _ = server_a.next_request() => panic!("server_a ended unexpectedly"),
+  };
+  assert_eq!(resp_src.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+  // 3. ServerConnection::respond after the connection has ended -> ErrorKind::Closed.
+  let a_req_end = tokio::spawn({
+    let client_a = client_a.clone();
+    async move {
+      let _ = client_a
+        .send_request(Request::get("http://sim.test/ended").unwrap())
+        .await;
+    }
+  });
+  let ex_end = server_a
+    .next_request()
+    .await
+    .unwrap()
+    .expect("ended exchange");
+  let (_req_end, held_responder) = ex_end.into_parts();
+
+  // Abort client A's driver and drop client A so server A sees EOF and marks itself ended.
+  drv_a.abort();
+  a_req_end.abort();
+  drop(client_a);
+  let _ = server_a.next_request().await;
+
+  let err = server_a
+    .respond(held_responder, Response::new(StatusCode::OK))
+    .expect_err("respond on ended connection must return Closed");
+  assert_eq!(err.kind(), ErrorKind::Closed);
+
+  client_b.shutdown();
+  drop(client_b);
+  drv_b.await.unwrap().unwrap();
+  srv_b_task.await.unwrap();
 }
