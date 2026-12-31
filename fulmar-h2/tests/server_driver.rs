@@ -5036,3 +5036,182 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
   assert!(exact_done && head_done && unknown_done);
   srv_task.await.unwrap();
 }
+
+// =========================================================================
+// ServerConnection::respond error contracts & Exchange::request_mut
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn server_connection_respond_on_task_error_contracts_and_request_mut() {
+  let (ca_end, sa_end) = link(1801, Plan::new());
+  let (cb_end, sb_end) = link(1802, Plan::new());
+
+  let (client_a, driver_a) = ClientConnection::new::<TokioNet>(
+    NetStream::<TokioTcp>::boxed(ca_end, ConnectInfo::new(None)),
+    &Options::client(),
+  )
+  .unwrap();
+  let drv_a = tokio::spawn(driver_a);
+  let mut server_a = ServerConnection::<TokioNet>::new(
+    NetStream::<TokioTcp>::boxed(sa_end, ConnectInfo::new(None)),
+    &Options::server(),
+  )
+  .unwrap();
+
+  let (client_b, driver_b) = ClientConnection::new::<TokioNet>(
+    NetStream::<TokioTcp>::boxed(cb_end, ConnectInfo::new(None)),
+    &Options::client(),
+  )
+  .unwrap();
+  let drv_b = tokio::spawn(driver_b);
+  let mut server_b = ServerConnection::<TokioNet>::new(
+    NetStream::<TokioTcp>::boxed(sb_end, ConnectInfo::new(None)),
+    &Options::server(),
+  )
+  .unwrap();
+
+  // Send one request on connection B so we have a foreign Responder.
+  let b_req = tokio::spawn({
+    let client_b = client_b.clone();
+    async move {
+      client_b
+        .send_request(Request::get("http://sim.test/foreign").unwrap())
+        .await
+    }
+  });
+  let ex_b = server_b
+    .next_request()
+    .await
+    .unwrap()
+    .expect("connection B exchange");
+  let (_req_b, foreign_responder) = ex_b.into_parts();
+
+  // Keep driving server B in the background so dropping `foreign_responder` transmits its 500.
+  let srv_b_task = tokio::spawn(async move {
+    let _ = server_b.next_request().await;
+  });
+
+  // 1. Exchange::request_mut + cross-connection responder rejection.
+  let a_req_echo = tokio::spawn({
+    let client_a = client_a.clone();
+    async move {
+      client_a
+        .send_request(
+          Request::post("http://sim.test/echo")
+            .unwrap()
+            .with_body("from-mut"),
+        )
+        .await
+    }
+  });
+  let mut ex_echo = server_a
+    .next_request()
+    .await
+    .unwrap()
+    .expect("echo exchange");
+  let received = tokio::select! {
+    body = async {
+      let mut out = Vec::new();
+      while let Some(chunk) = ex_echo.request_mut().body_mut().data().await {
+        out.extend_from_slice(&chunk.unwrap());
+      }
+      out
+    } => body,
+    _ = server_a.next_request() => panic!("server_a ended unexpectedly while reading echo body"),
+  };
+  assert_eq!(received, b"from-mut");
+  let (_req_echo, responder_echo) = ex_echo.into_parts();
+
+  // Passing server B's responder to server A must return InvalidMessage and drop the foreign
+  // responder (producing a 500 on connection B) without disturbing server A.
+  let err = server_a
+    .respond(foreign_responder, Response::new(StatusCode::OK))
+    .expect_err("foreign responder must fail with InvalidMessage");
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  let resp_b = b_req.await.unwrap().unwrap();
+  assert_eq!(resp_b.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+  server_a
+    .respond(
+      responder_echo,
+      Response::new(StatusCode::OK).with_body("echoed:from-mut"),
+    )
+    .expect("server A remains usable after foreign responder rejection");
+  let (echo_status, echo_body) = tokio::select! {
+    res = async {
+      let resp = a_req_echo.await.unwrap().unwrap();
+      let status = resp.status();
+      let body = resp.into_body().collect(64).await.unwrap();
+      (status, body)
+    } => res,
+    _ = server_a.next_request() => panic!("server_a ended unexpectedly while flushing echo"),
+  };
+  assert_eq!(echo_status, StatusCode::OK);
+  assert_eq!(echo_body, b"echoed:from-mut");
+
+  // 2. Body::from_source passed to ServerConnection::respond -> InvalidMessage + abandon + 500.
+  let a_req_src = tokio::spawn({
+    let client_a = client_a.clone();
+    async move {
+      client_a
+        .send_request(Request::get("http://sim.test/source").unwrap())
+        .await
+    }
+  });
+  let ex_src = server_a
+    .next_request()
+    .await
+    .unwrap()
+    .expect("source exchange");
+  let (_req_src, responder_src) = ex_src.into_parts();
+  let (src, abandoned) = StepSource::new(vec![Bytes::from(b"chunk".to_vec())]);
+  let err = server_a
+    .respond(
+      responder_src,
+      Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))),
+    )
+    .expect_err("Body::from_source must fail on ServerConnection::respond");
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  assert!(
+    abandoned.load(Ordering::SeqCst),
+    "rejected Body::from_source must be abandoned"
+  );
+  // Pump server A so the 500 answer flushes to client A.
+  let resp_src = tokio::select! {
+    r = a_req_src => r.unwrap().unwrap(),
+    _ = server_a.next_request() => panic!("server_a ended unexpectedly"),
+  };
+  assert_eq!(resp_src.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+  // 3. ServerConnection::respond after the connection has ended -> ErrorKind::Closed.
+  let a_req_end = tokio::spawn({
+    let client_a = client_a.clone();
+    async move {
+      let _ = client_a
+        .send_request(Request::get("http://sim.test/ended").unwrap())
+        .await;
+    }
+  });
+  let ex_end = server_a
+    .next_request()
+    .await
+    .unwrap()
+    .expect("ended exchange");
+  let (_req_end, held_responder) = ex_end.into_parts();
+
+  // Abort client A's driver and drop client A so server A sees EOF and marks itself ended.
+  drv_a.abort();
+  a_req_end.abort();
+  drop(client_a);
+  let _ = server_a.next_request().await;
+
+  let err = server_a
+    .respond(held_responder, Response::new(StatusCode::OK))
+    .expect_err("respond on ended connection must return Closed");
+  assert_eq!(err.kind(), ErrorKind::Closed);
+
+  client_b.shutdown();
+  drop(client_b);
+  drv_b.await.unwrap().unwrap();
+  srv_b_task.await.unwrap();
+}
