@@ -1474,3 +1474,180 @@ fn datagram_finish_timeout_sends_fin_when_queue_never_empties() {
     "server must receive the tunnel FIN once path returns"
   );
 }
+
+#[test]
+fn queued_connect_hears_datagram_size_and_sends() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(Limits::client().with_datagram_buffer(64 * 1024))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_extended_connect(true)
+      .with_limits(
+        Limits::server()
+          .with_datagram_buffer(64 * 1024)
+          .with_max_request_streams(1),
+      )
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(19, start);
+  let ca = addr(CA);
+  let sa = addr(SA);
+  let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+
+  // Finish handshake and SETTINGS exchange so datagrams are agreed long before CONNECT #2.
+  let mut s_sid: Option<ConnId> = None;
+  let mut c_ok = false;
+  for _ in 0..40 {
+    let until = net.now() + Duration::from_millis(25);
+    let (ce, se) = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+    for ev in ce {
+      if matches!(ev, Event::Connected(_)) {
+        c_ok = true;
+      }
+    }
+    for ev in se {
+      if let Event::Connected(sid) = ev {
+        s_sid = Some(sid);
+      }
+    }
+    if c_ok
+      && client
+        .get(cid)
+        .is_some_and(|c| c.core.peer_settings_received())
+      && s_sid.is_some_and(|sid| {
+        server
+          .get(sid)
+          .is_some_and(|s| s.core.peer_settings_received())
+      })
+    {
+      break;
+    }
+  }
+  assert!(c_ok && s_sid.is_some());
+
+  // First CONNECT occupies the single stream slot.
+  let (ck1, sk1) = open_tunnel_pair(
+    &mut client,
+    &mut server,
+    &mut net,
+    cid,
+    ca,
+    sa,
+    "connect-udp",
+  );
+  assert!(client.max_datagram(ck1).is_some());
+
+  // Second CONNECT must wait in the client's wait_queue with no datagram size yet.
+  let ck2 = client
+    .request(
+      net.now(),
+      cid,
+      connect_head("connect-udp"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let (ce, _) = step_both(
+    &mut client,
+    &mut server,
+    &mut net,
+    ca,
+    sa,
+    net.now() + Duration::from_millis(100),
+  );
+  assert!(
+    client.max_datagram(ck2).is_none(),
+    "second CONNECT must still be waiting without a stream ID"
+  );
+  assert!(
+    !ce
+      .iter()
+      .any(|e| matches!(e, Event::Datagram(k) if *k == ck2)),
+    "waiting CONNECT must not report EV_DATAGRAM before it has a stream ID"
+  );
+
+  // Release the first tunnel so the server grants another bidi stream credit.
+  client.reset(net.now(), ck1, Code::NO_ERROR);
+  client.release(net.now(), ck1);
+  server.reset(net.now(), sk1, Code::NO_ERROR);
+  server.release(net.now(), sk1);
+
+  let mut saw_c_datagram_ev = false;
+  let mut saw_s_datagram_ev = false;
+  let mut sk2_opt = None;
+  let mut c2_got_200 = false;
+  for _ in 0..30 {
+    let until = net.now() + Duration::from_millis(25);
+    let (ce, se) = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+    for ev in ce {
+      match ev {
+        Event::Datagram(k) if k == ck2 => saw_c_datagram_ev = true,
+        Event::Head(k) if k == ck2 => {
+          if let Some(r) = client.take_response(k)
+            && r.head().status() == StatusCode::OK
+          {
+            c2_got_200 = true;
+          }
+        }
+        _ => {}
+      }
+    }
+    for ev in se {
+      match ev {
+        Event::Head(sk) if server.take_request(sk).is_some() => {
+          let mut resp = ResponseHead::new(StatusCode::OK);
+          resp.fields_mut().append("capsule-protocol", "?1").unwrap();
+          server
+            .respond(net.now(), sk, &resp, BodyLength::Unknown, false)
+            .unwrap();
+          sk2_opt = Some(sk);
+        }
+        Event::Datagram(sk) if sk2_opt == Some(sk) => saw_s_datagram_ev = true,
+        _ => {}
+      }
+    }
+    if saw_c_datagram_ev && saw_s_datagram_ev && c2_got_200 && sk2_opt.is_some() {
+      break;
+    }
+  }
+
+  let sk2 = sk2_opt.expect("server must accept second CONNECT");
+  assert!(
+    saw_c_datagram_ev,
+    "queued CONNECT must emit Event::Datagram when it receives its stream ID"
+  );
+  assert!(
+    saw_s_datagram_ev,
+    "server tunnel must emit Event::Datagram when upgraded on a datagram-agreed connection"
+  );
+  assert!(
+    client.max_datagram(ck2).is_some_and(|n| n >= 1_000),
+    "second CONNECT must now know its max datagram size"
+  );
+
+  // Send a datagram on the second CONNECT and verify delivery.
+  client
+    .send_datagram(net.now(), ck2, Bytes::from_static(b"after-wait"))
+    .unwrap();
+  let mut delivered = None;
+  for _ in 0..20 {
+    let until = net.now() + Duration::from_millis(25);
+    let _ = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+    if let Some(d) = server.take_datagram(sk2) {
+      delivered = Some(d);
+      break;
+    }
+  }
+  assert_eq!(delivered.as_deref(), Some(b"after-wait".as_slice()));
+}
