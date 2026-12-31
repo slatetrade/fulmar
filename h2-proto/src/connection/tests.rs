@@ -5457,16 +5457,17 @@ fn a_head_that_fails_leaves_the_tables_in_step() {
     ("x-five", "5555 5555 5555"),
   ]);
   // The tables hold nothing, one entry, three, or all.
-  // Under Miri, run a smaller grid so the test fits the per-test budget.
-  let (tables, resized, no_room_step) = if cfg!(miri) {
-    (&[170][..], &[true][..], 12)
+  // Under Miri, run a smaller grid so the test fits the crate budget.
+  let (tables, resized, place_step, no_room_step) = if cfg!(miri) {
+    (&[170][..], &[true][..], 3, 24)
   } else {
-    (&[0, 60, 170, 4_096][..], &[false, true][..], 3)
+    (&[0, 60, 170, 4_096][..], &[false, true][..], 1, 3)
   };
   for &table in tables {
     for &is_resized in resized {
       let places = failing.len();
       let faults = (0..=places)
+        .step_by(place_step)
         .flat_map(|at| [Fault::Wrong(at), Fault::Long(at)])
         // The block takes 71 octets at least.
         .chain((0..70).step_by(no_room_step).map(Fault::NoRoom));
@@ -5479,7 +5480,12 @@ fn a_head_that_fails_leaves_the_tables_in_step() {
         let known = client.core.hpack_encoder.table_len();
         fails(&mut client, &failing, fault);
         assert!(client.core.hpack_encoder.table_len() <= known);
-        for head in [&first, &failing, &first] {
+        let follow: &[&Lines<'_>] = if cfg!(miri) {
+          &[&first, &failing]
+        } else {
+          &[&first, &failing, &first]
+        };
+        for &head in follow {
           arrives(&mut client, &mut server, head);
         }
       }
@@ -5502,8 +5508,11 @@ mod in_step {
   const NAMES: [&str; 5] = ["x-a", "accept", "cookie", "x-longer-name", "user-agent"];
   const VALUES: [&str; 6] = ["", "1", "two", "a value", "another value, longer", "*/*"];
 
+  const MAX_LINES: usize = if cfg!(miri) { 3 } else { 8 };
+  const MAX_STEPS: usize = if cfg!(miri) { 6 } else { 25 };
+
   fn step() -> impl Strategy<Value = Step> {
-    let lines = || prop::collection::vec((0..NAMES.len(), 0..VALUES.len()), 0..=8);
+    let lines = || prop::collection::vec((0..NAMES.len(), 0..VALUES.len()), 0..=MAX_LINES);
     let fault = prop_oneof![
       (0usize..=4).prop_map(Fault::Wrong),
       (0usize..=4).prop_map(Fault::Long),
@@ -5524,7 +5533,7 @@ mod in_step {
     })]
 
     #[test]
-    fn whatever_fails_in_between(steps in prop::collection::vec(step(), 1..=25)) {
+    fn whatever_fails_in_between(steps in prop::collection::vec(step(), 1..=MAX_STEPS)) {
       let (mut client, mut server) = pair_with_tables(300);
       let head = |lines: &[(usize, usize)]| {
         let more = lines.iter().map(|&(name, value)| (NAMES[name], VALUES[value]));

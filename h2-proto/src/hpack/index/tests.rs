@@ -361,8 +361,11 @@ mod prop_tests {
     ]
   }
 
+  const MAX_HEAD_FIELDS: usize = if cfg!(miri) { 6 } else { 14 };
+  const MAX_STEPS: usize = if cfg!(miri) { 10 } else { 40 };
+
   fn step() -> impl Strategy<Value = Step> {
-    let head = prop::collection::vec((0usize..12, 0usize..6, policy()), 1..=14);
+    let head = prop::collection::vec((0usize..12, 0usize..6, policy()), 1..=MAX_HEAD_FIELDS);
     let sizes = vec![0u32, 40, 200, 256, 1_000, 4_096];
     prop_oneof![
       8 => (head, prop::bool::weighted(0.75)).prop_map(|(head, sent)| Step::Head(head, sent)),
@@ -392,7 +395,7 @@ mod prop_tests {
 
   proptest! {
     #![proptest_config(ProptestConfig {
-      cases: if cfg!(miri) { 2 } else { 256 },
+      cases: if cfg!(miri) { 1 } else { 256 },
       ..ProptestConfig::default()
     })]
 
@@ -401,7 +404,7 @@ mod prop_tests {
     #[test]
     fn the_peer_reads_the_head_that_was_meant(
       start in prop::sample::select(vec![0usize, 65_500, usize::MAX - 30]),
-      steps in prop::collection::vec(step(), 1..=40),
+      steps in prop::collection::vec(step(), 1..=MAX_STEPS),
     ) {
       let fields = fields();
       let mut pair = Pair::new();
