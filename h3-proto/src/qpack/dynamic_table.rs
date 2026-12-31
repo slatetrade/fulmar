@@ -312,21 +312,47 @@ impl DynamicTable {
   /// entry offsets in place. Must NOT be called while an active [`InsertJournal`]
   /// holds evicted entries whose bytes must remain intact for rollback.
   fn compact(&mut self) {
-    let Some(first) = self.entries.front() else {
+    if self.entries.is_empty() {
       self.buf.clear();
       return;
-    };
-    let shift_u32 = first.name_off;
-    let shift = u32_to_usize(shift_u32);
-    if shift == 0 || shift > self.buf.len() {
-      return;
     }
-    let live_len = self.buf.len().saturating_sub(shift);
-    self.buf.copy_within(shift.., 0);
-    self.buf.truncate(live_len);
-    for entry in &mut self.entries {
-      entry.name_off = entry.name_off.saturating_sub(shift_u32);
-      entry.val_off = entry.val_off.saturating_sub(shift_u32);
+    let mut min_off = u32::MAX;
+    for entry in &self.entries {
+      let lo = entry.name_off.min(entry.val_off);
+      if lo < min_off {
+        min_off = lo;
+      }
+    }
+    let shift = u32_to_usize(min_off);
+    if shift > 0 && shift <= self.buf.len() {
+      let live_len = self.buf.len().saturating_sub(shift);
+      self.buf.copy_within(shift.., 0);
+      self.buf.truncate(live_len);
+      for entry in &mut self.entries {
+        entry.name_off = entry.name_off.saturating_sub(min_off);
+        entry.val_off = entry.val_off.saturating_sub(min_off);
+      }
+    } else if self.buf.len() > self.compact_threshold() {
+      // A live entry shares an older name_off or val_off near offset 0 while
+      // dead bytes accumulated behind it; densely repack all live entries.
+      let mut packed = Vec::with_capacity(self.size);
+      for entry in &mut self.entries {
+        let n_start = u32_to_usize(entry.name_off);
+        let n_end = n_start.saturating_add(u32_to_usize(entry.name_len));
+        let v_start = u32_to_usize(entry.val_off);
+        let v_end = v_start.saturating_add(u32_to_usize(entry.val_len));
+        let new_n_off = u32::try_from(packed.len()).unwrap_or(u32::MAX);
+        if let Some(nb) = self.buf.get(n_start..n_end) {
+          packed.extend_from_slice(nb);
+        }
+        let new_v_off = u32::try_from(packed.len()).unwrap_or(u32::MAX);
+        if let Some(vb) = self.buf.get(v_start..v_end) {
+          packed.extend_from_slice(vb);
+        }
+        entry.name_off = new_n_off;
+        entry.val_off = new_v_off;
+      }
+      self.buf = packed;
     }
     let limit = self.compact_threshold();
     if self.buf.capacity() > limit.saturating_mul(2) {
@@ -482,29 +508,24 @@ impl DynamicTable {
 
   /// Inserts an entry whose name is that of the live entry at encoder-relative index
   /// `rel_index` and whose value is `value` (RFC 9204 §4.3.2, Insert with Name
-  /// Reference to the dynamic table), and returns its absolute index. Copies the
-  /// referenced name inside the contiguous arena BEFORE eviction so referencing
-  /// the oldest entry stays valid even if the insert evicts it.
+  /// Reference to the dynamic table), and returns its absolute index. Shares the
+  /// referenced name slice directly inside the contiguous arena in O(1) with zero
+  /// name-byte copy, surviving self-eviction because eviction leaves arena bytes
+  /// intact until compaction.
   pub(crate) fn insert_with_name_ref(
     &mut self,
     rel_index: u64,
     value: &[u8],
   ) -> Result<u64, QpackError> {
     let offset = self.encoder_relative_offset(rel_index)?;
-    let (src_off, src_len_u32) = {
+    let (src_name_off, src_name_len) = {
       let src = self
         .entries
         .get(offset)
         .ok_or(QpackError::BadDynamicIndex)?;
-      (u32_to_usize(src.name_off), src.name_len)
+      (src.name_off, src.name_len)
     };
-    let src_len = u32_to_usize(src_len_u32);
-    let src_end = src_off
-      .checked_add(src_len)
-      .ok_or(QpackError::BadDynamicIndex)?;
-    if src_end > self.buf.len() {
-      return Err(QpackError::BadDynamicIndex);
-    }
+    let src_len = u32_to_usize(src_name_len);
     let need = entry_size(src_len, value.len()).ok_or(QpackError::EntryTooLarge)?;
     if need > self.capacity {
       return Err(QpackError::EntryTooLarge);
@@ -517,21 +538,17 @@ impl DynamicTable {
     if !self.can_evict_to(target) {
       return Err(QpackError::EvictionBlocked);
     }
-    let incoming = src_len.saturating_add(value.len());
-    let name_off = u32::try_from(self.buf.len()).map_err(|_| QpackError::EntryTooLarge)?;
-    let val_off = u32::try_from(self.buf.len().saturating_add(src_len))
-      .map_err(|_| QpackError::EntryTooLarge)?;
+    let val_off = u32::try_from(self.buf.len()).map_err(|_| QpackError::EntryTooLarge)?;
     let val_len = u32::try_from(value.len()).map_err(|_| QpackError::EntryTooLarge)?;
-    let _ = u32::try_from(self.buf.len().saturating_add(incoming))
+    let _ = u32::try_from(self.buf.len().saturating_add(value.len()))
       .map_err(|_| QpackError::EntryTooLarge)?;
-    self.buf.extend_from_within(src_off..src_end);
-    self.buf.extend_from_slice(value);
     self.evict_to(target);
+    self.buf.extend_from_slice(value);
     let abs = self.insert_count;
     self.size = self.size.saturating_add(need);
     self.entries.push_back(DynamicEntry {
-      name_off,
-      name_len: src_len_u32,
+      name_off: src_name_off,
+      name_len: src_name_len,
       val_off,
       val_len,
       refs: 0,
@@ -556,35 +573,24 @@ impl DynamicTable {
   }
 
   /// Duplicates an existing dynamic entry by encoder-relative index (RFC 9204
-  /// §3.2.2 / §4.3.4), copying its bytes inside the contiguous arena BEFORE
-  /// eviction so duplicating the oldest entry succeeds even if inserting the
-  /// duplicate evicts it.
+  /// §3.2.2 / §4.3.4) in O(1) with zero byte copy by sharing its arena slices,
+  /// surviving self-eviction because eviction leaves arena bytes intact until
+  /// compaction.
   pub(crate) fn duplicate(&mut self, rel_index: u64) -> Result<u64, QpackError> {
     let offset = self.encoder_relative_offset(rel_index)?;
-    let (n_off, n_len_u32, v_off, v_len_u32, need) = {
+    let (name_off, name_len, val_off, val_len, need) = {
       let src = self
         .entries
         .get(offset)
         .ok_or(QpackError::BadDynamicIndex)?;
       (
-        u32_to_usize(src.name_off),
+        src.name_off,
         src.name_len,
-        u32_to_usize(src.val_off),
+        src.val_off,
         src.val_len,
         src.entry_size(),
       )
     };
-    let n_len = u32_to_usize(n_len_u32);
-    let v_len = u32_to_usize(v_len_u32);
-    let n_end = n_off
-      .checked_add(n_len)
-      .ok_or(QpackError::BadDynamicIndex)?;
-    let v_end = v_off
-      .checked_add(v_len)
-      .ok_or(QpackError::BadDynamicIndex)?;
-    if n_end > self.buf.len() || v_end > self.buf.len() {
-      return Err(QpackError::BadDynamicIndex);
-    }
     if need > self.capacity {
       return Err(QpackError::EntryTooLarge);
     }
@@ -596,22 +602,14 @@ impl DynamicTable {
     if !self.can_evict_to(target) {
       return Err(QpackError::EvictionBlocked);
     }
-    let incoming = n_len.saturating_add(v_len);
-    let name_off = u32::try_from(self.buf.len()).map_err(|_| QpackError::EntryTooLarge)?;
-    let val_off =
-      u32::try_from(self.buf.len().saturating_add(n_len)).map_err(|_| QpackError::EntryTooLarge)?;
-    let _ = u32::try_from(self.buf.len().saturating_add(incoming))
-      .map_err(|_| QpackError::EntryTooLarge)?;
-    self.buf.extend_from_within(n_off..n_end);
-    self.buf.extend_from_within(v_off..v_end);
     self.evict_to(target);
     let abs = self.insert_count;
     self.size = self.size.saturating_add(need);
     self.entries.push_back(DynamicEntry {
       name_off,
-      name_len: n_len_u32,
+      name_len,
       val_off,
-      val_len: v_len_u32,
+      val_len,
       refs: 0,
     });
     self.insert_count = next_ic;
@@ -627,15 +625,11 @@ impl DynamicTable {
     journal: &mut InsertJournal,
   ) -> Result<u64, QpackError> {
     let offset = self.encoder_relative_offset(rel_index)?;
-    let (n_len_u32, v_len_u32, need) = {
-      let src = self
-        .entries
-        .get(offset)
-        .ok_or(QpackError::BadDynamicIndex)?;
-      (src.name_len, src.val_len, src.entry_size())
-    };
-    let n_len = u32_to_usize(n_len_u32);
-    let v_len = u32_to_usize(v_len_u32);
+    let need = self
+      .entries
+      .get(offset)
+      .ok_or(QpackError::BadDynamicIndex)?
+      .entry_size();
     if need > self.capacity {
       return Err(QpackError::EntryTooLarge);
     }
@@ -647,34 +641,17 @@ impl DynamicTable {
     if !self.can_evict_to(target) {
       return Err(QpackError::EvictionBlocked);
     }
-    let incoming = n_len.saturating_add(v_len);
     if journal.ops.is_empty() {
-      self.maybe_compact(incoming);
+      self.maybe_compact(0);
     }
-    let (n_off, v_off) = {
+    let (name_off, name_len, val_off, val_len) = {
       let src = self
         .entries
         .get(offset)
         .ok_or(QpackError::BadDynamicIndex)?;
-      (u32_to_usize(src.name_off), u32_to_usize(src.val_off))
+      (src.name_off, src.name_len, src.val_off, src.val_len)
     };
-    let n_end = n_off
-      .checked_add(n_len)
-      .ok_or(QpackError::BadDynamicIndex)?;
-    let v_end = v_off
-      .checked_add(v_len)
-      .ok_or(QpackError::BadDynamicIndex)?;
-    if n_end > self.buf.len() || v_end > self.buf.len() {
-      return Err(QpackError::BadDynamicIndex);
-    }
-    let name_off = u32::try_from(self.buf.len()).map_err(|_| QpackError::EntryTooLarge)?;
-    let val_off =
-      u32::try_from(self.buf.len().saturating_add(n_len)).map_err(|_| QpackError::EntryTooLarge)?;
-    let _ = u32::try_from(self.buf.len().saturating_add(incoming))
-      .map_err(|_| QpackError::EntryTooLarge)?;
     let prev_buf_len = self.buf.len();
-    self.buf.extend_from_within(n_off..n_end);
-    self.buf.extend_from_within(v_off..v_end);
     while self.size > target {
       let Some(old) = self.entries.pop_front() else {
         self.size = 0;
@@ -688,9 +665,9 @@ impl DynamicTable {
     self.size = self.size.saturating_add(need);
     self.entries.push_back(DynamicEntry {
       name_off,
-      name_len: n_len_u32,
+      name_len,
       val_off,
-      val_len: v_len_u32,
+      val_len,
       refs: 0,
     });
     self.insert_count = next_ic;
