@@ -312,6 +312,18 @@ fn validate_with(
           stream_err = Some(H3Error::ExcessiveLoad);
           continue;
         }
+        let tag = pair.tag();
+        if tag.has_valid_regular_name() {
+          if !tag.has_valid_value() && !is_valid_field_value(value) {
+            stream_err = Some(H3Error::MessageError);
+            continue;
+          }
+          if tag.is_forbidden_capsule() {
+            scan.forbidden_capsule_hdr = true;
+          }
+          scan.saw_regular = true;
+          continue;
+        }
         if let Some(pseudo) = name.strip_prefix(':') {
           // A pseudo-header. It must precede every regular field, and (for the names
           // this layer tracks) be single-valued. An unknown or context-wrong pseudo
@@ -902,6 +914,55 @@ fn is_lowercase_field_name(s: &[u8]) -> bool {
   true
 }
 
+/// Whether `value` satisfies RFC 9110 §5.5 / RFC 9114 §4.2 (no CTLs, no
+/// leading/trailing SP or HTAB, permitting opaque `obs-text`).
+#[inline]
+pub(crate) fn is_valid_field_value(value: &[u8]) -> bool {
+  !matches!(value.first(), Some(b' ' | b'\t'))
+    && !matches!(value.last(), Some(b' ' | b'\t'))
+    && http_semantics::grammar::validate_field_value(value).is_ok()
+}
+
+/// Classifies a regular field name once (e.g. on QPACK dynamic-table insert)
+/// into a [`FieldTag`](crate::qpack::FieldTag). Returns `UNKNOWN` for
+/// pseudo-headers, invalid names, connection-specific headers, `te`, `host`,
+/// and `content-length`, so [`validate_with`] routes all of those through its
+/// full path unchanged.
+#[cfg(any(test, feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn classify_regular_name(name: &[u8]) -> crate::qpack::FieldTag {
+  use crate::qpack::FieldTag;
+  if !is_lowercase_field_name(name) {
+    return FieldTag::UNKNOWN;
+  }
+  match name {
+    b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade"
+    | b"te" | b"host" | b"content-length" => FieldTag::UNKNOWN,
+    b"content-type" => FieldTag::CAPSULE_VALID_NAME,
+    _ => FieldTag::PLAIN_VALID_NAME,
+  }
+}
+
+/// Promotes a pre-classified name [`FieldTag`](crate::qpack::FieldTag) to
+/// include `VALUE_VALID` when `value` passes [`is_valid_field_value`].
+#[cfg(any(test, feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[inline]
+pub(crate) fn promote_value_tag(
+  name_tag: crate::qpack::FieldTag,
+  value: &[u8],
+) -> crate::qpack::FieldTag {
+  if name_tag.has_valid_regular_name() && is_valid_field_value(value) {
+    name_tag.with_valid_value()
+  } else {
+    name_tag
+  }
+}
+
+/// Classifies a `(name, value)` field once into a [`FieldTag`](crate::qpack::FieldTag).
+#[cfg(any(test, feature = "std", feature = "alloc", feature = "no-atomic"))]
+pub(crate) fn classify_regular_field(name: &[u8], value: &[u8]) -> crate::qpack::FieldTag {
+  promote_value_tag(classify_regular_name(name), value)
+}
+
 /// Enforces the RFC 9114 §4.2 / RFC 9110 §5.5–§5.6.2 field rules on one regular
 /// (non-pseudo) field: lowercase token name, valid field value bytes (allowing
 /// `obs-text` `0x80..=0xFF`, rejecting CTLs and leading/trailing SP/HTAB), no
@@ -913,10 +974,7 @@ fn check_field(name: &str, value: &[u8]) -> Result<(), H3Error> {
   }
   // RFC 9110 §5.5 / RFC 9114 §4.2: reject CTLs (including NUL, CR, LF) and
   // leading/trailing ASCII SP/HTAB, while permitting opaque obs-text (0x80..=0xFF).
-  if matches!(value.first(), Some(b' ' | b'\t'))
-    || matches!(value.last(), Some(b' ' | b'\t'))
-    || http_semantics::grammar::validate_field_value(value).is_err()
-  {
+  if !is_valid_field_value(value) {
     return Err(H3Error::MessageError);
   }
   // RFC 9114 §4.2: connection-specific fields are forbidden.

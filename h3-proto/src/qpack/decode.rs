@@ -8,7 +8,7 @@
 use core::num::NonZeroUsize;
 
 use super::{
-  FIELD_LINE_OVERHEAD, QpackError, SectionLimits, huffman, int::decode_int, static_table,
+  FIELD_LINE_OVERHEAD, FieldTag, QpackError, SectionLimits, huffman, int::decode_int, static_table,
 };
 use crate::error::TruncatedDetail;
 
@@ -149,6 +149,7 @@ pub(crate) struct CachedLine {
   name: CachedStr,
   value: CachedStr,
   never_index: bool,
+  tag: FieldTag,
 }
 
 impl CachedLine {
@@ -156,6 +157,7 @@ impl CachedLine {
     name: CachedStr::EMPTY,
     value: CachedStr::EMPTY,
     never_index: false,
+    tag: FieldTag::UNKNOWN,
   };
 }
 
@@ -296,6 +298,7 @@ pub struct Pair<'b> {
   name: &'b str,
   value: &'b [u8],
   never_index: bool,
+  tag: FieldTag,
 }
 
 impl<'b> Pair<'b> {
@@ -323,6 +326,12 @@ impl<'b> Pair<'b> {
   #[inline]
   pub const fn never_index(&self) -> bool {
     self.never_index
+  }
+
+  /// Internal pre-validated field metadata for HTTP/3 section validation.
+  #[inline]
+  pub(crate) const fn tag(&self) -> FieldTag {
+    self.tag
   }
 }
 
@@ -399,7 +408,7 @@ fn next_dynamic<'a>(
   section: &'a super::DecodedSection,
   index: &mut usize,
 ) -> Result<Option<Pair<'a>>, QpackError> {
-  let Some((name, value, never_index)) = section.get(*index) else {
+  let Some((name, value, never_index, tag)) = section.get(*index) else {
     return Ok(None);
   };
   *index = index.saturating_add(1);
@@ -407,6 +416,7 @@ fn next_dynamic<'a>(
     name,
     value,
     never_index,
+    tag,
   }))
 }
 
@@ -442,6 +452,7 @@ fn next_stream<'a>(
     name,
     value,
     never_index,
+    tag: FieldTag::UNKNOWN,
   }))
 }
 
@@ -461,6 +472,7 @@ fn next_cached<'a>(
     name,
     value,
     never_index: line.never_index,
+    tag: line.tag,
   }))
 }
 
@@ -573,11 +585,12 @@ fn static_index(index: u64) -> Result<u8, QpackError> {
 }
 
 /// Parses ONE field line starting at `*pos` into compact [`CachedSrc`]
-/// descriptors plus the RFC 9204 §7.1.3 never-indexed (`N`) flag.
+/// descriptors plus the RFC 9204 §7.1.3 never-indexed (`N`) flag and
+/// pre-validated [`FieldTag`].
 fn parse_line_cached(
   input: &[u8],
   pos: &mut usize,
-) -> Result<(CachedSrc, CachedSrc, bool), QpackError> {
+) -> Result<(CachedSrc, CachedSrc, bool, FieldTag), QpackError> {
   let &b = input
     .get(*pos)
     .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -595,6 +608,7 @@ fn parse_line_cached(
       CachedSrc::StaticName(idx),
       CachedSrc::StaticValue(idx),
       false,
+      static_table::tag(usize::from(idx)),
     ))
   } else if b & 0x40 != 0 {
     if b & 0x10 == 0 {
@@ -608,7 +622,12 @@ fn parse_line_cached(
     *pos = pos.saturating_add(consumed);
     let idx = static_index(nameidx)?;
     let value = parse_value_cached(input, pos)?;
-    Ok((CachedSrc::StaticName(idx), value, never_index))
+    Ok((
+      CachedSrc::StaticName(idx),
+      value,
+      never_index,
+      static_table::name_tag(usize::from(idx)),
+    ))
   } else if b & 0x20 != 0 {
     let never_index = (b & 0x10) != 0;
     let huff_name = (b & 0x08) != 0;
@@ -619,7 +638,7 @@ fn parse_line_cached(
     *pos = pos.saturating_add(consumed);
     let name = read_string_cached(input, pos, namelen, huff_name)?;
     let value = parse_value_cached(input, pos)?;
-    Ok((name, value, never_index))
+    Ok((name, value, never_index, FieldTag::UNKNOWN))
   } else {
     Err(QpackError::DynamicReference)
   }
@@ -802,6 +821,7 @@ fn materialize_cached(
   name_src: CachedSrc,
   value_src: CachedSrc,
   never_index: bool,
+  tag: FieldTag,
 ) -> Result<(Option<CachedLine>, usize, usize), QpackError> {
   match (name_src, value_src) {
     (CachedSrc::Huff { start: ns, len: nl }, CachedSrc::Huff { start: vs, len: vl }) => {
@@ -832,6 +852,7 @@ fn materialize_cached(
           name,
           value,
           never_index,
+          tag,
         }),
         _ => None,
       };
@@ -857,6 +878,7 @@ fn materialize_cached(
           name,
           value,
           never_index,
+          tag,
         }),
         _ => None,
       };
@@ -881,6 +903,7 @@ fn materialize_cached(
           name,
           value,
           never_index,
+          tag,
         }),
         _ => None,
       };
@@ -897,6 +920,7 @@ fn materialize_cached(
           name,
           value,
           never_index,
+          tag,
         }),
         _ => None,
       };
@@ -1003,7 +1027,7 @@ fn decode_into_slot(
   let mut stream_err: Option<DecodeSectionError> = None;
 
   while pos < input.len() {
-    let (name_src, value_src, never_index) =
+    let (name_src, value_src, never_index, tag) =
       parse_line_cached(input, &mut pos).map_err(DecodeSectionError::Protocol)?;
     total_lines = total_lines.saturating_add(1);
     if total_lines > limits.lines {
@@ -1020,6 +1044,7 @@ fn decode_into_slot(
           name_src,
           value_src,
           never_index,
+          tag,
         ) {
           Ok((cached_line, new_used, cost)) => {
             decoded_bytes = decoded_bytes.saturating_add(cost);

@@ -11,7 +11,7 @@ use std::{collections::VecDeque, vec::Vec};
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 use super::OwnedHeaderField;
 use super::{
-  QpackError, SectionLimits,
+  FieldTag, QpackError, SectionLimits,
   dynamic_table::{
     DynamicTable, ENTRY_OVERHEAD, InsertJournal, MAX_DYNAMIC_TABLE_CAPACITY,
     decode_required_insert_count, encode_required_insert_count, entry_size,
@@ -143,6 +143,7 @@ struct DecodedField {
   value_start: usize,
   value_len: usize,
   never_index: bool,
+  tag: FieldTag,
 }
 
 /// Reusable contiguous buffer for dynamically decoded QPACK field sections.
@@ -204,13 +205,13 @@ impl DecodedSection {
   }
 
   #[inline]
-  pub(crate) fn get(&self, index: usize) -> Option<(&str, &[u8], bool)> {
+  pub(crate) fn get(&self, index: usize) -> Option<(&str, &[u8], bool, FieldTag)> {
     let field = self.lines.get(index)?;
     let name_end = field.name_start.saturating_add(field.name_len);
     let value_end = field.value_start.saturating_add(field.value_len);
     let name = self.names.get(field.name_start..name_end)?;
     let value = self.values.get(field.value_start..value_end)?;
-    Some((name, value, field.never_index))
+    Some((name, value, field.never_index, field.tag))
   }
 
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
@@ -218,7 +219,7 @@ impl DecodedSection {
     out.clear();
     out.reserve(self.lines.len());
     for index in 0..self.lines.len() {
-      if let Some((name, value, never_index)) = self.get(index) {
+      if let Some((name, value, never_index, _)) = self.get(index) {
         out.push(OwnedHeaderField::new(name, value, never_index));
       }
     }
@@ -431,6 +432,7 @@ fn decode_field_section_body(
           name.as_bytes(),
           value.as_bytes(),
           false,
+          static_table::tag(sidx),
           names,
           values,
           lines,
@@ -439,14 +441,15 @@ fn decode_field_section_body(
           &mut stream_err,
         );
       } else {
-        let (name_b, value_b) = table
-          .get_pre_base(prefix.base, prefix.ric, idx)
+        let (name_b, value_b, tag) = table
+          .get_pre_base_tagged(prefix.base, prefix.ric, idx)
           .map_err(DynamicDecodeError::Protocol)?;
         push_bytes_pair(
           limits,
           name_b,
           value_b,
           false,
+          tag,
           names,
           values,
           lines,
@@ -461,18 +464,17 @@ fn decode_field_section_body(
       let is_static = (b & 0x10) != 0;
       let (n, idx) = decode_int(rest, 4).map_err(DynamicDecodeError::Protocol)?;
       pos = pos.saturating_add(n);
-      let name_bytes: &[u8] = if is_static {
+      let (name_bytes, name_tag): (&[u8], FieldTag) = if is_static {
         let sidx = usize::try_from(idx)
           .map_err(|_| DynamicDecodeError::Protocol(QpackError::BadStaticIndex))?;
-        static_table::entry(sidx)
-          .ok_or(DynamicDecodeError::Protocol(QpackError::BadStaticIndex))?
-          .0
-          .as_bytes()
+        let (name, _) = static_table::entry(sidx)
+          .ok_or(DynamicDecodeError::Protocol(QpackError::BadStaticIndex))?;
+        (name.as_bytes(), static_table::name_tag(sidx))
       } else {
-        table
-          .get_pre_base(prefix.base, prefix.ric, idx)
-          .map_err(DynamicDecodeError::Protocol)?
-          .0
+        let (name_b, _, tag) = table
+          .get_pre_base_tagged(prefix.base, prefix.ric, idx)
+          .map_err(DynamicDecodeError::Protocol)?;
+        (name_b, tag.name_only())
       };
       let val_budget = remaining_string_budget(
         limits,
@@ -489,6 +491,7 @@ fn decode_field_section_body(
           name_bytes,
           val_bytes,
           never_index,
+          name_tag,
           names,
           values,
           lines,
@@ -541,6 +544,7 @@ fn decode_field_section_body(
           name_bytes,
           val_bytes,
           never_index,
+          FieldTag::UNKNOWN,
           names,
           values,
           lines,
@@ -558,14 +562,15 @@ fn decode_field_section_body(
       // RFC 9204 §4.5.3: Indexed Field Line With Post-Base Index (0 0 0 1 Index(4+)).
       let (n, idx) = decode_int(rest, 4).map_err(DynamicDecodeError::Protocol)?;
       pos = pos.saturating_add(n);
-      let (name_b, value_b) = table
-        .get_post_base(prefix.base, prefix.ric, idx)
+      let (name_b, value_b, tag) = table
+        .get_post_base_tagged(prefix.base, prefix.ric, idx)
         .map_err(DynamicDecodeError::Protocol)?;
       push_bytes_pair(
         limits,
         name_b,
         value_b,
         false,
+        tag,
         names,
         values,
         lines,
@@ -578,8 +583,8 @@ fn decode_field_section_body(
       let never_index = (b & 0x08) != 0;
       let (n, idx) = decode_int(rest, 3).map_err(DynamicDecodeError::Protocol)?;
       pos = pos.saturating_add(n);
-      let (name_b, _) = table
-        .get_post_base(prefix.base, prefix.ric, idx)
+      let (name_b, _, tag) = table
+        .get_post_base_tagged(prefix.base, prefix.ric, idx)
         .map_err(DynamicDecodeError::Protocol)?;
       let val_budget = remaining_string_budget(
         limits,
@@ -596,6 +601,7 @@ fn decode_field_section_body(
           name_b,
           val_bytes,
           never_index,
+          tag.name_only(),
           names,
           values,
           lines,
@@ -626,6 +632,7 @@ fn push_bytes_pair(
   name_b: &[u8],
   value_b: &[u8],
   never_index: bool,
+  tag: FieldTag,
   names: &mut std::string::String,
   values: &mut Vec<u8>,
   lines: &mut Vec<DecodedField>,
@@ -678,6 +685,7 @@ fn push_bytes_pair(
         value_start,
         value_len: value_b.len(),
         never_index,
+        tag,
       });
     }
     Err(_) => {
@@ -2551,7 +2559,7 @@ fn apply_encoder_instruction(
         let idx = usize::try_from(payload.index()).map_err(|_| H3Error::QpackEncoderStreamError)?;
         let (name, _) = static_table::entry(idx).ok_or(H3Error::QpackEncoderStreamError)?;
         table
-          .insert(name.as_bytes(), payload.value())
+          .insert_with_static_name(idx, name.as_bytes(), payload.value())
           .map_err(|_| H3Error::QpackEncoderStreamError)?;
       } else {
         // The new entry shares the referenced entry's name buffer: no name byte is
