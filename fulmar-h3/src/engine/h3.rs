@@ -2154,17 +2154,7 @@ impl<Ro: Role> Conn<Ro> {
       );
       return;
     }
-    // Flush queued HTTP datagrams into QUIC while the stream send side is still open in h3-proto,
-    // then drop any remainder that did not fit in QUIC's send queue before closing the stream.
-    if self
-      .streams
-      .get(slot)
-      .and_then(|s| s.datagrams.as_deref())
-      .is_some_and(|sdg| !sdg.out.is_empty())
-    {
-      self.serve_datagrams(sc);
-    }
-    self.drop_out_datagrams(slot, sc);
+    self.flush_datagrams_for_finish(slot, sc);
 
     let started = self.core.start_data(h3_id, 0, true);
     self.flush(sc);
@@ -3286,6 +3276,10 @@ impl<Ro: Role> Conn<Ro> {
       .get(slot)
       .is_some_and(|s| s.tx == TxState::Ending)
     {
+      if self.datagram_finish_blocked(slot) {
+        self.look(slot, sc.now, sc.timeouts);
+        return Offer::Held { wrote: false };
+      }
       match self.quic.send_stream(id).finish() {
         Ok(()) => {
           if let Some(s) = self.streams.get_mut(slot) {
@@ -3364,6 +3358,7 @@ impl<Ro: Role> Conn<Ro> {
       s.raw.end = false;
     }
     self.drop_out_datagrams(slot, sc);
+    self.clear_datagram_finish_waiter(slot);
     self.remove_from_sched(slot, place);
 
     #[cfg(test)]
@@ -3459,6 +3454,7 @@ impl<Ro: Role> Conn<Ro> {
         s.rest = QuicBytes::new();
       }
       self.drop_out_datagrams(slot, sc);
+      self.clear_datagram_finish_waiter(slot);
       self.look(slot, sc.now, sc.timeouts);
       self.free(slot, sc);
       return;
@@ -3521,6 +3517,7 @@ impl<Ro: Role> Conn<Ro> {
         }
         if tx != TxState::Done {
           self.drop_out_datagrams(slot, sc);
+          self.clear_datagram_finish_waiter(slot);
           self.remove_from_sched(slot, place);
         }
         if !Ro::IS_CLIENT {
@@ -3598,6 +3595,7 @@ impl<Ro: Role> Conn<Ro> {
         }
         if tx != TxState::Done {
           self.drop_out_datagrams(slot, sc);
+          self.clear_datagram_finish_waiter(slot);
           self.remove_from_sched(slot, place);
         }
         if !Ro::IS_CLIENT {
@@ -3639,6 +3637,7 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     if self.lost.is_some() || self.ended_local || self.drained_from_quic {
+      self.clear_datagram_finish_waiter(slot);
       if let Some(s) = self.streams.get_mut(slot) {
         s.clear_body_clock();
         if matches!(rx, RxState::Head | RxState::Body) {
@@ -3746,6 +3745,7 @@ impl<Ro: Role> Conn<Ro> {
     for slot in pending {
       if self.streams.get(slot).is_some_and(Stream::can_free) {
         let place = self.streams.get(slot).map_or(SchedPlace::None, |s| s.sched);
+        self.clear_datagram_finish_waiter(slot);
         self.remove_from_sched(slot, place);
         self.wait_queue.remove_slot(slot);
         let _ = self.streams.remove(slot);
@@ -4276,17 +4276,7 @@ impl<Ro: Role> Conn<Ro> {
       self.queue_piece(slot, Piece::from_owned(bytes, true), sc);
     }
 
-    // Flush queued HTTP datagrams into QUIC while the stream send side is still open in h3-proto,
-    // then drop any remainder that did not fit in QUIC's send queue before closing the stream.
-    if self
-      .streams
-      .get(slot)
-      .and_then(|s| s.datagrams.as_deref())
-      .is_some_and(|sdg| !sdg.out.is_empty())
-    {
-      self.serve_datagrams(sc);
-    }
-    self.drop_out_datagrams(slot, sc);
+    self.flush_datagrams_for_finish(slot, sc);
 
     let started = self.core.start_data(h3_id, 0, true);
     self.flush(sc);

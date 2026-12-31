@@ -46,10 +46,13 @@ pub(crate) struct ConnDatagrams {
   pub(crate) rx_seen: u64,
   pub(crate) tx_seen: u64,
   pub(crate) rx_taken: u64,
+  pub(crate) empty_send_space: usize,
+  pub(crate) tx_queued: u64,
+  pub(crate) finish_waiters: Vec<(u32, u64)>,
 }
 
 impl ConnDatagrams {
-  pub(crate) fn new() -> Self {
+  pub(crate) fn new(empty_send_space: usize) -> Self {
     Self {
       ring: VecDeque::new(),
       arrived: false,
@@ -60,6 +63,9 @@ impl ConnDatagrams {
       rx_seen: 0,
       tx_seen: 0,
       rx_taken: 0,
+      empty_send_space,
+      tx_queued: 0,
+      finish_waiters: Vec::new(),
     }
   }
 }
@@ -237,6 +243,9 @@ impl<Ro: Role> Conn<Ro> {
         }
       }
     }
+    if self.datagram_finish_ready() {
+      self.fresh = true;
+    }
   }
 
   pub(crate) fn sync_datagrams_out(&mut self, stats: &mut Stats) {
@@ -389,8 +398,21 @@ impl<Ro: Role> Conn<Ro> {
           let mut buf = Vec::with_capacity(hdr.len().saturating_add(payload.len()));
           buf.extend_from_slice(hdr);
           buf.extend_from_slice(&payload);
+          let empty_space = self
+            .datagrams
+            .as_deref()
+            .map_or(0, |cdg| cdg.empty_send_space);
+          if self.quic.datagrams().send_buffer_space() >= empty_space {
+            let sent = self.quic.stats().frame_tx.datagram;
+            if let Some(cdg) = self.datagrams.as_deref_mut() {
+              cdg.tx_queued = sent;
+            }
+          }
           match self.quic.datagrams().send(QuicBytes::from(buf), false) {
             Ok(()) => {
+              if let Some(cdg) = self.datagrams.as_deref_mut() {
+                cdg.tx_queued = cdg.tx_queued.saturating_add(1);
+              }
               moved = true;
               self.finish_front_out(slot, false, sc);
             }
@@ -421,6 +443,82 @@ impl<Ro: Role> Conn<Ro> {
       cdg.ring.extend(deferred);
     }
     moved
+  }
+
+  /// Flushes queued HTTP datagrams for `slot` into QUIC before `h3-proto` closes its send side,
+  /// drops any remainder that did not fit, and arms a watermark so `STREAM(FIN)` waits until QUIC
+  /// has transmitted those queued datagrams.
+  pub(crate) fn flush_datagrams_for_finish(&mut self, slot: u32, sc: &mut Scratch<'_>) {
+    if self
+      .streams
+      .get(slot)
+      .and_then(|s| s.datagrams.as_deref())
+      .is_some_and(|sdg| !sdg.out.is_empty())
+    {
+      self.serve_datagrams(sc);
+    }
+    self.drop_out_datagrams(slot, sc);
+    let takes_dg = self.streams.get(slot).is_some_and(|s| s.takes_datagrams);
+    if takes_dg
+      && let Some(empty) = self.datagrams.as_deref().map(|cdg| cdg.empty_send_space)
+      && self.quic.datagrams().send_buffer_space() < empty
+      && let Some(cdg) = self.datagrams.as_deref_mut()
+    {
+      let target = cdg.tx_queued;
+      if let Some(entry) = cdg.finish_waiters.iter_mut().find(|(s, _)| *s == slot) {
+        entry.1 = target;
+      } else {
+        cdg.finish_waiters.push((slot, target));
+      }
+    }
+  }
+
+  /// Clears any pending post-datagram `STREAM(FIN)` wait for `slot`.
+  pub(crate) fn clear_datagram_finish_waiter(&mut self, slot: u32) {
+    if let Some(cdg) = self.datagrams.as_deref_mut() {
+      cdg.finish_waiters.retain(|&(s, _)| s != slot);
+    }
+  }
+
+  /// Returns `true` while `slot`'s `STREAM(FIN)` must wait for previously queued QUIC datagrams to
+  /// leave QUIC's outgoing queue, clearing the waiter once ready.
+  pub(crate) fn datagram_finish_blocked(&mut self, slot: u32) -> bool {
+    let Some((empty, target)) = self.datagrams.as_deref().and_then(|cdg| {
+      cdg
+        .finish_waiters
+        .iter()
+        .find(|&&(s, _)| s == slot)
+        .map(|&(_, target)| (cdg.empty_send_space, target))
+    }) else {
+      return false;
+    };
+    let sent = self.quic.stats().frame_tx.datagram;
+    if sent >= target || self.quic.datagrams().send_buffer_space() >= empty {
+      self.clear_datagram_finish_waiter(slot);
+      false
+    } else {
+      true
+    }
+  }
+
+  /// Returns `true` if any stream waiting to transmit `STREAM(FIN)` after queued datagrams is now
+  /// unblocked.
+  pub(crate) fn datagram_finish_ready(&mut self) -> bool {
+    let Some(empty) = self
+      .datagrams
+      .as_deref()
+      .and_then(|cdg| (!cdg.finish_waiters.is_empty()).then_some(cdg.empty_send_space))
+    else {
+      return false;
+    };
+    if self.quic.datagrams().send_buffer_space() >= empty {
+      return true;
+    }
+    let sent = self.quic.stats().frame_tx.datagram;
+    self
+      .datagrams
+      .as_deref()
+      .is_some_and(|cdg| cdg.finish_waiters.iter().any(|&(_, target)| sent >= target))
   }
 
   pub(crate) fn drop_out_datagrams(&mut self, slot: u32, sc: &mut Scratch<'_>) {

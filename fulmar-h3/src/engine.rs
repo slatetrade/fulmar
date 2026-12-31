@@ -1313,6 +1313,7 @@ impl<Ro: Role> Engine<Ro> {
       };
       match polled {
         Ok(Some(qt)) => {
+          let mut ready_finish = false;
           if let Some(conn) = conn_mut(&mut self.conns, id) {
             if qt.destination == conn.quic.remote_address() {
               conn.moved = false;
@@ -1325,13 +1326,18 @@ impl<Ro: Role> Engine<Ro> {
               }
             }
             conn.sync_datagrams_out(&mut self.stats);
+            ready_finish = conn.datagram_finish_ready();
+            if ready_finish {
+              conn.fresh = true;
+            }
           }
           // QUIC says that there is room again inside of the call that sends, and the engine has
           // to look then.
-          if self
-            .get(id)
-            .and_then(|c| c.datagrams.as_deref())
-            .is_some_and(|d| !d.ring.is_empty())
+          if ready_finish
+            || self
+              .get(id)
+              .and_then(|c| c.datagrams.as_deref())
+              .is_some_and(|d| !d.ring.is_empty())
           {
             self.touch(id);
           }
@@ -2338,7 +2344,12 @@ impl<Ro: Role> Engine<Ro> {
     }
   }
 
-  fn insert(&mut self, handle: ConnectionHandle, quic: Connection, attempt: TlsAttempt) -> ConnId {
+  fn insert(
+    &mut self,
+    handle: ConnectionHandle,
+    mut quic: Connection,
+    attempt: TlsAttempt,
+  ) -> ConnId {
     let idx = handle.0;
     if idx >= self.conns.len() {
       let new_len = idx.saturating_add(1);
@@ -2357,8 +2368,10 @@ impl<Ro: Role> Engine<Ro> {
       .connect()
       .and_then(|d| self.now.checked_add(d));
     let core = self.state.new_core();
-    let datagrams = (self.state.limits().datagram_buffer() != 0)
-      .then(|| Box::new(datagrams::ConnDatagrams::new()));
+    let datagrams = (self.state.limits().datagram_buffer() != 0).then(|| {
+      let empty_send_space = quic.datagrams().send_buffer_space();
+      Box::new(datagrams::ConnDatagrams::new(empty_send_space))
+    });
     let conn = Box::new(Conn {
       id,
       quic,
