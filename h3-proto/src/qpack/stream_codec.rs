@@ -812,16 +812,19 @@ pub(crate) fn push_duplicate(out: &mut Vec<u8>, rel_index: u64) -> Result<(), Qp
 }
 
 /// Appends a `Section Acknowledgement` instruction (`1` + 7-bit stream ID) to `out`.
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) fn push_section_ack(out: &mut Vec<u8>, id: StreamId) -> Result<(), QpackError> {
   push_prefixed_int(out, id.get(), 7, 0x80)
 }
 
 /// Appends a `Stream Cancellation` instruction (`01` + 6-bit stream ID) to `out`.
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) fn push_stream_cancellation(out: &mut Vec<u8>, id: StreamId) -> Result<(), QpackError> {
   push_prefixed_int(out, id.get(), 6, 0x40)
 }
 
 /// Appends an `Insert Count Increment` instruction (`00` + 6-bit increment) to `out`.
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) fn push_insert_count_increment(out: &mut Vec<u8>, inc: u64) -> Result<(), QpackError> {
   if inc == 0 {
     return Err(QpackError::BadInteger);
