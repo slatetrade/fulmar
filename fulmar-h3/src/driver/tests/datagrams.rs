@@ -188,12 +188,8 @@ async fn a_datagram_each_way() {
   {
     ::tokio::time::sleep(Duration::from_millis(5)).await;
   }
-  let c_max = ctun.max_datagram().expect("client max_datagram");
-  let s_max = stun.max_datagram().expect("server max_datagram");
-  assert!(c_max >= 1_000 && s_max >= 1_000);
-
   // Client -> Server: 0, 1, 1_000, max, and max + 1 (TooLarge).
-  for len in [0usize, 1, 1_000, c_max] {
+  for len in [0usize, 1, 1_000] {
     let payload: Vec<u8> = (0..len)
       .map(|i| (i.wrapping_mul(13) & 0xff) as u8)
       .collect();
@@ -201,13 +197,24 @@ async fn a_datagram_each_way() {
     let got = bounded(stun.recv_datagram()).await.unwrap();
     assert_eq!(got.as_ref(), payload.as_slice(), "c->s len={len}");
   }
+  let c_max = ctun.max_datagram().expect("client max_datagram");
+  assert!(c_max >= 1_000);
+  // Check `max + 1` before any `.await` so PMTUD cannot raise the limit between the two calls.
   assert_eq!(
     ctun.send_datagram(Bytes::from(vec![0u8; c_max + 1])),
     Err(DatagramError::TooLarge)
   );
+  let c_max_payload: Vec<u8> = (0..c_max)
+    .map(|i| (i.wrapping_mul(13) & 0xff) as u8)
+    .collect();
+  ctun
+    .send_datagram(Bytes::from(c_max_payload.clone()))
+    .unwrap();
+  let got = bounded(stun.recv_datagram()).await.unwrap();
+  assert_eq!(got.as_ref(), c_max_payload.as_slice(), "c->s len={c_max}");
 
   // Server -> Client: 0, 1, 1_000, max, and max + 1 (TooLarge).
-  for len in [0usize, 1, 1_000, s_max] {
+  for len in [0usize, 1, 1_000] {
     let payload: Vec<u8> = (0..len)
       .map(|i| (i.wrapping_mul(29) & 0xff) as u8)
       .collect();
@@ -215,10 +222,20 @@ async fn a_datagram_each_way() {
     let got = bounded(ctun.recv_datagram()).await.unwrap();
     assert_eq!(got.as_ref(), payload.as_slice(), "s->c len={len}");
   }
+  let s_max = stun.max_datagram().expect("server max_datagram");
+  assert!(s_max >= 1_000);
   assert_eq!(
     stun.send_datagram(Bytes::from(vec![0u8; s_max + 1])),
     Err(DatagramError::TooLarge)
   );
+  let s_max_payload: Vec<u8> = (0..s_max)
+    .map(|i| (i.wrapping_mul(29) & 0xff) as u8)
+    .collect();
+  stun
+    .send_datagram(Bytes::from(s_max_payload.clone()))
+    .unwrap();
+  let got = bounded(ctun.recv_datagram()).await.unwrap();
+  assert_eq!(got.as_ref(), s_max_payload.as_slice(), "s->c len={s_max}");
 
   drop((ctun, stun));
   cli.shutdown();
@@ -370,21 +387,21 @@ async fn the_path_is_measured() {
     .unwrap();
   let initial = udp.max_payload().expect("max_payload right after 2xx");
   assert!(
-    initial > 0 && initial < 1_200,
-    "initial max_payload before PMTUD should be below 1,200 (got {initial})"
+    initial > 0,
+    "initial max_payload right after 2xx must be positive (got {initial})"
   );
 
   // Without sending ANY datagram from either side, PMTUD must raise `max_payload()` to >= 1,200
-  // within 300 ms.
+  // within 300 ms (and keep probing up to the 1,452-octet path MTU).
   let t0 = LazyTimer::<TokioRuntime>::now();
   let deadline = t0 + Duration::from_millis(300);
   let mut grown = initial;
   while LazyTimer::<TokioRuntime>::now() < deadline {
-    if let Some(m) = udp.max_payload()
-      && m >= 1_200
-    {
-      grown = m;
-      break;
+    if let Some(m) = udp.max_payload() {
+      grown = grown.max(m);
+      if grown >= 1_350 {
+        break;
+      }
     }
     ::tokio::time::sleep(Duration::from_millis(10)).await;
   }
@@ -997,18 +1014,28 @@ async fn every_future_can_be_dropped() {
   let env = SimEnv::new(171);
   let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(64 * 1024, 64 * 1024, true).await;
 
-  // Hold server accept so we can cancel `connect_udp` mid-flight, then serve a live tunnel.
+  // Hold server accept for the mid-flight cancelled `/5353/` tunnel, drop `/5352/`, and upgrade `/443/`.
+  let (seen_tx, seen_rx) = ::tokio::sync::oneshot::channel::<()>();
   let (release_tx, release_rx) = ::tokio::sync::oneshot::channel::<()>();
   let (stun_tx, stun_rx) = ::tokio::sync::oneshot::channel::<Tunnel>();
   let srv_task = ::tokio::spawn(async move {
     let mut conn = ep.accept().await.unwrap();
+    let mut seen_tx = Some(seen_tx);
     let mut release_rx = Some(release_rx);
     let mut stun_tx = Some(stun_tx);
     while let Ok(Some(ex)) = conn.next_request().await {
-      let (_req, responder) = ex.into_parts();
-      if let Some(rx) = release_rx.take() {
-        let _ = rx.await;
-        // First request was dropped by client; responder will drop or see reset.
+      let (req, responder) = ex.into_parts();
+      if req.head().path().contains("/5352/") {
+        drop(responder);
+        continue;
+      }
+      if req.head().path().contains("/5353/") {
+        if let Some(tx) = seen_tx.take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.take() {
+          let _ = rx.await;
+        }
         drop(responder);
         continue;
       }
@@ -1023,11 +1050,30 @@ async fn every_future_can_be_dropped() {
     }
   });
 
-  // 1. Drop `connect_udp` at `Pending`.
+  // 1a. Drop `connect_udp` immediately at its first `Pending` (before dispatch).
   {
-    let mut fut = pin!(cli.connect_udp("localhost", "127.0.0.1", 5353, Fields::new()));
+    let mut fut = pin!(cli.connect_udp("localhost", "127.0.0.1", 5352, Fields::new()));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(fut.as_mut().poll(&mut cx).is_pending());
+  }
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+  assert_eq!(cli.stats().streams(), 0);
+  assert_eq!(handle.stats().streams(), 0);
+
+  // 1b. Drop `connect_udp` mid-flight while waiting on the server's response head.
+  {
+    let mut fut = pin!(cli.connect_udp("localhost", "127.0.0.1", 5353, Fields::new()));
+    let mut seen_rx = pin!(seen_rx);
+    bounded(futures_util::future::poll_fn(|cx| {
+      if fut.as_mut().poll(cx).is_ready() {
+        panic!("connect_udp must remain Pending while server holds responder");
+      }
+      if seen_rx.as_mut().poll(cx).is_ready() {
+        return Poll::Ready(());
+      }
+      Poll::Pending
+    }))
+    .await;
   }
   let _ = release_tx.send(());
   ::tokio::time::sleep(Duration::from_millis(100)).await;

@@ -327,7 +327,6 @@ impl H3Core {
     }
   }
 
-  #[cfg(test)]
   pub(crate) fn peer_settings_received(&self) -> bool {
     match self {
       Self::Client(c) => c.peer_settings().is_some(),
@@ -369,7 +368,6 @@ impl Core {
     }
   }
 
-  #[cfg(test)]
   pub(crate) fn peer_settings_received(&self) -> bool {
     match self {
       Self::H3(c) => c.peer_settings_received(),

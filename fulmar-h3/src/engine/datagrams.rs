@@ -223,7 +223,7 @@ impl<Ro: Role> Conn<Ro> {
       cdg.agreed = agreed;
       changed = true;
     }
-    if self.peer_settings_received && !cdg.peer_settings_seen {
+    if self.core.peer_settings_received() && !cdg.peer_settings_seen {
       cdg.peer_settings_seen = true;
       changed = true;
     }

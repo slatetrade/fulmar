@@ -65,7 +65,7 @@ fn make_pair(
   let cid = client.connect(start, sa, SERVER_NAME).unwrap();
 
   let mut c_ok = false;
-  let mut s_ok = false;
+  let mut s_sid: Option<ConnId> = None;
   for _ in 0..40 {
     flush(&mut client, ca, &mut net);
     flush(&mut server, sa, &mut net);
@@ -75,18 +75,29 @@ fn make_pair(
       }
     }
     while let Some(ev) = server.poll_event() {
-      if matches!(ev, Event::Connected(_)) {
-        s_ok = true;
+      if let Event::Connected(sid) = ev {
+        s_sid = Some(sid);
       }
     }
-    if c_ok && s_ok && client.get(cid).is_some_and(|c| c.peer_settings_received) {
+    if c_ok
+      && client
+        .get(cid)
+        .is_some_and(|c| c.core.peer_settings_received())
+      && s_sid.is_some_and(|sid| {
+        server
+          .get(sid)
+          .is_some_and(|s| s.core.peer_settings_received())
+      })
+    {
       break;
     }
-    let at = [net.next(), client.poll_timeout(), server.poll_timeout()]
+    let Some(at) = [net.next(), client.poll_timeout(), server.poll_timeout()]
       .into_iter()
       .flatten()
       .min()
-      .unwrap();
+    else {
+      break;
+    };
     for a in net.advance(at) {
       if a.to() == ca {
         deliver_arrival(&mut client, at, &a);
@@ -101,7 +112,18 @@ fn make_pair(
       server.handle_timeout(at);
     }
   }
-  assert!(c_ok && s_ok, "handshake must finish");
+  assert!(
+    c_ok
+      && client
+        .get(cid)
+        .is_some_and(|c| c.core.peer_settings_received())
+      && s_sid.is_some_and(|sid| {
+        server
+          .get(sid)
+          .is_some_and(|s| s.core.peer_settings_received())
+      }),
+    "handshake and SETTINGS exchange must finish"
+  );
   (client, server, net, cid, ca, sa)
 }
 
@@ -721,12 +743,21 @@ fn nobody_has_agreed() {
         deliver_arrival(&mut server, at, &a);
       }
     }
-    let at2 = at + Duration::from_millis(50);
-    server.handle_timeout(at2);
-    while let Some(ev) = server.poll_event() {
-      if let Event::Closed(_, err) = ev {
-        closed_err = Some(err);
+    let drain_limit = at + Duration::from_secs(5);
+    loop {
+      flush(&mut server, sa, &mut net);
+      while let Some(ev) = server.poll_event() {
+        if let Event::Closed(_, err) = ev {
+          closed_err = Some(err);
+        }
       }
+      if closed_err.is_some() {
+        break;
+      }
+      let Some(next_at) = server.poll_timeout().filter(|&t| t <= drain_limit) else {
+        break;
+      };
+      server.handle_timeout(next_at);
     }
     let err = closed_err.expect("unsolicited DATAGRAM frame must close the connection");
     assert_eq!(err.kind(), ErrorKind::Protocol);
@@ -1025,13 +1056,28 @@ fn datagrams_for_nobody() {
     .unwrap();
   let evs = step_peer(&mut peer, &mut server, &mut net);
   assert!(!evs.iter().any(|e| matches!(e, Event::Closed(..))));
+  assert!(
+    evs
+      .iter()
+      .any(|e| matches!(e, Event::Failed(k) if *k == s8_key)),
+    "GET stream receiving datagram must fail on server"
+  );
+  let st8 = peer.streams.get(&s8).expect("stream 8 tracked on peer");
+  assert_eq!(
+    st8.stopped_code,
+    Some(h3_proto::H3Error::DatagramError.code()),
+    "GET stream receiving datagram must send STOP_SENDING(H3_DATAGRAM_ERROR)"
+  );
+  // Releasing the held server key flushes the held RESET_STREAM(H3_DATAGRAM_ERROR).
+  server.release(net.now(), s8_key);
+  let evs = step_peer(&mut peer, &mut server, &mut net);
+  assert!(!evs.iter().any(|e| matches!(e, Event::Closed(..))));
   let st8 = peer.streams.get(&s8).expect("stream 8 tracked on peer");
   assert_eq!(
     st8.reset_code,
     Some(h3_proto::H3Error::DatagramError.code()),
-    "GET stream receiving datagram must be reset with H3_DATAGRAM_ERROR"
+    "GET stream receiving datagram must be reset with H3_DATAGRAM_ERROR on release"
   );
-  server.release(net.now(), s8_key);
 
   // Verify the connection is still alive with a normal GET on stream 12.
   let s12 = peer.open_bi().unwrap();
