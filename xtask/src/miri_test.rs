@@ -222,11 +222,9 @@ type Error = Box<dyn std::error::Error>;
 /// two carried an exemption in this census. Both do now: with them the crate
 /// reached [`CRATE_BUDGET`].
 ///
-/// **The slowest non-exempt test in the job is 1028.1 s**, and it landed two
-/// commits before this gate did (#78). That is the issue's own prediction
-/// arriving: three exemptions in this workspace were all added after somebody
-/// noticed a slow job, and here was a fourth test of the same shape with
-/// nobody having noticed yet.
+/// **The slowest non-exempt test in the job is 1028.1 s.** Without a per-test
+/// budget, a test that is cheap natively and expensive under Miri can land
+/// unnoticed until the whole job slows down.
 ///
 /// The measurement is a shared aarch64 laptop's. `websocket-proto` carries two
 /// caveats the other three do not, and both push its figures UP rather than

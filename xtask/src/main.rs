@@ -280,10 +280,9 @@ argument through `core::hint::black_box` and has its answer consumed, without
 which the shim is compiled over literals, the panic edge it exists to catch is
 pruned as dead, and the proof reports success over nothing. Whether a shim was
 INSTANTIATED it asks the LINKER: it runs each crate's release `--no-run` build
-and requires a symbol per declared shim in the test binary. That half used to
-read the source too and was bypassed four times — a call inside `debug_assert!`,
-one under a `#[cfg]` release turns off, one in a helper nothing reaches, one
-spelled inside a raw string. CI's must-fail lie-check sees none of it:
+and requires a symbol per declared shim in the test binary. Reading the source
+alone misses calls inside `debug_assert!`, behind a `#[cfg]` release turns off,
+in unreachable helpers, or inside raw strings. CI's must-fail lie-check sees none of it:
 `shim_lie` is its own subject, so it keeps reddening on its own build while
 every real shim goes vacuous. This prints how many shims it examined, how many
 the linker instantiated and over how many symbols, so a green run is

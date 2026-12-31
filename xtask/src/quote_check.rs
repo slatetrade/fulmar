@@ -67,14 +67,12 @@
 //! 2. **If so, which spec is it from?** An anchored span is graded against
 //!    the specs its own block NAMES ([`cited_rfcs`]) — all of them, and
 //!    only them — not against whichever loaded spec happens to share its
-//!    opening text. This closes a hole the anchor-only rule always had: a
-//!    sentence attributed to RFC 9110 used to pass because RFC 9112 happened
-//!    to contain it too, and the citation itself was never read. A verbatim
-//!    match in any ONE of the named specs clears the span, because a block
-//!    naming several has accounted for all of them; picking one of the
-//!    several instead was measured and rejected, and `grade`'s Ruling 12
-//!    carries the numbers. An anchored span whose block names no RFC this
-//!    run loaded keeps the any-spec anchored behaviour above, unchanged.
+//!    opening text. This ensures the citation itself is verified rather than
+//!    passing a sentence attributed to RFC 9110 just because RFC 9112 also
+//!    contains it. A verbatim match in any ONE of the named specs clears the
+//!    span, because a block naming several has accounted for all of them. An
+//!    anchored span whose block names no RFC this run loaded falls back to
+//!    grading against any loaded spec.
 //!
 //!    A span in none of its block's named specs, and anchoring in none of
 //!    them either, is the case this cannot resolve on its own: it is either
@@ -83,15 +81,12 @@
 //!    no verdict ([`Grade::Foreign`]) — re-attributing it to whichever
 //!    loaded spec contains the text is the repair that is always wrong.
 //!
-//! Letting the citation answer BOTH questions was tried and reverted: a
-//! prose-sized span sitting anywhere in a block that cites an RFC for one
-//! unrelated point is not thereby a quotation of it, and grading it as one is
-//! exactly how a block's own rhetorical asides — a title, a question, an
-//! author's paraphrase — got checked against spec text they were never
-//! claiming to be.
+//! Citation alone cannot answer whether a span is a quotation: a prose-sized
+//! span sitting in a block that cites an RFC for an unrelated point is not
+//! thereby a quotation of it.
 //!
 //! An UNANCHORED span's fate then depends on whether the block gave anyone a
-//! REASON to expect a quotation (Ruling 10a):
+//! REASON to expect a quotation:
 //!
 //! - The block cites a spec this run never loaded: "unanchored" proves
 //!   nothing (this run was never given the text to match against), so
@@ -761,16 +756,14 @@ pub fn run(dir: Option<&str>, fetch: bool, include_ignored: bool) -> Result<(), 
   let mut checked = 0usize;
   let mut failures = 0usize;
   // Prose-sized, in a block citing a LOADED spec, and still didn't anchor to
-  // any loaded spec's text — a backlog of untriaged spans (Ruling 10a), not
-  // a defect count: never silent, never a failure. A block citing nothing
-  // gives no reason to expect a quotation and stays the original, uncounted
-  // `None` — see `grade`'s doc comment (Ruling 9, Ruling 10a) for the full
-  // three-way split.
+  // any loaded spec's text — a backlog of untriaged spans, not a defect count:
+  // never silent, never a failure. A block citing nothing gives no reason to
+  // expect a quotation and returns uncounted `None` — see `grade`'s doc
+  // comment for the full three-way split.
   let mut unattributable = 0usize;
-  // Ruling 11: of `checked`, how many were graded against the ONE spec their
-  // block cited (`narrow`) versus against any loaded spec because the block
-  // named none or several (`fallback`) — see `grade`'s doc comment for why
-  // this is counted rather than guessed at.
+  // Of `checked`, how many were graded against the specs their block cited
+  // (`narrow`) versus against any loaded spec because the block named no
+  // loaded spec (`fallback`).
   let mut narrow = 0usize;
   let mut fallback = 0usize;
   let mut abnf_checked = 0usize;
@@ -789,9 +782,9 @@ pub fn run(dir: Option<&str>, fetch: bool, include_ignored: bool) -> Result<(), 
   let mut abnf_fenced_read = 0usize;
   let mut fences_skipped = 0usize;
   let mut abnf_fenced = 0usize;
-  // A quotation this reads as a deliberate historical citation rather than a
-  // checkable claim against a loaded spec — same marker, same mechanism as
-  // `abnf_exempt`, extended to quotations (Ruling 9).
+  // A quotation marked as a deliberate historical citation rather than a
+  // checkable claim against a loaded spec — same marker and mechanism as
+  // `abnf_exempt`.
   let mut quote_exempt = 0usize;
   // The backlog split by the file it sits in, which is what `UNTRIAGED` is
   // checked against. The running total above stays as it was: one is the
@@ -975,25 +968,12 @@ pub fn run(dir: Option<&str>, fetch: bool, include_ignored: bool) -> Result<(), 
       if skipped == 1 { "y" } else { "ies" }
     );
   }
-  // Also printed regardless: a span this uncited or exempted is not a
-  // failure, but it is not silence either — a fenced-off count is how a real,
-  // correctly-transcribed production nothing here can grade stays VISIBLE as
-  // unchecked instead of vanishing the way it did before this line existed.
-  // `gate-exempt` marks the same thing where a citation cannot (Ruling 9): a
+  // Also printed regardless: uncited or exempted spans are not failures, but
+  // printing their counts keeps unchecked items visible. `gate-exempt` marks a
   // deliberate reference to an obsolete spec whose successor does not carry
   // the same words, so there is no loaded spec left to grade it against.
-  // `negotiation.rs` holds one of each — its RFC 2616 "implied *LWS rule"
-  // QUOTATION was the first, and its RFC 2616 §2.2 `qdtext` rule joined it
-  // when the paragraph-wide extractor first reached that rule at all.
-  //
-  // The parenthesis is the whole reason now, and it was not before. This
-  // number used to hold two different things under one label: a block citing
-  // NOTHING, and a block citing SEVERAL — 125 spans, of which 48 were the
-  // second kind, and calling them "no RFC cited" was false of every one of
-  // them. `cited_rfcs`'s doc comment carries what admitting the second kind
-  // bought. What remains here is the first kind alone, and the reason it is
-  // unreached is the reason printed: nobody wrote a spec's name near it, so
-  // there is no claim to hold it to.
+  // What remains in `abnf_skipped` is blocks naming no RFC, where there is no
+  // citation to hold the span to.
   println!(
     "quote-check: {abnf_skipped} production-shaped spans in blocks citing no RFC — nothing to \
      grade them against, {abnf_exempt} marked gate-exempt, {quote_exempt} quotations marked \
@@ -1011,30 +991,19 @@ pub fn run(dir: Option<&str>, fetch: bool, include_ignored: bool) -> Result<(), 
      `text` fenced blocks, {abnf_fenced} left UNREACHED in {fences_skipped} fenced blocks \
      tagged otherwise"
   );
-  // Same shape, same reason: a span this is not silence either — it is what
-  // Ruling 9 costs, stated as a number instead of merely being the case.
-  // Narrowed to blocks citing a LOADED spec only (Ruling 10a): a block
-  // citing nothing gave no one reason to expect a quotation, so it is the
-  // original, uncounted `None`, not part of this backlog. This number is a
-  // TRIAGE QUEUE, not a defect tally — see the module doc's "Attribution by
-  // citation" section for what it holds and why treating it as a defect
-  // count is the wrong read.
+  // Untriaged backlog for blocks citing a LOADED spec only: a block citing
+  // nothing gives no reason to expect a quotation and stays uncounted `None`.
+  // This number is a TRIAGE QUEUE, not a defect tally — see the module doc's
+  // "Attribution by citation" section.
   //
-  // It is not only printed. `UNTRIAGED` holds the same spans PER FILE
-  // and `untriaged_drift` fails on any file that differs, which is what makes
-  // a fabricated quotation reachable by this gate at all — see that constant
-  // for the hole it closes and why the numbers are pinned rather than
-  // bounded.
+  // `UNTRIAGED` pins the same spans per file and `untriaged_drift` fails on
+  // any file that differs, keeping fabricated quotations reachable by the gate.
   println!(
     "quote-check: {unattributable} prose-sized spans in blocks citing a loaded spec matched \
      nothing — untriaged, and held per file against `UNTRIAGED`"
   );
-  // Ruling 11, as Ruling 12 leaves it: printed every run, pass or fail — a
-  // coverage claim ("a quotation is graded against the spec it cites") is
-  // exactly the kind of number this check exists to stop anyone stating
-  // without a denominator. What remains on the fallback is now ONE thing
-  // rather than two: a block that names no spec this run loaded, which has
-  // nothing to narrow with. A block naming several is no longer among them.
+  // Printed every run, pass or fail, so the coverage denominator is always
+  // visible. `fallback` covers only blocks that name no loaded spec.
   println!(
     "quote-check: {checked} quotations checked — {narrow} graded against the specs their block \
      names, {fallback} against any loaded spec (block names no loaded spec)"
@@ -1295,74 +1264,34 @@ fn spans_for(path: &Path, text: &str, specs: &[Spec]) -> Extracted {
 
 /// Grades one normalised span, counting it when it is one this check governs.
 ///
-/// Two different questions, asked in this order (Ruling 9): first, ANCHORING
-/// asks "is this demonstrably a quotation of some loaded spec at all" — the
-/// span's own opening characters either appear in a loaded spec's text or
-/// they do not, independent of anything the block claims. Only once that is
-/// "yes" does `cited` — every RFC the span's own block named ([`cited_rfcs`])
-/// — get to answer the SECOND question, "which spec is it from": an anchored
-/// span is graded against the specs its block NAMES, not against whichever
-/// loaded spec happens to contain it. That closes a hole this check always
-/// had: a sentence attributed to RFC 9110 used to pass because RFC 9112
-/// happened to contain it too, and the attribution itself was never read.
+/// Two different questions, asked in this order: first, ANCHORING asks "is
+/// this demonstrably a quotation of some loaded spec at all" — the span's own
+/// opening characters either appear in a loaded spec's text or they do not,
+/// independent of anything the block claims. Only once that is "yes" does
+/// `cited` — every RFC the span's own block named ([`cited_rfcs`]) — answer
+/// the SECOND question, "which spec is it from": an anchored span is graded
+/// against the specs its block NAMES, not against whichever loaded spec
+/// happens to contain it.
 ///
-/// Letting the citation answer BOTH questions — this check's first attempt —
-/// is exactly how a block's own rhetorical prose got graded: prose-sized,
-/// sitting in a block that cites something for an unrelated point, with
-/// nothing else asked. An unanchored span stays ungraded either way, but what
-/// happens to it next (Ruling 10a) depends on whether anyone had REASON to
-/// expect a quotation there:
+/// An unanchored span stays ungraded, and its outcome depends on whether the
+/// block gave reason to expect a quotation:
 ///
-/// - Names only specs this run does not have loaded: there is nothing else
-///   to ask, and "unanchored" proves nothing — this run was never given the
-///   text to match against — so [`Grade::Unloaded`] is the honest answer.
-///   A claim this run could not check is a different fact from a claim with
-///   nothing to check against.
-/// - Names a spec this run DOES have loaded, one of however many: the block
-///   gave a reason to expect a quotation and this span isn't demonstrably
-///   one. Counted, not failed (`unattributable`, the caller's running total
-///   — see [`run`]'s printed line for what that backlog holds). Ruling 12
-///   reads "gave a reason" from the SET, as Q2 below does: a block naming
-///   four RFCs gives every bit as much reason as one naming a single RFC,
-///   and reading the two branches differently would put two definitions of
-///   "cited" inside one function. That is what moved this backlog from 43
-///   to 97 — 54 spans that had always belonged in it, in blocks the
-///   "exactly one" rule had been calling uncited.
-/// - Cites nothing at all: no one had reason to think this was a quotation
-///   in the first place. The original, silent `None` — not counted anywhere,
-///   because conflating "not my business" with "my business and I could not
-///   do it" is the same category error as reporting the author's own words
-///   as a failure.
+/// - Names only specs this run does not have loaded: "unanchored" proves
+///   nothing, so [`Grade::Unloaded`] is returned.
+/// - Names at least one loaded spec: counted in `unattributable` rather than
+///   silently dropped or failed.
+/// - Cites nothing at all: silent, uncounted `None`.
 ///
 /// This citation-narrows-the-target step is deliberately the OPPOSITE of
 /// [`grade_production`], which grades an admitted candidate against every
-/// loaded spec regardless of citation. That is not an inconsistency: a
-/// quoted SENTENCE that anchors inside a citing block is almost always that
-/// RFC's own prose, but a grammar RULE beside a citation is routinely shown
-/// for comparison with a different spec's — see `grade_production`'s doc
-/// comment for the worked example.
+/// loaded spec regardless of citation, because a grammar rule beside a
+/// citation is routinely shown for comparison with a different spec's.
 ///
-/// **Ruling 11: `narrow` and `fallback` count WHICH of the two anchored paths
-/// graded a span** — the cited-specs comparison above, or the any-spec
-/// anchored fallback below. Ruling 11 counted; Ruling 12 is what the count
-/// then bought.
-///
-/// **Ruling 12: a quotation is graded against the SET of specs its block
-/// names, and the three ways of picking ONE were measured before choosing.**
-/// Ruling 11 left 233 of 493 quotations on the fallback and said the split
-/// was unmeasured. It is measured now, on this workspace's own corpus. Of
-/// those 233, **184 sat in a block naming SEVERAL RFCs** and 49 in a block
-/// naming none; the third case a reader expects — one RFC named, that one
-/// not loaded — occurs zero times here. Only the 184 could move, so the
-/// three candidates were run against exactly them:
-///
-/// | widening | moved off the fallback | of those, FAILED |
-/// |---|---|---|
-/// | nearest-by-position | 174 | 34 |
-/// | first-mentioned | 173 | 59 |
-/// | union of the named | 184 | 2 |
-///
-/// The failure column is the whole decision, and it is not a tie-break on
+/// `narrow` and `fallback` count which of the two anchored paths graded a span
+/// (the block's cited specs versus any loaded spec when no cited spec is
+/// loaded). When a block names several RFCs, grading against the union of all
+/// named specs avoids false failures from picking only the first or nearest
+/// citation.
 /// size. **32 of nearest-by-position's 34 failures, and 58 of
 /// first-mentioned's 59, are quotations that ARE verbatim in one of their
 /// own block's other citations** — correctly transcribed, correctly
@@ -1441,10 +1370,8 @@ fn grade<'a>(
     .collect();
 
   if anchored.is_empty() {
-    // Ruling 10a: a block citing NOTHING gave no one reason to expect a
-    // quotation here at all. That is the original, silent `None` — not this
-    // check's business, and not counted anywhere, the same as before this
-    // task existed.
+    // A block citing NOTHING gave no reason to expect a quotation: silent,
+    // uncounted `None`.
     if cited.is_empty() {
       return None;
     }
@@ -1462,8 +1389,7 @@ fn grade<'a>(
     return None;
   }
 
-  // Q2: anchored — which spec is it from? The specs the block NAMES answer
-  // that, all of them at once (Ruling 12).
+  // Q2: anchored — grade against all specs the block names.
   if !named.is_empty() {
     *checked += 1;
     *narrow += 1;
@@ -2249,11 +2175,9 @@ fn char_literal_ends(bytes: &[u8], at: usize) -> usize {
 ///
 /// This sees a BLOCK, not a quotation. Parity is the whole of the test, so an
 /// EVEN number of stray or leaked marks is reported by nothing here: the count
-/// comes out even. That is the shape #84's own opening case had — the comment
-/// that surfaced the leak held TWO wrapped code spans, which is why it produced
-/// false spans rather than a disappearance. What answers that case is the
-/// pairing rather than this count: [`quoted_spans`] pairs by anchor, so strays
-/// no longer cut a quotation that opens the way a loaded spec does. A displaced
+/// comes out even (for example, two wrapped code spans in one comment). What
+/// answers that case is [`quoted_spans`], which pairs by anchor so strays no
+/// longer cut a quotation that opens the way a loaded spec does. A displaced
 /// quotation that anchors in nothing is still cut at the wrong place, and
 /// nothing here says a word about it — knowing which mark its author meant is
 /// the one thing that would, and no rule here guesses that.
@@ -2280,7 +2204,7 @@ fn unpaired_mark(block: &str, marks: &[(usize, usize)]) -> Option<Unpaired> {
 /// cut at the wrong place, and parity ([`unpaired_mark`]) is silent because
 /// the count comes out even. A quotation of a spec anchors in it, and the
 /// prose between two quotations almost never does, so the pairing whose spans
-/// anchor is the evidence a position lacks (slatetrade/fulmar#16).
+/// anchor is the evidence a position lacks.
 ///
 /// A pairing here is any set of non-overlapping pairs of CONSECUTIVE marks,
 /// since quotations do not nest; a mark left out is a stray. Among them this
@@ -2635,9 +2559,8 @@ fn take_paragraph(
 /// workspace are — and it is what tells a continuation from the prose that
 /// merely follows a rule. Without it the join reads whatever comes next, and a
 /// truncated rule followed immediately by text carrying the closer it dropped
-/// would BALANCE and pass: #75's own class, surviving inside the fix for #75.
-/// The indent comes from [`comment_body`], which counts it before the trim that
-/// throws it away.
+/// would balance and pass. The indent comes from [`comment_body`], which counts
+/// it before the trim that throws it away.
 ///
 /// Three things end a continuation, and all three are ends of the RULE: a blank
 /// line, a line production-shaped enough to start its own candidate, and a line
@@ -2997,10 +2920,7 @@ fn fence_holds_grammar(info: &str) -> bool {
 /// The SET, not one number and not a yes/no: a block naming several RFCs has
 /// made several attributions, and collapsing them to "ambiguous" throws away
 /// the one thing a quotation inside it can be held to — that it is one of
-/// THESE specs' text and not some fourth spec's. Ruling 12 records what that
-/// collapse cost, measured: 184 of this workspace's 493 checked quotations
-/// sat in a block naming several RFCs, and were graded against every loaded
-/// spec instead.
+/// THESE specs' text and not some fourth spec's.
 ///
 /// Its two callers read the same set differently, and the difference is
 /// deliberate:
@@ -4089,10 +4009,8 @@ mod tests {
     assert_eq!(super::cited_rfcs(block), vec![6455]);
   }
 
-  // Ruling 12: two DIFFERENT RFCs in one block are two attributions, KEPT.
-  // Collapsing them to one `None` is what put 184 of this workspace's
-  // quotations on the any-spec fallback, and the order is first-mention so a
-  // reader of the failure message meets them as the author wrote them.
+  // Two DIFFERENT RFCs in one block are two attributions, kept in
+  // first-mention order so failure messages follow the author's order.
   #[test]
   fn a_block_naming_two_rfcs_keeps_both() {
     let block = "RFC 2616 §2.1's #rule, which RFC 9110 §5.6.1.2 restates";
@@ -4116,12 +4034,9 @@ mod tests {
     );
   }
 
-  // The gate is applied to the WHOLE block, not the line, and what it asks
-  // of the block is that it name SOME RFC. The middle case is the one that
-  // moved: a block naming two used to withhold its productions, which made
-  // the check grade fewer of them the more citations a comment correctly
-  // carried. A block naming NONE still withholds, and not silently — it is
-  // counted as skipped rather than dropped without a trace.
+  // The gate is applied to the WHOLE block, not the line, and requires only
+  // that the block name at least one RFC (whether one or several). A block
+  // naming none withholds its productions and counts them as skipped.
   #[test]
   fn a_production_survives_in_any_citing_block() {
     let cited = quotations("  /// RFC 6455 §9.1's `extension-param = token`\n", &[]);
@@ -4251,13 +4166,9 @@ mod tests {
     }
   }
 
-  // `grade_production` is the function Ruling 7 narrowed to one spec and
-  // Ruling 8 widened back to all of them. Pinned directly, with hand-built
-  // specs, because the property must hold independently of whether the
-  // workspace happens to contain a production whose citing block names a
-  // different RFC than its real source — today it does (three
-  // `handshake/*.rs` sites), but nothing should notice if that ever stops
-  // being true.
+  // `grade_production` grades an admitted candidate against every loaded spec
+  // regardless of which RFC the citing block named. Pinned with hand-built
+  // specs so the property holds independently of workspace contents.
   #[test]
   fn a_production_found_in_a_later_spec_still_passes() {
     let specs = [
@@ -4271,9 +4182,7 @@ mod tests {
     assert_eq!(checked, 1);
   }
 
-  // The property Ruling 8 must not have cost: a production in NO loaded spec
-  // still fails, and still names one — the first, the same arbitrary
-  // fallback `grade` uses for an unanchored quotation.
+  // A production found in NO loaded spec still fails, naming the first spec.
   #[test]
   fn a_production_in_no_spec_fails_and_names_one() {
     let specs = [
@@ -4526,13 +4435,10 @@ mod tests {
     );
   }
 
-  // The #75 class surviving inside the fix for #75, and the indent that ends
-  // it. Both fixtures truncate RFC 9110 §12.5.1's `media-range` at its first
-  // line — a prefix that IS a substring of the spec, so only `rule_fault` can
-  // catch it — and then write the missing `)` on the next line. Set as a
-  // continuation, under the rule, it joins and the truncation is hidden; set as
-  // prose, back at the rule's own indent, it does not and the truncation is
-  // reported.
+  // Indentation separates a rule continuation from trailing prose: both
+  // fixtures truncate RFC 9110 §12.5.1's `media-range` at its first line and
+  // place the missing `)` on the next line. Indented under the rule it joins;
+  // at the rule's own indent it does not, leaving the truncation visible.
   //
   // One source line with escaped newlines, for the reason
   // `a_text_fenced_production_is_read` gives.
@@ -4579,12 +4485,8 @@ mod tests {
     assert_eq!(super::right_hand_side("other => panic!()"), None);
   }
 
-  // The three answers `grade` used to collapse into one `None`. A green run
-  // must not look the same as a run that could not check anything: a block
-  // citing RFC 9782 (never loaded — it is not in `FETCHED`) is a checkable
-  // claim this run could not honour, and that must surface rather than vanish.
-  // Empty `specs` also means the anchor can never match, so this pins Row 1
-  // of Ruling 9's table (unanchored + cited-but-unloaded => `Unloaded`).
+  // A block citing an unloaded spec (such as RFC 9782) cannot be checked and
+  // must surface `Grade::Unloaded` rather than silently returning `None`.
   #[test]
   fn an_unloaded_citation_grades_as_unloaded() {
     let specs: Vec<super::Spec> = Vec::new();
@@ -4614,13 +4516,8 @@ mod tests {
     );
   }
 
-  // The hole grading-by-citation closes: `rfc1` holds these exact words, but
-  // the block cites `rfc2`, which does not — so this must FAIL, not silently
-  // pass the way the pre-citation any-spec match did (a sentence attributed to
-  // RFC 9110 passing because RFC 9112 happened to contain it too). The
-  // attribution is read, not just present. `rfc1` is what ANCHORS this span
-  // (Q1, yes); `rfc2` is what the block CITES, and Ruling 9 makes citation
-  // answer only Q2 once Q1 is already yes — this pins Row 3 of that table.
+  // `rfc1` holds these exact words, but the block cites `rfc2`, which does
+  // not — so this must fail with `Foreign` rather than passing against `rfc1`.
   #[test]
   fn a_quotation_attributed_to_the_wrong_loaded_spec_fails() {
     let specs = [
@@ -4646,10 +4543,8 @@ mod tests {
       &mut narrow,
       &mut fallback,
     );
-    // `Foreign`, not `Reworded`: `rfc2` does not even share this span's
-    // opening, so there is no offset in it to show the reader. Ruling 12
-    // splits the two — `Reworded` is for a span that begins as a cited spec
-    // and then drifts, and the test below covers that one.
+    // `Foreign`, not `Reworded`: `rfc2` does not share this span's opening,
+    // whereas `Reworded` is for a span that begins as a cited spec and drifts.
     let Some(super::Grade::Foreign { cited, begins_as }) = graded else {
       panic!("a quotation attributed to the wrong loaded spec must fail");
     };
@@ -4694,12 +4589,8 @@ mod tests {
     assert_eq!((narrow, fallback), (1, 0));
   }
 
-  // Ruling 9, Row 2: a prose-sized span that does not anchor to ANY loaded
-  // spec is not graded — even though its block cites one, and even though
-  // that cited spec IS loaded. This is the case the first version of this
-  // check got wrong: letting the citation alone decide "is this a quotation"
-  // graded the author's own rhetorical prose against whatever the block
-  // happened to cite nearby. Not a failure, but not silent either.
+  // A prose-sized span that does not anchor to ANY loaded spec is not graded
+  // even when its block cites a loaded spec; it is counted in `unattributable`.
   #[test]
   fn an_unanchored_span_in_a_cited_block_is_not_graded() {
     let specs = [test_spec(
@@ -4728,13 +4619,8 @@ mod tests {
     assert_eq!((narrow, fallback), (0, 0), "not graded means neither path");
   }
 
-  // Ruling 10a: an unanchored span in a block citing NOTHING is a different
-  // fact from one in a block citing a loaded spec, and gets a different
-  // answer — the original, silent `None`. Nobody had reason to expect a
-  // quotation here at all, so unlike the test above, this one is not counted
-  // anywhere: conflating "not my business" with "my business and I could not
-  // do it" would blur exactly the distinction `unattributable` exists to
-  // draw.
+  // An unanchored span in a block citing NOTHING is not a candidate and
+  // returns uncounted `None`.
   #[test]
   fn an_unanchored_uncited_span_is_silently_not_this_checks_business() {
     let specs = [test_spec(
@@ -4763,13 +4649,9 @@ mod tests {
     assert_eq!((narrow, fallback), (0, 0));
   }
 
-  // Ruling 9, Row 4: a span that DOES anchor, in a block citing a spec this
-  // run has not loaded, falls back to the pre-existing any-spec anchored
-  // behaviour rather than reporting `Unloaded` — the anchor already found
-  // something checkable, so "unloaded" would be the wrong answer (it isn't
-  // that nothing could be checked; the citation just isn't the useful part
-  // here). Distinguishes this from `an_unloaded_citation_grades_as_unloaded`,
-  // where the anchor could not match anything because `specs` was empty.
+  // A span that anchors in a loaded spec while its block cites only an
+  // unloaded spec falls back to the any-spec anchored check rather than
+  // reporting `Unloaded`.
   #[test]
   fn a_citation_to_an_unloaded_spec_falls_back_to_the_anchor_when_anchored() {
     let specs = [test_spec(
@@ -4802,15 +4684,8 @@ mod tests {
     );
   }
 
-  // Ruling 12, the case that moved: a block naming TWO RFCs is graded
-  // against BOTH, so a quotation verbatim in either one passes through
-  // `narrow`. This test is the inverse of the one it replaced, which pinned
-  // the old answer — that the same span fell through to the any-spec
-  // fallback because the block also named something else. rfc2 is deliberately
-  // the SECOND citation and rfc1 the first: a widening that picked one of the
-  // several (first-mentioned, nearest-by-position) would grade this against
-  // rfc1 and report a failure on a quotation that is exactly right, which is
-  // the measured reason those two were rejected.
+  // A block naming two RFCs is graded against both, so a quotation verbatim in
+  // the second cited spec (`rfc2`) passes through `narrow`.
   #[test]
   fn a_block_naming_two_rfcs_is_graded_against_both() {
     let specs = [
@@ -4848,14 +4723,9 @@ mod tests {
     );
   }
 
-  // The other half of Ruling 12, and the case the any-spec fallback was
-  // hiding: the span is in NONE of the specs its block names and does not
-  // begin as any of them either — it begins as rfc3, which the block never
-  // names. `Foreign` rather than `Reworded`, and it must carry BOTH sides:
-  // the repair is either fixing the words or naming rfc3, and nothing here
-  // can tell which, so the message must not imply one. Reporting it as
-  // `Reworded` against rfc1 would print rfc1's text at an offset the span
-  // does not have and invite the one repair that is always wrong.
+  // A span matching none of the specs its block names — and anchoring in an
+  // uncited `rfc3` instead — reports `Foreign` carrying both sides so the
+  // message does not prescribe the wrong repair.
   #[test]
   fn a_quotation_in_none_of_its_blocks_specs_is_foreign() {
     let specs = [
@@ -4950,11 +4820,8 @@ mod tests {
     );
   }
 
-  // …and why nothing found out. The false span the leak produces is below both
-  // of `grade`'s floors, so `grade` returns the same silent `None` it returns
-  // for a field value — it is not counted untriaged, nothing is printed, and
-  // the run's numbers do not move. That is the escape #75 closed on the ABNF
-  // path, reached through the quotation one.
+  // The false span a leaked quote produces is below both of `grade`'s floors,
+  // so `grade` returns uncounted `None` and the quotation vanishes silently.
   #[test]
   fn a_leaked_quote_can_take_a_quotation_out_of_the_gate_without_a_trace() {
     let source = concat!(
@@ -5245,11 +5112,9 @@ mod tests {
       .collect()
   }
 
-  // The shape slatetrade/fulmar#16 describes. Two strays each take the nearer end of
-  // a real quotation, so the quotation is never extracted, and the block's four
-  // marks are even, so parity says nothing. A spec the quotation anchors in is
-  // what tells the two pairings apart — through both flushes, the `.rs` one
-  // and the Markdown one — and the block is reported as paired by anchor.
+  // Two strays each take the nearer end of a real quotation, leaving an even
+  // number of marks so parity says nothing. Pairing by anchor recovers the
+  // quotation in both `.rs` and Markdown blocks.
   #[test]
   fn two_strays_no_longer_cut_a_quotation_that_anchors() {
     let source = between_strays(ELEMENTS);
