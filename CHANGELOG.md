@@ -1,5 +1,22 @@
 # UNRELEASED
 
+## `fulmar-h3` and `fulmar-http` — early data, for requests that may arrive twice
+
+### Added
+
+- **Early data (0-RTT) over HTTP/3, off by default on both sides.** A client turns it on with
+  `fulmar_h3::ClientOptions::with_early_data(true)`, in `fulmar-http` through `ClientOptions::with_h3`. Then a request
+  that is marked with `Request::with_early_data(true)` goes out before the handshake is over, if its method is safe, it
+  has no body and a ticket of the server allows it. Any other request waits for the handshake.
+- **The mark says that the request may reach the server more than once.** If its first copy brings no answer, or a 425
+  (Too Early), `fulmar-http` sends it a second time, over a handshake that has ended, and never a third time. A request
+  with `with_retry(false)`, a client that follows redirects and an origin behind a proxy never use early data.
+- **A server turns it on with `fulmar_h3::ServerOptions::with_early_data(EarlyData::SafeOnly)`.** Each ticket is good for
+  one use, so sessions are kept in the memory of the configuration and not in the ticket. Before the handshake is over
+  the server gives out nothing but whole requests with a safe method and without a body. `Exchange::is_early` in both
+  crates says that a request was one of them, and its connection has no `TlsInfo` yet.
+- `Connecting::early` in `fulmar-h3`: a handle of a connection whose handshake goes on.
+
 ## `fulmar-http` — HTTP/3 beside HTTP/2 and HTTP/1.1, for a client
 
 ### Added
