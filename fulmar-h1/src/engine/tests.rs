@@ -3192,3 +3192,60 @@ fn counted_body_finishes_at_last_byte_and_reuses_connection() {
     assert_eq!(conn.retry_class(), expected);
   }
 }
+
+#[test]
+fn note_exposed_worsens_retry_class_and_never_improves() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+
+  // 1. Fresh connection: `note_exposed(false)` leaves `Unprocessed`; `note_exposed(true)` worsens
+  //    to `Unknown`; a subsequent `note_exposed(false)` never improves it back.
+  {
+    let mut conn = ClientConnection::new(&Limits::client(), &Timeouts::client());
+    let start = RequestStart::new(
+      "POST",
+      Target::Origin {
+        path_and_query: "/fresh",
+      },
+    )
+    .with_host("example.com");
+    let _ = conn.send_request(t0, start, &mut out).unwrap();
+    conn.note_exposed(false);
+    assert_eq!(conn.retry_class(), RetryClass::Unprocessed);
+
+    conn.handle_failed(t0, false);
+    assert_eq!(conn.retry_class(), RetryClass::Unprocessed);
+
+    conn.note_exposed(true);
+    assert_eq!(conn.retry_class(), RetryClass::Unknown);
+
+    conn.note_exposed(false);
+    assert_eq!(conn.retry_class(), RetryClass::Unknown);
+  }
+
+  // 2. Reused connection before any response byte: `note_exposed(true)` worsens to `IdleClosed`,
+  //    `note_exposed(false)` keeps `IdleClosed`, and observing a response byte worsens to `Unknown`.
+  {
+    let mut conn = ClientConnection::new(&Limits::client(), &Timeouts::client());
+    conn.mark_reused();
+    let start = RequestStart::new(
+      "GET",
+      Target::Origin {
+        path_and_query: "/reused",
+      },
+    )
+    .with_host("example.com");
+    let _ = conn.send_request(t0, start, &mut out).unwrap();
+    conn.handle_failed(t0, false);
+    assert_eq!(conn.retry_class(), RetryClass::Unprocessed);
+
+    conn.note_exposed(true);
+    assert_eq!(conn.retry_class(), RetryClass::IdleClosed);
+
+    conn.note_exposed(false);
+    assert_eq!(conn.retry_class(), RetryClass::IdleClosed);
+
+    let _ = conn.handle(t0, b"H");
+    assert_eq!(conn.retry_class(), RetryClass::Unknown);
+  }
+}
