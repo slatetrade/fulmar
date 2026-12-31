@@ -32,4 +32,10 @@ pub(crate) trait Wire: Protocol + Sized {
     let _ = to;
     Version::H3
   }
+
+  /// A connection to `to` whose handshake goes on and that takes marked requests.
+  fn early(&self, to: &Origin) -> Option<Self::Shared> {
+    let _ = to;
+    None
+  }
 }

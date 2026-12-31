@@ -497,7 +497,7 @@ fn lease_meta<P: Wire>(lease: &Lease<P>) -> (Version, bool) {
 ///
 /// If `total` expires before a lease is acquired, the checkout future is dropped and
 /// `Timeout(Total)` with [`RetryClass::Unprocessed`] is returned.
-async fn checkout_with_total<P: Wire>(
+pub(crate) async fn checkout_with_total<P: Wire>(
   pool: &ClientPool<P::Runtime, P>,
   origin: &Origin,
   want: Want,
