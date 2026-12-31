@@ -220,10 +220,49 @@ fn parse_authority(raw: &[u8]) -> Result<(&[u8], u16), AltSvcError> {
     }
   }
   let host = raw.get(start..end).ok_or(Bad)?;
+  if sep == b']' && !is_ipv6_literal(host) {
+    return Err(Bad);
+  }
   let port_raw = ParamValue::Quoted(raw.get(port_at..).unwrap_or_default());
   let n = parse_digits(port_raw, false).ok_or(Bad)?;
   let port = u16::try_from(n).ok().filter(|&p| p != 0).ok_or(Bad)?;
   Ok((host, port))
+}
+
+/// Validates RFC 3986 §3.2.2 `IPv6address` on unescaped quoted-string bytes (`no_std`, no-panic).
+fn is_ipv6_literal(raw: &[u8]) -> bool {
+  let mut buf = [0u8; 48];
+  let mut len = 0usize;
+  let Some(slot) = buf.get_mut(len) else {
+    return false;
+  };
+  *slot = b'[';
+  len = len.saturating_add(1);
+  for b in ParamValue::Quoted(raw).unescaped() {
+    if b == b']' || b == b'[' {
+      return false;
+    }
+    let Some(slot) = buf.get_mut(len) else {
+      return false;
+    };
+    *slot = b;
+    len = len.saturating_add(1);
+  }
+  let Some(slot) = buf.get_mut(len) else {
+    return false;
+  };
+  *slot = b']';
+  len = len.saturating_add(1);
+  let Some(slice) = buf.get(..len) else {
+    return false;
+  };
+  let Ok(s) = core::str::from_utf8(slice) else {
+    return false;
+  };
+  matches!(
+    uri_proto::Authority::parse(s).map(|a| a.host()),
+    Ok(uri_proto::Host::Ipv6(_))
+  )
 }
 
 fn parse_digits(value: ParamValue<'_>, saturate: bool) -> Option<u64> {
