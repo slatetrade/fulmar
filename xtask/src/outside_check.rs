@@ -92,6 +92,10 @@ const ALLOWLIST: &[Allowed] = &[
     reason: "blocking connection pool runs on caller OS threads without an async runtime",
   },
   Allowed {
+    file: "fulmar-http/src/decode.rs",
+    reason: "temporary: checks Instant::now() against a deadline until migrated to the clock that created the deadline",
+  },
+  Allowed {
     file: "fulmar-net/src/blocking/dial.rs",
     reason: "blocking dialer runs on caller OS threads without an async runtime",
   },
