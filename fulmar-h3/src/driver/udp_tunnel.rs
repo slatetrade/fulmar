@@ -25,6 +25,7 @@ const CAPSULE_CAP: usize = 65_536;
 const STACK_READ_BUF: usize = 1_024;
 const MAX_STREAM_BYTES_PER_POLL: usize = 64 * 1024;
 const MAX_DATAGRAMS_PER_POLL: usize = 64;
+const MAX_CONSECUTIVE_DATAGRAMS: u8 = 16;
 
 #[inline]
 fn invalid_unprocessed() -> Error {
@@ -135,6 +136,7 @@ pub struct UdpTunnel {
   tunnel: Tunnel,
   decoder: CapsuleDecoder<'static>,
   pending: VecDeque<Bytes>,
+  datagram_run: u8,
   datagrams_ended: bool,
   stream_end: Option<Error>,
   ended: bool,
@@ -148,6 +150,7 @@ impl UdpTunnel {
       tunnel,
       decoder: CapsuleDecoder::new(CAPSULE_CAP),
       pending: VecDeque::new(),
+      datagram_run: 0,
       datagrams_ended: false,
       stream_end: None,
       ended: false,
@@ -205,6 +208,92 @@ impl UdpTunnel {
     poll_fn(|cx| self.poll_recv(cx)).await
   }
 
+  /// Polls one chunk from the underlying tunnel stream, decoding capsules into `self.pending`.
+  /// Returns `Some(poll)` when `poll_recv` should return immediately, or `None` to keep looping.
+  fn poll_stream_once(
+    &mut self,
+    cx: &mut Context<'_>,
+    stream_bytes: &mut usize,
+    fall_through_on_pending: bool,
+  ) -> Option<Poll<Result<Bytes, Error>>> {
+    let mut stack = [0u8; STACK_READ_BUF];
+    match Pin::new(&mut self.tunnel).poll_read(cx, &mut stack) {
+      Poll::Ready(Ok(0)) => {
+        if self.decoder.fin().is_err() {
+          self.ended = true;
+          self.tunnel.reset_in_place(Code::MESSAGE_ERROR);
+          return Some(Poll::Ready(Err(Error::new(
+            ErrorKind::Protocol,
+            RetryClass::Unknown,
+          ))));
+        }
+        self.stream_end = Some(closed_err());
+        if self.datagrams_ended {
+          self.ended = true;
+          return Some(Poll::Ready(Err(closed_err())));
+        }
+        None
+      }
+      Poll::Ready(Ok(n)) => {
+        let chunk = stack.get(..n).unwrap_or(&[]);
+        let mut items = self.decoder.feed(chunk);
+        let mut protocol_err: Option<Code> = None;
+        loop {
+          match items.next() {
+            Ok(Some(CapsuleItem::Capsule(cap))) if cap.is_datagram() => {
+              match decode_udp_payload(cap.payload()) {
+                Ok(decoded) if decoded.is_udp_packet() => {
+                  self
+                    .pending
+                    .push_back(Bytes::from(decoded.payload().to_vec()));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                  protocol_err = Some(Code::new(H3Error::DatagramError.code()));
+                  break;
+                }
+              }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+              protocol_err = Some(Code::MESSAGE_ERROR);
+              break;
+            }
+          }
+        }
+        drop(items);
+        if let Some(code) = protocol_err {
+          self.pending.clear();
+          self.ended = true;
+          self.tunnel.reset_in_place(code);
+          return Some(Poll::Ready(Err(Error::new(
+            ErrorKind::Protocol,
+            RetryClass::Unknown,
+          ))));
+        }
+        *stream_bytes = stream_bytes.saturating_add(n);
+        if let Some(pkt) = self.pending.pop_front() {
+          return Some(Poll::Ready(Ok(pkt)));
+        }
+        if *stream_bytes >= MAX_STREAM_BYTES_PER_POLL {
+          cx.waker().wake_by_ref();
+          return Some(Poll::Pending);
+        }
+        None
+      }
+      Poll::Ready(Err(_)) => {
+        self.stream_end = Some(closed_err());
+        if self.datagrams_ended {
+          self.ended = true;
+          return Some(Poll::Ready(Err(closed_err())));
+        }
+        None
+      }
+      Poll::Pending => (!fall_through_on_pending).then_some(Poll::Pending),
+    }
+  }
+
   /// Single-poll form of [`recv`](Self::recv).
   ///
   /// # Errors
@@ -212,7 +301,7 @@ impl UdpTunnel {
   /// As [`recv`](Self::recv).
   pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, Error>> {
     // `UdpTunnel` reads the stream as well as the datagrams. Capsules come there, and if nobody
-    // reads them the window fills.
+    // reads them the window fills. After 16 consecutive datagrams handed out, ask the stream first.
     let mut stream_bytes = 0usize;
     let mut skipped_datagrams = 0usize;
     loop {
@@ -223,12 +312,20 @@ impl UdpTunnel {
         return Poll::Ready(Err(closed_err()));
       }
 
+      if self.datagram_run >= MAX_CONSECUTIVE_DATAGRAMS && self.stream_end.is_none() {
+        self.datagram_run = 0;
+        if let Some(poll) = self.poll_stream_once(cx, &mut stream_bytes, true) {
+          return poll;
+        }
+      }
+
       if !self.datagrams_ended {
         match self.tunnel.poll_recv_datagram(cx) {
           Poll::Ready(Ok(mut raw)) => match decode_udp_payload(&raw) {
             Ok(decoded) if decoded.is_udp_packet() => {
               let offset = raw.len().saturating_sub(decoded.payload().len());
               raw.advance(offset);
+              self.datagram_run = self.datagram_run.saturating_add(1);
               return Poll::Ready(Ok(raw));
             }
             Ok(_) => {
@@ -249,8 +346,11 @@ impl UdpTunnel {
           },
           Poll::Ready(Err(_)) => {
             self.datagrams_ended = true;
+            self.datagram_run = 0;
           }
-          Poll::Pending => {}
+          Poll::Pending => {
+            self.datagram_run = 0;
+          }
         }
       }
 
@@ -262,69 +362,8 @@ impl UdpTunnel {
         return Poll::Pending;
       }
 
-      let mut stack = [0u8; STACK_READ_BUF];
-      match Pin::new(&mut self.tunnel).poll_read(cx, &mut stack) {
-        Poll::Ready(Ok(0)) => {
-          if self.decoder.fin().is_err() {
-            self.ended = true;
-            self.tunnel.reset_in_place(Code::MESSAGE_ERROR);
-            return Poll::Ready(Err(Error::new(ErrorKind::Protocol, RetryClass::Unknown)));
-          }
-          self.stream_end = Some(closed_err());
-          if self.datagrams_ended {
-            self.ended = true;
-            return Poll::Ready(Err(closed_err()));
-          }
-        }
-        Poll::Ready(Ok(n)) => {
-          let chunk = stack.get(..n).unwrap_or(&[]);
-          let mut items = self.decoder.feed(chunk);
-          let mut protocol_err: Option<Code> = None;
-          loop {
-            match items.next() {
-              Ok(Some(CapsuleItem::Capsule(cap))) if cap.is_datagram() => {
-                match decode_udp_payload(cap.payload()) {
-                  Ok(decoded) if decoded.is_udp_packet() => {
-                    self
-                      .pending
-                      .push_back(Bytes::from(decoded.payload().to_vec()));
-                  }
-                  Ok(_) => {}
-                  Err(_) => {
-                    protocol_err = Some(Code::new(H3Error::DatagramError.code()));
-                    break;
-                  }
-                }
-              }
-              Ok(Some(_)) => {}
-              Ok(None) => break,
-              Err(_) => {
-                protocol_err = Some(Code::MESSAGE_ERROR);
-                break;
-              }
-            }
-          }
-          drop(items);
-          if let Some(code) = protocol_err {
-            self.pending.clear();
-            self.ended = true;
-            self.tunnel.reset_in_place(code);
-            return Poll::Ready(Err(Error::new(ErrorKind::Protocol, RetryClass::Unknown)));
-          }
-          stream_bytes = stream_bytes.saturating_add(n);
-          if self.pending.is_empty() && stream_bytes >= MAX_STREAM_BYTES_PER_POLL {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-          }
-        }
-        Poll::Ready(Err(_)) => {
-          self.stream_end = Some(closed_err());
-          if self.datagrams_ended {
-            self.ended = true;
-            return Poll::Ready(Err(closed_err()));
-          }
-        }
-        Poll::Pending => return Poll::Pending,
+      if let Some(poll) = self.poll_stream_once(cx, &mut stream_bytes, false) {
+        return poll;
       }
     }
   }
