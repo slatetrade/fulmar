@@ -5956,7 +5956,7 @@ fn omitted_feed_is_bounded_by_pieces_and_bytes_per_round() {
       panic!("expected channel body");
     };
     let mut ports = Ports::<Threads, ServerPort<Threads>>::new();
-    let mut port = Port::new_server(None, false, None, None);
+    let mut port = Port::new_server(None, false, false, None, None);
     port.role.omit = true;
     ports.insert(key, port);
     ports.set_receiver(key, receiver);
@@ -5994,7 +5994,7 @@ fn omitted_feed_is_bounded_by_pieces_and_bytes_per_round() {
       panic!("expected channel body");
     };
     let mut ports = Ports::<Threads, ServerPort<Threads>>::new();
-    let mut port = Port::new_server(None, false, None, None);
+    let mut port = Port::new_server(None, false, false, None, None);
     port.role.omit = true;
     ports.insert(key, port);
     ports.set_receiver(key, receiver);

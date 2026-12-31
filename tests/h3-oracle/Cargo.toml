@@ -17,6 +17,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rcgen = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
 bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
 http = "1"
 
 # Standalone: not a member of the fulmar workspace.

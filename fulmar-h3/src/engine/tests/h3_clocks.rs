@@ -2391,6 +2391,266 @@ fn each_clock_has_its_state() {
     }
     server.release(net.now(), key);
   }
+
+  // Client CONNECT: response_head runs while tx is Open and queue is empty; 2xx becomes a tunnel
+  // (clearing clocks/limits); release behind finish starts tunnel_end once FIN is with QUIC and
+  // sends STOP_SENDING(H3_REQUEST_CANCELLED) after 5 s if the peer stays silent.
+  {
+    let mut client = Engine::<Client>::new(
+      make_client_cfg(
+        &certs,
+        default_test_limits(false),
+        Timeouts::client(),
+        Some(Duration::from_secs(15)),
+      ),
+      false,
+      start,
+    )
+    .unwrap();
+    let mut net = SimNet::new(3103, start);
+    let ca = client_addr(103);
+    let mut t = BarePeer::transport_from_limits(Limits::server());
+    t.max_idle_timeout(None);
+    let (mut peer, cid) = connect_client_to_peer(&mut net, &certs, t, &mut client, ca, sa);
+    let _ = peer.open_h3_critical(&[]);
+
+    let mut hb = fulmar_proto::HeadBuilder::new(fulmar_proto::Version::H3);
+    hb.method(b"CONNECT");
+    hb.scheme(b"https");
+    hb.authority(b"example.com:443");
+    let connect_head = hb.take_request().unwrap();
+    let total_dl = net.now() + Duration::from_secs(120);
+    let k = client
+      .request(
+        net.now(),
+        cid,
+        connect_head,
+        BodyLength::Unknown,
+        false,
+        RequestSettings::default().with_deadline(total_dl),
+      )
+      .unwrap();
+
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_secs(1);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, p, _| !p.opened_bi.is_empty(),
+    );
+    let bidi = peer.opened_bi.pop_front().unwrap();
+    {
+      let s = client
+        .get(cid)
+        .unwrap()
+        .streams
+        .get_checked(k.index, k.generation)
+        .unwrap();
+      assert!(s.connect);
+      assert!(!s.tunnel);
+      assert_eq!(s.tx, TxState::Open);
+      assert!(s.queue.is_empty());
+      assert!(
+        s.clk_response_head.is_some(),
+        "response_head must run while CONNECT tx is Open with an empty queue"
+      );
+      assert!(s.tunnel_end.is_none());
+    }
+
+    // 200 turns the stream into a tunnel and clears body/response/total/write limits.
+    peer
+      .write(bidi, &encode_response_headers(b"200", None))
+      .unwrap();
+    let dl = net.now() + Duration::from_secs(1);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, _, e| {
+        e.iter()
+          .any(|ev| matches!(ev, Event::Head(key) if *key == k))
+      },
+    );
+    let _ = client.take_response(k).unwrap();
+    {
+      let s = client
+        .get(cid)
+        .unwrap()
+        .streams
+        .get_checked(k.index, k.generation)
+        .unwrap();
+      assert!(s.tunnel);
+      assert!(s.clk_response_head.is_none());
+      assert!(s.total_deadline.is_none());
+      assert!(s.max_body.is_none());
+      assert!(s.limit_response_head.is_none());
+      assert!(s.limit_body.is_none());
+      assert!(s.limit_write.is_none());
+      assert!(s.clk_body.is_none());
+      assert!(s.tunnel_end.is_none());
+    }
+
+    // Clean end + release while peer has not ended its half: tunnel_end runs for 5 s.
+    client.finish(net.now(), k, None).unwrap();
+    client.release(net.now(), k);
+    let dl = net.now() + Duration::from_millis(200);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| {
+        c.get(cid)
+          .and_then(|conn| conn.streams.get(k.index))
+          .is_some_and(|s| s.tunnel_end.is_some())
+      },
+    );
+    let end_started = {
+      let s = client.get(cid).unwrap().streams.get(k.index).unwrap();
+      assert!(s.released);
+      assert_eq!(s.limit_write, Timeouts::client().write());
+      s.tunnel_end.expect("tunnel_end must run after our FIN")
+    };
+
+    // Before 5 s: still open, no STOP_SENDING.
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      end_started + Duration::from_secs(4),
+      &mut evs,
+      |_, _, _| false,
+    );
+    assert!(client.get(cid).unwrap().streams.get(k.index).is_some());
+    assert!(peer.streams.get(&bidi).unwrap().stopped_code.is_none());
+
+    // After 5 s: STOP_SENDING(H3_REQUEST_CANCELLED) and slot freed.
+    drive_to_time_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      end_started + Duration::from_secs(6),
+      &mut evs,
+      |c, p, _| {
+        c.get(cid).is_some_and(|conn| conn.streams.is_empty())
+          && p.streams.get(&bidi).unwrap().stopped_code.is_some()
+      },
+    );
+    assert_eq!(
+      peer.streams.get(&bidi).unwrap().stopped_code,
+      Some(Code::REQUEST_CANCELLED.get())
+    );
+    assert!(client.get(cid).unwrap().streams.is_empty());
+    assert_clean_engine(&mut client, &[cid]);
+  }
+
+  // Server CONNECT: 2xx becomes a tunnel; release behind finish starts tunnel_end and clears it
+  // when the peer sends its FIN within 5 s.
+  {
+    let mut server = Engine::<Server>::new(
+      make_server_cfg(&certs, default_test_limits(true), Timeouts::server()),
+      ShardId::new(0),
+      false,
+      start,
+    )
+    .unwrap();
+    let mut net = SimNet::new(3104, start);
+    let ca = client_addr(104);
+    let mut t = BarePeer::transport_from_limits(Limits::client());
+    t.max_idle_timeout(None);
+    let (mut peer, sid) = connect_peer_to_server(&mut net, &certs, t, &mut server, sa, ca);
+    let _ = peer.open_h3_critical(&[]);
+    let bidi = peer.open_bi().unwrap();
+    let hdr = encode_headers_frame(&encode_qpack_literal_section(&[
+      (b":method", b"CONNECT"),
+      (b":authority", b"example.com:443"),
+    ]));
+    peer.write(bidi, &hdr).unwrap();
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_secs(1);
+    drive_with_peer(
+      &mut net,
+      (&mut server, sa),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+    );
+    let key = evs
+      .iter()
+      .find_map(|e| match *e {
+        Event::Head(k) => Some(k),
+        _ => None,
+      })
+      .unwrap();
+    let _ = server.take_request(key).unwrap();
+    server
+      .respond(
+        net.now(),
+        key,
+        &ResponseHead::new(StatusCode::OK),
+        BodyLength::Unknown,
+        false,
+      )
+      .unwrap();
+    {
+      let s = server
+        .get(sid)
+        .unwrap()
+        .streams
+        .get_checked(key.index, key.generation)
+        .unwrap();
+      assert!(s.connect);
+      assert!(s.tunnel);
+      assert!(s.clk_body.is_none());
+      assert!(s.limit_write.is_none());
+      assert!(s.tunnel_end.is_none());
+    }
+    server.finish(net.now(), key, None).unwrap();
+    server.release(net.now(), key);
+    let dl = net.now() + Duration::from_millis(200);
+    drive_with_peer(
+      &mut net,
+      (&mut server, sa),
+      &mut peer,
+      dl,
+      &mut evs,
+      |s, _, _| {
+        s.get(sid)
+          .and_then(|c| c.streams.get(key.index))
+          .is_some_and(|st| st.tunnel_end.is_some())
+      },
+    );
+    assert!(
+      server
+        .get(sid)
+        .unwrap()
+        .streams
+        .get(key.index)
+        .unwrap()
+        .tunnel_end
+        .is_some()
+    );
+    peer.finish(bidi);
+    let dl = net.now() + Duration::from_secs(1);
+    drive_with_peer(
+      &mut net,
+      (&mut server, sa),
+      &mut peer,
+      dl,
+      &mut evs,
+      |s, _, _| s.get(sid).is_some_and(|c| c.streams.is_empty()),
+    );
+    assert!(server.get(sid).unwrap().streams.is_empty());
+    assert!(peer.streams.get(&bidi).unwrap().stopped_code.is_none());
+    assert_clean_engine(&mut server, &[sid]);
+  }
 }
 
 // ============================================================================

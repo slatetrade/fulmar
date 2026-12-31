@@ -76,6 +76,7 @@ static FIXTURE: LazyLock<(Arc<RustlsClientConfig>, Arc<ServerConfig>)> = LazyLoc
           .with_connection_window(512 * 1024)
           .with_qpack(4_096, 4),
       )
+      .with_extended_connect(true)
       .isolate_panics(false),
   )
   .unwrap();
@@ -136,6 +137,44 @@ fn pump_quic(
   }
 }
 
+fn push_prefixed_int(out: &mut Vec<u8>, prefix_bits: u8, high_mask: u8, value: u64) {
+  let max_prefix = (1u64 << prefix_bits) - 1;
+  if value < max_prefix {
+    out.push(high_mask | (value as u8));
+  } else {
+    out.push(high_mask | (max_prefix as u8));
+    let mut rem = value - max_prefix;
+    while rem >= 128 {
+      out.push(((rem as u8) & 0x7f) | 0x80);
+      rem >>= 7;
+    }
+    out.push(rem as u8);
+  }
+}
+
+fn encode_extended_connect_headers() -> Vec<u8> {
+  let fields: &[(&[u8], &[u8])] = &[
+    (b":method", b"CONNECT"),
+    (b":scheme", b"https"),
+    (b":authority", b"localhost"),
+    (b":path", b"/t"),
+    (b":protocol", b"chat"),
+  ];
+  let mut qpack = vec![0x00, 0x00];
+  for &(name, value) in fields {
+    push_prefixed_int(&mut qpack, 3, 0x20, name.len() as u64);
+    qpack.extend_from_slice(name);
+    push_prefixed_int(&mut qpack, 7, 0x00, value.len() as u64);
+    qpack.extend_from_slice(value);
+  }
+  let mut frame = vec![0x01];
+  let mut tmp = [0u8; 8];
+  let n = h3_proto::varint::encode(qpack.len() as u64, &mut tmp).unwrap();
+  frame.extend_from_slice(&tmp[..n]);
+  frame.extend_from_slice(&qpack);
+  frame
+}
+
 fn run(u: &mut Unstructured<'_>) -> Result<()> {
   let (client_tls, s_cfg) = &*FIXTURE;
   let mut now = Instant::now();
@@ -167,6 +206,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
   let mut streams: Vec<StreamId> = Vec::new();
   let mut held: Vec<StreamKey> = Vec::new();
   let mut body_out = Vec::new();
+  let mut control_opened = false;
 
   let steps = u.int_in_range(1..=48)?;
   for _ in 0..steps {
@@ -174,7 +214,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
       break;
     }
     now += Duration::from_millis(u.int_in_range(0..=50)?);
-    match u.int_in_range(0..=10)? {
+    match u.int_in_range(0..=13)? {
       0 => {
         if let Some(id) = conn.streams().open(Dir::Bi) {
           streams.push(id);
@@ -227,13 +267,17 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
       7 => {
         if !held.is_empty() {
           let k = held[u.int_in_range(0..=held.len() - 1)?];
-          let _ = server.respond(
-            now,
-            k,
-            &ResponseHead::new(StatusCode::OK),
-            BodyLength::Unknown,
-            u.arbitrary()?,
-          );
+          let status = match u.int_in_range(0..=2)? {
+            0 => StatusCode::OK,
+            1 => StatusCode::NO_CONTENT,
+            _ => StatusCode::FORBIDDEN,
+          };
+          let end = if status.is_success() {
+            false
+          } else {
+            u.arbitrary()?
+          };
+          let _ = server.respond(now, k, &ResponseHead::new(status), BodyLength::Unknown, end);
           let _ = server.send(now, k, Bytes::from(b"ok".to_vec()));
           if u.arbitrary()? {
             let _ = server.finish(now, k, None);
@@ -251,6 +295,34 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
         if !held.is_empty() {
           let k = held[u.int_in_range(0..=held.len() - 1)?];
           server.stop_reading(now, k);
+        }
+      }
+      10 => {
+        if !control_opened && let Some(ctrl) = conn.streams().open(Dir::Uni) {
+          control_opened = true;
+          // Control stream type 0x00 + empty SETTINGS frame (type 0x04, len 0).
+          let mut slice = [QBytes::from_static(&[0x00, 0x04, 0x00])];
+          let _ = conn.send_stream(ctrl).write_chunks(&mut slice);
+        }
+        if let Some(id) = conn.streams().open(Dir::Bi) {
+          let hdr = encode_extended_connect_headers();
+          let mut slice = [QBytes::from(hdr)];
+          let _ = conn.send_stream(id).write_chunks(&mut slice);
+          streams.push(id);
+        }
+      }
+      11 => {
+        if !held.is_empty() {
+          let k = held[u.int_in_range(0..=held.len() - 1)?];
+          let len = u.int_in_range(1..=256)?;
+          let bytes = u.bytes(len.min(u.len()))?;
+          let _ = server.send(now, k, Bytes::copy_from_slice(bytes));
+        }
+      }
+      12 => {
+        if !held.is_empty() {
+          let k = held[u.int_in_range(0..=held.len() - 1)?];
+          let _ = server.finish(now, k, None);
         }
       }
       _ => {
@@ -283,9 +355,27 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
     assert!(held.len() <= MAX_REQ_STREAMS as usize);
   }
 
-  for k in held {
+  for k in held.drain(..) {
     server.release(now, k);
   }
+  for _ in 0..8 {
+    now += Duration::from_secs(6);
+    server.handle_timeout(now);
+    conn.handle_timeout(now);
+    pump_quic(now, &mut ep, handle, &mut conn, &mut server, ca, sa);
+    while let Some(ev) = server.poll_event() {
+      if let Event::Head(k) = ev
+        && server.take_request(k).is_some()
+      {
+        server.release(now, k);
+      }
+    }
+    if server.stats().streams() == 0 {
+      break;
+    }
+  }
+  assert_eq!(server.stats().surprises(), 0);
+  assert_eq!(server.stats().streams(), 0);
   let _ = (QEvent::Connected, Code::NO_ERROR);
   Ok(())
 }
