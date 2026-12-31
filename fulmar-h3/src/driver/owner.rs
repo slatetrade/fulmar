@@ -14,12 +14,13 @@ use crate::{
     },
     served::{
       self, Conn, EngineServerOps, InformCmd, Next, RespondCmd, ServerHubExtra, ServerState,
-      SetLimitCmd, SetMaxBodyCmd, StopCmd,
+      SetLimitCmd, SetMaxBodyCmd, StopCmd, UpgradeCmd,
     },
     server::ServerConn,
     socket::{
       CLIENT_RECV_BATCH, IoScratch, MAX_RECV_BATCH, RECV_BUF_LEN, SERVER_RECV_BATCH, ScratchLease,
     },
+    tunnel::{OutboundCell, TunnelInner},
     udp::sealed::{Udp, UdpIo},
   },
   engine::{
@@ -93,8 +94,10 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Room(StreamKey),
   /// Reader asked the owner to collect the rest of a body into one vector.
   Collect(Box<Collect<S>>),
-  /// Body reader finished (`Whole`) or abandoned/dropped (`Cut`) its stream.
+  /// Body reader finished (`Whole`) or abandoned/dropped (`Cut`), or tunnel closed cleanly (`Closed`).
   Released(StreamKey, HowRead),
+  /// Tunnel writer buffered bytes, flushed, or closed its outbound half.
+  Wrote(StreamKey),
   /// Graceful connection shutdown requested by a client handle.
   Shutdown,
   /// Interop-only request to initiate a QUIC 1-RTT key update on the client connection.
@@ -104,11 +107,13 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   HandlesGone,
   /// Send a server response head and body or streaming channel receiver.
   Respond(Box<RespondCmd>),
+  /// Accept a server `CONNECT` stream as a tunnel with a `2xx` response head and outbound cell.
+  Upgrade(Box<UpgradeCmd<S>>),
   /// A server `BodyWriter` or `BodySource` pump finished or dropped.
   WriterReleased(StreamKey),
   /// A seen `Responder` dropped without answering, or a 2xx answer was attempted for `CONNECT`.
   Unanswered(StreamKey),
-  /// Reset a server stream with `Code` (explicit `reset` or dropped unseen `Responder`).
+  /// Reset a stream with `Code` (tunnel `reset`/drop, server explicit `reset`, or dropped unseen `Responder`).
   Reset(StreamKey, Code),
   /// Send a `1xx` interim response head on a server stream.
   Inform(Box<InformCmd>),
@@ -603,6 +608,8 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) extra: Ro::HubExtra,
   #[cfg(test)]
   pub(crate) room_commands: AtomicUsize,
+  #[cfg(all(test, feature = "tokio"))]
+  pub(crate) wrote_commands: AtomicUsize,
 }
 
 impl<S: Sharing> Hub<Client, S> {
@@ -620,6 +627,8 @@ impl<S: Sharing> Hub<Client, S> {
       extra: (),
       #[cfg(test)]
       room_commands: AtomicUsize::new(0),
+      #[cfg(all(test, feature = "tokio"))]
+      wrote_commands: AtomicUsize::new(0),
     }
   }
 }
@@ -639,6 +648,8 @@ impl<S: Sharing> Hub<Server, S> {
       extra,
       #[cfg(test)]
       room_commands: AtomicUsize::new(0),
+      #[cfg(all(test, feature = "tokio"))]
+      wrote_commands: AtomicUsize::new(0),
     }
   }
 }
@@ -1667,6 +1678,37 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
           self.cut_client_port(key, now);
         }
       }
+      Command::Wrote(key) => {
+        #[cfg(all(test, feature = "tokio"))]
+        self.hub.wrote_commands.fetch_add(1, Ordering::AcqRel);
+        let _ = self.feed_client_port(key, now, lease);
+      }
+      Command::Reset(key, code) => {
+        let had_tunnel = self
+          .ports
+          .as_ref()
+          .and_then(|p| p.get(key))
+          .is_some_and(|p| p.tunnel);
+        if had_tunnel {
+          if let Some(mut port) = self.ports.as_mut().and_then(|p| p.remove(key)) {
+            if let Some(out) = port.out.take() {
+              push_or_wake(lease, out.fail());
+            }
+            if let Some(cell) = port.cell.take()
+              && !port.cell_ended
+            {
+              push_or_wake(
+                lease,
+                cell.end(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown))),
+              );
+            }
+            port.reads = false;
+          }
+          self.engine.reset(now, key, code);
+          self.engine.release(now, key);
+          self.maybe_shutdown_on_handles_gone(now);
+        }
+      }
       Command::Released(key, how) => match how {
         HowRead::Whole => {
           if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
@@ -1676,6 +1718,21 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         }
         HowRead::Cut => {
           self.cut_client_port(key, now);
+        }
+        HowRead::Closed => {
+          if let Some(mut port) = self.ports.as_mut().and_then(|p| p.remove(key)) {
+            if let Some(out) = port.out.take() {
+              let taken = out.drain_for_close();
+              push_or_wake(lease, taken.waker);
+              if !taken.data.is_empty() {
+                let _ = self.engine.send(now, key, Bytes::from(taken.data));
+              }
+              let _ = self.engine.finish(now, key, None);
+            }
+            port.reads = false;
+            self.engine.release(now, key);
+            self.maybe_shutdown_on_handles_gone(now);
+          }
         }
       },
       Command::Shutdown => {
@@ -1795,6 +1852,15 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       }
       Event::Stopped(key) => {
         if let Some(ports) = self.ports.as_mut() {
+          if let Some(port) = ports.get_mut(*key) {
+            if let Some(out) = port.out.take() {
+              push_or_wake(lease, out.fail());
+            } else if matches!(port.role.body, PortBody::Tunnel { .. }) {
+              // Peer stopped our send half before the 2xx arrived; remember so the tunnel's
+              // outbound cell starts failed once created.
+              port.wants = false;
+            }
+          }
           ports.drop_receiver(*key);
         }
         self.settle_client_port(*key, now);
@@ -2166,6 +2232,11 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
             if let Some(ports) = self.ports.as_mut() {
               if let Some(port) = ports.get_mut(key) {
                 port.reads = false;
+                if let Some(out) = port.out.take()
+                  && let Some(w) = out.fail()
+                {
+                  wake.push(w);
+                }
               }
               if !panicking {
                 let mut reader = EngineBodyReader {
@@ -2176,11 +2247,11 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
                   HowRead::Whole => {
                     let _ = settle_port(ports, key, &mut reader);
                   }
-                  HowRead::Cut => {
+                  HowRead::Cut | HowRead::Closed => {
                     let _ = cut_port(ports, key, &mut reader);
                   }
                 }
-              } else if matches!(how, HowRead::Cut) {
+              } else if matches!(how, HowRead::Cut | HowRead::Closed) {
                 let _ = ports.remove(key);
               }
             }
@@ -2259,6 +2330,53 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
   }
 
   fn feed_client_port(&mut self, key: StreamKey, now: Instant, lease: &mut ScratchLease) -> bool {
+    let has_out = self
+      .ports
+      .as_ref()
+      .and_then(|p| p.get(key))
+      .is_some_and(|p| p.out.is_some());
+    if has_out {
+      let Some(taken) = self
+        .ports
+        .as_ref()
+        .and_then(|p| p.get(key))
+        .and_then(|port| port.out.as_ref().and_then(|out| out.take(port.wants)))
+      else {
+        return false;
+      };
+      push_or_wake(lease, taken.waker);
+      let mut did = false;
+      if !taken.data.is_empty() {
+        did = true;
+        match self.engine.send(now, key, Bytes::from(taken.data)) {
+          Ok(more) => {
+            if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+              port.wants = more;
+            }
+          }
+          Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
+            if let Some(out) = self
+              .ports
+              .as_mut()
+              .and_then(|p| p.get_mut(key))
+              .and_then(|p| p.out.take())
+            {
+              push_or_wake(lease, out.fail());
+            }
+            return true;
+          }
+        }
+      }
+      if taken.ended {
+        did = true;
+        if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+          port.out = None;
+        }
+        let _ = self.engine.finish(now, key, None);
+      }
+      return did;
+    }
+
     let mut did = false;
     loop {
       let poll = {
@@ -2487,7 +2605,10 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       return;
     }
 
-    // Drop the request receiver so `BodySender::closed` resolves.
+    // Drop the request receiver so `BodySender::closed` resolves, and fail any tunnel writer.
+    if let Some(out) = ports.get_mut(key).and_then(|p| p.out.take()) {
+      push_or_wake(lease, out.fail());
+    }
     ports.drop_receiver(key);
 
     if let Some(port) = ports.get_mut(key) {
@@ -2523,9 +2644,13 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         data.is_empty() && trailers.is_none(),
       ),
       OpenBody::Channel(_) | OpenBody::Pumped(_) => (length, false),
+      OpenBody::Tunnel { .. } => (BodyLength::Unknown, false),
     };
 
     let mut settings = RequestSettings::from(&options);
+    if matches!(body, OpenBody::Tunnel { .. }) {
+      settings = settings.with_expects_continue(false);
+    }
     if let Some(deadline) = total {
       settings = settings.with_deadline(deadline);
     }
@@ -2580,6 +2705,25 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
               .insert(key, port);
             let _ = self.feed_client_port(key, now, lease);
           }
+          OpenBody::Tunnel {
+            extended,
+            orig_head,
+          } => {
+            let port = Port::new(
+              reply,
+              PortBody::Tunnel {
+                extended,
+                orig_head,
+              },
+              None,
+              options,
+              body_limit,
+            );
+            self
+              .ports
+              .get_or_insert_with(|| Box::new(Ports::new()))
+              .insert(key, port);
+          }
         }
       }
       Err(refused) => {
@@ -2609,22 +2753,80 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         continue;
       }
       let head = resp.into_head();
-      let Some(reply) = self
-        .ports
-        .as_mut()
-        .and_then(|p| p.get_mut(key))
-        .and_then(|port| {
-          // Once the final response head has arrived, the request can never be returned as
-          // unprocessed; drop any retained known request body and trailers immediately.
-          if let PortBody::Known { data, trailers } = &mut port.role.body {
-            *data = Bytes::new();
-            *trailers = None;
-          }
-          port.role.reply.take()
-        })
+      let Some((reply, tunnel_mode)) =
+        self
+          .ports
+          .as_mut()
+          .and_then(|p| p.get_mut(key))
+          .and_then(|port| {
+            // Once the final response head has arrived, the request can never be returned as
+            // unprocessed; drop any retained known request body, trailers, or original head.
+            let tunnel_mode = match &mut port.role.body {
+              PortBody::Known { data, trailers } => {
+                *data = Bytes::new();
+                *trailers = None;
+                None
+              }
+              PortBody::Tunnel {
+                extended,
+                orig_head,
+              } => {
+                *orig_head = None;
+                Some(*extended)
+              }
+              PortBody::Channel | PortBody::Pumped => None,
+            };
+            Some((port.role.reply.take()?, tunnel_mode))
+          })
       else {
         continue;
       };
+
+      if let Some(extended) = tunnel_mode {
+        if head.status().is_success() {
+          let body_buffer = self.hub.config.limits().body_buffer();
+          let mut arrived = VecDeque::new();
+          let read_res = self.engine.read_body(now, key, body_buffer, &mut arrived);
+          let initial_end = match read_res {
+            Ok(BodyRead::End) => Some(Ok(self.engine.take_trailers(key))),
+            Ok(BodyRead::More | BodyRead::Wait) => None,
+            Err(err) => Some(Err(err)),
+          };
+          let inbound = InboundCell::<S>::new(body_buffer, self.hub.clock);
+          let outbound = OutboundCell::<S>::new();
+          if let Some(ports) = self.ports.as_mut() {
+            if let Some(port) = ports.get_mut(key) {
+              if port.wants {
+                port.out = Some(outbound.clone());
+              } else {
+                push_or_wake(lease, outbound.fail());
+              }
+              port.arrived.append(&mut arrived);
+              port.end = initial_end;
+              port.cell = Some(inbound.clone());
+              port.reads = true;
+              port.tunnel = true;
+              port.body_limit = None;
+            }
+            ports.mark_news(key);
+          }
+          let tunnel = Box::new(TunnelInner::new_client(
+            self.hub.clone(),
+            key,
+            inbound,
+            outbound,
+          ));
+          self.answer(reply, OwnerAnswer::Tunnel(head, tunnel), lease);
+          continue;
+        }
+        let _ = self.engine.finish(now, key, None);
+        if !extended {
+          let err = Error::new(ErrorKind::ProxyRefused, RetryClass::Unknown).with_head(head);
+          self.answer(reply, OwnerAnswer::Err(SendError::new(err, None)), lease);
+          self.settle_client_port(key, now);
+          continue;
+        }
+      }
 
       let mut first = Vec::new();
       let read_res = self
@@ -2878,6 +3080,26 @@ where
           with_wake(lease, |wake| served::respond(*cmd, ports, &mut ops, wake));
         }
       }
+      Command::Upgrade(cmd) => {
+        if let Some(ports) = self.ports.as_mut() {
+          let mut ops = EngineServerOps {
+            engine: &mut self.engine,
+            now,
+          };
+          with_wake(lease, |wake| served::upgrade(*cmd, ports, &mut ops, wake));
+        } else {
+          push_or_wake(lease, cmd.out.fail());
+        }
+      }
+      Command::Wrote(key) => {
+        if let Some(ports) = self.ports.as_mut() {
+          let mut ops = EngineServerOps {
+            engine: &mut self.engine,
+            now,
+          };
+          let _ = with_wake(lease, |wake| served::feed(key, ports, &mut ops, wake));
+        }
+      }
       Command::WriterReleased(key) => {
         if let Some(ports) = self.ports.as_mut() {
           let mut ops = EngineServerOps {
@@ -2979,6 +3201,11 @@ where
             }
             HowRead::Cut => {
               served::stop_reading_port(key, ports, &mut ops);
+            }
+            HowRead::Closed => {
+              with_wake(lease, |wake| {
+                served::released_closed(key, ports, &mut ops, wake)
+              });
             }
           }
         }
@@ -3340,6 +3567,11 @@ where
         }
         Command::Collect(col) => {
           if let Some(w) = col.reply.put(Err(end_err.clone())) {
+            wake.push(w);
+          }
+        }
+        Command::Upgrade(up) => {
+          if let Some(w) = up.out.fail() {
             wake.push(w);
           }
         }

@@ -43,6 +43,13 @@
 - **`CONNECT` ignores `with_expect_continue(true)`:** `CONNECT` requests carry no message body, so `expect: 100-continue` is neither set internally nor emitted on the wire, preventing a `2xx` response from closing the client sending half.
 - **Bounded omitted-body draining on servers:** draining a `Body::channel` or `BodyWriter` attached to a `HEAD`, `204`, or `304` response is bounded to 32 KiB or 64 pieces per stream per owner round and requeued via the stream pull waker so a continuously writing handler cannot starve other streams on the connection.
 - **Hub state published ahead of answers:** the owner now publishes connection openness and stream capacity before handing over failed answers, so a pooled caller observing a failed answer on a draining connection immediately sees it as closed.
+## `fulmar-h3` — tunnels, and WebSocket over HTTP/3
+
+### Added
+
+- `Tunnel` (`AsyncRead + AsyncWrite + Unpin + Send + 'static`, `reset(Code)`), `Switch`, `UpgradeError`, `ServerOptions::with_extended_connect` / `extended_connect`, `ClientConnection::open_tunnel`, `ClientConnection::connect_to`, and `Responder::upgrade` for plain HTTP/3 `CONNECT` (RFC 9114 §4.4) and RFC 9220 Extended `CONNECT` tunnels on both `tokio` and `smol`.
+- `websocket` and `deflate` features on `fulmar-h3` (forwarded from `fulmar`'s `reactor` and `deflate` features), adding `ClientConnection::connect_websocket` (`wss:` only), `Responder::into_websocket`, and `UpgradeError::suggested_response` (returning `501 Not Implemented` for non-`websocket` `:protocol`, `400 Bad Request` with `sec-websocket-version: 13` for wrong/missing versions, and `400 Bad Request` for other invalid offers).
+- Engine tunnel lifecycle: `SETTINGS_ENABLE_CONNECT_PROTOCOL` wiring, 64 KiB `OutboundCell` write coalescing with 16 KiB notify threshold, tunnel incremental scheduling, `response_head` clock while a `CONNECT` awaits its answer, body/limit exemption once switched to `2xx`, clean drop draining with fresh write timeout and 5 s `tunnel_end` FIN wait, and `tests/h3-oracle` interoperability against `h3` 0.0.8.
 
 ## `fulmar-h3` — QUIC and HTTP/3 interoperability matrix
 
