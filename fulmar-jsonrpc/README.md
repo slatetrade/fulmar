@@ -17,13 +17,20 @@
 
 ## What it is
 
-`fulmar-jsonrpc` is for running JSON-RPC 2.0 sessions over fulmar's drivers,
-starting with WebSocket on `fulmar-reactor`. It builds on `jsonrpc-proto`, the
-Sans-I/O layer that holds the protocol types.
+`fulmar-jsonrpc` is the entry point for JSON-RPC 2.0 over Fulmar's async
+drivers, built on the Sans-I/O `jsonrpc-proto` crate. In this release it
+re-exports `jsonrpc-proto` as `fulmar_jsonrpc::proto` together with the core
+vocabulary types `ErrorCode`, `ErrorCodeKind`, `IdAllocator`, and `RpcMethod`
+at the crate root.
 
-This version provides those types, re-exported at the crate root and as
-`fulmar_jsonrpc::proto`: `ErrorCode`, `ErrorCodeKind`, `IdAllocator` and
-`RpcMethod`.
+## What it does not do
+
+- This release provides no async WebSocket or HTTP JSON-RPC session driver,
+  request dispatcher, subscription router, or client retry loop yet; drive the
+  `fulmar_jsonrpc::proto` encoders, classifiers, and batch correlator over your
+  own `fulmar-reactor` or `fulmar-http` transport.
+- It inherits all `jsonrpc-proto` boundaries (JSON-RPC 2.0 only, no automatic
+  replies to inbound server requests, caller-bounded frames).
 
 ```rust
 use fulmar_jsonrpc::proto::{ErrorCode, ErrorCodeKind};

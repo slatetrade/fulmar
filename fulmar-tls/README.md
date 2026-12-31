@@ -1,13 +1,26 @@
 # fulmar-tls
 
-The Sans-I/O TLS record layer of [fulmar](https://github.com/slatetrade/fulmar), on rustls 0.24.
+`fulmar-tls` is the Sans-I/O TLS 1.2 and 1.3 record layer of
+[fulmar](https://github.com/slatetrade/fulmar), built on rustls 0.24.
+`RecordIo` stands between a socket and a protocol core, opening received
+records inside the caller's buffer and sealing plaintext into whole records
+without owning sockets, clocks, or an async runtime.
 
-`RecordIo` stands between a socket and a protocol core, and touches neither. It opens received
-records inside the caller's own buffer, and seals plaintext into records at the end of the caller's
-`Vec`. In the steady state it does not allocate, and a record that the protocol core consumes whole
-is never copied. A plaintext connection has the same interface.
+In the steady state `RecordIo` does not allocate, and a record that the
+protocol core consumes whole is never copied. A plaintext connection has the
+same interface.
 
-**Not published:** a release waits for rustls 0.24 to be stable.
+## What it does not do
+
+- **Not published yet:** a crates.io release waits for rustls 0.24 to be stable.
+- It performs no socket I/O, DNS lookup, or timer management; `fulmar-net`
+  drives it over TCP.
+- It refuses server configurations that enable TLS 1.3 early data (0-RTT),
+  because rustls would drop that data silently.
+- It performs no online certificate revocation checks (OCSP/CRL) beyond what
+  the configured rustls verifier checks, and revoked certificates continue to
+  work on resumed sessions unless resumption is disabled or bounded by verifier
+  `expiry`.
 
 ## Receiving
 
