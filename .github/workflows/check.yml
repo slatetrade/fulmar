@@ -160,6 +160,12 @@ jobs:
           H3_SEAM_SEEDS: ${{ inputs.seam_seeds }}
           RUSTFLAGS: ''
         run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
+      - name: Two shards against one
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+        env:
+          H3_SCALE: '1'
+          RUSTFLAGS: ''
+        run: cargo test -p fulmar-h3 --release --all-features --test shards two_shards -- --nocapture
       - name: Its models under loom
         if: ${{ !cancelled() && inputs.test }}
         env:
