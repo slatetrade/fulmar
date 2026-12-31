@@ -10,7 +10,10 @@ fn a_connection_says_what_it_was_told() {
   let peer: SocketAddr = "192.0.2.1:443".parse().unwrap();
   let local: SocketAddr = "[2001:db8::1]:50000".parse().unwrap();
   let tls = TlsInfo::new(TlsVersion::Tls13, 0x1301);
-  assert_eq!((tls.server_name(), tls.is_resumed()), (None, false));
+  assert_eq!(
+    (tls.server_name(), tls.protocol(), tls.is_resumed()),
+    (None, None, false)
+  );
   assert!(tls.peer_certificates().is_empty());
 
   let certificates = [
@@ -23,6 +26,7 @@ fn a_connection_says_what_it_was_told() {
     .with_tls(
       tls
         .with_server_name("api.example")
+        .with_protocol(b"h2")
         .with_resumed(true)
         .with_peer_certificates(certificates.clone()),
     );
@@ -31,10 +35,24 @@ fn a_connection_says_what_it_was_told() {
   let tls = info.tls().unwrap();
   assert_eq!((tls.version(), tls.suite()), (TlsVersion::Tls13, 0x1301));
   assert_eq!(
-    (tls.server_name(), tls.is_resumed()),
-    (Some("api.example"), true)
+    (tls.server_name(), tls.protocol(), tls.is_resumed()),
+    (Some("api.example"), Some(b"h2".as_slice()), true)
   );
   assert_eq!(tls.peer_certificates(), certificates);
+
+  for (wire, is_static) in [
+    (b"http/1.1".as_slice(), true),
+    (b"h2".as_slice(), true),
+    (b"h3".as_slice(), true),
+    (b"echo/1".as_slice(), false),
+  ] {
+    let info = TlsInfo::new(TlsVersion::Tls13, 0x1301).with_protocol(wire);
+    assert_eq!(info.protocol(), Some(wire));
+    assert_eq!(
+      matches!(info.protocol, NegotiatedProtocol::Other(_)),
+      !is_static
+    );
+  }
 
   let info = info
     .with_peer(None)

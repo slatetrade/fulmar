@@ -20,12 +20,46 @@ use fulmar_proto::Error;
 use fulmar_proto::{ErrorKind, Phase, RetryClass};
 use fulmar_proto::{Limits, OptionsError, Timeouts};
 use std::fmt;
-#[cfg(all(
-  test,
-  feature = "tokio",
-  any(feature = "tls-aws-lc-rs", feature = "tls-ring")
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+use std::sync::Arc;
+#[cfg(any(
+  all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")),
+  all(
+    test,
+    feature = "tokio",
+    any(feature = "tls-aws-lc-rs", feature = "tls-ring")
+  )
 ))]
 use std::time::Duration;
+
+/// Shared `alt-svc` header value propagated from [`ServerOptions`] to HTTP/1.1 and HTTP/2
+/// responses (zero-sized when HTTP/3 is not enabled).
+#[derive(Clone)]
+pub(crate) struct AltSvc(
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  Option<Arc<String>>,
+);
+
+impl AltSvc {
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  pub(crate) const fn none() -> Self {
+    Self(None)
+  }
+
+  pub(crate) fn append_to<B>(&self, response: &mut fulmar_proto::Response<B>) {
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    if let Some(value) = &self.0
+      && !response.fields().contains("alt-svc")
+    {
+      let _ = response
+        .head_mut()
+        .fields_mut()
+        .append("alt-svc", value.as_str());
+    }
+    #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+    let _ = response;
+  }
+}
 
 /// Default maximum concurrent connections accepted by [`serve`](crate::serve).
 const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
@@ -61,6 +95,8 @@ pub struct ServerOptions<N: Net> {
   h2: fulmar_h2::Options,
   #[cfg(feature = "h2")]
   h2_prior_knowledge: bool,
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  alt_svc: Option<Arc<String>>,
   #[cfg(all(
     test,
     feature = "tokio",
@@ -103,6 +139,8 @@ impl<N: Net> ServerOptions<N> {
       h2: fulmar_h2::Options::server(),
       #[cfg(feature = "h2")]
       h2_prior_knowledge: true,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      alt_svc: None,
       #[cfg(all(
         test,
         feature = "tokio",
@@ -182,6 +220,37 @@ impl<N: Net> ServerOptions<N> {
     &self.h2
   }
 
+  /// Every answer over HTTP/1.1 and HTTP/2 says `alt-svc: h3=":<port>"; ma=<seconds>`, unless it
+  /// has such a field. Off by default; port 0 turns it off.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  #[must_use]
+  pub fn with_alt_svc(mut self, port: u16, max_age: Duration) -> Self {
+    self.alt_svc =
+      (port != 0).then(|| Arc::new(format!("h3=\":{port}\"; ma={}", max_age.as_secs())));
+    self
+  }
+
+  /// Configured `alt-svc` header value advertised on HTTP/1.1 and HTTP/2 responses, if any.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  pub fn alt_svc(&self) -> Option<&str> {
+    self.alt_svc.as_deref().map(String::as_str)
+  }
+
+  pub(crate) fn alt_svc_header(&self) -> AltSvc {
+    AltSvc(
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      self.alt_svc.clone(),
+    )
+  }
+
   /// Configured HTTP connection limits.
   pub fn limits(&self) -> &Limits {
     self.h1.limits()
@@ -258,6 +327,8 @@ impl<N: Net> Clone for ServerOptions<N> {
       h2: self.h2.clone(),
       #[cfg(feature = "h2")]
       h2_prior_knowledge: self.h2_prior_knowledge,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      alt_svc: self.alt_svc.clone(),
       #[cfg(all(
         test,
         feature = "tokio",
@@ -277,6 +348,8 @@ impl<N: Net> fmt::Debug for ServerOptions<N> {
     #[cfg(feature = "h2")]
     s.field("h2_prior_knowledge", &self.h2_prior_knowledge)
       .field("h2", &self.h2);
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    s.field("alt_svc", &self.alt_svc.as_deref());
     s.finish()
   }
 }

@@ -12,6 +12,10 @@ use std::{
 /// already when the peer closes it.
 const MARGIN: Duration = Duration::from_secs(1);
 
+/// How many dials of a kind may go on without a request. Two, so that one that hangs does not keep
+/// the next one from it.
+const MOST_LATE: usize = 2;
+
 /// What a request does next.
 ///
 /// `Debug` does not print the connection, here and in the types around it.
@@ -23,7 +27,8 @@ pub enum Go<X, S> {
   /// It uses this connection together with others, and does not tell the pool when it is done. If
   /// no stream is free it waits inside of the connection.
   Share(S),
-  /// It makes a connection, and calls [`Pool::dialed`] or [`Pool::gave_up`] in the end.
+  /// It makes a connection, and calls [`Pool::dialed`] or [`Pool::gave_up`] in the end, or
+  /// [`Pool::goes_on`] if it leaves the dial behind.
   Dial,
   /// It closes this idle connection, as soon as the lock is free, and makes one in its place, as
   /// with [`Dial`](Self::Dial).
@@ -105,7 +110,10 @@ pub struct Pool<X, S, W> {
   known_exclusive: bool,
   /// How many exclusive connections have a request.
   busy: usize,
+  /// The dials that are under way.
   dials: Dials,
+  /// Those that go on although their requests have gone.
+  late: Dials,
   /// The one that has been idle for longest comes first.
   idle: VecDeque<Idle<X>>,
   /// In the order in which they came.
@@ -114,7 +122,7 @@ pub struct Pool<X, S, W> {
   waiters: VecDeque<Waiter<W>>,
 }
 
-/// How many dials are under way, for each highest version.
+/// How many dials there are, for each highest version.
 #[derive(Clone, Copy, Default)]
 struct Dials {
   http1: usize,
@@ -170,6 +178,7 @@ impl<X, S: Shared, W: Copy + Eq> Pool<X, S, W> {
       known_exclusive: exclusive,
       busy: 0,
       dials: Dials::default(),
+      late: Dials::default(),
       idle: VecDeque::new(),
       shared: Vec::new(),
       waiters: VecDeque::new(),
@@ -260,12 +269,22 @@ impl<X, S: Shared, W: Copy + Eq> Pool<X, S, W> {
     outcome: Dialed<X, S>,
     mut tell: impl FnMut(W, Go<X, S>),
   ) -> Settled<X, S> {
-    let tell: Tell<'_, X, S, W> = &mut tell;
     self.dial_is_over(want);
     if let Some(by) = by {
       self.cancel(by);
     }
-    let is_there = by.is_some();
+    self.settle(now, want, by.is_some(), outcome, &mut tell)
+  }
+
+  /// What a dial comes to that does not count any more. `is_there`: its request is.
+  fn settle(
+    &mut self,
+    now: Instant,
+    want: Want,
+    is_there: bool,
+    outcome: Dialed<X, S>,
+    tell: Tell<'_, X, S, W>,
+  ) -> Settled<X, S> {
     let waited = |other: Want, reason: WaitsFor| reason == WaitsFor::Dial && are_alike(want, other);
     let mut asked = None;
     let mut surplus = None;
@@ -333,6 +352,49 @@ impl<X, S: Shared, W: Copy + Eq> Pool<X, S, W> {
       next: asked.map(|asked| self.answer(asked)),
       surplus,
     }
+  }
+
+  /// The request of a dial has gone, and the dial can do without it.
+  ///
+  /// `true`: it goes on as a late one, and [`late_dialed`](Self::late_dialed) is called in the end.
+  /// `false`: it may not. Nothing has changed, and it is to be [given up](Self::gave_up).
+  ///
+  /// There has to be room for another dial beside it. The machine looks for a place, and whoever
+  /// counts the connections to all origins looks before whether one more is allowed.
+  #[must_use = "a dial that may not go on is to be given up"]
+  pub fn goes_on(&mut self, now: Instant, want: Want, tell: impl FnMut(W, Go<X, S>)) -> bool {
+    // P9b. The dial beside it can be for anybody, so it does not count with a place that is kept for
+    // the urgent ones.
+    let is_room = self.may_dial(Want::new());
+    let late = self.late.like(want);
+    if !is_room || *late >= MOST_LATE {
+      return false;
+    }
+    *late = late.saturating_add(1);
+    self.gave_up(now, want, tell);
+    true
+  }
+
+  /// A late dial that was begun for `want` has ended, or somebody has ended it.
+  ///
+  /// If a connection comes back it is one too many, and is to be closed.
+  #[must_use = "a connection that comes back is to be closed"]
+  pub fn late_dialed(
+    &mut self,
+    now: Instant,
+    want: Want,
+    outcome: Dialed<X, S>,
+    mut tell: impl FnMut(W, Go<X, S>),
+  ) -> Option<S> {
+    let late = self.late.like(want);
+    debug_assert!(*late > 0, "no dial like this one is late");
+    *late = late.saturating_sub(1);
+    // P10c
+    if matches!(outcome, Dialed::Failed) {
+      self.next_place(now, &mut tell);
+      return None;
+    }
+    self.settle(now, want, false, outcome, &mut tell).surplus()
   }
 
   /// A dial that was begun for `want` was given up, or an order to dial was not followed.
@@ -497,7 +559,7 @@ impl<X, S: Shared, W: Copy + Eq> Pool<X, S, W> {
   pub fn stats(&self) -> PoolStats {
     let draining = self.draining();
     PoolStats::default()
-      .with_dialing(self.dials.all())
+      .with_dialing(self.dials.all().saturating_add(self.late.all()))
       .with_busy(self.busy)
       .with_idle(self.idle.len())
       .with_shared(self.shared.len().saturating_sub(draining))
@@ -675,7 +737,7 @@ impl<X, S: Shared, W: Copy + Eq> Pool<X, S, W> {
     *count = count.saturating_sub(1);
   }
 
-  /// How many dials like the one for this request are under way.
+  /// How many dials like the one for this request are under way. A late one is not.
   fn dials_like(&self, want: Want) -> usize {
     let mut dials = self.dials;
     *dials.like(want)
@@ -753,6 +815,7 @@ impl<X, S: Shared, W: Copy + Eq> Pool<X, S, W> {
       .busy
       .saturating_add(self.idle.len())
       .saturating_add(self.dials.all())
+      .saturating_add(self.late.all())
   }
 
   fn may_dial(&self, want: Want) -> bool {
@@ -811,6 +874,7 @@ impl<X, S, W> fmt::Debug for Pool<X, S, W> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Pool")
       .field("dialing", &self.dials.all())
+      .field("late", &self.late.all())
       .field("busy", &self.busy)
       .field("idle", &self.idle.len())
       .field("shared", &self.shared.len())

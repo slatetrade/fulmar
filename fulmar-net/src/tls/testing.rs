@@ -176,6 +176,9 @@ struct Wire {
   breaks_after: Option<usize>,
   /// Who waits for the peer's bytes.
   waker: Option<Waker>,
+  /// Who waits for the transport to take more bytes. Cleared on any successful write or flush,
+  /// matching transports that attempt the syscall before checking their reactor.
+  write_waker: Option<Waker>,
   /// Where each read has put its bytes, and how many, one entry for a call that did something.
   reads_at: Vec<(usize, usize)>,
   /// How many bytes each write has taken.
@@ -265,6 +268,16 @@ impl Link {
     mem::take(&mut self.wire().write_lens)
   }
 
+  /// Whether a write waker is currently registered on the transport.
+  pub fn has_write_waker(&self) -> bool {
+    self.wire().write_waker.is_some()
+  }
+
+  /// Takes the registered write waker, if any.
+  pub fn take_write_waker(&self) -> Option<Waker> {
+    self.wire().write_waker.take()
+  }
+
   fn wire(&self) -> MutexGuard<'_, Wire> {
     self.0.lock().unwrap()
   }
@@ -321,12 +334,15 @@ impl AsyncWrite for Link {
       buf.len()
     );
     if wire.is_stuck {
+      wire.write_waker = Some(cx.waker().clone());
       return Poll::Pending;
     }
     let Some(len) = wire.writes.pass(buf.len()) else {
+      wire.write_waker = Some(cx.waker().clone());
       cx.waker().wake_by_ref();
       return Poll::Pending;
     };
+    wire.write_waker = None;
     if let Some(left) = &mut wire.breaks_after {
       if len > *left {
         wire.outbound.extend_from_slice(&buf[..*left]);
@@ -343,6 +359,7 @@ impl AsyncWrite for Link {
 
   fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
     let wire = &mut *self.wire();
+    wire.write_waker = None;
     if let Some(held) = &mut wire.held {
       wire.outbound.append(held);
     }

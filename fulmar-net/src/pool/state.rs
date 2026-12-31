@@ -2,10 +2,15 @@
 //!
 //! Lock order: always the origin map first, then at most one origin slot. A holder of a slot lock
 //! never touches the map, never locks a second slot, never wakes or drops a replaced waker, never
-//! drops a connection, and never acquires a permit.
+//! drops a connection, and never acquires a permit. The way to the janitor has a lock of its own,
+//! and whoever holds that one takes no other.
 
-use super::sync::{
-  self, AtomicBool, AtomicUsize, AtomicWaker, MapState, Mutex, MutexGuard, Ordering, RwLock,
+use super::{
+  checkout::LateDial,
+  janitor::Handover,
+  sync::{
+    self, AtomicBool, AtomicUsize, AtomicWaker, MapState, Mutex, MutexGuard, Ordering, RwLock,
+  },
 };
 use crate::Protocol;
 use fulmar_proto::{
@@ -81,6 +86,11 @@ impl Permits {
         Err(actual) => current = actual,
       }
     }
+  }
+
+  /// Whether there is one more.
+  pub(super) fn is_one_left(&self) -> bool {
+    self.used.load(Ordering::Acquire) < self.max
   }
 
   /// Number of permits currently held.
@@ -402,6 +412,8 @@ pub(super) struct Inner<P: Protocol> {
   pub(super) idle: AtomicUsize,
   shared_epoch: AtomicUsize,
   pub(super) janitor: Arc<Janitor>,
+  /// How a dial whose request has gone comes to the janitor.
+  pub(super) handover: Mutex<Handover<LateDial<P>>>,
   #[cfg(all(test, fulmar_loom))]
   pub(super) faults: Faults,
   #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
@@ -438,6 +450,7 @@ impl<P: Protocol> Inner<P> {
       idle: AtomicUsize::new(0),
       shared_epoch: AtomicUsize::new(0),
       janitor: Janitor::new(),
+      handover: Mutex::new(Handover::new()),
       #[cfg(all(test, fulmar_loom))]
       faults,
       #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]

@@ -917,7 +917,7 @@ fn materialize_cached(
 /// decodes to 0 bytes. Pre-checking this against remaining `scratch` before
 /// speculative append ensures `huffman::decode` cannot hit `QpackError::Buffer`
 /// during caching, eliminating speculative tail overflows and redundant
-/// `validate_overflow` rescans.
+/// overflow rescans.
 #[inline]
 const fn max_huffman_decoded_len(encoded_len: usize) -> usize {
   if encoded_len == 0 {
@@ -953,7 +953,7 @@ const fn huffman_upper_bound(name_src: CachedSrc, value_src: CachedSrc) -> usize
 /// paths. Before decoding a Huffman line into `scratch[scratch_used..]`, checks
 /// [`huffman_upper_bound`] against the remaining tail so cumulative exhaustion
 /// transitions directly to streaming validation against the full `scratch` with
-/// zero speculative tail overflow or redundant `validate_overflow` rescan. Wire
+/// zero speculative tail overflow or redundant overflow rescan. Wire
 /// QPACK errors always supersede local limits, those of `limits` too, across the entire
 /// section.
 #[inline(never)]
@@ -1150,7 +1150,8 @@ fn read_prefix(input: &[u8]) -> Result<usize, QpackError> {
 /// (no-alloc).
 ///
 /// The scratch must fit any single field line's decoded name+value. Raw string
-/// literals borrow `input` directly; only Huffman literals use the scratch.
+/// literals borrow `input` directly; only Huffman literals use the scratch, and
+/// what `scratch` holds behind the decoded octets is not specified.
 /// Errors if the 2-byte prefix is malformed or references the dynamic table.
 #[inline]
 pub fn decode_field_section_into<'a>(
@@ -1192,8 +1193,8 @@ pub fn decode_field_section(input: &[u8]) -> Result<FieldLines<'_>, QpackError> 
 #[inline(never)]
 fn validate_value_on_name_overflow(value_bytes: &[u8], err: QpackError) -> QpackError {
   if matches!(err, QpackError::Buffer(_)) {
-    match huffman::decode(value_bytes, &mut []) {
-      Ok(_) | Err(QpackError::Buffer(_)) => err,
+    match huffman::decoded_len(value_bytes) {
+      Ok(_) => err,
       Err(wire) => wire,
     }
   } else {

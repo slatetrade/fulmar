@@ -28,8 +28,8 @@ const TABLE: [Row; 35] = [
   // The peer's word about this request.
   (End::GoAway, ErrorKind::Closed, Some(NO_ERROR), [P, P, U]),
   (End::StreamReset(REQUEST_REJECTED), ErrorKind::Reset, Some(0x010b), [P, P, U]),
-  (End::StreamReset(VERSION_FALLBACK), ErrorKind::OtherVersion, Some(0x0110), [P, P, U]),
   // Any other word about it says nothing of what was done.
+  (End::StreamReset(VERSION_FALLBACK), ErrorKind::OtherVersion, Some(0x0110), [P, U, U]),
   (End::StreamReset(NO_ERROR), ErrorKind::Reset, Some(0x0100), [P, U, U]),
   (End::StreamReset(0x0102), ErrorKind::Reset, Some(0x0102), [P, U, U]),
   (End::StreamReset(0x010c), ErrorKind::Reset, Some(0x010c), [P, U, U]),
@@ -1033,8 +1033,8 @@ fn row_x6() {
   client.release(net.now(), k1);
 }
 
-/// X7: server resets stream with `H3_VERSION_FALLBACK` -> `(OtherVersion, Unprocessed, 0x0110)`
-/// before any answer, `(OtherVersion, Unknown, 0x0110)` after 103.
+/// X7: server resets stream with `H3_VERSION_FALLBACK` -> `(OtherVersion, Unknown, 0x0110)`,
+/// before any answer and after 103.
 #[test]
 fn row_x7() {
   let certs = Ed25519Certs::new(fast_provider());
@@ -1130,7 +1130,7 @@ fn row_x7() {
     ),
     (
       ErrorKind::OtherVersion,
-      RetryClass::Unprocessed,
+      RetryClass::Unknown,
       Some(VERSION_FALLBACK)
     )
   );
@@ -2180,9 +2180,9 @@ fn no_post_twice() {
     }
   }
 
-  // 3. H3_REQUEST_REJECTED (alone & after 103) and H3_VERSION_FALLBACK (stream, stream after 103,
-  // and connection close) (5 exchanges).
-  for case in 0..5_u8 {
+  // 3. H3_REQUEST_REJECTED (alone & after 103) and H3_VERSION_FALLBACK (stream, stream of a server
+  // that has acted, stream after 103, and connection close) (6 exchanges).
+  for case in 0..6_u8 {
     let id = next_order_id;
     next_order_id += 1;
     exchanges_played += 1;
@@ -2259,6 +2259,12 @@ fn no_post_twice() {
         peer.reset(bidi, VERSION_FALLBACK);
       }
       3 => {
+        // Server acts, then resets with H3_VERSION_FALLBACK and without an answer. RFC 9114 §4.1.1
+        // forbids that for H3_REQUEST_REJECTED alone.
+        *acted.entry(id).or_default() += 1;
+        peer.reset(bidi, VERSION_FALLBACK);
+      }
+      4 => {
         // Server acts, sends 103, then wrongly resets with H3_VERSION_FALLBACK.
         *acted.entry(id).or_default() += 1;
         peer
@@ -2547,7 +2553,7 @@ fn no_post_twice() {
     check_order(id, succeeded, reported, &acted);
   }
 
-  assert_eq!(exchanges_played, 64);
+  assert_eq!(exchanges_played, 65);
 }
 
 /// Tests every boundary of `IdleClosed`: 0.5 s vs 2 s silence, with another request open,

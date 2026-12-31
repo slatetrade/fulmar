@@ -42,8 +42,7 @@ fn framed(stream_id: StreamId, block: &[u8], max_frag: usize, end_stream: bool) 
   out
 }
 
-/// Encodes a block of `block` into the queue, after asking for `spare` octets more
-/// than it needs.
+/// Puts `block` into the queue, after asking for `spare` octets more than it needs.
 fn queue_head(
   tx: &mut TxEngine,
   stream_id: StreamId,
@@ -53,9 +52,23 @@ fn queue_head(
   opens: bool,
   end_stream: bool,
 ) -> Result<(), Error> {
-  let room = tx.begin_header_block(block.len() + spare, max_frag)?;
-  assert_eq!(room.len(), block.len() + spare);
-  room[..block.len()].copy_from_slice(block);
+  let mut room = tx.begin_header_block(max_frag)?;
+  let most = block.len() + spare;
+  if most == 0 {
+    tx.ask_room(FRAME_HEADER_LEN)?;
+  }
+  // In two halves, so that the queue may grow and move with the first one in it.
+  let (first, second) = block.split_at(block.len() / 2);
+  for (at, part, more) in [
+    (0, first, first.len()),
+    (first.len(), second, most - first.len()),
+  ] {
+    let out = tx.header_block_room(&mut room, at, more)?;
+    if out.len() < more {
+      return Err(tx.no_header_block_room(&room, most));
+    }
+    out[..part.len()].copy_from_slice(part);
+  }
   tx.end_header_block(stream_id, block.len(), max_frag, opens, end_stream)
 }
 

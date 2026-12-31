@@ -56,6 +56,8 @@ struct Waiter {
 struct Dial {
   want: Want,
   by: Option<u32>,
+  /// Its request has gone, and it goes on.
+  is_late: bool,
 }
 
 pub struct Keeper {
@@ -202,8 +204,11 @@ impl Keeper {
       Go::Dial => {}
       Go::Share(_) | Go::Fail => return,
     }
-    let by = Some(number);
-    self.dials.push(Dial { want, by });
+    self.dials.push(Dial {
+      want,
+      by: Some(number),
+      is_late: false,
+    });
     if self.machine.is_exclusive(want) {
       self.waits(number, want, WaitsFor::Beside);
     }
@@ -241,7 +246,7 @@ impl Keeper {
     let Some(at) = self.one_of(self.dials.len()) else {
       return;
     };
-    let Dial { want, by } = self.dials.swap_remove(at);
+    let Dial { want, by, is_late } = self.dials.swap_remove(at);
     self.waiters.retain(|waiter| by != Some(waiter.number));
     let versions = [Version::Http11, Version::H2, Version::H3];
     let version = self.random.pick(&versions).min(want.at_most());
@@ -256,11 +261,16 @@ impl Keeper {
       Dialed::Shared(self.a_new_line(version))
     };
     let Self { machine, told, .. } = self;
-    let mut settled = machine.dialed(self.now, want, by, outcome, |number, go| {
-      told.push((number, go));
-    });
-    self.spare.extend(settled.surplus());
-    let next = settled.next();
+    let tell = |number, go| told.push((number, go));
+    let next = if is_late {
+      let surplus = machine.late_dialed(self.now, want, outcome, tell);
+      self.spare.extend(surplus);
+      None
+    } else {
+      let mut settled = machine.dialed(self.now, want, by, outcome, tell);
+      self.spare.extend(settled.surplus());
+      settled.next()
+    };
     assert_eq!(next.is_some(), by.is_some());
     self.all_obey();
     if let (Some(by), Some(answer)) = (by, next) {
@@ -284,13 +294,23 @@ impl Keeper {
     let Some(at) = self.one_of(self.dials.len()) else {
       return;
     };
-    let Dial { want, by } = self.dials.swap_remove(at);
+    let Dial { want, by, is_late } = self.dials.swap_remove(at);
     if let Some(by) = by {
       self.waiters.retain(|waiter| waiter.number != by);
       self.machine.cancel(by);
     }
+    let may_go_on = !is_late && self.random.percent(70);
     let Self { machine, told, .. } = self;
-    machine.gave_up(self.now, want, |number, go| told.push((number, go)));
+    let mut tell = |number, go| told.push((number, go));
+    if is_late {
+      let none = machine.late_dialed(self.now, want, Dialed::Failed, tell);
+      assert!(none.is_none());
+    } else if may_go_on && machine.goes_on(self.now, want, &mut tell) {
+      let (by, is_late) = (None, true);
+      self.dials.push(Dial { want, by, is_late });
+    } else {
+      machine.gave_up(self.now, want, tell);
+    }
     self.all_obey();
   }
 

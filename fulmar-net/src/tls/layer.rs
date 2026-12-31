@@ -202,6 +202,10 @@ pub(crate) struct Layer {
   is_closed: bool,
   /// The handshake is over, and all of it is out.
   is_open: bool,
+  /// `open` queued a post-handshake record (key update or alert) that is not flushed yet.
+  protocol_flush: bool,
+  /// The write side has unsent bytes or a pending transport operation and owns write readiness.
+  write_waiting: bool,
   /// The transport does not say how much it has sent when it fails.
   loses_count: bool,
 }
@@ -227,6 +231,8 @@ impl Layer {
       has_lost_input: false,
       is_closed: false,
       is_open: false,
+      protocol_flush: false,
+      write_waiting: false,
       loses_count,
     }
   }
@@ -251,6 +257,9 @@ impl Layer {
       // rustls answers a bad record after our closure alert as well. The peer would ignore that
       // (RFC 9846 §6.1), and the transport may be shut.
       self.output.sealed.truncate(before);
+    }
+    if self.is_open && self.output.sealed.len() > before {
+      self.protocol_flush = true;
     }
     match event {
       Ok(RxEvent::Plaintext) => {
@@ -477,6 +486,8 @@ impl Layer {
     self.filled = 0;
     self.output.sealed = Vec::new();
     (self.output.sent, self.output.counted) = (0, 0);
+    self.protocol_flush = false;
+    self.write_waiting = false;
     let error = self.error(ErrorKind::Closed);
     self.read_error = Some(error.clone());
     self.write_error = Some(error);
@@ -497,6 +508,30 @@ impl Layer {
   /// The handshake is over: [`Next::Established`] has come, and nothing waits.
   pub(crate) const fn begin(&mut self) {
     self.is_open = true;
+    self.protocol_flush = false;
+    self.write_waiting = false;
+  }
+
+  /// Whether `poll_open` should flush the transport after an [`open`](Self::open) step.
+  ///
+  /// During the handshake every flight (and a buffered transport) is flushed before waiting for
+  /// the peer. Once open, only a record queued by `open` itself (a key update or alert) is flushed
+  /// here, and never while the write side owns the transport's write readiness except on a fatal
+  /// read error so the peer still receives the alert.
+  pub(super) fn should_flush_on_read(&self, is_read: bool, is_err: bool) -> bool {
+    if self.is_open {
+      self.protocol_flush && (!self.write_waiting || is_err)
+    } else {
+      !self.unsent().is_empty() || is_read || is_err
+    }
+  }
+
+  pub(super) const fn set_write_waiting(&mut self, waiting: bool) {
+    self.write_waiting = waiting;
+  }
+
+  pub(super) const fn clear_protocol_flush(&mut self) {
+    self.protocol_flush = false;
   }
 
   /// `None` once nothing is opened any more.

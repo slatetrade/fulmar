@@ -87,6 +87,14 @@ impl<P: Wire> Client<P> {
     self.config.redirects
   }
 
+  /// Tells the protocol if a server does not serve a request over HTTP/3. It is called before the
+  /// request goes anywhere else, and before its caller hears of it.
+  fn note_other_version(&self, to: &Origin, over: Version, error: &Error) {
+    if over == Version::H3 && error.kind() == ErrorKind::OtherVersion {
+      self.pool.protocol().other_version(to);
+    }
+  }
+
   /// Validates, prepares, executes, retries once per hop when safe, follows configured redirects,
   /// and optionally decodes the final response.
   pub(crate) async fn send_request(&self, mut request: Request) -> Result<Response, SendError> {
@@ -177,6 +185,7 @@ impl<P: Wire> Client<P> {
         }
       }
       Err(send_err) => {
+        self.note_other_version(&prepared.origin, version, send_err.error());
         let first_class = send_err.error().retry_class();
         match decide_retry::<P>(
           send_err,
@@ -271,6 +280,7 @@ impl<P: Wire> Client<P> {
               break response;
             }
             Err(send_err) => {
+              self.note_other_version(&origin, version, send_err.error());
               let send_err = if attempt == 0 {
                 let err_class = send_err.error().retry_class();
                 match decide_retry::<P>(
@@ -364,9 +374,11 @@ impl<P: Wire> Client<P> {
           ));
         }
       };
+      let (version, _) = lease_meta(&lease);
       let response = match P::exchange(lease, *request, total).await {
         Ok(response) => response,
         Err(send_err) => {
+          self.note_other_version(&prepared.origin, version, send_err.error());
           let (err, returned) = send_err.into_parts();
           return Err(finish_send_err(
             err.with_worse_class(first_class),
@@ -480,7 +492,8 @@ fn lease_meta<P: Wire>(lease: &Lease<P>) -> (Version, bool) {
   }
 }
 
-/// Runs [`ClientPool::checkout`] alongside a [`LazyTimer`] enforcing `total`.
+/// Runs [`ClientPool::checkout`] alongside a [`LazyTimer`] enforcing `total`, for no version above
+/// [`Wire::highest`].
 ///
 /// If `total` expires before a lease is acquired, the checkout future is dropped and
 /// `Timeout(Total)` with [`RetryClass::Unprocessed`] is returned.
@@ -490,6 +503,8 @@ async fn checkout_with_total<P: Wire>(
   want: Want,
   total: Option<Instant>,
 ) -> Result<Lease<P>, Error> {
+  let at_most = want.at_most().min(pool.protocol().highest(origin));
+  let want = want.with_at_most(at_most);
   let mut checkout = pin!(pool.checkout(origin, want));
   let mut timer = LazyTimer::<P::Runtime>::new();
   poll_fn(|cx| {

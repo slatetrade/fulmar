@@ -32,12 +32,25 @@ pub mod blocking;
 pub mod h2 {
   pub use fulmar_h2::{KeepAlive, Options, Scheduling, tcp_options};
 }
+/// HTTP/3-specific options of a client, for [`ClientOptions::with_h3`].
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+)]
+pub mod h3 {
+  pub use fulmar_h3::{ClientOptions, Limits};
+}
 mod client;
 #[cfg(feature = "decompress")]
 mod decode;
 mod http1;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+mod http3;
 mod options;
 mod prepare;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+mod race;
 mod redirect;
 mod retry;
 mod server;
@@ -50,6 +63,8 @@ use agnostic_net::Net;
 use client::Client;
 use fulmar_net::{ClientPool, Dialer};
 use http1::Http;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+use http3::Http3;
 use std::{fmt, future::Future, sync::Arc};
 
 pub use fulmar_net::{
@@ -71,6 +86,12 @@ pub use fulmar_proto::{
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
 pub use fulmar_reactor::{AcceptOptions, ServerRole, WebSocket};
 pub use options::ClientOptions;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+)]
+pub use server::serve_with_http3;
 pub use server::{
   BodyWriter, Exchange, Responder, ServeOptions, ServerConnection, ServerOptions, UpgradeError,
   Upgraded, serve,
@@ -100,7 +121,9 @@ impl<N: Net> ClientHandle<N> {
   /// Returns [`OptionsError`] naming the invalid option if any timeout is zero,
   /// `max_connections_per_origin` or `max_connections` is 0, `urgent_reserve` leaves no place for
   /// normal requests, `max_expansion` is 0, `default_fields` contains a reserved request field,
-  /// `versions` or `h2` options are invalid, or the underlying dial options are invalid.
+  /// `versions` or `h2` options are invalid, or the underlying dial options are invalid. With
+  /// `http3_at`: if one of these origins is not `https`, if there is no HTTP/3 on this network, or
+  /// if the `h3` options are invalid.
   pub fn new(options: ClientOptions) -> Result<Self, OptionsError> {
     let split = options.validate_and_split()?;
     #[cfg(feature = "h2")]
@@ -112,6 +135,8 @@ impl<N: Net> ClientHandle<N> {
     };
     #[cfg(not(feature = "h2"))]
     let dial = split.dial;
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    let h3 = Http3::new::<N>(split.http3_at, &dial, split.h3)?;
     let dialer = Dialer::<N>::new(dial)?;
     #[cfg(feature = "h2")]
     let protocol = Http::new(
@@ -124,7 +149,11 @@ impl<N: Net> ClientHandle<N> {
     )?;
     #[cfg(not(feature = "h2"))]
     let protocol = Http::new(dialer, split.limits, split.timeouts);
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    let protocol = protocol.with_h3(h3);
     let pool = ClientPool::new(protocol, split.pool, &split.timeouts);
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    http1::offer_late_to(&pool);
     Ok(Self {
       inner: Arc::new(Client::new(pool, split.config)),
     })
@@ -133,12 +162,14 @@ impl<N: Net> ClientHandle<N> {
   /// Sends `request` and resolves with the response's final head.
   ///
   /// Nothing is sent before the first poll. Dropping the future gives up on the request: if a
-  /// connection had not yet started the exchange it returns to the pool, otherwise it closes.
+  /// connection had not yet started the exchange it returns to the pool, otherwise it closes. One
+  /// that is still being made goes on for the next request, for 10 s at most. On tokio it does so
+  /// only on the runtime of the client's first request, and ends on any other one.
   ///
   /// A known body and a [`Body::channel`] can be moved by whoever owns the connection. A
   /// [`BodySource`] runs the application's code, so it moves only while the caller polls
   /// `send_request` or the response's body; over HTTP/1.1 that is true for a channel too because
-  /// the caller drives the connection, whereas over HTTP/2 a channel moves by itself.
+  /// the caller drives the connection, whereas over HTTP/2 and HTTP/3 a channel moves by itself.
   ///
   /// Over HTTP/1.1 a final response can come before the request is completely sent. With
   /// `Connection: close` it discards the remaining request body at once. Otherwise the upload goes

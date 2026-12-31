@@ -9,7 +9,7 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**One HTTP client and one HTTP server over HTTP/1.1 and HTTP/2, with TLS, graceful drain, and bounded decompression.**
+**One HTTP client and one HTTP server over HTTP/1.1, HTTP/2, and HTTP/3, with TLS, graceful drain, and bounded decompression.**
 
 </div>
 
@@ -49,6 +49,21 @@ unified [`ServerConnection`] / [`serve`] server API over every enabled HTTP vers
   connection preface when `ServerOptions::h2_prior_knowledge()` is enabled (default `true`).
   HTTP/2-only tuning lives under the `h2` module (`Options`, `KeepAlive`, `Scheduling`,
   `tcp_options`). Without the `h2` feature, neither `fulmar-h2` nor `h2-proto` enters the
+  dependency graph.
+- **HTTP/3 beside both, for a client (`h3` feature, opt-in, with one of the TLS features):**
+  `ClientOptions::with_http3_at` names the `https` origins that speak HTTP/3. A connection to one of
+  them is made over QUIC first, and over TCP beside it when that has failed, after 100 ms without a
+  packet, or after 200 ms, and at once if the dial before ended with its request. The request goes
+  over the one that is ready first. An origin where HTTP/3 has failed, or whose server says
+  `H3_VERSION_FALLBACK`, is spoken to over TCP from then on, but a closed UDP port is asked again by
+  each dial. Nothing goes over UDP to an origin behind a proxy. HTTP/3-only tuning lives under the
+  `h3` module (`ClientOptions`, `Limits`).
+- **HTTP/3 server beside HTTP/2 and HTTP/1.1 (`h3` + TLS features, opt-in):** serves all three
+  versions through the same `ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, and
+  `Upgraded` types via `serve_with_http3` (or `ServerConnection::from(fulmar_h3::ServerConnection)`
+  when accepting directly), sharing one handler, one `stop`, one connection count, and one `drain`,
+  with `ServerOptions::with_alt_svc` advertising `alt-svc: h3=":<port>"; ma=<seconds>` on HTTP/1.1
+  and HTTP/2 answers. Without the `h3` feature, neither `fulmar-h3` nor `quinn-proto` enters the
   dependency graph.
 - **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /
   `tls-aws-lc-rs`) or `ring` (`tls-ring`), and optional `platform-roots`.

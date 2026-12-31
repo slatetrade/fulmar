@@ -45,6 +45,12 @@ const JOINED_CHUNK_SIZE: usize = 4 * 1024;
 /// Extra capacity reserved on joined buffers so `Bytes::from(Vec<u8>)` needs no second allocation.
 const PACKVEC_HEADER_ROOM: usize = 64;
 
+/// Maximum omitted response body octets drained from one stream in one owner round.
+const OMIT_ROUND_BYTES: usize = 32 * 1024;
+
+/// Maximum omitted response body pieces drained from one stream in one owner round.
+const OMIT_ROUND_PIECES: usize = 64;
+
 /// Takes off up to 10 % of `max_age` at random so many connections do not end together.
 fn jitter_max_age(max_age: Duration) -> Duration {
   let total_nanos = max_age.as_nanos();
@@ -961,6 +967,8 @@ impl<S: Sharing> ServerPorts<S> {
       .is_some_and(|port| matches!(port.outgoing, ServerOutgoing::Channel { omit: true, .. }));
     if omit {
       let mut did_work = false;
+      let mut drained_bytes: usize = 0;
+      let mut drained_pieces: usize = 0;
       loop {
         let poll = {
           let Some(port) = Self::slot_mut(&mut self.slots, key) else {
@@ -973,7 +981,19 @@ impl<S: Sharing> ServerPorts<S> {
         };
         match poll {
           Poll::Pending => break,
-          Poll::Ready(Some(Ok(_))) => did_work = true,
+          Poll::Ready(Some(Ok(chunk))) => {
+            did_work = true;
+            drained_bytes = drained_bytes.saturating_add(chunk.len());
+            drained_pieces = drained_pieces.saturating_add(1);
+            if drained_bytes >= OMIT_ROUND_BYTES || drained_pieces >= OMIT_ROUND_PIECES {
+              if let Some(port) = Self::slot_mut(&mut self.slots, key)
+                && let Some((_, waker, _)) = port.outgoing.receiver_mut()
+              {
+                waker.wake_by_ref();
+              }
+              break;
+            }
+          }
           Poll::Ready(Some(Err(_))) => {
             did_work = true;
             self.drop_port_outgoing(key);

@@ -45,6 +45,8 @@ enum Neglects {
   ClosesNoIdle,
   /// Nobody says that a shared connection takes no more requests.
   SaysNoChange,
+  /// A late dial fails, and nobody says so.
+  ForgetsLateDials,
 }
 
 /// A shared connection.
@@ -143,6 +145,8 @@ struct Dial {
   want: Want,
   by: Option<usize>,
   has_permit: bool,
+  /// Its request has gone, and it goes on.
+  is_late: bool,
 }
 
 /// What still has to come after the lock is free.
@@ -179,7 +183,7 @@ struct World {
 /// An event says whether there was something to do.
 type Event = fn(&mut World) -> Checked<bool>;
 
-const EVENTS: [(usize, Event); 15] = [
+const EVENTS: [(usize, Event); 16] = [
   (22, World::a_request_begins),
   (22, World::a_request_has_the_lock),
   (8, World::a_request_goes_into_the_queue),
@@ -195,12 +199,13 @@ const EVENTS: [(usize, Event); 15] = [
   (3, World::time_passes),
   (3, World::an_empty_slot_leaves),
   (7, World::a_request_gives_up),
+  (5, World::a_request_leaves_its_dial),
 ];
 
 impl World {
   fn new(seed: u64, neglects: Neglects, traces: bool) -> Self {
     let mut random = Random::new(seed);
-    let places = 1 + random.below(3);
+    let places = random.pick(&[1, 2, 3, 3, 5, 8]);
     let limits = PoolLimits::default()
       .with_max_connections_per_origin(places)
       .with_urgent_reserve(random.pick(&[0, 0, 1]).min(places - 1))
@@ -212,7 +217,7 @@ impl World {
       limits,
       idle_time: random.pick(&[None, Some(Duration::from_secs(60))]),
       only_http1: random.percent(30),
-      most_permits: random.pick(&[1, 2, 3, 5]),
+      most_permits: random.pick(&[1, 2, 3, 5, 9]),
       permits: 0,
       now: Instant::now(),
       map: [None; 2],
@@ -313,6 +318,7 @@ impl World {
           want,
           by: Some(who),
           has_permit,
+          is_late: false,
         }));
         let machine = &mut self.slots[slot].machine;
         if machine.is_exclusive(want) {
@@ -538,6 +544,9 @@ impl World {
     if dial.has_permit && matches!(outcome, Dialed::Failed) {
       self.permits -= 1;
     }
+    if dial.is_late {
+      return self.a_late_dial_ends(slot, dial.want, outcome);
+    }
     if let Some(by) = dial.by {
       self.requests[by].dial = None;
     }
@@ -551,6 +560,34 @@ impl World {
       (Some(by), Some(answer)) => self.follow(by, answer),
       (None, None) => Ok(()),
       (by, answer) => Err(format!("dialed: {by:?} hears {answer:?}")),
+    }
+  }
+
+  fn a_late_dial_ends(
+    &mut self,
+    slot: usize,
+    want: Want,
+    outcome: Dialed<usize, Line>,
+  ) -> Checked<()> {
+    let fails = |world: &Self| {
+      let orders = world.orders(slot);
+      orders.filter(|go| matches!(go, Go::Fail)).count()
+    };
+    let has_failed = matches!(outcome, Dialed::Failed);
+    if has_failed && self.neglects == Neglects::ForgetsLateDials {
+      return Ok(());
+    }
+    let before = fails(self);
+    let back = self.call(slot, |machine, now, tell| {
+      machine.late_dialed(now, want, outcome, tell)
+    })?;
+    if fails(self) > before {
+      return Err("late: somebody hears of a failure".into());
+    }
+    match back {
+      Some(_) if has_failed => Err("late: a failure brings a connection".into()),
+      Some(line) => self.give_back(&line),
+      None => Ok(()),
     }
   }
 
@@ -804,6 +841,19 @@ impl World {
     let Some(who) = self.one_request(Request::is_active) else {
       return Ok(false);
     };
+    self.gives_up(who)
+  }
+
+  /// The same, but for one that dials: by chance alone that is rare.
+  fn a_request_leaves_its_dial(&mut self) -> Checked<bool> {
+    let dials = |it: &Request| matches!(it.state, State::Dials);
+    let Some(who) = self.one_request(dials) else {
+      return Ok(false);
+    };
+    self.gives_up(who)
+  }
+
+  fn gives_up(&mut self, who: usize) -> Checked<bool> {
     self.note(|| format!("request {who} gives up"));
     let request = &mut self.requests[who];
     let (slot, want) = (request.slot, request.want);
@@ -816,9 +866,19 @@ impl World {
     } else {
       self.leaves_its_line(who, State::GaveUp);
     }
-    if let Some(dial) = dial.and_then(|dial| self.dials[dial].take()) {
-      self.permits -= usize::from(dial.has_permit);
-      self.call(slot, |machine, now, tell| machine.gave_up(now, want, tell))?;
+    if let Some(at) = dial
+      && let Some(mut dial) = self.dials[at].take()
+    {
+      // It goes on only if there is a permit for another one.
+      let may_go_on = dial.has_permit && self.permits < self.most_permits;
+      if may_go_on && self.call(slot, |machine, now, tell| machine.goes_on(now, want, tell))? {
+        self.note(|| format!("dial {at} goes on without it"));
+        (dial.by, dial.is_late) = (None, true);
+        self.dials[at] = Some(dial);
+      } else {
+        self.permits -= usize::from(dial.has_permit);
+        self.call(slot, |machine, now, tell| machine.gave_up(now, want, tell))?;
+      }
     }
     match told {
       Some(Go::Take(connection)) if self.neglects != Neglects::ForgetsConnections => {
@@ -905,6 +965,16 @@ impl World {
         ));
       }
 
+      // Two late dials of a kind are the most.
+      for version in [Version::Http11, Version::H2, Version::H3] {
+        let is_one = |dial: &&Dial| dial.is_late && dial.want.at_most() == version;
+        let late = self.dials.iter().flatten().filter(|dial| dial.slot == at);
+        let late = late.filter(is_one).count();
+        if late > 2 {
+          return Err(format!("late: {late} dials of a kind"));
+        }
+      }
+
       // Every limit holds.
       let counting = self.counting(at, Version::H2).len() + self.counting(at, Version::H3).len();
       let is_right = stats.shared() == counting && stats.draining() == lines - counting;
@@ -973,7 +1043,7 @@ impl World {
           .dials
           .iter()
           .flatten()
-          .any(|dial| dial.slot == at && alike(dial.want));
+          .any(|dial| dial.slot == at && alike(dial.want) && !dial.is_late);
       let usable = self.usable(at, want).len();
       if usable > 0 && !(is_dialled && usable < self.limits.max_shared_per_origin()) {
         return Err(format!("waits: request {who}, beside an open connection"));
@@ -1086,8 +1156,9 @@ fn what_is_left_out_is_found() {
     (Neglects::WaitsLater, 0),
     (Neglects::LeavesNoMark, 0),
     (Neglects::ClosesNoIdle, 0),
+    (Neglects::ForgetsLateDials, 0),
     // This one is rare, and begins with a seed that shows it.
-    (Neglects::SaysNoChange, 6_569),
+    (Neglects::SaysNoChange, 84_775),
   ] {
     let is_found = |seed: &u64| run(*seed, neglects).is_err();
     let found = (first..first + 6_000).find(is_found);

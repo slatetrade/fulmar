@@ -2921,3 +2921,525 @@ async fn closed_tunnel_calls_preserve_goaway_code() {
     assert_eq!(err.code(), Some(u64::from(code.code())));
   }
 }
+
+// =========================================================================
+// 22. connect_silent_server_times_out_by_response_head_clock
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn connect_silent_server_times_out_by_response_head_clock() {
+  use fulmar_proto::Phase;
+
+  let (c_end, s_end) = link(1701, Plan::new());
+  let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+
+  let mut srv = H2Server::with_limits(
+    s_end,
+    CoreLimits::for_server().with_enable_connect_protocol(true),
+  );
+  for _ in 0..10 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+  }
+
+  // 1. `open_tunnel` against a silent server times out at 60 s (`response_head`), resets with
+  //    CANCEL, and leaves the connection alive.
+  let open_req = Request::get("http://sim.test/silent")
+    .unwrap()
+    .with_upgrade("echo")
+    .unwrap();
+  let open_task = tokio::spawn({
+    let conn = conn.clone();
+    async move { conn.open_tunnel(open_req).await }
+  });
+  for _ in 0..20 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if srv.streams().len() == 1 {
+      break;
+    }
+  }
+  let (&open_sid, open_st) = srv.streams().iter().next().expect("open_tunnel stream");
+  assert_eq!(open_st.method(), Some("CONNECT"));
+  assert_eq!(open_st.protocol(), Some("echo"));
+
+  tokio::time::advance(Duration::from_secs(59)).await;
+  yield_rounds(10).await;
+  step_server(&mut srv);
+  assert!(
+    !open_task.is_finished(),
+    "open_tunnel must still wait at 59 s"
+  );
+  assert_eq!(srv.stream(open_sid).unwrap().reset_code, None);
+
+  tokio::time::advance(Duration::from_secs(1)).await;
+  yield_rounds(10).await;
+  step_server(&mut srv);
+  assert!(
+    open_task.is_finished(),
+    "open_tunnel must end after 60 s of silence"
+  );
+  let err = match open_task.await.unwrap() {
+    Ok(_) => panic!("expected open_tunnel timeout"),
+    Err(err) => err,
+  };
+  assert_eq!(err.error().kind(), ErrorKind::Timeout(Phase::ResponseHead));
+  assert_eq!(err.error().retry_class(), RetryClass::Unknown);
+  for _ in 0..10 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if srv.stream(open_sid).unwrap().reset_code.is_some() {
+      break;
+    }
+  }
+  assert_eq!(
+    srv.stream(open_sid).unwrap().reset_code,
+    Some(H2Error::Cancel)
+  );
+
+  // Connection stays alive after `open_tunnel` timeout.
+  let alive1 = tokio::spawn({
+    let conn = conn.clone();
+    async move {
+      conn
+        .send_request(Request::get("http://sim.test/alive-1").unwrap())
+        .await
+    }
+  });
+  let mut alive1_sid = None;
+  for _ in 0..20 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if let Some((&sid, _)) = srv
+      .streams()
+      .iter()
+      .find(|(_, st)| st.path() == Some("/alive-1"))
+    {
+      alive1_sid = Some(sid);
+      break;
+    }
+  }
+  let alive1_sid = alive1_sid.expect("GET /alive-1 must open on live connection");
+  srv
+    .send_response(alive1_sid, 200, &[], b"ok-1".to_vec(), None)
+    .unwrap();
+  for _ in 0..20 {
+    step_server(&mut srv);
+    yield_rounds(3).await;
+    if alive1.is_finished() {
+      break;
+    }
+  }
+  let resp = alive1.await.unwrap().expect("alive-1 response");
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(1024).await.unwrap(), b"ok-1");
+
+  // 2. `connect_to` against a silent server times out at 60 s (`response_head`), resets with
+  //    CANCEL, and leaves the connection alive.
+  let connect_task = tokio::spawn({
+    let conn = conn.clone();
+    async move { conn.connect_to("silent.example:443", Fields::new()).await }
+  });
+  let mut connect_sid = None;
+  for _ in 0..20 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if let Some((&sid, _)) = srv
+      .streams()
+      .iter()
+      .find(|(_, st)| st.authority() == Some("silent.example:443"))
+    {
+      connect_sid = Some(sid);
+      break;
+    }
+  }
+  let connect_sid = connect_sid.expect("connect_to stream");
+  assert_eq!(srv.stream(connect_sid).unwrap().method(), Some("CONNECT"));
+
+  tokio::time::advance(Duration::from_secs(59)).await;
+  yield_rounds(10).await;
+  step_server(&mut srv);
+  assert!(
+    !connect_task.is_finished(),
+    "connect_to must still wait at 59 s"
+  );
+  assert_eq!(srv.stream(connect_sid).unwrap().reset_code, None);
+
+  tokio::time::advance(Duration::from_secs(1)).await;
+  yield_rounds(10).await;
+  step_server(&mut srv);
+  assert!(
+    connect_task.is_finished(),
+    "connect_to must end after 60 s of silence"
+  );
+  let err = match connect_task.await.unwrap() {
+    Ok(_) => panic!("expected connect_to timeout"),
+    Err(err) => err,
+  };
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::ResponseHead));
+  assert_eq!(err.retry_class(), RetryClass::Unknown);
+  for _ in 0..10 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if srv.stream(connect_sid).unwrap().reset_code.is_some() {
+      break;
+    }
+  }
+  assert_eq!(
+    srv.stream(connect_sid).unwrap().reset_code,
+    Some(H2Error::Cancel)
+  );
+
+  // Connection stays alive after `connect_to` timeout.
+  let alive2 = tokio::spawn({
+    let conn = conn.clone();
+    async move {
+      conn
+        .send_request(Request::get("http://sim.test/alive-2").unwrap())
+        .await
+    }
+  });
+  let mut alive2_sid = None;
+  for _ in 0..20 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if let Some((&sid, _)) = srv
+      .streams()
+      .iter()
+      .find(|(_, st)| st.path() == Some("/alive-2"))
+    {
+      alive2_sid = Some(sid);
+      break;
+    }
+  }
+  let alive2_sid = alive2_sid.expect("GET /alive-2 must open on live connection");
+  srv
+    .send_response(alive2_sid, 200, &[], b"ok-2".to_vec(), None)
+    .unwrap();
+  for _ in 0..20 {
+    step_server(&mut srv);
+    yield_rounds(3).await;
+    if alive2.is_finished() {
+      break;
+    }
+  }
+  let resp = alive2.await.unwrap().expect("alive-2 response");
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(1024).await.unwrap(), b"ok-2");
+
+  conn.shutdown();
+  drop(conn);
+  for _ in 0..10 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+  }
+  let _ = srv.close().await;
+  drop(srv);
+  drv.await.unwrap().unwrap();
+}
+
+#[cfg(feature = "websocket")]
+#[tokio::test(start_paused = true)]
+async fn connect_websocket_silent_server_times_out_by_response_head_clock() {
+  use fulmar_proto::Phase;
+  use fulmar_reactor::ClientOptions;
+
+  type TokioRt = agnostic_lite::tokio::TokioRuntime;
+
+  let (c_end, s_end) = link(1702, Plan::new());
+  let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+
+  let mut srv = H2Server::with_limits(
+    s_end,
+    CoreLimits::for_server().with_enable_connect_protocol(true),
+  );
+  for _ in 0..10 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+  }
+
+  let ws_task = tokio::spawn({
+    let conn = conn.clone();
+    async move {
+      conn
+        .connect_websocket::<TokioRt>("ws://sim.test/silent-ws", ClientOptions::new())
+        .await
+    }
+  });
+  for _ in 0..20 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if srv.streams().len() == 1 {
+      break;
+    }
+  }
+  let (&ws_sid, ws_st) = srv
+    .streams()
+    .iter()
+    .next()
+    .expect("connect_websocket stream");
+  assert_eq!(ws_st.method(), Some("CONNECT"));
+  assert_eq!(ws_st.protocol(), Some("websocket"));
+
+  tokio::time::advance(Duration::from_secs(59)).await;
+  yield_rounds(10).await;
+  step_server(&mut srv);
+  assert!(
+    !ws_task.is_finished(),
+    "connect_websocket must still wait at 59 s"
+  );
+  assert_eq!(srv.stream(ws_sid).unwrap().reset_code, None);
+
+  tokio::time::advance(Duration::from_secs(1)).await;
+  yield_rounds(10).await;
+  step_server(&mut srv);
+  assert!(
+    ws_task.is_finished(),
+    "connect_websocket must end after 60 s of silence"
+  );
+  let err = match ws_task.await.unwrap() {
+    Ok(_) => panic!("expected connect_websocket timeout"),
+    Err(err) => err,
+  };
+  assert_eq!(err.error().kind(), ErrorKind::Timeout(Phase::ResponseHead));
+  assert_eq!(err.error().retry_class(), RetryClass::Unknown);
+  for _ in 0..10 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if srv.stream(ws_sid).unwrap().reset_code.is_some() {
+      break;
+    }
+  }
+  assert_eq!(
+    srv.stream(ws_sid).unwrap().reset_code,
+    Some(H2Error::Cancel)
+  );
+
+  // Connection stays alive after `connect_websocket` timeout.
+  let alive = tokio::spawn({
+    let conn = conn.clone();
+    async move {
+      conn
+        .send_request(Request::get("http://sim.test/alive-ws").unwrap())
+        .await
+    }
+  });
+  let mut alive_sid = None;
+  for _ in 0..20 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+    if let Some((&sid, _)) = srv
+      .streams()
+      .iter()
+      .find(|(_, st)| st.path() == Some("/alive-ws"))
+    {
+      alive_sid = Some(sid);
+      break;
+    }
+  }
+  let alive_sid = alive_sid.expect("GET /alive-ws must open on live connection");
+  srv
+    .send_response(alive_sid, 200, &[], b"ok-ws".to_vec(), None)
+    .unwrap();
+  for _ in 0..20 {
+    step_server(&mut srv);
+    yield_rounds(3).await;
+    if alive.is_finished() {
+      break;
+    }
+  }
+  let resp = alive.await.unwrap().expect("alive-ws response");
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(1024).await.unwrap(), b"ok-ws");
+
+  conn.shutdown();
+  drop(conn);
+  for _ in 0..10 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+  }
+  let _ = srv.close().await;
+  drop(srv);
+  drv.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_2xx_at_59s_stands_two_hours_later() {
+  let (c_end, s_end) = link(1703, Plan::new());
+  let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let s_stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+
+  let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+  let mut server =
+    ServerConnection::<TokioNet>::new(s_stream, &Options::server().with_extended_connect(true))
+      .unwrap();
+
+  let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+  let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+  let srv_task = tokio::spawn(async move {
+    let ex = server.next_request().await.unwrap().unwrap();
+    let (_req, responder) = ex.into_parts();
+    let _ = arrived_tx.send(());
+    let handler = tokio::spawn(async move {
+      answer_rx.await.unwrap();
+      let mut tun = responder
+        .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+        .await
+        .unwrap();
+      let mut got = [0u8; 15];
+      tun.read_exact(&mut got).await.unwrap();
+      assert_eq!(&got, b"after-two-hours");
+      tun.write_all(b"still-alive").await.unwrap();
+      tun.close().await.unwrap();
+      let mut eof = [0u8; 4];
+      assert_eq!(tun.read(&mut eof).await.unwrap(), 0);
+    });
+    while server.next_request().await.unwrap().is_some() {}
+    handler.await.unwrap();
+  });
+
+  let open_req = Request::get("http://sim.test/at-59s")
+    .unwrap()
+    .with_upgrade("echo")
+    .unwrap();
+  let open_task = tokio::spawn({
+    let conn = conn.clone();
+    async move { conn.open_tunnel(open_req).await }
+  });
+  arrived_rx.await.unwrap();
+
+  // Advance to 59 s in steps so keepalive PINGs are answered cleanly.
+  for step in [10, 10, 10, 10, 10, 9] {
+    tokio::time::advance(Duration::from_secs(step)).await;
+    yield_rounds(6).await;
+  }
+  assert!(
+    !open_task.is_finished(),
+    "open_tunnel must still be waiting at 59 s"
+  );
+
+  // Answer 200 at 59 s -> tunnel is established.
+  answer_tx.send(()).unwrap();
+  let Switch::Switched(head, mut tun) = open_task.await.unwrap().unwrap() else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+
+  // Stay completely silent for two hours (720 x 10 s so server keepalive PINGs stay answered).
+  for _ in 0..(2 * 60 * 6) {
+    tokio::time::advance(Duration::from_secs(10)).await;
+    yield_rounds(6).await;
+  }
+
+  tun.write_all(b"after-two-hours").await.unwrap();
+  tun.close().await.unwrap();
+  let mut reply = Vec::new();
+  tun.read_to_end(&mut reply).await.unwrap();
+  assert_eq!(reply, b"still-alive");
+
+  conn.shutdown();
+  drop(conn);
+  drv.await.unwrap().unwrap();
+  srv_task.await.unwrap();
+}
+
+// =========================================================================
+// 23. connect_ignores_expect_continue_and_transfers_100kb_both_ways
+// =========================================================================
+
+#[tokio::test(start_paused = true)]
+async fn connect_ignores_expect_continue_and_transfers_100kb_both_ways() {
+  const SIZE: usize = 100 * 1024;
+
+  let mut c2s_payload = vec![0u8; SIZE];
+  common::ByteStream::new(0x11).fill(&mut c2s_payload);
+  let mut s2c_payload = vec![0u8; SIZE];
+  common::ByteStream::new(0x22).fill(&mut s2c_payload);
+
+  let (c_end, s_end) = link(1704, Plan::new());
+  let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+
+  let mut srv = H2Server::with_limits(
+    s_end,
+    CoreLimits::for_server().with_enable_connect_protocol(true),
+  );
+  let s2c_for_srv = s2c_payload.clone();
+  let c2s_for_srv = c2s_payload.clone();
+  let srv_task = tokio::spawn(async move {
+    let mut saw_headers = false;
+    let mut saw_end = false;
+    srv
+      .run_script(|peer, ev| match ev {
+        PeerEvent::Headers {
+          stream_id,
+          is_trailers: false,
+          ..
+        } => {
+          let st = peer.stream(stream_id).expect("connect stream");
+          assert_eq!(st.method(), Some("CONNECT"));
+          assert_eq!(st.protocol(), Some("echo"));
+          assert!(
+            st.header("expect").is_none(),
+            "CONNECT must not send an expect header on the wire: {:?}",
+            st.headers
+          );
+          saw_headers = true;
+          peer.send_response_head(stream_id, 200, &[], false).unwrap();
+          peer.push_data(stream_id, s2c_for_srv.clone(), true);
+          ScriptControl::Continue
+        }
+        PeerEvent::StreamEnded(stream_id) => {
+          assert_eq!(
+            peer.stream(stream_id).expect("stream").data,
+            c2s_for_srv,
+            "server must receive all 100 KB from client"
+          );
+          saw_end = true;
+          ScriptControl::FlushAndClose
+        }
+        _ => ScriptControl::Continue,
+      })
+      .await;
+    assert!(saw_headers, "server must observe CONNECT headers");
+    assert!(saw_end, "server must observe client END_STREAM");
+  });
+
+  let req = Request::get("http://sim.test/expect")
+    .unwrap()
+    .with_upgrade("echo")
+    .unwrap()
+    .with_expect_continue(true);
+  let Switch::Switched(head, tun) = conn.open_tunnel(req).await.unwrap() else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+
+  let (mut reader, mut writer) = tun.split();
+  let write_side = async {
+    writer.write_all(&c2s_payload).await.unwrap();
+    writer.close().await.unwrap();
+  };
+  let read_side = async {
+    let mut got = Vec::with_capacity(SIZE);
+    reader.read_to_end(&mut got).await.unwrap();
+    got
+  };
+  let ((), got_from_srv) = tokio::join!(write_side, read_side);
+  assert_eq!(
+    got_from_srv, s2c_payload,
+    "client must receive all 100 KB from server"
+  );
+  drop((reader, writer));
+
+  conn.shutdown();
+  drop(conn);
+  srv_task.await.unwrap();
+  drv.await.unwrap().unwrap();
+}

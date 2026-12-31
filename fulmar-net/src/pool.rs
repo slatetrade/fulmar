@@ -2,7 +2,7 @@
 //!
 //! [`ClientPool`] keeps one [`fulmar_proto::pool::Pool`] per [`Origin`], driving checkouts and
 //! dials directly on the caller's task and running a single background janitor task per pool to
-//! close spoiled or expired connections.
+//! close spoiled or expired connections, and to finish the dials whose callers have gone.
 
 mod checkout;
 mod janitor;
@@ -46,7 +46,18 @@ pub(crate) trait Tasks: Send + Sync + 'static {
 
   /// Spawns a detached background task.
   fn spawn(task: impl Future<Output = ()> + Send + 'static);
+
+  /// The runtime that this is called on, if what was made on it must not be polled once it is gone.
+  /// `None` if that does no harm.
+  fn runtime() -> Option<RuntimeId>;
 }
+
+/// Tells one runtime from another.
+#[cfg(feature = "tokio")]
+pub(crate) type RuntimeId = tokio::runtime::Id;
+/// No runtime needs one.
+#[cfg(not(feature = "tokio"))]
+pub(crate) type RuntimeId = std::convert::Infallible;
 
 /// Adapter implementing [`Tasks`] for any [`RuntimeLite`].
 pub(crate) struct RuntimeTasks<R>(PhantomData<fn() -> R>);
@@ -75,6 +86,18 @@ impl<R: RuntimeLite> Tasks for RuntimeTasks<R> {
 
   fn spawn(task: impl Future<Output = ()> + Send + 'static) {
     R::spawn_detach(task);
+  }
+
+  fn runtime() -> Option<RuntimeId> {
+    // A sleep of tokio panics when it is polled after the end of its runtime. `R` does not say
+    // whether it stands on tokio: an application can have one of its own.
+    #[cfg(feature = "tokio")]
+    {
+      let current = tokio::runtime::Handle::try_current();
+      current.ok().map(|handle| handle.id())
+    }
+    #[cfg(not(feature = "tokio"))]
+    None
   }
 }
 
@@ -106,7 +129,13 @@ impl<R: RuntimeLite, P: Protocol> ClientPool<R, P> {
   /// Checks out a connection for `to`.
   ///
   /// The returned future is `Send` and must be polled inside the runtime `R`. Dropping it loses
-  /// nothing and leaves nothing behind.
+  /// nothing. If it was making a connection the pool goes on with that, for 10 s at most, so that
+  /// callers who all wait for less than a connection takes get one in the end.
+  ///
+  /// A task of the pool does that. The first checkout starts it on its own runtime, and when that
+  /// has ended the next one does. On any other runtime of tokio a connection that is being made
+  /// ends with its request. Where only `block_on` drives the runtime, nobody drives the task
+  /// between two calls of it, and the connection keeps its place until the next one.
   ///
   /// # Errors
   ///

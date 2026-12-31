@@ -16,5 +16,7 @@ mod tests;
 pub use connection::{BodyWriter, Exchange, Responder, ServerConnection, UpgradeError, Upgraded};
 pub use options::{ServeOptions, ServerOptions};
 pub use serve::serve;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+pub use serve::serve_with_http3;
 #[cfg(all(test, feature = "tokio", feature = "h2"))]
 pub(crate) use serve::{AcceptSource, Incoming, serve_with};

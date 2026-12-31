@@ -8,6 +8,60 @@
 - `Tunnel::{send_datagram, recv_datagram, poll_recv_datagram, max_datagram}` backed by bounded drop-oldest queues with exact drop accounting, fair round-robin per-tunnel engine scheduling ahead of a 16 KiB QUIC send buffer, post-`poll_transmit` unblock wakeup, post-stream inbound datagram delivery, and per-turn path MTU / peer negotiation updates.
 - `UdpTunnel` (`new`, `target`, `send`, `recv`, `poll_recv`, `max_payload`, `close`) and `ClientConnection::connect_udp` implementing RFC 9298 `CONNECT-UDP` over HTTP datagrams and incoming `DATAGRAM` capsules, plus loopback-only `examples/udp_proxy.rs`, `tests/datagrams.rs`, `loom_the_list`, `h3-oracle` datagram interop against `h3` 0.0.8 + `h3-datagram` 0.0.2, and datagram fuzzing in `h3_streams`.
 
+## `fulmar-http` — HTTP/3 beside HTTP/2 and HTTP/1.1, for a client
+
+### Added
+
+- **The feature `h3`,** which is not in `default` and brings `h2`. `ClientOptions::with_http3_at` names the origins that
+  speak HTTP/3, and `with_h3` has what only HTTP/3 has, from the module `fulmar_http::h3`. Without an origin the client
+  sends no UDP packet.
+- **The umbrella crate's `h3` turns it on:** with `http` it brings HTTP/3 to the pooled client, and HTTP/2 with it, for
+  the client and for the server, since a client falls back to it.
+- **A connection to such an origin is made over HTTP/3 first.** TCP begins when that has failed, after 100 ms if nothing
+  has come back, or after 200 ms. It begins at once if the dial before ended with its request. The request goes over the
+  one that is ready first. If that is TCP, HTTP/3 goes on without a request for as long as `connect` allows, or for 10 s
+  if that has no limit, and its connection is for the next one.
+- **One attempt over HTTP/3 at a time for each origin.** An origin where HTTP/3 has failed is left alone from then on, and
+  so is one whose server says `H3_VERSION_FALLBACK`. A closed UDP port is asked again by each dial.
+
+## `fulmar-h3` — the driver on smol
+
+### Added
+
+- **The feature `smol`** and the module `fulmar_h3::smol`, with the six names that `fulmar_h3::tokio`
+  has. The driver itself is the same code on both. The umbrella crate's `smol` turns it on.
+
+### Fixed
+
+- A socket that says it can be written to and then refuses the datagram is asked once in a
+  millisecond after eight refusals in a row, instead of at once each time.
+
+## `fulmar-net` and `fulmar-proto` — arbitrary ALPN protocol names
+
+### Added
+
+- `Dialer::dial_names`, `blocking::Dialer::dial_names`, `TlsClient::connect_names`, and `TlsServer::from_config_names` for offering and accepting arbitrary ALPN protocol names alongside or instead of HTTP's (`h2`, `http/1.1`), with validation of 1–255 octet names within `fulmar_tls::MAX_ALPN_BYTES` and deduplication.
+- `TlsInfo::protocol` (and `TlsInfo::with_protocol`) reporting the negotiated ALPN protocol name for HTTP and non-HTTP protocols alike without extra heap allocation for HTTP's names.
+## `fulmar-reactor` — clean TLS close when peer closes TCP first
+
+### Fixed
+
+- **Post-handshake transport shutdown errors:** once the WebSocket closing handshake has completed, `poll_close` errors indicating the peer already closed the socket (`ConnectionReset`, `BrokenPipe`, and `ConnectionAborted`, alongside `NotConnected`) are treated as a clean close instead of failing `WebSocket::close` over TLS. Reset errors before the closing handshake finishes and all other shutdown errors continue to surface.
+## `http-semantics` — `alt_svc`, RFC 7838
+
+### Added
+
+- **`http_semantics::alt_svc`:** zero-allocation, all-tier reader for RFC 7838 §3 `Alt-Svc` response header lines (`alt_svc`, `AltSvc`, `Alternative`, `AltSvcError`), handling `clear`, quoted-string authority unescaping, IPv6 host matching, `ma` saturation, `persist=1`, empty list elements, and unknown parameters.
+
+## `fulmar-h2` — tunnel timeouts, expect-continue, omit drain bound, and hub publication
+
+### Fixed
+
+- **`CONNECT` response-head timeout:** `open_tunnel`, `connect_to`, and `connect_websocket` now start the `response_head` clock as soon as the `CONNECT` header block is queued into the protocol core, timing out with `Timeout(ResponseHead)` (`RetryClass::Unknown`) and `RST_STREAM(CANCEL)` on silent servers while keeping the connection alive; once a `2xx` head arrives, tunnel streams remain without per-exchange clocks.
+- **`CONNECT` ignores `with_expect_continue(true)`:** `CONNECT` requests carry no message body, so `expect: 100-continue` is neither set internally nor emitted on the wire, preventing a `2xx` response from closing the client sending half.
+- **Bounded omitted-body draining on servers:** draining a `Body::channel` or `BodyWriter` attached to a `HEAD`, `204`, or `304` response is bounded to 32 KiB or 64 pieces per stream per owner round and requeued via the stream pull waker so a continuously writing handler cannot starve other streams on the connection.
+- **Hub state published ahead of answers:** the owner now publishes connection openness and stream capacity before handing over failed answers, so a pooled caller observing a failed answer on a draining connection immediately sees it as closed.
+
 ## `fulmar-h3` — sharded HTTP/3 server on several sockets
 
 ### Added
@@ -20,6 +74,15 @@
 
 - `Engine::<Server>::new` now rejects `shard >= config.shards()` with `ErrorKind::Internal` (`RetryClass::Unprocessed`), and `Engine::one` drops foreign datagrams longer than the endpoint's `max_udp_payload_size` (counting them in `Stats::foreign_dropped`).
 - `h3_engine_datagrams` fuzz target runs with two server shards to exercise `poll_foreign` and forwarded datagrams.
+
+## `fulmar-http` — serve HTTP/3 beside HTTP/2 and HTTP/1.1
+
+### Added
+
+- Opt-in `h3` feature on `fulmar-http` (and `fulmar-http?/h3` forwarding from `fulmar/h3`), adding HTTP/3 server support behind the existing `ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, `UpgradeError`, and `Upgraded` types without changing HTTP/1.1 or HTTP/2 builds when `h3` is off.
+- `serve_with_http3` to serve TCP (HTTP/1.1 and HTTP/2) and HTTP/3 side by side with one handler, one `stop`, one connection count (`max_connections` and `max_per_address`), and one `drain`, plus `From<fulmar_h3::ServerConnection> for ServerConnection<N>` for direct accept loops.
+- `ServerOptions::with_alt_svc` and `ServerOptions::alt_svc` to append `alt-svc: h3=":<port>"; ma=<seconds>` to HTTP/1.1 and HTTP/2 `respond`/`start` answers when not already present (omitted over HTTP/3, in `upgrade`/`inform`, and when port is `0`).
+- HTTP/3 endpoint support in `examples/http-serve.rs` and an `--alt-svc` upgrade check (`HTTP/2` -> `HTTP/3`) against `http-serve` in the `curl-h3` interoperability job.
 
 ## `fulmar-h3` — tunnels, and WebSocket over HTTP/3
 
@@ -45,6 +108,64 @@
 
 - `h3-proto` and `fulmar-h3` now reject `http`/`https` requests that omit both `:authority` and `host`, carry an empty `:authority` or `host`, or carry mismatched `:authority` and `host` values with stream-scoped `H3_MESSAGE_ERROR` (RFC 9114 §4.3.1), and reject missing authority on outbound client requests before sending.
 
+## `h2-proto` — what goes into the table of HPACK, and how it is found
+
+### Added
+
+- **`IndexingPolicy::Auto`, the new default: the encoder chooses.** A value that changes with each message stays out of
+  the dynamic table, whatever its field is called, until it comes back. `authorization` and `proxy-authorization` are
+  marked as never indexed. `age`, `etag`, `if-modified-since`, `if-none-match`, `last-modified`, `location`, `set-cookie`
+  and what takes more than three quarters of the table stay out. `cookie` alone goes in whenever the table can hold it.
+  A connection sends its heads with this policy.
+
+### Changed
+
+- **The encoder finds a field by its hash,** and no longer looks at every entry. For a table of 4,096 octets this takes
+  512 octets more, which `Limits::max_memory` counts. `Encoder::from_buffers` still looks at every entry.
+
+## `h2-proto` — each field is looked at once
+
+### Changed
+
+- **A head that goes out is checked and encoded in one walk.** `Headers::for_each` is called once for each head. It was
+  called twice, and an implementation had to say the same both times.
+- **A head that fails leaves everything as it was:** a wrong field, a list that is too long for the peer, and a queue
+  without room. The connection stays open in every case.
+- **What the tables of HPACK know is not checked again.** An entry says what its octets are, and only the place of the
+  field in its message is looked at. The verdicts are the same, but for a field with two faults: the other one of them
+  may be reported.
+- **Where a head is refused for two reasons, another one of them may be told.** `send_request` answers `NoMemory`, when
+  there is no place for the stream, before it looks at the fields. `HeaderListTooLarge` and a want of room for the head
+  (`WouldBlock`, `BufferTooSmall`, `NoMemory`) come before what an extended CONNECT is refused for, and before the
+  `InvalidState` of a head that its stream does not take. `send_trailers` looks for the stream before it looks at the
+  fields.
+- `EntryMeta` has 16 octets instead of 12. So the slices for `DynamicTable::from_buffers` are larger, and so is
+  `Limits::max_memory`.
+- The largest header block that can go out is `Limits::max_outbound_octets` as it is on the wire, and no longer as it
+  would be without compression.
+
+## `http-semantics`, `h2-proto` and `h3-proto` — one Huffman code
+
+### Added
+
+- **`http_semantics::huffman`,** the code of RFC 7541 for HPACK and QPACK: `decode`, `decoded_len`, `encode`,
+  `encoded_len`. The decoder looks up 12 bits at a time for one octet or two, and the encoder takes eight octets with
+  one store. Their tables have 16 KiB and 2 KiB.
+
+### Changed
+
+- `h2_proto::hpack` codes with it. `Encoder` writes a string in Huffman code once, and no longer counts it twice before.
+- `h3-proto` decodes QPACK with it, and has no table of its own any more.
+- What `h2_proto::hpack::huffman::encode` and `decode` leave behind the octets that they return is not specified, and
+  neither is what they leave after an error. `Encoder::encode_field` may change what lies behind its octets too, but
+  leaves all of the slice as it was on `HpackError::Buffer`.
+
+## `fulmar-net` — TLS reads preserve pending write readiness
+
+### Fixed
+
+- `NetStream` over TLS no longer flushes waiting caller writes during `poll_fill` or `poll_read` on an established connection; post-handshake protocol records (`KeyUpdate` replies and alerts) are still flushed when the write side is idle or on a fatal read error, preventing read polls from draining pending output and dropping the transport's write registration.
+
 ## `fulmar-h3` — HTTP/3 server on one socket
 
 ### Added
@@ -53,6 +174,25 @@
 - `ServerOptions::with_session_memory` / `session_memory` (default `Some(10_240)`, leaving `NoServerSessionStorage` untouched) and `Engine<Server>::stop` / `is_stopping`.
 - Server stream-slot accounting (`kept`) in `Engine<Server>` so handlers holding completed streams (`HEAD`, `204`, `304`, or slow readers) keep their place until settled, plus O(1) maintained `Stats::streams` / `Stats::queued` counters.
 - `examples/server.rs` supporting `/size/<n>`, `/echo` (with `x-count` trailer), and graceful Ctrl-C shutdown.
+
+## `fulmar-net` — a dial goes on when its request is gone
+
+### Fixed
+
+- **Callers who all wait for less than a connection takes get one in the end.** When a request went, because its time was
+  over or because it was dropped, the pool ended its dial, and the next request began a new one. So a server that is
+  further away than a request may take was never reached, however many of them came, and one lost packet could have the
+  same effect. The dial goes on now for the pool, for 10 s at most, and what it brings is for the requests behind it.
+  There are at most two such dials for each origin and highest version, and `PoolStats::dialing` counts them. The
+  blocking client dials on the thread of its caller, and stays as it was.
+- **A dial still ends with its request where the limits leave no room for another one,** as over HTTP/1.1 with fewer
+  places for an origin than callers at once. On tokio it also does on every runtime but that of the pool's first
+  checkout.
+
+### Added
+
+- `fulmar_proto::pool::Pool::goes_on` and `Pool::late_dialed`, for whoever keeps a pool: the rows P9b and P10c of its
+  rules.
 
 ## `fulmar-h3` — HTTP/3 for `ClientPool` and path-doubt handling
 
@@ -92,7 +232,7 @@
 
 ### Added
 
-- **Single-point retry classification (`engine::class::judge`):** maps every failed client request's recorded `Facts` to its `ErrorKind`, peer error code, and `RetryClass` (`Unprocessed`, `IdleClosed`, or `Unknown`), distinguishing `H3_VERSION_FALLBACK` on a stream vs connection, `GOAWAY` / `H3_REQUEST_REJECTED` before vs after partial answers, idle-connection silent ends (`IdleTimeout` / `StatelessReset`), and queued-request refusals (including `OwnClose(Protocol)` mapped to `Closed` with the connection error as source).
+- **Single-point retry classification (`engine::class::judge`):** maps every failed client request's recorded `Facts` to its `ErrorKind`, peer error code, and `RetryClass` (`Unprocessed`, `IdleClosed`, or `Unknown`), distinguishing `GOAWAY` / `H3_REQUEST_REJECTED` before vs after partial answers, idle-connection silent ends (`IdleTimeout` / `StatelessReset`), and queued-request refusals (including `OwnClose(Protocol)` mapped to `Closed` with the connection error as source).
 
 ## `fulmar-h3` — limits, clocks, and graceful shutdown
 
@@ -365,6 +505,21 @@ sent to origin servers.
   prefers `Dialer::dial_forward` for proxied `http://` origins (re-exporting `ProxyOptions`),
   plus the `connect_reply` fuzz target in `fulmar-net/fuzz` and the `h1-proxy` interoperability job
   in `.github/workflows/http-interop.yml` against `tinyproxy` and `squid`.
+
+## `websocket-proto`, `fulmar-reactor`, `fulmar-compio` — one opening handshake with its buffers
+
+### Added
+
+- **`websocket_proto::handshake::h1::{ClientExchange, ServerExchange}`:** the HTTP/1.1 opening
+  handshake together with its buffers, without a runtime and generic over the allocator. With them
+  `ClientStep`, `ClientExchangeError` and `MAX_INTERIM_RESPONSES`.
+- `ClientHandshakeError::NoMemory` and `ServerHandshakeError::NoMemory`.
+
+### Changed
+
+- `fulmar-reactor` and `fulmar-compio` run these two instead of a loop each. A server's answer to an
+  upgrade may be up to 16 KiB long; it was 4 KiB.
+
 ## `fulmar-h1`, `fulmar-http` — WebSocket upgrade from an HTTP exchange
 
 An HTTP server can inspect an incoming request and either upgrade it in place to a WebSocket or
@@ -892,6 +1047,7 @@ re-exports it as `fulmar::net` behind the new `net` feature.
   `SharedConnection`, and `Change`.
 - **Umbrella `net` feature:** `fulmar` re-exports `fulmar_net as net` behind `net`, forwarding
   `tokio`, `smol`, and `tracing` weakly.
+
 ## `h2-proto` — memory from the caller
 
 ### Added
@@ -1500,6 +1656,7 @@ paths, and queries before dialing and redacting URL text from connection trace l
 | non-RFC 3986 host byte, such as `ws://a b/` | accepted; dial failed (`Io`) | `InvalidUrl(Syntax(Host))` before dialing | endpoint profile validates full URI up front |
 | connection trace line | logged raw URL text (including `?api-key=` / `?token=`) | logs the endpoint's redacted `Debug` summary | peer-bytes `Debug` redaction |
 | `fulmar-reactor`, host refused by `rustls` | `InvalidUrl("invalid TLS server name")` | `InvalidServerName` | `InvalidUrl` now carries `EndpointError` |
+
 ## `uri-proto` — PR 2 and PR 5 follow-up fixes, shims, and recomposition tests
 
 Follow-up fixes from the PR 2 and PR 5 post-merge reads covering parser first-segment resumption,
@@ -1560,6 +1717,7 @@ in the core API.
   (`DecodeUtf8Error`), reporting malformed `%` escapes via `DecodeError`, `DecodeErrorKind`
   (`Truncated`, `NotHex`), and `DecodeIntoError`, with redacted `Debug` output on `PercentEncode`,
   `PercentDecode`, and decode errors.
+
 ## `http-semantics` — `grammar` URI validators delegated to `uri-proto`, and `pub use uri_proto as uri`
 
 The three RFC 3986 / RFC 9110 request-target and authority validators now delegate directly to

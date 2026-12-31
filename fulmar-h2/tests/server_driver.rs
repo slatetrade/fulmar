@@ -3145,24 +3145,33 @@ async fn slow_and_hostile() {
       )
   };
 
-  // 1. Non-reader GET flood: client sends GETs without ever reading -> write timeout or ENHANCE_YOUR_CALM.
+  // 1. Non-reader GET flood: client opens the connection send window and keeps sending GETs
+  // without ever reading -> write timeout or ENHANCE_YOUR_CALM.
   {
     let res = run_hostile_case("non_reader_get_flood", fast_opts(), |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
-      let mut batch = Vec::new();
-      for i in 0..2_000u32 {
-        let sid = 1 + i * 2;
-        batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
-        if batch.len() >= 16 * 1024 {
-          if tcp.write_all(&batch).is_err() {
-            return;
-          }
-          batch.clear();
+      // Open the peer's connection send window so 4 KiB responses saturate the TCP buffers
+      // instead of stopping at the 65,535-octet initial HTTP/2 window.
+      if tcp
+        .write_all(&raw_frame(0x08, 0x00, 0, &0x4000_0000u32.to_be_bytes()))
+        .is_err()
+      {
+        return;
+      }
+      let start = std::time::Instant::now();
+      let mut batch = Vec::with_capacity(32 * 1024);
+      let mut sid: u32 = 1;
+      while start.elapsed() < Duration::from_secs(5) && sid <= 0x7fff_fffd {
+        batch.clear();
+        while batch.len() < 16 * 1024 && sid <= 0x7fff_fffd {
+          batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
+          sid = sid.saturating_add(2);
+        }
+        if tcp.write_all(&batch).is_err() {
+          return;
         }
       }
-      let _ = tcp.write_all(&batch);
-      std::thread::sleep(Duration::from_secs(2));
     })
     .await;
     assert!(
@@ -3252,19 +3261,18 @@ async fn slow_and_hostile() {
       if tcp.write_all(&batch).is_err() {
         return;
       }
-      batch.clear();
-      for i in 256..4_000u32 {
-        let sid = 1 + i * 2;
-        batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
-        if batch.len() >= 16 * 1024 {
-          if tcp.write_all(&batch).is_err() {
-            return;
-          }
-          batch.clear();
+      let start = std::time::Instant::now();
+      let mut sid: u32 = 1 + 256 * 2;
+      while start.elapsed() < Duration::from_secs(5) && sid <= 0x7fff_fffd {
+        batch.clear();
+        while batch.len() < 32 * 1024 && sid <= 0x7fff_fffd {
+          batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
+          sid = sid.saturating_add(2);
+        }
+        if tcp.write_all(&batch).is_err() {
+          return;
         }
       }
-      let _ = tcp.write_all(&batch);
-      std::thread::sleep(Duration::from_secs(1));
     });
 
     let (tcp, _) = listener.accept().await.expect("accept rapid reset");
@@ -4502,4 +4510,136 @@ async fn stalled_buffered_flush_before_closed_times_out_server() {
   );
   drop(tx);
   drop(client);
+}
+
+// =========================================================================
+// Endless HEAD writer on another OS thread must not starve other requests
+// =========================================================================
+
+#[tokio::test]
+async fn endless_head_writer_on_other_thread_does_not_starve_other_requests() {
+  use fulmar_proto::Method;
+
+  let (c_end, s_end) = link(23_050, Plan::new());
+  let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let s_stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+
+  let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+  let mut server = ServerConnection::<TokioNet>::new(s_stream, &Options::server()).unwrap();
+
+  let stop_writer = Arc::new(AtomicBool::new(false));
+  let sent_pieces = Arc::new(AtomicUsize::new(0));
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+  let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+  let (thread_tx, thread_rx) = tokio::sync::oneshot::channel::<std::thread::JoinHandle<()>>();
+
+  let stop_for_srv = Arc::clone(&stop_writer);
+  let sent_for_srv = Arc::clone(&sent_pieces);
+  let srv_task = tokio::spawn(async move {
+    let mut started_tx = Some(started_tx);
+    let mut done_tx = Some(done_tx);
+    let mut thread_tx = Some(thread_tx);
+    while let Some(ex) = server.next_request().await.unwrap() {
+      let (req, responder) = ex.into_parts();
+      if req.head().method() == &Method::HEAD {
+        let mut writer = responder
+          .start(
+            Response::new(StatusCode::OK).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .unwrap();
+        let stop = Arc::clone(&stop_for_srv);
+        let sent = Arc::clone(&sent_for_srv);
+        let mut started = started_tx.take();
+        let done = done_tx.take();
+        let handle = std::thread::spawn(move || {
+          let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+          rt.block_on(async move {
+            let chunk = Bytes::copy_from_slice(&[b'h'; 16]);
+            while !stop.load(Ordering::Relaxed) {
+              if writer.send(chunk.clone()).await.is_err() {
+                break;
+              }
+              if sent.fetch_add(1, Ordering::Relaxed) + 1 >= 5_000
+                && let Some(tx) = started.take()
+              {
+                let _ = tx.send(());
+              }
+            }
+            let _ = writer.finish(None).await;
+            if let Some(tx) = done {
+              let _ = tx.send(());
+            }
+          });
+        });
+        if let Some(tx) = thread_tx.take() {
+          let _ = tx.send(handle);
+        }
+      } else {
+        let reply = format!("ok:{}", req.head().path());
+        server
+          .respond(responder, Response::new(StatusCode::OK).with_body(reply))
+          .unwrap();
+      }
+    }
+  });
+
+  // Start the HEAD request whose handler spawns the endless 16-octet writer thread.
+  let head_resp = conn
+    .send_request(Request::new(Method::HEAD, "http://sim.test/endless-head").unwrap())
+    .await
+    .unwrap();
+  assert_eq!(head_resp.status(), StatusCode::OK);
+  assert!(
+    head_resp
+      .into_body()
+      .collect(1024)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  // Wait until the background OS thread has filled past the channel buffer and is actively racing.
+  tokio::time::timeout(Duration::from_secs(10), started_rx)
+    .await
+    .expect("HEAD writer thread must start promptly")
+    .unwrap();
+
+  // While the HEAD writer thread keeps flooding 16-octet chunks endlessly, other requests on
+  // the same connection must still be answered promptly.
+  tokio::time::timeout(Duration::from_secs(10), async {
+    for i in 0..20usize {
+      let path = format!("/other/{i}");
+      let resp = conn
+        .send_request(Request::get(&format!("http://sim.test{path}")).unwrap())
+        .await
+        .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      let body = resp.into_body().collect(1024).await.unwrap();
+      assert_eq!(body, format!("ok:{path}").as_bytes());
+    }
+  })
+  .await
+  .expect("other requests on the same connection must be answered while HEAD floods");
+
+  assert!(
+    sent_pieces.load(Ordering::Relaxed) >= 5_000,
+    "HEAD writer thread must have continuously written 16-octet chunks"
+  );
+
+  stop_writer.store(true, Ordering::Relaxed);
+  tokio::time::timeout(Duration::from_secs(10), done_rx)
+    .await
+    .expect("HEAD writer thread must stop promptly")
+    .unwrap();
+  thread_rx.await.unwrap().join().unwrap();
+
+  conn.shutdown();
+  drop(conn);
+  drv.await.unwrap().unwrap();
+  srv_task.await.unwrap();
 }

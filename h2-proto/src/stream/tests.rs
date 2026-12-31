@@ -15,7 +15,7 @@ fn meta_for(kind: MessageKind, fields: &[(&str, &str)]) -> ValidatedMeta {
   let cfg = ValidationConfig::inbound().with_enable_connect_protocol(true);
   let mut v = HeaderValidator::new(kind, cfg);
   for &(n, val) in fields {
-    v.observe(n.as_bytes(), val.as_bytes());
+    let _ = v.observe(n.as_bytes(), val.as_bytes(), crate::hpack::Tag::NONE);
   }
   v.finish().expect("valid headers")
 }

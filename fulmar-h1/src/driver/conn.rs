@@ -836,8 +836,8 @@ impl<N: Net, H> Conn<N, H> {
               }
             } else {
               let fill = io.poll_fill(&mut wcx, usize::MAX);
-              // A read over TLS flushes first, so the request may have gone out in it. A failure
-              // can be judged before the next write reports that.
+              // Keep the engine's exposed flag in step with `io.progress()` before any error is
+              // judged (e.g. if a fatal alert flush in `poll_fill` pushed a waiting record out).
               engine.note_exposed(io.progress().exposed() > *mark);
               match fill {
                 Poll::Ready(Ok(0)) => {

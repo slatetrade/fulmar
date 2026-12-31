@@ -22,6 +22,7 @@ tokio = [
   "fulmar-net/tokio",
   "fulmar-h1/tokio",
   "fulmar-h2?/tokio",
+  "fulmar-h3?/tokio",
   "fulmar-reactor?/tokio",
 ]
 smol = [
@@ -30,30 +31,41 @@ smol = [
   "fulmar-net/smol",
   "fulmar-h1/smol",
   "fulmar-h2?/smol",
+  "fulmar-h3?/smol",
   "fulmar-reactor?/smol",
 ]
 blocking = ["fulmar-h1/blocking", "fulmar-net/blocking"]
 h2 = ["dep:fulmar-h2"]
+# With one of the TLS features below: QUIC cannot run without one.
+h3 = ["h2", "dep:fulmar-h3"]
 # TLS, with the crypto provider aws-lc-rs or ring. With both on, the default
 # configurations choose aws-lc-rs.
 tls = ["tls-aws-lc-rs"]
 tls-aws-lc-rs = [
   "fulmar-net/tls-aws-lc-rs",
   "fulmar-h2?/tls-aws-lc-rs",
+  "fulmar-h3?/tls-aws-lc-rs",
   "fulmar-reactor?/tls-aws-lc-rs",
 ]
 tls-ring = [
   "fulmar-net/tls-ring",
   "fulmar-h2?/tls-ring",
+  "fulmar-h3?/tls-ring",
   "fulmar-reactor?/tls-ring",
 ]
 platform-roots = [
   "fulmar-net/platform-roots",
   "fulmar-h2?/platform-roots",
+  "fulmar-h3?/platform-roots",
   "fulmar-reactor?/platform-roots",
 ]
 decompress = ["http-semantics/decompress"]
-websocket = ["fulmar-h1/websocket", "fulmar-h2?/websocket", "dep:fulmar-reactor"]
+websocket = [
+  "fulmar-h1/websocket",
+  "fulmar-h2?/websocket",
+  "fulmar-h3?/websocket",
+  "dep:fulmar-reactor",
+]
 http = ["fulmar-proto/http"]
 tracing = [
   "fulmar-trace/tracing",
@@ -61,6 +73,7 @@ tracing = [
   "fulmar-net/tracing",
   "fulmar-h1/tracing",
   "fulmar-h2?/tracing",
+  "fulmar-h3?/tracing",
   "fulmar-reactor?/tracing",
 ]
 
@@ -69,6 +82,7 @@ fulmar-proto.workspace = true
 fulmar-net.workspace = true
 fulmar-h1 = { workspace = true, features = ["net"] }
 fulmar-h2 = { workspace = true, features = ["net"], optional = true }
+fulmar-h3 = { workspace = true, features = ["net"], optional = true }
 fulmar-reactor = { workspace = true, optional = true }
 fulmar-trace.workspace = true
 http-semantics = { workspace = true, features = ["std"] }

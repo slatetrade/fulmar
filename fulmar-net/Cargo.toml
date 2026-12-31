@@ -16,7 +16,7 @@ publish = false
 
 [features]
 default = ["tokio"]
-tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
+tokio = ["agnostic-net/tokio", "agnostic-lite/tokio", "dep:tokio"]
 smol = ["agnostic-net/smol", "agnostic-lite/smol"]
 blocking = []
 tracing = ["fulmar-trace/tracing", "fulmar-tls?/tracing"]
@@ -37,6 +37,8 @@ agnostic-net = { workspace = true, features = ["std"] }
 agnostic-lite = { workspace = true, features = ["std", "time"] }
 futures-util = { workspace = true, features = ["std", "io"] }
 slab = "0.4"
+# For the id of a runtime, which is stable from this version on.
+tokio = { version = "1.49", default-features = false, features = ["rt"], optional = true }
 socket2 = { version = "0.6", features = ["all"] }
 fulmar-tls = { version = "0.0.0", path = "../fulmar-tls", default-features = false, features = [
   "std",

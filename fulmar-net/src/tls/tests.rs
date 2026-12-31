@@ -133,10 +133,16 @@ fn poll_fill(stream: &mut Stream) -> Poll<Result<usize, Error>> {
 fn versions_have_names() {
   let both = [Version::H2, Version::Http11];
   let names: [&[u8]; 2] = [b"h2", b"http/1.1"];
-  assert_eq!(protocols(&both).unwrap(), names);
-  assert_eq!(protocols(&[]).unwrap(), <[&[u8]; 0]>::default());
-  assert_eq!(protocols(&[Version::H2, Version::H3]), None);
-  assert_eq!(protocols(&[Version::Http10]), None);
+  assert_eq!(protocols(&both).unwrap().as_slice(), names);
+  assert_eq!(
+    protocols(&[Version::H2, Version::H2, Version::Http11])
+      .unwrap()
+      .as_slice(),
+    names
+  );
+  assert_eq!(protocols(&[]).unwrap().as_slice(), <[&[u8]; 0]>::default());
+  assert!(protocols(&[Version::H2, Version::H3]).is_none());
+  assert!(protocols(&[Version::Http10]).is_none());
   for (name, version) in names.into_iter().zip(both) {
     assert_eq!(version_of(name), Some(version));
   }
