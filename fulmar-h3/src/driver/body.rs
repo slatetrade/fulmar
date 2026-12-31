@@ -37,6 +37,8 @@ pub(crate) enum HowRead {
   Whole,
   /// Dropped, abandoned, or failed before its end.
   Cut,
+  /// Tunnel dropped behind a successful `poll_close`.
+  Closed,
 }
 
 /// Request sent from [`Received::poll_collect`] asking the owner to gather the remaining body

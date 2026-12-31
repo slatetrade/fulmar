@@ -21,6 +21,7 @@ net = [
   "dep:agnostic-lite",
   "dep:agnostic-net",
   "dep:fulmar-net",
+  "dep:futures-util",
 ]
 # The driver on tokio. Requires 64-bit atomics.
 tokio = [
@@ -44,9 +45,21 @@ tls-ring = ["fulmar-tls/tls-ring", "fulmar-net?/tls-ring", "quinn-proto/ring"]
 tls-aws-lc-rs = ["fulmar-tls/tls-aws-lc-rs", "fulmar-net?/tls-aws-lc-rs", "quinn-proto/aws-lc-rs"]
 tls = ["tls-aws-lc-rs"]
 platform-roots = ["fulmar-net?/platform-roots"]
+websocket = [
+  "net",
+  "dep:fulmar-reactor",
+  "dep:websocket-proto",
+  "dep:uri-proto",
+]
+deflate = ["fulmar-reactor?/deflate", "websocket-proto?/deflate"]
 # `fulmar-tls` leaves the trace of rustls off (which prints whole session tickets at TRACE),
 # so forwarding `fulmar-net?/tracing` does not enable rustls tracing.
-tracing = ["fulmar-trace/tracing", "fulmar-proto/tracing", "fulmar-net?/tracing"]
+tracing = [
+  "fulmar-trace/tracing",
+  "fulmar-proto/tracing",
+  "fulmar-net?/tracing",
+  "fulmar-reactor?/tracing",
+]
 # For `tests/h3-tls-diff` and the fuzz target alone.
 __test-harness = []
 # Hidden HTTP/0.9 (`hq-interop`) protocol core for `tests/h3-interop` alone.
@@ -61,6 +74,10 @@ fulmar-tls = { workspace = true, features = ["std", "rustls"] }
 quinn-proto.workspace = true
 quinn-udp = { workspace = true, optional = true }
 fulmar-net = { workspace = true, optional = true }
+futures-util = { workspace = true, features = ["std", "io"], optional = true }
+fulmar-reactor = { workspace = true, optional = true }
+websocket-proto = { workspace = true, features = ["std"], optional = true }
+uri-proto = { workspace = true, optional = true }
 agnostic-lite = { workspace = true, features = ["std", "time"], optional = true }
 agnostic-net = { workspace = true, features = ["std"], optional = true }
 tokio = { version = "1", default-features = false, features = ["net"], optional = true }
