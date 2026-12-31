@@ -9,7 +9,7 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**One HTTP client and one HTTP server over HTTP/1.1 and HTTP/2, with TLS, graceful drain, and bounded decompression.**
+**One HTTP client and one HTTP server over HTTP/1.1, HTTP/2, and HTTP/3, with TLS, graceful drain, and bounded decompression.**
 
 </div>
 
@@ -57,8 +57,14 @@ unified [`ServerConnection`] / [`serve`] server API over every enabled HTTP vers
   over the one that is ready first. An origin where HTTP/3 has failed, or whose server says
   `H3_VERSION_FALLBACK`, is spoken to over TCP from then on, but a closed UDP port is asked again by
   each dial. Nothing goes over UDP to an origin behind a proxy. HTTP/3-only tuning lives under the
-  `h3` module (`ClientOptions`, `Limits`). Without the `h3` feature, neither `fulmar-h3` nor
-  `quinn-proto` enters the dependency graph.
+  `h3` module (`ClientOptions`, `Limits`).
+- **HTTP/3 server beside HTTP/2 and HTTP/1.1 (`h3` + TLS features, opt-in):** serves all three
+  versions through the same `ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, and
+  `Upgraded` types via `serve_with_http3` (or `ServerConnection::from(fulmar_h3::ServerConnection)`
+  when accepting directly), sharing one handler, one `stop`, one connection count, and one `drain`,
+  with `ServerOptions::with_alt_svc` advertising `alt-svc: h3=":<port>"; ma=<seconds>` on HTTP/1.1
+  and HTTP/2 answers. Without the `h3` feature, neither `fulmar-h3` nor `quinn-proto` enters the
+  dependency graph.
 - **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /
   `tls-aws-lc-rs`) or `ring` (`tls-ring`), and optional `platform-roots`.
 - **Blocking client (`blocking` feature):** one thread-safe `blocking::Client` backed by a shared
