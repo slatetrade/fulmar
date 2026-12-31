@@ -4079,3 +4079,147 @@ fn scan_quoted_swar_handles_htab_obs_text_escapes_and_ctls_at_every_alignment() 
     }
   }
 }
+
+#[test]
+fn is_field_vchar_matches_rfc9110_for_all_256_bytes() {
+  for byte in 0u8..=255 {
+    let want = matches!(byte, 0x21..=0x7E | 0x80..=0xFF);
+    assert_eq!(
+      is_field_vchar(byte),
+      want,
+      "is_field_vchar({byte:#04x}) mismatch"
+    );
+  }
+}
+
+#[test]
+fn expectations_parser_covers_rfc9110_100_continue_folded_quotes_empty_and_faults() {
+  // 1. Fresh accumulator (`new` == `Default`): not present, parsed, neither continue nor other.
+  for acc in [Expectations::new(), Expectations::default()] {
+    assert!(acc.parsed());
+    assert!(!acc.expects_continue());
+    assert!(!acc.has_other());
+    assert!(!acc.empty_element());
+    assert!(!acc.grammar_fault());
+  }
+
+  // 2. Bare `100-continue` (case-insensitive, with OWS, repeated across lines).
+  for lines in [
+    &[b"100-continue".as_slice()][..],
+    &[b" \t100-CONTINUE \t".as_slice()][..],
+    &[b"100-continue, 100-Continue".as_slice()][..],
+    &[b"100-continue".as_slice(), b"100-CONTINUE".as_slice()][..],
+  ] {
+    let mut e = Expectations::new();
+    for line in lines {
+      e.push(line);
+    }
+    assert!(e.parsed());
+    assert!(e.expects_continue());
+    assert!(!e.has_other());
+    assert!(!e.empty_element());
+    assert!(!e.grammar_fault());
+  }
+
+  // 3. `100-continue=1` is NOT the bare token RFC 9110 §10.1.1 defines -> `has_other`, not `expects_continue`.
+  {
+    let mut e = Expectations::new();
+    e.push(b"100-continue=1");
+    assert!(e.parsed());
+    assert!(!e.expects_continue());
+    assert!(e.has_other());
+    assert!(!e.empty_element());
+    assert!(!e.grammar_fault());
+  }
+
+  // 4. Unknown expectations with token, quoted-string, parameters, and empty parameters (`; ;`).
+  {
+    let mut e = Expectations::new();
+    e.push(b"custom=val; a=1; ; b=\"escaped\\\"quote,not-sep\", 100-continue");
+    assert!(e.parsed());
+    assert!(e.expects_continue());
+    assert!(e.has_other());
+    assert!(!e.empty_element());
+    assert!(!e.grammar_fault());
+  }
+
+  // 5. Quoted-string argument spanning two folded field lines (`push` joins with `, `).
+  {
+    let mut e = Expectations::new();
+    e.push(b"ext=\"first-half");
+    // Mid-string before closing line: not parsed yet -> `grammar_fault` & `has_other`, NOT `empty_element`.
+    assert!(!e.parsed());
+    assert!(e.grammar_fault());
+    assert!(e.has_other());
+    assert!(!e.expects_continue());
+    assert!(!e.empty_element());
+
+    e.push(b"second-half\"; p=\"ok\", 100-continue");
+    assert!(e.parsed());
+    assert!(e.expects_continue());
+    assert!(e.has_other());
+    assert!(!e.empty_element());
+    assert!(!e.grammar_fault());
+  }
+
+  // 6. Quoted-string spanning lines with trailing backslash escape on first line (`\"` across join).
+  {
+    let mut e = Expectations::new();
+    e.push(b"ext=\"hello\\");
+    assert!(!e.parsed());
+    assert!(!e.empty_element());
+    e.push(b"world\"");
+    assert!(e.parsed());
+    assert!(e.has_other());
+    assert!(!e.expects_continue());
+    assert!(!e.empty_element());
+    assert!(!e.grammar_fault());
+  }
+
+  // 7. Empty elements (sender-side §5.6.1.1 violation, still parsed for recipient).
+  for lines in [
+    &[b"".as_slice()][..],
+    &[b"   ".as_slice()][..],
+    &[b", 100-continue".as_slice()][..],
+    &[b"100-continue,".as_slice()][..],
+    &[b"100-continue,,100-continue".as_slice()][..],
+    &[b"100-continue".as_slice(), b"".as_slice()][..],
+  ] {
+    let mut e = Expectations::new();
+    for line in lines {
+      e.push(line);
+    }
+    assert!(e.parsed());
+    assert!(e.empty_element());
+    assert!(!e.grammar_fault());
+  }
+
+  // 8. Grammar faults: space before `=`, bare parameter without argument, bad parameter missing `=`,
+  //    trailing garbage, CTL inside quoted-string; `malformed` is sticky across later `push`.
+  for bad in [
+    b"100-continue =1".as_slice(),
+    b"100-continue; a=1",
+    b"ext=val; novalue",
+    b"ext=\"bad\x01ctl\"",
+    b"100-continue extra",
+    b"=val",
+  ] {
+    let mut e = Expectations::new();
+    e.push(bad);
+    assert!(!e.parsed(), "expected malformed for {bad:?}");
+    assert!(e.grammar_fault(), "expected grammar_fault for {bad:?}");
+    assert!(e.has_other(), "expected has_other for {bad:?}");
+    assert!(!e.expects_continue(), "malformed must not expect continue");
+    assert!(
+      !e.empty_element(),
+      "malformed must not report empty_element"
+    );
+
+    // Sticky: pushing a valid `100-continue` afterwards cannot clear `malformed`.
+    e.push(b"100-continue");
+    assert!(!e.parsed());
+    assert!(e.grammar_fault());
+    assert!(e.has_other());
+    assert!(!e.expects_continue());
+  }
+}
