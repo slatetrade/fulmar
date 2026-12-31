@@ -10,7 +10,7 @@
 use crate::{
   Limits,
   engine::{
-    Conn, class, closed_error,
+    Conn, Doubt, PathTrack, class, closed_error,
     datagrams::is_datagram_protocol,
     facts::{End, Facts},
     headers::{
@@ -31,8 +31,8 @@ use crate::{
   },
   quic::{
     ClosedStream, Connection, Dir, FinishError, QuicBytes, ReadError, ReadableError, StreamEvent,
-    StreamId, VarInt, WriteError, Written, bytes_to_quic, frame_rx_heard, h3_stream_id, may_recv,
-    may_send,
+    StreamId, VarInt, WriteError, Written, bytes_to_quic, frame_rx_heard, frame_tx_asks,
+    h3_stream_id, may_recv, may_send,
   },
 };
 use core::{mem, time::Duration};
@@ -333,10 +333,9 @@ impl<Ro: Role> Conn<Ro> {
       };
       self.was_connected = true;
       self.clk_connect = None;
-      if Ro::IS_CLIENT {
-        self.asked_sum = crate::quic::frame_tx_asks(&self.quic);
-      } else {
-        self.peer = self.quic.remote_address();
+      match &mut self.path {
+        PathTrack::Client { asked_sum, .. } => *asked_sum = frame_tx_asks(&self.quic),
+        PathTrack::Server { peer } => *peer = self.quic.remote_address(),
       }
       sc.events.push_back(Event::Connected(self.id));
     }
@@ -382,7 +381,17 @@ impl<Ro: Role> Conn<Ro> {
     self.goaway_target_sent = None;
     self.clk_keep_alive = None;
     self.clk_quiet = None;
-    self.asked_at = None;
+    if let PathTrack::Client { asked_at, .. } = &mut self.path {
+      *asked_at = None;
+    }
+  }
+
+  /// Current client silence start, if a question is unanswered.
+  pub(crate) fn asked_at(&self) -> Option<Instant> {
+    match self.path {
+      PathTrack::Client { asked_at, .. } => asked_at,
+      PathTrack::Server { .. } => None,
+    }
   }
 
   /// How long a client waits for a sign of life. 99 % of the answers of nine addresses in ten are
@@ -397,14 +406,25 @@ impl<Ro: Role> Conn<Ro> {
 
   /// Behind each datagram that a client's connection gives out (`poll_send`, in front of `rearm`).
   pub(crate) fn note_asked(&mut self, now: Instant) {
-    if self.asked_at.is_some() || self.stage != Stage::Open {
+    if self.stage != Stage::Open {
       return;
     }
-    let sum = crate::quic::frame_tx_asks(&self.quic);
-    if sum > self.asked_sum {
-      self.asked_sum = sum;
-      self.asked_at = Some(now);
-      self.note_next_opt(now.checked_add(self.silence()));
+    let PathTrack::Client {
+      asked_at,
+      asked_sum,
+    } = &mut self.path
+    else {
+      return;
+    };
+    if asked_at.is_some() {
+      return;
+    }
+    let sum = frame_tx_asks(&self.quic);
+    if sum > *asked_sum {
+      *asked_sum = sum;
+      *asked_at = Some(now);
+      let dl = now.checked_add(self.silence());
+      self.note_next_opt(dl);
     }
   }
 
@@ -415,16 +435,12 @@ impl<Ro: Role> Conn<Ro> {
     if self.doubt.is_some_and(|d| d.twice) {
       return;
     }
-    let waiting = self.wait_queue.drain_all();
-    for slot in waiting {
+    for slot in self.wait_queue.drain_all() {
       self.fail_waiting_end(slot, End::Transport, None, sc);
     }
     self.reclaim_freed();
-    let keep_empty = match self.doubt {
-      Some(prev) => prev.empty,
-      None => empty,
-    };
-    self.doubt = Some(crate::engine::Doubt {
+    let keep_empty = self.doubt.map_or(empty, |prev| prev.empty);
+    self.doubt = Some(Doubt {
       twice: true,
       empty: keep_empty,
       given,
@@ -433,11 +449,16 @@ impl<Ro: Role> Conn<Ro> {
   }
 
   fn silent(&mut self, sc: &mut Scratch<'_>) {
-    let since = self.asked_at.take();
+    let since = match &mut self.path {
+      PathTrack::Client { asked_at, .. } => asked_at.take(),
+      PathTrack::Server { .. } => None,
+    };
     self.begin_doubt(since, true, sc);
     if self.has_active_exchange() {
       self.quic.ping();
-      self.asked_at = Some(sc.now);
+      if let PathTrack::Client { asked_at, .. } = &mut self.path {
+        *asked_at = Some(sc.now);
+      }
     }
   }
 
@@ -467,10 +488,17 @@ impl<Ro: Role> Conn<Ro> {
     if heard_sum > self.last_heard_sum {
       self.last_heard_sum = heard_sum;
       self.last_heard_at = Some(now);
-      self.asked_at = None;
       // What went out until now is not asked about again, or the next lone ACK would look like a
       // question.
-      self.asked_sum = crate::quic::frame_tx_asks(&self.quic);
+      let asked = frame_tx_asks(&self.quic);
+      if let PathTrack::Client {
+        asked_at,
+        asked_sum,
+      } = &mut self.path
+      {
+        *asked_at = None;
+        *asked_sum = asked;
+      }
       if self.clk_keep_alive.is_some() {
         self.clk_keep_alive = Some(now);
       }
@@ -1090,7 +1118,7 @@ impl<Ro: Role> Conn<Ro> {
 
     if Ro::IS_CLIENT
       && self.stage == Stage::Open
-      && let Some(start) = self.asked_at
+      && let Some(start) = self.asked_at()
       && start
         .checked_add(self.silence())
         .is_some_and(|dl| dl <= sc.now)
@@ -1308,7 +1336,7 @@ impl<Ro: Role> Conn<Ro> {
         .and_then(|(s, d)| s.checked_add(d)),
     );
     if Ro::IS_CLIENT && self.stage == Stage::Open {
-      note(self.asked_at.and_then(|s| s.checked_add(self.silence())));
+      note(self.asked_at().and_then(|s| s.checked_add(self.silence())));
     }
     note(
       self
