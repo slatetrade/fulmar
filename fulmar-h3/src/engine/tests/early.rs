@@ -1276,6 +1276,72 @@ fn a_copy_that_is_faster() {
   assert_eq!(app.got, [copy, original]);
 }
 
+/// The first flight comes from two addresses: somebody's copy of one datagram overtakes it, or the
+/// client's own address changes behind one. An early packet turns the server to the new address
+/// while the handshake goes on. That ends all the same, and the application sees each request once.
+#[test]
+fn a_flight_from_two_addresses() {
+  let mut place = Place::new();
+  let mut server = place.server(EarlyData::SafeOnly);
+  let mut rounds = 0;
+  for (is_copy, is_said) in [(true, false), (true, true), (false, false), (false, true)] {
+    for at in 0.. {
+      place.get_tickets(&mut server);
+      let (mut client, conn, ca) = place.dial();
+      let mut now = place.now;
+      // Enough of them for several datagrams.
+      let keys: Vec<(usize, StreamKey)> = (0..200)
+        .map(|name| (name, start(&mut client, conn, now, ("GET", name), marked())))
+        .collect();
+      let flight = client.say(now);
+      if at == flight.len() {
+        break;
+      }
+      rounds += 1;
+      let label = format!("copy: {is_copy}, said: {is_said}, datagram {at}");
+      let other = place.address();
+      let mut heard = Vec::new();
+      for (i, (_, datagram)) in flight.iter().enumerate() {
+        if is_copy && i == at {
+          heard.push((other, datagram));
+        }
+        let is_moved = is_copy || i >= at;
+        heard.push((if is_moved { ca } else { other }, datagram));
+      }
+
+      let mut app = App::default();
+      for (from, datagram) in heard {
+        server.hear(now, from, datagram);
+        app.run(&mut server, now);
+        if is_said && from == other {
+          // It answers at once, and that is lost.
+          let _ = server.say(now);
+        }
+      }
+      let each = |server: &mut Engine<Server>, now| app.run(server, now);
+      talk((&mut client, ca), &mut server, &mut now, 10 * SECOND, each);
+      assert!(client.is_open(conn), "{label}");
+      for (name, key) in keys {
+        let once = Got {
+          name,
+          is_early: true,
+          is_before: true,
+        };
+        assert_eq!(app.of(name), Some(once), "{label}");
+        let answer = client.take_response(key).expect(&label);
+        assert_eq!(answer.head().status(), answer_of(name), "{label}");
+      }
+      client.abort(now, conn, Code::NO_ERROR);
+      let each = |server: &mut Engine<Server>, now| app.run(server, now);
+      talk((&mut client, ca), &mut server, &mut now, SECOND, each);
+      place.now = now;
+    }
+  }
+  assert!(rounds >= 16, "{rounds}");
+  App::default().run_out(&mut server, &mut place.now);
+  assert_eq!(server.stats().panics(), 0);
+}
+
 // ============================================================================
 // 6. numbers_begin_again
 // ============================================================================
