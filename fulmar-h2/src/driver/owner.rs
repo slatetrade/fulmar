@@ -681,9 +681,8 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         }
       }
 
-      // When sealed bytes wait unsent and a deadline has arrived, run the clock before reading so
-      // a late write cannot flush during `poll_fill` at the very instant the timer expires. With
-      // nothing waiting, reading stays ahead of the clock so an already-arrived answer wins.
+      // When sealed bytes wait unsent and a deadline has arrived, what waits has its clock first.
+      // With nothing waiting, reading stays ahead of the clock so an already-arrived answer wins.
       if self.io.as_ref().is_some_and(|io| io.waiting() > 0) && self.step_deadline(now) {
         did_work = true;
         if self.engine.stage() == Stage::Closed {

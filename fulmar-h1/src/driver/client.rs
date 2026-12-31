@@ -21,6 +21,8 @@ use std::{
 ///
 /// Bytes that arrived early behind the `101` head remain buffered and are read
 /// first. Implements [`fulmar_net::Duplex`] (`AsyncRead + AsyncWrite + Unpin + Send + 'static`).
+///
+/// Reading does not send what waits. Flush what you want answered.
 pub struct Upgraded<N: Net> {
   stream: NetStream<N::TcpStream>,
   info: Arc<ConnectInfo>,
