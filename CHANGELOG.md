@@ -102,6 +102,24 @@
 - `ServerOptions::with_session_memory` / `session_memory` (default `Some(10_240)`, leaving `NoServerSessionStorage` untouched) and `Engine<Server>::stop` / `is_stopping`.
 - Server stream-slot accounting (`kept`) in `Engine<Server>` so handlers holding completed streams (`HEAD`, `204`, `304`, or slow readers) keep their place until settled, plus O(1) maintained `Stats::streams` / `Stats::queued` counters.
 - `examples/server.rs` supporting `/size/<n>`, `/echo` (with `x-count` trailer), and graceful Ctrl-C shutdown.
+## `fulmar-net` — a dial goes on when its request is gone
+
+### Fixed
+
+- **Callers who all wait for less than a connection takes get one in the end.** When a request went, because its time was
+  over or because it was dropped, the pool ended its dial, and the next request began a new one. So a server that is
+  further away than a request may take was never reached, however many of them came, and one lost packet could have the
+  same effect. The dial goes on now for the pool, for 10 s at most, and what it brings is for the requests behind it.
+  There are at most two such dials for each origin and highest version, and `PoolStats::dialing` counts them. The
+  blocking client dials on the thread of its caller, and stays as it was.
+- **A dial still ends with its request where the limits leave no room for another one,** as over HTTP/1.1 with fewer
+  places for an origin than callers at once. On tokio it also does on every runtime but that of the pool's first
+  checkout.
+
+### Added
+
+- `fulmar_proto::pool::Pool::goes_on` and `Pool::late_dialed`, for whoever keeps a pool: the rows P9b and P10c of its
+  rules.
 
 ## `fulmar-h3` — HTTP/3 for `ClientPool` and path-doubt handling
 
