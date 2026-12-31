@@ -1419,21 +1419,49 @@ impl<Ro: Role> Conn<Ro> {
     }
   }
 
-  /// Returns whether this connection has at least one deliverable stream event waiting.
-  pub(crate) fn has_told_events(&self) -> bool {
-    !self.told.is_empty()
+  /// Whether an event of this stream may go out. **Every event of a stream passes here.**
+  ///
+  /// Before the handshake is over a server gives out one thing: a request that is whole, whose
+  /// method is safe and that has no body. All else may have been recorded and sent again, and waits
+  /// (RFC 8470 section 3). What waits stays in `told`, and goes out by itself when its end comes or
+  /// when the handshake is over.
+  fn may_tell(&self, slot: u32) -> bool {
+    // Not the stage alone: a connection that is shut down in its handshake is no longer in
+    // `Handshake`, and what waits there must not go out either.
+    if Ro::IS_CLIENT || (self.setup && self.stage != Stage::Handshake) {
+      return true;
+    }
+    self.streams.get(slot).is_none_or(|s| {
+      s.handed
+        || (self.takes_early
+          && s.rx == RxState::End
+          && s.kept.is_empty()
+          && s.body_received == 0
+          && s.trailers.is_none()
+          && s
+            .inbound_req
+            .as_ref()
+            .is_some_and(|req| req.head().method().is_safe()))
+    })
   }
 
-  /// Pops the next stream [`Event`] from this connection in enum order (`Head` .. `Failed`).
+  /// Returns whether this connection has at least one deliverable stream event waiting.
+  pub(crate) fn has_told_events(&self) -> bool {
+    self.told.iter().any(|slot| self.may_tell(*slot))
+  }
+
+  /// Pops the next stream [`Event`] from this connection in enum order (`Head` .. `Failed`), of the
+  /// first stream that has one which may go out.
   pub(crate) fn pop_stream_event(&mut self) -> Option<Event> {
-    while let Some(&slot) = self.told.front() {
+    while let Some(at) = self.told.iter().position(|slot| self.may_tell(*slot)) {
+      let slot = self.told.get(at).copied()?;
       let Some(s) = self.streams.get_mut(slot) else {
-        let _ = self.told.pop_front();
+        let _ = self.told.remove(at);
         continue;
       };
       if s.released || s.events == 0 {
         s.on_told = false;
-        let _ = self.told.pop_front();
+        let _ = self.told.remove(at);
         continue;
       }
       let mut mask = if !Ro::IS_CLIENT && !s.handed {
@@ -1446,7 +1474,7 @@ impl<Ro: Role> Conn<Ro> {
       }
       if mask == 0 {
         s.on_told = false;
-        let _ = self.told.pop_front();
+        let _ = self.told.remove(at);
         continue;
       }
       let key = StreamKey {
@@ -1472,7 +1500,7 @@ impl<Ro: Role> Conn<Ro> {
       s.events &= !bit;
       if s.events == 0 {
         s.on_told = false;
-        let _ = self.told.pop_front();
+        let _ = self.told.remove(at);
       }
       return Some(ev);
     }

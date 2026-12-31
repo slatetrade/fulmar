@@ -368,6 +368,7 @@ pub struct InboundRequest {
   head: RequestHead,
   expects_continue: bool,
   is_end: bool,
+  is_early: bool,
 }
 
 impl InboundRequest {
@@ -376,7 +377,13 @@ impl InboundRequest {
       head,
       expects_continue,
       is_end,
+      is_early: false,
     }
+  }
+
+  pub(crate) const fn with_early(mut self, yes: bool) -> Self {
+    self.is_early = yes;
+    self
   }
 
   /// Borrows the decoded [`RequestHead`].
@@ -397,6 +404,12 @@ impl InboundRequest {
   /// Whether the request stream has already ended with no body following.
   pub const fn is_end(&self) -> bool {
     self.is_end
+  }
+
+  /// Whether the request was given out before the handshake was over. **Then anybody may have
+  /// recorded it and sent it again,** and the application may answer 425 (Too Early).
+  pub const fn is_early(&self) -> bool {
+    self.is_early
   }
 }
 
