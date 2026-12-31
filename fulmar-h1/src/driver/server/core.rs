@@ -373,9 +373,13 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       self.fan().slot(party).register_by_ref(cx.waker());
     }
 
+    let wakes = Wakes {
+      link: self,
+      mask: wake_mask,
+    };
     drop(taken_waker);
     drop(drop_io);
-    self.wake_by_mask(wake_mask);
+    drop(wakes);
     if wake_self {
       cx.waker().wake_by_ref();
     }
@@ -441,9 +445,13 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       (ready, wake_mask, taken_waker, drop_io, wake_self)
     };
 
+    let wakes = Wakes {
+      link: self,
+      mask: wake_mask,
+    };
     drop(taken_waker);
     drop(drop_io);
-    self.wake_by_mask(wake_mask);
+    drop(wakes);
     if wake_self {
       cx.waker().wake_by_ref();
     }
@@ -474,7 +482,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     let early_turn = false;
 
     let bit = party.bit();
-    let (active, wake_mask, taken_waker, drop_io) = {
+    let (wake_mask, taken_waker, drop_io) = {
       let mut core = sync::lock(&self.core);
       let before = if core.any_other_waiting(party) {
         Some(core.levels())
@@ -519,21 +527,38 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
         core.waiting &= !loop_bit;
         wake_mask |= loop_bit;
       }
-      (true, wake_mask, taken_waker, drop_io)
+      (wake_mask, taken_waker, drop_io)
     };
 
+    #[cfg(fulmar_loom)]
+    let wake_mask = if self.faults.no_drop_wake {
+      0
+    } else {
+      wake_mask
+    };
+
+    let wakes = Wakes {
+      link: self,
+      mask: wake_mask,
+    };
     drop(taken_waker);
     drop(drop_io);
-    if !active {
-      return;
-    }
+    drop(wakes);
+  }
+}
 
-    #[cfg(fulmar_loom)]
-    if self.faults.no_drop_wake {
-      return;
-    }
+/// Wakes the parties of `mask` when it is dropped, and so also if the transport or a waker that is
+/// dropped in front of it panics: the bits of these parties are cleared already, and nobody else
+/// would wake them.
+struct Wakes<'a, T: agnostic_net::TcpStream, C: Clock> {
+  link: &'a Link<T, C>,
+  mask: u8,
+}
 
-    self.wake_by_mask(wake_mask);
+impl<T: agnostic_net::TcpStream, C: Clock> Drop for Wakes<'_, T, C> {
+  #[inline]
+  fn drop(&mut self) {
+    self.link.wake_by_mask(self.mask);
   }
 }
 
@@ -1142,6 +1167,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
       let asks_before = self.asks();
       let mut moved = false;
+      let mut blocked = false;
 
       // 1. Output: encode any owed automatic message, then write and flush.
       if self.engine.owes_output() {
@@ -1720,7 +1746,11 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                           self.fail(now, err, false);
                           moved = true;
                         }
-                        None | Some(Poll::Pending) => {}
+                        None | Some(Poll::Pending) => {
+                          if input_for == InputFor::Head {
+                            blocked = true;
+                          }
+                        }
                       }
                     }
                   }
@@ -1774,7 +1804,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
       let asks_changed = !moved && asks_before != self.asks();
       let round_moved_so_far = moved || asks_changed;
       if allow_timer
-        && !round_moved_so_far
+        && (!round_moved_so_far || blocked)
         && let Some(d) = match (self.engine.deadline(), self.write_wait_deadline) {
           (Some(a), Some(b)) => Some(a.min(b)),
           (Some(a), None) | (None, Some(a)) => Some(a),
@@ -1808,6 +1838,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
         self.settle_windows();
         return (PumpOutcome::Pending, drop_io, false);
       }
+    }
+
+    // The last round can have brought what `party` waits for. It is given out now: if that was the
+    // end of a body, the turn can belong to the next request by the next poll, and then another
+    // reader waits in this party's place.
+    if let Some(outcome) = self.check_goal(&mut goal, now, early_turn) {
+      self.settle_windows();
+      return (outcome, drop_io, false);
     }
 
     // Reached the per-poll round budget: yield to the executor and reschedule self.
