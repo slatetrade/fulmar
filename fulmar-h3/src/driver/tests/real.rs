@@ -1044,12 +1044,10 @@ fn with_and_without_offload() {
 #[test]
 fn a_closed_port() {
   use crate::{ClientOptions, H3, Never};
-  use fulmar_net::{
-    ClientPool, DialOptions, Lease, Protocol, Resolve, SharedConnection, TlsClient,
-  };
+  use fulmar_net::{ClientPool, DialOptions, Lease, Protocol, Resolve, TlsClient};
   use fulmar_proto::{
     Origin,
-    pool::{PoolLimits, Want},
+    pool::{PoolLimits, Shared, Want},
   };
   use std::collections::VecDeque;
 

@@ -4592,8 +4592,12 @@ fn old_path_probe_clock_after_small_migration() {
       "probe deadline must belong to the QUIC connection"
     );
 
-    // Advance halfway to the old probe clock and deliver a small (< 400 octet) datagram from `ca2`.
-    let mid = net.now() + pto_at.duration_since(net.now()) / 2;
+    // Move 20 ms before the old probe clock (under QUIC's 25 ms delayed-ACK timer) and deliver a
+    // small (< 400 octet) datagram from `ca2`.
+    let mid = pto_at
+      .checked_sub(Duration::from_millis(20))
+      .expect("migration time must not underflow");
+    assert!(mid > net.now(), "migration time must sit ahead of now");
     let _ = net.advance(mid);
     let ck3 = client
       .request(
