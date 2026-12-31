@@ -102,8 +102,8 @@ pub use decode::{FieldLines, Pair, decode_field_section_into};
 pub use dynamic::MAX_QPACK_BLOCKED_STREAMS;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) use dynamic::{
-  DynamicDecodeError, DynamicPrefix, DynamicQpack, MAX_SENT_FIELD_SECTION_BYTES, QpackDecoder,
-  QpackEncoder, collect_headers_with_limit,
+  DecodedSection, DynamicDecodeError, DynamicPrefix, DynamicQpack, EMPTY_DECODED,
+  MAX_SENT_FIELD_SECTION_BYTES, QpackDecoder, QpackEncoder, collect_headers_with_limit,
 };
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) use dynamic::{decode_field_section_dynamic, parse_dynamic_prefix};

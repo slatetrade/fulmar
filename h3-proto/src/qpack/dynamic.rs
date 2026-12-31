@@ -20,8 +20,8 @@ use super::{
   is_sensitive_header, static_table,
   stream_codec::{
     DecoderInstruction, DecoderStreamDecoder, EncoderInstruction, EncoderStreamDecoder,
-    StreamDecodeError, push_duplicate, push_insert_count_increment, push_insert_literal,
-    push_insert_name_ref, push_section_ack, push_set_capacity, push_stream_cancellation,
+    StreamDecodeError, push_duplicate, push_insert_literal, push_insert_name_ref,
+    push_set_capacity,
   },
 };
 use crate::{
@@ -133,23 +133,135 @@ pub(crate) fn parse_dynamic_prefix(
   })
 }
 
+/// Compact offset/length descriptor for one decoded field inside [`DecodedSection`].
+#[derive(Clone, Copy)]
+struct DecodedField {
+  name_start: usize,
+  name_len: usize,
+  value_start: usize,
+  value_len: usize,
+  never_index: bool,
+}
+
+/// Reusable contiguous buffer for dynamically decoded QPACK field sections.
+///
+/// Packs all field names into `names`, all raw field values into `values`, and
+/// per-line spans into `lines`, reusing capacity across sections so repeated
+/// dynamic QPACK decodes perform zero per-field heap allocations. Also owns
+/// `huff_scratch` for Huffman-coded literals during dynamic decode.
+pub(crate) struct DecodedSection {
+  names: std::string::String,
+  values: Vec<u8>,
+  lines: Vec<DecodedField>,
+  huff_scratch: Vec<u8>,
+}
+
+/// Empty shared [`DecodedSection`] fallback when no dynamic buffer is borrowed.
+pub(crate) static EMPTY_DECODED: DecodedSection = DecodedSection::new();
+
+/// Maximum retained byte capacity per buffer inside [`DecodedSection`] once a
+/// section is drained and dropped.
+const MAX_RETAINED_DECODED_BYTES: usize = 16_384;
+
+/// Maximum retained line capacity inside [`DecodedSection`] once a section is
+/// drained and dropped.
+const MAX_RETAINED_DECODED_LINES: usize = 64;
+
+impl DecodedSection {
+  pub(crate) const fn new() -> Self {
+    Self {
+      names: std::string::String::new(),
+      values: Vec::new(),
+      lines: Vec::new(),
+      huff_scratch: Vec::new(),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn clear(&mut self) {
+    self.names.clear();
+    self.values.clear();
+    self.lines.clear();
+  }
+
+  pub(crate) fn clear_and_trim(&mut self) {
+    self.clear();
+    if self.names.capacity() > MAX_RETAINED_DECODED_BYTES {
+      self.names.shrink_to(MAX_RETAINED_DECODED_BYTES);
+    }
+    if self.values.capacity() > MAX_RETAINED_DECODED_BYTES {
+      self.values.shrink_to(MAX_RETAINED_DECODED_BYTES);
+    }
+    if self.lines.capacity() > MAX_RETAINED_DECODED_LINES {
+      self.lines.shrink_to(MAX_RETAINED_DECODED_LINES);
+    }
+    if self.huff_scratch.capacity() > MAX_RETAINED_DECODED_BYTES {
+      self.huff_scratch.clear();
+      self.huff_scratch.shrink_to(MAX_RETAINED_DECODED_BYTES);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn get(&self, index: usize) -> Option<(&str, &[u8], bool)> {
+    let field = self.lines.get(index)?;
+    let name_end = field.name_start.saturating_add(field.name_len);
+    let value_end = field.value_start.saturating_add(field.value_len);
+    let name = self.names.get(field.name_start..name_end)?;
+    let value = self.values.get(field.value_start..value_end)?;
+    Some((name, value, field.never_index))
+  }
+
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  fn copy_into_owned(&self, out: &mut Vec<OwnedHeaderField>) {
+    out.clear();
+    out.reserve(self.lines.len());
+    for index in 0..self.lines.len() {
+      if let Some((name, value, never_index)) = self.get(index) {
+        out.push(OwnedHeaderField::new(name, value, never_index));
+      }
+    }
+  }
+}
+
 /// Outcome of decoding one QPACK string literal within a remaining decoded-byte
 /// budget, avoiding oversized temporary allocations while still validating
 /// wire Huffman coding.
+#[derive(Clone, Copy)]
 enum DecodedString<'a> {
   Borrowed(&'a [u8]),
-  Owned(Vec<u8>),
+  Scratch {
+    start: usize,
+    len: usize,
+  },
   /// Wire-valid literal that exceeded the remaining local decoded budget (or
   /// arrived after an earlier local limit).
   OverBudget,
 }
 
-impl DecodedString<'_> {
-  fn as_bytes(&self) -> Option<&[u8]> {
+impl<'a> DecodedString<'a> {
+  #[inline]
+  fn resolve(self, scratch: &'a [u8]) -> Option<&'a [u8]> {
     match self {
       Self::Borrowed(s) => Some(s),
-      Self::Owned(v) => Some(v.as_slice()),
+      Self::Scratch { start, len } => scratch.get(start..start.saturating_add(len)),
       Self::OverBudget => None,
+    }
+  }
+
+  #[inline]
+  const fn decoded_len(self) -> Option<usize> {
+    match self {
+      Self::Borrowed(s) => Some(s.len()),
+      Self::Scratch { len, .. } => Some(len),
+      Self::OverBudget => None,
+    }
+  }
+
+  #[inline]
+  const fn scratch_end(self) -> usize {
+    match self {
+      Self::Scratch { start, len } => start.saturating_add(len),
+      Self::Borrowed(_) | Self::OverBudget => 0,
     }
   }
 }
@@ -174,15 +286,17 @@ fn remaining_string_budget(
 
 /// Decodes a prefixed string (raw or Huffman-coded) from `input[*pos..]`,
 /// advancing `*pos`. Borrows raw literals directly from `input` with zero
-/// allocation and caps Huffman output materialization by `max_bytes` while
-/// continuing full wire Huffman validation so protocol errors retain
-/// precedence over [`DynamicDecodeError::LocalLimit`].
+/// allocation and decodes Huffman output into `scratch[scratch_start..]` capped
+/// by `max_bytes` while continuing full wire Huffman validation so protocol
+/// errors retain precedence over [`DynamicDecodeError::LocalLimit`].
 fn decode_string_bounded<'a>(
   input: &'a [u8],
   pos: &mut usize,
   prefix_bits: u32,
   huff_mask: u8,
   max_bytes: Option<usize>,
+  scratch: &mut Vec<u8>,
+  scratch_start: usize,
 ) -> Result<DecodedString<'a>, QpackError> {
   let &b = input
     .get(*pos)
@@ -218,12 +332,21 @@ fn decode_string_bounded<'a>(
     .saturating_add(raw.len().wrapping_shr(1))
     .saturating_add(raw.len().wrapping_shr(3))
     .saturating_add(1);
-  let mut decoded = std::vec![0u8; est.min(budget)];
-  match huffman::decode(raw, &mut decoded) {
-    Ok(written) => {
-      decoded.truncate(written);
-      Ok(DecodedString::Owned(decoded))
-    }
+  let need = est.min(budget);
+  let Some(scratch_end) = scratch_start.checked_add(need) else {
+    return huffman::decoded_len(raw).map(|_| DecodedString::OverBudget);
+  };
+  if scratch.len() < scratch_end {
+    scratch.resize(scratch_end, 0);
+  }
+  let dst = scratch
+    .get_mut(scratch_start..scratch_end)
+    .ok_or(QpackError::BadInteger)?;
+  match huffman::decode(raw, dst) {
+    Ok(written) => Ok(DecodedString::Scratch {
+      start: scratch_start,
+      len: written,
+    }),
     Err(QpackError::Buffer(_)) => Ok(DecodedString::OverBudget),
     Err(err) => Err(err),
   }
@@ -251,7 +374,10 @@ pub(crate) fn decode_field_section_dynamic(
   if prefix.ric > table.insert_count() {
     return Err(DynamicDecodeError::Blocked(prefix.ric));
   }
-  decode_field_section_body(input, prefix, table, SectionLimits::DEFAULT, out)
+  let mut decoded = DecodedSection::new();
+  let ric = decode_field_section_body(input, prefix, table, SectionLimits::DEFAULT, &mut decoded)?;
+  decoded.copy_into_owned(out);
+  Ok(ric)
 }
 
 fn decode_field_section_body(
@@ -259,7 +385,7 @@ fn decode_field_section_body(
   prefix: DynamicPrefix,
   table: &DynamicTable,
   limits: SectionLimits,
-  out: &mut Vec<OwnedHeaderField>,
+  out: &mut DecodedSection,
 ) -> Result<u64, DynamicDecodeError> {
   out.clear();
   if input.len() < prefix.body_offset {
@@ -271,6 +397,12 @@ fn decode_field_section_body(
   let mut stream_err: Option<DynamicDecodeError> = None;
   let mut decoded_bytes = 0usize;
   let mut line_count = 0usize;
+  let DecodedSection {
+    names,
+    values,
+    lines,
+    huff_scratch,
+  } = out;
   while pos < input.len() {
     let &b = input
       .get(pos)
@@ -297,7 +429,9 @@ fn decode_field_section_body(
           name.as_bytes(),
           value.as_bytes(),
           false,
-          out,
+          names,
+          values,
+          lines,
           &mut decoded_bytes,
           &mut line_count,
           &mut stream_err,
@@ -311,7 +445,9 @@ fn decode_field_section_body(
           name_b,
           value_b,
           false,
-          out,
+          names,
+          values,
+          lines,
           &mut decoded_bytes,
           &mut line_count,
           &mut stream_err,
@@ -343,22 +479,26 @@ fn decode_field_section_body(
         decoded_bytes,
         ENTRY_OVERHEAD.saturating_add(name_bytes.len()),
       );
-      let val = decode_string_bounded(input, &mut pos, 7, 0x80, val_budget)
+      let val = decode_string_bounded(input, &mut pos, 7, 0x80, val_budget, huff_scratch, 0)
         .map_err(DynamicDecodeError::Protocol)?;
-      if let Some(val_bytes) = val.as_bytes() {
+      if let Some(val_bytes) = val.resolve(huff_scratch) {
         push_bytes_pair(
           limits,
           name_bytes,
           val_bytes,
           never_index,
-          out,
+          names,
+          values,
+          lines,
           &mut decoded_bytes,
           &mut line_count,
           &mut stream_err,
         );
       } else {
         stream_err.get_or_insert(DynamicDecodeError::LocalLimit);
-        out.clear();
+        names.clear();
+        values.clear();
+        lines.clear();
       }
     } else if b & 0x20 != 0 {
       // RFC 9204 §4.5.6: Literal Field Line With Literal Name (0 0 1 N H NameLen(3+)).
@@ -370,33 +510,47 @@ fn decode_field_section_body(
         decoded_bytes,
         ENTRY_OVERHEAD,
       );
-      let name = decode_string_bounded(input, &mut pos, 3, 0x08, name_budget)
+      let name = decode_string_bounded(input, &mut pos, 3, 0x08, name_budget, huff_scratch, 0)
         .map_err(DynamicDecodeError::Protocol)?;
-      let val_budget = name.as_bytes().and_then(|nb| {
+      let val_budget = name.decoded_len().and_then(|nlen| {
         remaining_string_budget(
           limits,
           stream_err.is_some(),
           line_count,
           decoded_bytes,
-          ENTRY_OVERHEAD.saturating_add(nb.len()),
+          ENTRY_OVERHEAD.saturating_add(nlen),
         )
       });
-      let val = decode_string_bounded(input, &mut pos, 7, 0x80, val_budget)
-        .map_err(DynamicDecodeError::Protocol)?;
-      if let (Some(name_bytes), Some(val_bytes)) = (name.as_bytes(), val.as_bytes()) {
+      let val = decode_string_bounded(
+        input,
+        &mut pos,
+        7,
+        0x80,
+        val_budget,
+        huff_scratch,
+        name.scratch_end(),
+      )
+      .map_err(DynamicDecodeError::Protocol)?;
+      if let (Some(name_bytes), Some(val_bytes)) =
+        (name.resolve(huff_scratch), val.resolve(huff_scratch))
+      {
         push_bytes_pair(
           limits,
           name_bytes,
           val_bytes,
           never_index,
-          out,
+          names,
+          values,
+          lines,
           &mut decoded_bytes,
           &mut line_count,
           &mut stream_err,
         );
       } else {
         stream_err.get_or_insert(DynamicDecodeError::LocalLimit);
-        out.clear();
+        names.clear();
+        values.clear();
+        lines.clear();
       }
     } else if b & 0x10 != 0 {
       // RFC 9204 §4.5.3: Indexed Field Line With Post-Base Index (0 0 0 1 Index(4+)).
@@ -410,7 +564,9 @@ fn decode_field_section_body(
         name_b,
         value_b,
         false,
-        out,
+        names,
+        values,
+        lines,
         &mut decoded_bytes,
         &mut line_count,
         &mut stream_err,
@@ -430,27 +586,33 @@ fn decode_field_section_body(
         decoded_bytes,
         ENTRY_OVERHEAD.saturating_add(name_b.len()),
       );
-      let val = decode_string_bounded(input, &mut pos, 7, 0x80, val_budget)
+      let val = decode_string_bounded(input, &mut pos, 7, 0x80, val_budget, huff_scratch, 0)
         .map_err(DynamicDecodeError::Protocol)?;
-      if let Some(val_bytes) = val.as_bytes() {
+      if let Some(val_bytes) = val.resolve(huff_scratch) {
         push_bytes_pair(
           limits,
           name_b,
           val_bytes,
           never_index,
-          out,
+          names,
+          values,
+          lines,
           &mut decoded_bytes,
           &mut line_count,
           &mut stream_err,
         );
       } else {
         stream_err.get_or_insert(DynamicDecodeError::LocalLimit);
-        out.clear();
+        names.clear();
+        values.clear();
+        lines.clear();
       }
     }
   }
   if let Some(err) = stream_err {
-    out.clear();
+    names.clear();
+    values.clear();
+    lines.clear();
     return Err(err);
   }
   Ok(prefix.ric)
@@ -462,7 +624,9 @@ fn push_bytes_pair(
   name_b: &[u8],
   value_b: &[u8],
   never_index: bool,
-  out: &mut Vec<OwnedHeaderField>,
+  names: &mut std::string::String,
+  values: &mut Vec<u8>,
+  lines: &mut Vec<DecodedField>,
   decoded_bytes: &mut usize,
   line_count: &mut usize,
   stream_err: &mut Option<DynamicDecodeError>,
@@ -472,33 +636,53 @@ fn push_bytes_pair(
   }
   let Some(next_lines) = line_count.checked_add(1) else {
     *stream_err = Some(DynamicDecodeError::LocalLimit);
-    out.clear();
+    names.clear();
+    values.clear();
+    lines.clear();
     return;
   };
   let Some(cost) = entry_size(name_b.len(), value_b.len()) else {
     *stream_err = Some(DynamicDecodeError::LocalLimit);
-    out.clear();
+    names.clear();
+    values.clear();
+    lines.clear();
     return;
   };
   let Some(next_bytes) = decoded_bytes.checked_add(cost) else {
     *stream_err = Some(DynamicDecodeError::LocalLimit);
-    out.clear();
+    names.clear();
+    values.clear();
+    lines.clear();
     return;
   };
   if next_lines > limits.lines || next_bytes > limits.bytes {
     *stream_err = Some(DynamicDecodeError::LocalLimit);
-    out.clear();
+    names.clear();
+    values.clear();
+    lines.clear();
     return;
   }
   match core::str::from_utf8(name_b) {
     Ok(n) => {
       *line_count = next_lines;
       *decoded_bytes = next_bytes;
-      out.push(OwnedHeaderField::new(n, value_b, never_index));
+      let name_start = names.len();
+      names.push_str(n);
+      let value_start = values.len();
+      values.extend_from_slice(value_b);
+      lines.push(DecodedField {
+        name_start,
+        name_len: n.len(),
+        value_start,
+        value_len: value_b.len(),
+        never_index,
+      });
     }
     Err(_) => {
       *stream_err = Some(DynamicDecodeError::InvalidFieldName);
-      out.clear();
+      names.clear();
+      values.clear();
+      lines.clear();
     }
   }
 }
@@ -1935,8 +2119,12 @@ impl QpackDecoder {
       return Err(DynamicDecodeError::Blocked(existing.ric));
     }
     let pre_parsed = self.take_ready(stream_id);
-    match self.decode_section_replayed(stream_id, input, pre_parsed, out) {
-      Ok(()) => Ok(()),
+    let mut decoded = DecodedSection::new();
+    match self.decode_section_replayed(stream_id, input, pre_parsed, &mut decoded) {
+      Ok(()) => {
+        decoded.copy_into_owned(out);
+        Ok(())
+      }
       Err(DynamicDecodeError::Blocked(ric)) => match self.park_blocked(stream_id, ric) {
         Ok(()) => Err(DynamicDecodeError::Blocked(ric)),
         Err(H3Error::QpackDecompressionFailed) => {
@@ -1947,7 +2135,10 @@ impl QpackDecoder {
         }
         Err(_) => Err(DynamicDecodeError::LocalLimit),
       },
-      Err(e) => Err(e),
+      Err(e) => {
+        out.clear();
+        Err(e)
+      }
     }
   }
 
@@ -1960,7 +2151,7 @@ impl QpackDecoder {
     stream_id: StreamId,
     input: &[u8],
     pre_parsed: Option<DynamicPrefix>,
-    out: &mut Vec<OwnedHeaderField>,
+    out: &mut DecodedSection,
   ) -> Result<(), DynamicDecodeError> {
     if self.failed.is_some() {
       out.clear();
@@ -1993,8 +2184,16 @@ impl QpackDecoder {
       }
     };
     if ric > 0 {
-      let mut tmp = Vec::with_capacity(10);
-      if push_section_ack(&mut tmp, stream_id).is_err() || !self.out.extend(&tmp) {
+      let mut buf = [0u8; 10];
+      let Ok(len) = encode_int(&mut buf, 0, stream_id.get(), 7, 0x80) else {
+        out.clear();
+        return Err(DynamicDecodeError::LocalLimit);
+      };
+      let Some(encoded) = buf.get(..len) else {
+        out.clear();
+        return Err(DynamicDecodeError::LocalLimit);
+      };
+      if !self.out.extend(encoded) {
         out.clear();
         return Err(DynamicDecodeError::LocalLimit);
       }
@@ -2017,9 +2216,11 @@ impl QpackDecoder {
     }
     self.pending_unblocked.retain(|&sid| sid != id);
     if self.table.max_capacity() > 0 {
-      let mut tmp = Vec::with_capacity(10);
-      push_stream_cancellation(&mut tmp, id).map_err(|_| H3Error::QpackDecoderStreamError)?;
-      if !self.out.extend(&tmp) {
+      let mut buf = [0u8; 10];
+      let len =
+        encode_int(&mut buf, 0, id.get(), 6, 0x40).map_err(|_| H3Error::QpackDecoderStreamError)?;
+      let encoded = buf.get(..len).ok_or(H3Error::QpackDecoderStreamError)?;
+      if !self.out.extend(encoded) {
         return Err(H3Error::ExcessiveLoad);
       }
       self.maybe_emit_insert_count_increment()?;
@@ -2044,9 +2245,11 @@ impl QpackDecoder {
       return Ok(());
     }
     let delta = ic.saturating_sub(self.decoder_known_received);
-    let mut tmp = Vec::with_capacity(10);
-    push_insert_count_increment(&mut tmp, delta).map_err(|_| H3Error::QpackEncoderStreamError)?;
-    if !self.out.extend(&tmp) {
+    let mut buf = [0u8; 10];
+    let len =
+      encode_int(&mut buf, 0, delta, 6, 0x00).map_err(|_| H3Error::QpackEncoderStreamError)?;
+    let encoded = buf.get(..len).ok_or(H3Error::QpackEncoderStreamError)?;
+    if !self.out.extend(encoded) {
       return Err(H3Error::ExcessiveLoad);
     }
     self.decoder_known_received = ic;
@@ -2103,9 +2306,9 @@ fn apply_encoder_instruction(
 pub(crate) struct DynamicQpack {
   pub(crate) encoder: QpackEncoder,
   pub(crate) decoder: QpackDecoder,
-  /// Transient buffer holding the decoded UTF-8 field lines of the most recent
-  /// dynamically decoded HEADERS / PUSH_PROMISE section.
-  pub(crate) decoded: Vec<OwnedHeaderField>,
+  /// Transient reusable buffer holding the decoded UTF-8 field lines of the
+  /// most recent dynamically decoded HEADERS / PUSH_PROMISE section.
+  pub(crate) decoded: DecodedSection,
   /// Round-robin cursor (`0..4`) across stalled transmit channels
   /// (`GoAway`, `QpackEnc`, `QpackDec`, `Ring`) so no stalled stream starves
   /// independent writable streams.
@@ -2136,7 +2339,7 @@ impl DynamicQpack {
     Self {
       encoder: QpackEncoder::new(encoder_max_table_capacity),
       decoder,
-      decoded: Vec::new(),
+      decoded: DecodedSection::new(),
       stall_rr: 0,
       qpack_tx_streak: 0,
       qpack_enc_streak: 0,

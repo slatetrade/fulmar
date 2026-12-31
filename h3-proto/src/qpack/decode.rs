@@ -341,7 +341,7 @@ enum FieldLinesInner<'a> {
   },
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   Dynamic {
-    lines: &'a [super::OwnedHeaderField],
+    section: &'a super::DecodedSection,
     index: usize,
   },
 }
@@ -389,24 +389,24 @@ impl FieldLines<'_> {
         index,
       } => next_cached(input, scratch, lines, index),
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-      FieldLinesInner::Dynamic { lines, index } => next_dynamic(lines, index),
+      FieldLinesInner::Dynamic { section, index } => next_dynamic(section, index),
     }
   }
 }
 
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 fn next_dynamic<'a>(
-  lines: &'a [super::OwnedHeaderField],
+  section: &'a super::DecodedSection,
   index: &mut usize,
 ) -> Result<Option<Pair<'a>>, QpackError> {
-  let Some(field) = lines.get(*index) else {
+  let Some((name, value, never_index)) = section.get(*index) else {
     return Ok(None);
   };
   *index = index.saturating_add(1);
   Ok(Some(Pair {
-    name: field.name.as_str(),
-    value: field.value.as_slice(),
-    never_index: field.never_index,
+    name,
+    value,
+    never_index,
   }))
 }
 
@@ -1106,12 +1106,12 @@ pub(crate) fn field_lines_from_cache<'a>(
   }
 }
 
-/// Constructs a [`FieldLines`] lending iterator over a slice of dynamically
-/// decoded field lines.
+/// Constructs a [`FieldLines`] lending iterator over a dynamically decoded
+/// field-section buffer.
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-pub(crate) fn field_lines_from_dynamic<'a>(lines: &'a [super::OwnedHeaderField]) -> FieldLines<'a> {
+pub(crate) fn field_lines_from_dynamic<'a>(section: &'a super::DecodedSection) -> FieldLines<'a> {
   FieldLines {
-    inner: FieldLinesInner::Dynamic { lines, index: 0 },
+    inner: FieldLinesInner::Dynamic { section, index: 0 },
   }
 }
 
