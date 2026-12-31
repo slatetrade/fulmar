@@ -135,10 +135,17 @@ impl<U: Udp> H3<U> {
   /// A dial that its caller polls, inside of the runtime: the driver of the connection that wins
   /// is spawned there.
   pub fn dial(&self, to: &Origin) -> Dialing<U> {
+    self.dial_at(to, to.port())
+  }
+
+  /// [`dial`](Self::dial) to another UDP port of the same host. The name in TLS and the
+  /// certificate stay the origin's (RFC 7838 §2.1, §2.3).
+  pub fn dial_at(&self, to: &Origin, port: u16) -> Dialing<U> {
     Dialing {
       state: DialingState::Init {
         inner: Arc::clone(&self.inner),
         to: to.clone(),
+        port,
       },
       heard: false,
     }
@@ -192,6 +199,7 @@ enum DialingState<U: Udp> {
   Init {
     inner: Arc<H3Inner<U>>,
     to: Origin,
+    port: u16,
   },
   Resolving {
     inner: Arc<H3Inner<U>>,
@@ -319,11 +327,12 @@ impl<U: Udp> Future for Dialing<U> {
     loop {
       match &mut this.state {
         DialingState::Init { .. } => {
-          let DialingState::Init { inner, to } = mem::replace(&mut this.state, DialingState::Done)
+          let DialingState::Init { inner, to, port } =
+            mem::replace(&mut this.state, DialingState::Done)
           else {
             return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed)));
           };
-          if !to.is_tls() {
+          if !to.is_tls() || port == 0 {
             return Poll::Ready(Err(Error::new(
               ErrorKind::InvalidMessage,
               RetryClass::Unprocessed,
@@ -342,11 +351,7 @@ impl<U: Udp> Future for Dialing<U> {
             )));
           }
           if let Ok(ip) = to.host().parse::<IpAddr>() {
-            match start_racing(
-              inner,
-              to.host().to_owned(),
-              vec![SocketAddr::new(ip, to.port())],
-            ) {
+            match start_racing(inner, to.host().to_owned(), vec![SocketAddr::new(ip, port)]) {
               Ok(next_state) => {
                 this.state = next_state;
               }
@@ -354,7 +359,7 @@ impl<U: Udp> Future for Dialing<U> {
             }
           } else {
             let now = LazyTimer::<U::Runtime>::now();
-            let fut = inner.resolver.resolve(to.host(), to.port());
+            let fut = inner.resolver.resolve(to.host(), port);
             let deadline = inner.resolve_timeout.and_then(|d| now.checked_add(d));
             this.state = DialingState::Resolving {
               inner,
