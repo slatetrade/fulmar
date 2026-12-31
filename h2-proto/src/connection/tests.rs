@@ -5663,3 +5663,314 @@ mod known_fields {
     }
   }
 }
+
+#[test]
+fn settings_param_count_cap_closes_connection_with_enhance_your_calm() {
+  use crate::frame::{RawFrame, SETTING_MAX_CONCURRENT_STREAMS, Setting, decode_frame};
+
+  // Default cap is 64: 64 parameters succeed, 65 end the connection with ENHANCE_YOUR_CALM.
+  {
+    let (_client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+    let ok_params = vec![Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 100); 64];
+    let mut ok_frame = vec![0u8; FRAME_HEADER_LEN + 64 * 6];
+    let ok_len = encode_settings_params(&ok_params, &mut ok_frame).expect("encode 64");
+    assert_eq!(server.handle_bytes(&ok_frame[..ok_len], |_| {}), Ok(ok_len));
+    assert!(!server.is_closed());
+    let _ = drain_tx(&mut server, usize::MAX);
+
+    let bad_params = vec![Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 100); 65];
+    let mut bad_frame = vec![0u8; FRAME_HEADER_LEN + 65 * 6];
+    let bad_len = encode_settings_params(&bad_params, &mut bad_frame).expect("encode 65");
+    assert_eq!(
+      server.handle_bytes(&bad_frame[..bad_len], |_| {}),
+      Err(Error::Protocol(H2Error::EnhanceYourCalm))
+    );
+    assert!(server.is_closed());
+    assert_eq!(server.fatal_error(), Some(H2Error::EnhanceYourCalm));
+
+    let wire = drain_tx(&mut server, usize::MAX);
+    let (_, raw) = decode_frame(&wire, DEFAULT_MAX_FRAME_SIZE).expect("goaway");
+    let RawFrame::GoAway(ga) = raw else {
+      panic!("expected GOAWAY, got {raw:?}");
+    };
+    assert_eq!(ga.error_code(), H2Error::EnhanceYourCalm);
+  }
+
+  // Explicit custom cap via `Limits::with_max_settings_params_per_frame`.
+  {
+    let s_limits = Limits::for_server().with_max_settings_params_per_frame(10);
+    assert_eq!(s_limits.max_settings_params_per_frame(), 10);
+    let (_client, mut server) = handshake_pair(Limits::for_client(), s_limits, 4096);
+
+    let ok_params = [Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 64); 10];
+    let mut ok_frame = [0u8; FRAME_HEADER_LEN + 10 * 6];
+    let ok_len = encode_settings_params(&ok_params, &mut ok_frame).expect("encode 10");
+    assert_eq!(server.handle_bytes(&ok_frame[..ok_len], |_| {}), Ok(ok_len));
+    assert!(!server.is_closed());
+    let _ = drain_tx(&mut server, usize::MAX);
+
+    let bad_params = [Setting::new(SETTING_MAX_CONCURRENT_STREAMS, 64); 11];
+    let mut bad_frame = [0u8; FRAME_HEADER_LEN + 11 * 6];
+    let bad_len = encode_settings_params(&bad_params, &mut bad_frame).expect("encode 11");
+    assert_eq!(
+      server.handle_bytes(&bad_frame[..bad_len], |_| {}),
+      Err(Error::Protocol(H2Error::EnhanceYourCalm))
+    );
+    assert!(server.is_closed());
+    assert_eq!(server.fatal_error(), Some(H2Error::EnhanceYourCalm));
+
+    let wire = drain_tx(&mut server, usize::MAX);
+    let (_, raw) = decode_frame(&wire, DEFAULT_MAX_FRAME_SIZE).expect("goaway");
+    let RawFrame::GoAway(ga) = raw else {
+      panic!("expected GOAWAY, got {raw:?}");
+    };
+    assert_eq!(ga.error_code(), H2Error::EnhanceYourCalm);
+  }
+}
+
+#[test]
+fn connection_hpack_header_list_overrun_ends_with_enhance_your_calm() {
+  use crate::{
+    frame::{RawFrame, decode_frame},
+    hpack::IndexingPolicy,
+  };
+
+  const MAX_LIST: u32 = 256;
+
+  // Builds a small compressed HPACK block (< 250 octets) whose decoded header-list size exceeds
+  // `4 * MAX_LIST = 1024` octets by indexing one 200-octet field and referencing it six times.
+  fn build_overrun_block(prefix: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut enc = HpackEncoder::new(4096);
+    let mut block = Vec::new();
+    for &(name, value) in prefix {
+      enc
+        .encode_field_vec(name, value, IndexingPolicy::WithoutIndexing, &mut block)
+        .expect("encode prefix");
+    }
+    let big_val = [b'a'; 200];
+    enc
+      .encode_field_vec(b"x-big", &big_val, IndexingPolicy::Index, &mut block)
+      .expect("insert dynamic entry");
+    for _ in 0..5 {
+      // Dynamic index 62 -> single wire byte 0xbe, adding 5 + 200 + 32 = 237 decoded octets each.
+      block.push(0x80 | 62);
+    }
+    assert!(block.len() < (MAX_LIST as usize) * 4);
+    block
+  }
+
+  let req_prefix: [(&[u8], &[u8]); 4] = [
+    (b":method", b"GET"),
+    (b":scheme", b"https"),
+    (b":authority", b"example.com"),
+    (b":path", b"/overrun"),
+  ];
+  let resp_prefix: [(&[u8], &[u8]); 1] = [(b":status", b"200")];
+
+  // 1. Server `NewPeerRequest` plan: > 4x max_header_list_size closes with ENHANCE_YOUR_CALM.
+  {
+    let s_limits = Limits::for_server().with_max_header_list_size(MAX_LIST);
+    let (_client, mut server) = handshake_pair(Limits::for_client(), s_limits, 4096);
+    let block = build_overrun_block(&req_prefix);
+    let mut frame = vec![0u8; FRAME_HEADER_LEN + block.len()];
+    let n = encode_headers(
+      StreamId::new(1).expect("sid"),
+      &block,
+      true,
+      true,
+      None,
+      &mut frame,
+    )
+    .expect("encode HEADERS");
+    let mut cap = Captured::default();
+    assert_eq!(
+      server.handle_bytes(&frame[..n], |item| cap.push_item(item)),
+      Err(Error::Protocol(H2Error::EnhanceYourCalm))
+    );
+    assert!(server.is_closed());
+    assert_eq!(server.fatal_error(), Some(H2Error::EnhanceYourCalm));
+    assert!(cap.too_large.is_empty());
+
+    let wire = drain_tx(&mut server, usize::MAX);
+    let (_, raw) = decode_frame(&wire, DEFAULT_MAX_FRAME_SIZE).expect("goaway");
+    let RawFrame::GoAway(ga) = raw else {
+      panic!("expected GOAWAY, got {raw:?}");
+    };
+    assert_eq!(ga.error_code(), H2Error::EnhanceYourCalm);
+  }
+
+  // 2. Client `Existing` response plan: > 4x max_header_list_size closes with ENHANCE_YOUR_CALM.
+  {
+    let c_limits = Limits::for_client().with_max_header_list_size(MAX_LIST);
+    let (mut client, mut server) = handshake_pair(c_limits, Limits::for_server(), 4096);
+    let sid = client.send_request(&GET_REQ, true).expect("send_request");
+    let mut cap = Captured::default();
+    pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("deliver req");
+
+    let block = build_overrun_block(&resp_prefix);
+    let mut frame = vec![0u8; FRAME_HEADER_LEN + block.len()];
+    let n = encode_headers(sid, &block, true, true, None, &mut frame).expect("encode HEADERS");
+    assert_eq!(
+      client.handle_bytes(&frame[..n], |item| cap.push_item(item)),
+      Err(Error::Protocol(H2Error::EnhanceYourCalm))
+    );
+    assert!(client.is_closed());
+    assert_eq!(client.fatal_error(), Some(H2Error::EnhanceYourCalm));
+
+    let wire = drain_tx(&mut client, usize::MAX);
+    let (_, raw) = decode_frame(&wire, DEFAULT_MAX_FRAME_SIZE).expect("goaway");
+    let RawFrame::GoAway(ga) = raw else {
+      panic!("expected GOAWAY, got {raw:?}");
+    };
+    assert_eq!(ga.error_code(), H2Error::EnhanceYourCalm);
+  }
+
+  // 3. Server `Discard` plan (trailing HEADERS after local reset) also catches > 4x overrun.
+  {
+    let s_limits = Limits::for_server().with_max_header_list_size(MAX_LIST);
+    let (mut client, mut server) = handshake_pair(Limits::for_client(), s_limits, 4096);
+    let sid = client.send_request(&POST_REQ, false).expect("send_request");
+    let mut cap = Captured::default();
+    pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("deliver req");
+    server.reset_stream(sid, H2Error::Cancel).expect("reset");
+    let _ = drain_tx(&mut server, usize::MAX);
+
+    let block = build_overrun_block(&[]);
+    let mut frame = vec![0u8; FRAME_HEADER_LEN + block.len()];
+    let n = encode_headers(sid, &block, true, true, None, &mut frame).expect("encode trailers");
+    assert_eq!(
+      server.handle_bytes(&frame[..n], |item| cap.push_item(item)),
+      Err(Error::Protocol(H2Error::EnhanceYourCalm))
+    );
+    assert!(server.is_closed());
+    assert_eq!(server.fatal_error(), Some(H2Error::EnhanceYourCalm));
+  }
+}
+
+#[test]
+fn failing_headers_supplier_rolls_back_hpack_and_sends_nothing() {
+  struct FailingHeaders<'a> {
+    fields: &'a [(&'a [u8], &'a [u8])],
+  }
+
+  impl Headers for FailingHeaders<'_> {
+    fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), Error> {
+      for &(name, value) in self.fields {
+        f(HeaderField::new(name, value));
+      }
+      Err(Error::InvalidState("supplier aborted"))
+    }
+  }
+
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  let mut cap = Captured::default();
+
+  // 1. Failing `send_request` emits novel dynamic-table fields then aborts: nothing queued,
+  //    stream ID not consumed, and HPACK encoder rolls back so the next request stays in sync.
+  let bad_req = FailingHeaders {
+    fields: &[
+      (b":method", b"POST"),
+      (b":scheme", b"https"),
+      (b":authority", b"example.com"),
+      (b":path", b"/aborted"),
+      (b"x-undo-req-a", b"value-alpha-123456"),
+      (b"x-undo-req-b", b"value-beta-789012"),
+    ],
+  };
+  assert_eq!(
+    client.send_request(&bad_req, false),
+    Err(Error::InvalidState("supplier aborted"))
+  );
+  assert!(client.poll_transmit().is_none());
+  assert_eq!(client.active_local_streams(), 0);
+  assert_eq!(client.last_local_stream_id(), StreamId::ZERO);
+
+  // Follow with a valid request carrying the same custom fields: if undo had failed, the encoder
+  // would reference evicted/unseen dynamic entries and the server would hit COMPRESSION_ERROR.
+  let good_req: [(&str, &str); 6] = [
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/ok"),
+    ("x-undo-req-a", "value-alpha-123456"),
+    ("x-undo-req-b", "value-beta-789012"),
+  ];
+  let sid = client.send_request(&good_req, true).expect("valid request");
+  assert_eq!(sid.get(), 1);
+  pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("server decodes valid request");
+  assert_eq!(cap.headers.len(), 1);
+  assert_eq!(cap.headers[0].stream_id, sid);
+  assert!(
+    cap.headers[0]
+      .fields
+      .iter()
+      .any(|(n, v)| n == b"x-undo-req-a" && v == b"value-alpha-123456")
+  );
+  cap.headers.clear();
+
+  // 2. Failing `send_response`: nothing queued, stream still open, HPACK stays in sync.
+  let bad_resp = FailingHeaders {
+    fields: &[
+      (b":status", b"200"),
+      (b"x-undo-resp-a", b"resp-alpha-123456"),
+      (b"x-undo-resp-b", b"resp-beta-789012"),
+    ],
+  };
+  assert_eq!(
+    server.send_response(sid, &bad_resp, true),
+    Err(Error::InvalidState("supplier aborted"))
+  );
+  assert!(server.poll_transmit().is_none());
+  assert_eq!(
+    server.stream(sid).expect("stream still open").state(),
+    StreamState::HalfClosedRemote
+  );
+
+  let good_resp: [(&str, &str); 3] = [
+    (":status", "200"),
+    ("x-undo-resp-a", "resp-alpha-123456"),
+    ("x-undo-resp-b", "resp-beta-789012"),
+  ];
+  server
+    .send_response(sid, &good_resp, false)
+    .expect("valid response");
+  pump(&mut server, &mut client, 4096, 4096, &mut cap).expect("client decodes valid response");
+  assert_eq!(cap.headers.len(), 1);
+  assert!(
+    cap.headers[0]
+      .fields
+      .iter()
+      .any(|(n, v)| n == b"x-undo-resp-a" && v == b"resp-alpha-123456")
+  );
+  cap.headers.clear();
+
+  // 3. Failing `send_trailers`: nothing queued, stream still open, HPACK stays in sync.
+  let bad_trailers = FailingHeaders {
+    fields: &[
+      (b"x-undo-tr-a", b"trailer-alpha-123456"),
+      (b"x-undo-tr-b", b"trailer-beta-789012"),
+    ],
+  };
+  assert_eq!(
+    server.send_trailers(sid, &bad_trailers),
+    Err(Error::InvalidState("supplier aborted"))
+  );
+  assert!(server.poll_transmit().is_none());
+
+  let good_trailers: [(&str, &str); 2] = [
+    ("x-undo-tr-a", "trailer-alpha-123456"),
+    ("x-undo-tr-b", "trailer-beta-789012"),
+  ];
+  server
+    .send_trailers(sid, &good_trailers)
+    .expect("valid trailers");
+  pump(&mut server, &mut client, 4096, 4096, &mut cap).expect("client decodes valid trailers");
+  assert_eq!(cap.headers.len(), 1);
+  assert!(cap.headers[0].is_trailers);
+  assert!(
+    cap.headers[0]
+      .fields
+      .iter()
+      .any(|(n, v)| n == b"x-undo-tr-a" && v == b"trailer-alpha-123456")
+  );
+}

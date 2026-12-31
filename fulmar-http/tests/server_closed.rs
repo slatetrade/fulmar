@@ -459,3 +459,321 @@ async fn omitted_writers_finish_http2() {
     }
   }
 }
+
+#[tokio::test]
+async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
+  use agnostic_net::TcpStream as _;
+  use fulmar_h1::{ClientConnection as H1ClientConnection, ClientOptions as H1ClientOptions};
+  use fulmar_http::{Bytes, ConnectInfo, ErrorKind, Fields, Request};
+  use fulmar_net::NetStream;
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+      .await
+      .unwrap();
+  let addr = listener.local_addr().unwrap();
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+  let srv = tokio::spawn(async move {
+    // 1. Exact(5) overrun + empty send no-op.
+    {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      let mut w = resp
+        .start(
+          Response::new(StatusCode::OK).map_body(|_| ()),
+          BodyLength::Exact(5),
+        )
+        .await
+        .unwrap();
+      w.send(Bytes::new())
+        .await
+        .expect("empty send must be a no-op");
+      w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
+      let err = w
+        .send(Bytes::from(b"def".to_vec()))
+        .await
+        .expect_err("writing past Exact(5) must fail");
+      assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    }
+
+    // 2. Exact(5) underrun on finish.
+    {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      let mut w = resp
+        .start(
+          Response::new(StatusCode::OK).map_body(|_| ()),
+          BodyLength::Exact(5),
+        )
+        .await
+        .unwrap();
+      w.send(Bytes::from(b"ab".to_vec())).await.unwrap();
+      let err = w
+        .finish(None)
+        .await
+        .expect_err("finishing Exact(5) after 2 bytes must fail");
+      assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    }
+
+    // 3. Unknown length + empty send + trailers.
+    {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      let mut w = resp
+        .start(
+          Response::new(StatusCode::OK).map_body(|_| ()),
+          BodyLength::Unknown,
+        )
+        .await
+        .unwrap();
+      w.send(Bytes::new()).await.unwrap();
+      w.send(Bytes::from(b"hello ".to_vec())).await.unwrap();
+      w.send(Bytes::from(b"world".to_vec())).await.unwrap();
+      let mut trailers = Fields::new();
+      trailers.append("x-checksum", "ok").unwrap();
+      w.finish(Some(&trailers)).await.unwrap();
+    }
+
+    // 4 & 5. Drop mid-body cuts the response for both Exact(10) and Unknown.
+    for length in [BodyLength::Exact(10), BodyLength::Unknown] {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      let mut w = resp
+        .start(Response::new(StatusCode::OK).map_body(|_| ()), length)
+        .await
+        .unwrap();
+      w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
+      drop(w);
+    }
+  });
+
+  // Clients 1 & 2 (overrun / underrun): response body must fail rather than look complete.
+  for path in ["/overrun", "/underrun"] {
+    let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+      .await
+      .unwrap();
+    let mut conn = H1ClientConnection::<TokioNet>::new(
+      NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
+      &H1ClientOptions::new(),
+    );
+    let resp = conn
+      .send_request(Request::get(&format!("http://127.0.0.1:{}{path}", addr.port())).unwrap())
+      .await
+      .unwrap();
+    assert!(
+      resp.into_body().collect(1024).await.is_err(),
+      "{path}: truncated body must fail on client"
+    );
+  }
+
+  // Client 3: full body + trailer delivered.
+  {
+    let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+      .await
+      .unwrap();
+    let mut conn = H1ClientConnection::<TokioNet>::new(
+      NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
+      &H1ClientOptions::new(),
+    );
+    let resp = conn
+      .send_request(Request::get(&format!("http://127.0.0.1:{}/trailers", addr.port())).unwrap())
+      .await
+      .unwrap();
+    let mut body = resp.into_body();
+    let mut out = Vec::new();
+    while let Some(chunk) = body.data().await {
+      out.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(out, b"hello world");
+    let trailers = body.trailers().expect("trailers must arrive over HTTP/1.1");
+    assert_eq!(trailers.get("x-checksum"), Some(b"ok".as_slice()));
+  }
+
+  // Clients 4 & 5: dropped BodyWriter cuts response (client must see error).
+  for path in ["/drop-exact", "/drop-unknown"] {
+    let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+      .await
+      .unwrap();
+    let mut conn = H1ClientConnection::<TokioNet>::new(
+      NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
+      &H1ClientOptions::new(),
+    );
+    let resp = conn
+      .send_request(Request::get(&format!("http://127.0.0.1:{}{path}", addr.port())).unwrap())
+      .await
+      .unwrap();
+    assert!(
+      resp.into_body().collect(1024).await.is_err(),
+      "{path}: dropped BodyWriter must fail on client"
+    );
+  }
+
+  srv.await.unwrap();
+}
+
+#[cfg(feature = "h2")]
+#[tokio::test]
+async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http2() {
+  use agnostic_net::TcpStream as _;
+  use fulmar_h2::{ClientConnection as H2ClientConnection, Options as H2Options};
+  use fulmar_http::{Bytes, ConnectInfo, ErrorKind, Fields, Request};
+  use fulmar_net::NetStream;
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+      .await
+      .unwrap();
+  let addr = listener.local_addr().unwrap();
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+  let srv = tokio::spawn(async move {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+    let mut handlers = Vec::new();
+    while let Some(ex) = conn.next_request().await.unwrap() {
+      let path = ex.request().head().path().to_owned();
+      handlers.push(tokio::spawn(async move {
+        let (_req, resp) = ex.into_parts();
+        match path.as_str() {
+          "/overrun" => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Exact(5),
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::new())
+              .await
+              .expect("empty send must be a no-op");
+            w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
+            let err = w
+              .send(Bytes::from(b"def".to_vec()))
+              .await
+              .expect_err("overrun past BodyLength::Exact(5) must fail");
+            assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+            assert!(
+              w.finish(None).await.is_err(),
+              "finish after overrun must also fail"
+            );
+          }
+          "/underrun" => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Exact(5),
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::from(b"ab".to_vec())).await.unwrap();
+            let err = w
+              .finish(None)
+              .await
+              .expect_err("underrun below BodyLength::Exact(5) must fail");
+            assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+          }
+          "/trailers" => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Unknown,
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::new())
+              .await
+              .expect("empty send must be a no-op");
+            w.send(Bytes::from(b"hello ".to_vec())).await.unwrap();
+            w.send(Bytes::from(b"world".to_vec())).await.unwrap();
+            let mut trailers = Fields::new();
+            trailers.append("x-checksum", "ok").unwrap();
+            w.finish(Some(&trailers)).await.unwrap();
+          }
+          "/drop-exact" => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Exact(10),
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
+            drop(w);
+          }
+          "/drop-unknown" => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Unknown,
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
+            drop(w);
+          }
+          other => panic!("unexpected path {other}"),
+        }
+      }));
+    }
+    for h in handlers {
+      h.await.unwrap();
+    }
+  });
+
+  let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+    .await
+    .unwrap();
+  let (client, driver) = H2ClientConnection::new::<TokioNet>(
+    NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
+    &H2Options::client(),
+  )
+  .unwrap();
+  let drv = tokio::spawn(driver);
+
+  // Overrun, underrun, drop-exact, drop-unknown: client must see an error (either reset before
+  // send_request finishes, or error while reading the response body).
+  for path in ["/overrun", "/underrun", "/drop-exact", "/drop-unknown"] {
+    match client
+      .send_request(Request::get(&format!("http://127.0.0.1:{}{path}", addr.port())).unwrap())
+      .await
+    {
+      Err(_) => {}
+      Ok(resp) => {
+        assert!(
+          resp.into_body().collect(1024).await.is_err(),
+          "{path}: truncated/aborted H2 BodyWriter must fail on client"
+        );
+      }
+    }
+  }
+
+  // Trailers + empty send no-op.
+  {
+    let resp = client
+      .send_request(Request::get(&format!("http://127.0.0.1:{}/trailers", addr.port())).unwrap())
+      .await
+      .unwrap();
+    let mut body = resp.into_body();
+    let mut out = Vec::new();
+    while let Some(chunk) = body.data().await {
+      out.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(out, b"hello world");
+    let trailers = body.trailers().expect("trailers must arrive over HTTP/2");
+    assert_eq!(trailers.get("x-checksum"), Some(b"ok".as_slice()));
+  }
+
+  client.shutdown();
+  drop(client);
+  drv.await.unwrap().unwrap();
+  srv.await.unwrap();
+}
