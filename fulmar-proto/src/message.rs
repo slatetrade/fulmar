@@ -223,6 +223,8 @@ impl Request {
   ///
   /// The second copy is the work of `fulmar-http`. Over a connection of `fulmar-h3` alone nobody
   /// sends it, and a 425 (Too Early) is yours to repeat.
+  ///
+  /// An answer to the first copy says nothing about TLS in its [`info`](Response::info).
   #[must_use]
   pub fn with_early_data(mut self, yes: bool) -> Self {
     self.options.early_data = yes;
