@@ -31,6 +31,18 @@ input that the framer yields. Apart from the scratch that part heads are kept in
 when the caller's inputs are separate buffers, the reader holds a small fixed
 state and nothing that grows with the body.
 
+## What it does not do
+
+- It reads `multipart/form-data` bodies only; it does not encode or serialize
+  multipart forms.
+- It owns no sockets, files, clocks, threads, or async runtime.
+- It does not decode `Content-Transfer-Encoding`, does not parse arbitrary
+  extension headers beyond `Content-Disposition`, `Content-Type`, and
+  `Content-Transfer-Encoding`, and does not sanitize untrusted filenames for
+  filesystem paths or response headers.
+- It is an origin parser, not a proxy or WAF filter in front of a different
+  downstream multipart parser.
+
 ## What it reads
 
 **The form.** A reader is built from the request's `Content-Type` value, or
