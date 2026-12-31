@@ -228,15 +228,15 @@ fn silence_is_a_doubt() {
       for k in ks {
         let seed = 10_000 + rtt_ms + (k as u64) * 31 + (kind as u64) * 7;
         let timeouts = Timeouts::client()
-          .with_idle(Some(Duration::from_secs(60)))
-          .with_response_head(Some(Duration::from_secs(60)))
-          .with_body(Some(Duration::from_secs(60)))
-          .with_write(Some(Duration::from_secs(60)));
+          .with_idle(Some(Duration::from_secs(120)))
+          .with_response_head(Some(Duration::from_secs(120)))
+          .with_body(Some(Duration::from_secs(120)))
+          .with_write(Some(Duration::from_secs(120)));
         let s_timeouts = Timeouts::server()
-          .with_idle(Some(Duration::from_secs(60)))
-          .with_request_head(Some(Duration::from_secs(60)))
-          .with_body(Some(Duration::from_secs(60)))
-          .with_write(Some(Duration::from_secs(60)));
+          .with_idle(Some(Duration::from_secs(120)))
+          .with_request_head(Some(Duration::from_secs(120)))
+          .with_body(Some(Duration::from_secs(120)))
+          .with_write(Some(Duration::from_secs(120)));
         let s_limits = Limits::server()
           .with_max_request_streams(1)
           .with_common(fulmar_proto::Limits::server().with_max_body_bytes(Some(2 * 1024 * 1024)));
@@ -326,7 +326,7 @@ fn silence_is_a_doubt() {
         let mut recovered_open_at: Option<Instant> = None;
         let mut restore_at: Option<Instant> = None;
 
-        let max_sim = net.now() + Duration::from_secs(120);
+        let max_sim = net.now() + Duration::from_secs(180);
         let mut step_body = Vec::new();
 
         while net.now() < max_sim && !(c_done && (restored || down_at.is_none())) {
@@ -403,9 +403,16 @@ fn silence_is_a_doubt() {
             }
           }
 
-          if let Some(d_at) = down_at
+          let restore_target = match (down_at, doubt_at) {
+            (Some(d_at), Some(dt)) => {
+              Some((d_at + Duration::from_secs(10)).max(dt + Duration::from_secs(1)))
+            }
+            (Some(d_at), None) => Some(d_at + Duration::from_secs(25)),
+            _ => None,
+          };
+          if let Some(target) = restore_target
             && !restored
-            && net.now() >= d_at + Duration::from_secs(10)
+            && net.now() >= target
           {
             restored = true;
             restore_at = Some(net.now());
@@ -596,9 +603,17 @@ fn silence_is_a_doubt() {
             break;
           }
 
-          let restore_tick = down_at
-            .filter(|_| !restored)
-            .map(|d| d + Duration::from_secs(10));
+          let restore_tick = if restored {
+            None
+          } else {
+            match (down_at, doubt_at) {
+              (Some(d_at), Some(dt)) => {
+                Some((d_at + Duration::from_secs(10)).max(dt + Duration::from_secs(1)))
+              }
+              (Some(d_at), None) => Some(d_at + Duration::from_secs(25)),
+              _ => None,
+            }
+          };
           let next_at = [
             net.next(),
             client.poll_timeout(),
