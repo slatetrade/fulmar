@@ -124,11 +124,12 @@ impl Layer {
     let mut reads = 0usize;
     loop {
       let next = self.open(room);
-      // A flight of a handshake, or an alert, whatever else the call has come to. Before a read the
-      // transport is flushed in any case: it may hold a flight back, for which the peer waits. If
-      // our side has failed, the peer can still be read.
-      if !self.unsent().is_empty() || matches!(next, Ok(Next::Read(_)) | Err(_)) {
-        let _ = self.poll_flush(stream, cx);
+      // During the handshake every flight (and a buffered transport) is flushed before waiting for
+      // the peer. Once open, only a record queued by `open` itself (a key update or alert) is
+      // flushed here, and not while the write side owns the transport's write readiness.
+      let is_read = matches!(next, Ok(Next::Read(_)));
+      if self.should_flush_on_read(is_read, next.is_err()) {
+        let _ = self.poll_flush_transport(stream, cx);
       }
       let len = match next? {
         Next::Read(len) => len,
@@ -176,11 +177,22 @@ impl Layer {
       return Poll::Ready(Ok(0));
     }
     // One batch waits and no more. So `seal` is called only when nothing waits.
-    ready!(self.poll_send(stream, cx))?;
+    match self.poll_send(stream, cx) {
+      Poll::Pending => {
+        self.set_write_waiting(true);
+        return Poll::Pending;
+      }
+      Poll::Ready(Err(error)) => {
+        self.set_write_waiting(false);
+        return Poll::Ready(Err(error));
+      }
+      Poll::Ready(Ok(())) => {}
+    }
     let sealed = self.seal(parts);
     // The bytes are taken, whatever the transport says now. If it has failed, the next call says so.
     // And if `seal` has failed, what it has left goes out here or never.
     let _ = self.poll_unsent(stream, cx);
+    self.set_write_waiting(!self.unsent().is_empty() && self.write_error().is_none());
     Poll::Ready(sealed)
   }
 
@@ -193,8 +205,30 @@ impl Layer {
   where
     S: AsyncWrite + Unpin + ?Sized,
   {
-    ready!(self.poll_send(stream, cx))?;
+    let result = self.poll_flush_transport(stream, cx);
+    self.set_write_waiting(result.is_pending());
+    result
+  }
+
+  /// Flushes queued records and the transport without transferring write-readiness ownership.
+  fn poll_flush_transport<S>(
+    &mut self,
+    stream: &mut S,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<(), Error>>
+  where
+    S: AsyncWrite + Unpin + ?Sized,
+  {
+    match self.poll_send(stream, cx) {
+      Poll::Pending => return Poll::Pending,
+      Poll::Ready(Err(error)) => {
+        self.clear_protocol_flush();
+        return Poll::Ready(Err(error));
+      }
+      Poll::Ready(Ok(())) => {}
+    }
     let flushed = ready!(Pin::new(stream).poll_flush(cx));
+    self.clear_protocol_flush();
     Poll::Ready(flushed.map_err(|error| self.send_failed(error)))
   }
 
@@ -209,7 +243,16 @@ impl Layer {
   {
     self.close();
     ready!(self.poll_flush(stream, cx))?;
-    let closed = ready!(Pin::new(stream).poll_close(cx));
+    let closed = match Pin::new(stream).poll_close(cx) {
+      Poll::Pending => {
+        self.set_write_waiting(true);
+        return Poll::Pending;
+      }
+      Poll::Ready(res) => {
+        self.set_write_waiting(false);
+        res
+      }
+    };
     Poll::Ready(closed.map_err(|error| self.send_failed(error)))
   }
 

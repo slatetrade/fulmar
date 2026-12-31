@@ -354,8 +354,8 @@ impl Limits {
   /// frame answers [`Error::WouldBlock`]. So does the 257th control frame of ours
   /// that would wait, whatever this number is.
   ///
-  /// It is also the largest header block that can go out, counted as it would be
-  /// without compression. A larger one is [`Error::BufferTooSmall`].
+  /// It is also the largest header block that can go out, with the headers of its
+  /// frames. A larger one is [`Error::BufferTooSmall`].
   ///
   /// The connection keeps room for its replies on top of this, so that no frame
   /// of the peer has to wait for ours: 17 octets for each of
@@ -578,6 +578,12 @@ impl Limits {
 
   /// Returns the connection-lifetime cap on stream errors caused by bad peer
   /// frames.
+  ///
+  /// Streams refused for exceeding `SETTINGS_MAX_CONCURRENT_STREAMS` do not
+  /// count: they cost less than accepted requests, pending replies are already
+  /// bounded by [`Limits::max_pending_control_frames`], and local open-stream
+  /// accounting can temporarily exceed the peer's during resets or
+  /// `PRIORITY_UPDATE`.
   #[inline]
   pub const fn max_peer_stream_errors(&self) -> u32 {
     self.max_peer_stream_errors

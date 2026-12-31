@@ -3,8 +3,8 @@
 use super::{
   Home, Lease, Tasks,
   state::{
-    AfterLock, Entry, Inner, Kept, Mark, Permit, Pooled, Slot, State, finish_cs, park_waker,
-    tell_waiter, tell_waiter_fresh,
+    AfterLock, Entry, Inner, Kept, Machine, Mark, Permit, PoolGo, Pooled, Slot, State, finish_cs,
+    park_waker, tell_waiter, tell_waiter_fresh,
   },
   sync::Ordering,
 };
@@ -29,6 +29,9 @@ use super::state::Faults;
 
 /// Boxed connection-establishment future returned by [`Protocol::connect`].
 type BoxConnect<P> = Pin<Box<dyn Future<Output = Result<Established<P>, Error>> + Send>>;
+
+/// How long a dial goes on without its request, whatever its own clocks are.
+pub(super) const LATE: Duration = Duration::from_secs(10);
 
 /// Internal pool handle generic over [`Tasks`] so both real runtimes and `loom` tests drive the
 /// exact same code.
@@ -240,8 +243,9 @@ enum CheckoutState<P: Protocol> {
 
 /// Future returned by [`PoolCore::checkout`].
 ///
-/// Dropping it at any point cancels its queue entry, re-parks any gifted exclusive connection, or
-/// reports `gave_up` for any dial order or in-flight dial.
+/// Dropping it at any point cancels its queue entry, re-parks any gifted exclusive connection, and
+/// reports `gave_up` for a dial order. A dial that is in flight goes on in the janitor if it may, and
+/// ends with `gave_up` otherwise.
 pub(super) struct CheckoutFuture<'a, T: Tasks, P: Protocol> {
   inner: &'a Arc<Inner<P>>,
   to: &'a Origin,
@@ -262,10 +266,16 @@ impl<T: Tasks, P: Protocol> Drop for CheckoutFuture<'_, T, P> {
       }
       CheckoutState::Dialing {
         connect,
-        guard,
+        mut guard,
         slot,
         ..
       } => {
+        // Nothing may be spawned here: this can be a thread without a runtime.
+        if guard.goes_on(&slot, self.inner) {
+          let dial = LateDial::new(connect, guard, self.inner);
+          self.inner.hand_over(dial);
+          return;
+        }
         // Drop the dial attempt first, then the guard (which releases the permit and runs
         // `gave_up`), and only then the strong slot reference.
         drop(connect);
@@ -528,6 +538,7 @@ impl<T: Tasks, P: Protocol> CheckoutFuture<'_, T, P> {
     };
 
     guard.permit = Some(permit);
+    guard.janitor = self.inner.janitor_here::<T>();
     let connect = self.inner.protocol.connect(self.to, self.want.at_most());
     self.state = CheckoutState::Dialing {
       connect,
@@ -585,11 +596,7 @@ impl<T: Tasks, P: Protocol> CheckoutFuture<'_, T, P> {
         // A connection arrived while this request dialled: move the dial to its own task holding
         // the slot weakly, and continue with what was given.
         guard.key = None;
-        T::spawn(DetachedDial::<T, P> {
-          connect: Some(connect),
-          guard,
-          _tasks: PhantomData,
-        });
+        T::spawn(LooseDial::new(connect, guard));
         return DialStep::Next(slot, action);
       }
     }
@@ -731,13 +738,23 @@ impl<T: Tasks, P: Protocol> Future for CheckoutFuture<'_, T, P> {
 }
 
 /// Guard answering for an in-flight dial on drop, both inside [`CheckoutFuture`] and after moving
-/// to [`DetachedDial`].
+/// to [`LooseDial`].
 struct DialGuard<P: Protocol> {
   slot: Weak<Slot<P>>,
   want: Want,
   key: Option<usize>,
   permit: Option<Permit>,
-  armed: bool,
+  /// The number of the janitor that may run the dial, or 0. It is on the same runtime.
+  janitor: u32,
+  stage: Stage,
+}
+
+/// What a dial counts as in the machine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+  UnderWay,
+  Late,
+  Over,
 }
 
 impl<P: Protocol> DialGuard<P> {
@@ -747,13 +764,78 @@ impl<P: Protocol> DialGuard<P> {
       want,
       key,
       permit,
-      armed: true,
+      janitor: 0,
+      stage: Stage::UnderWay,
     }
+  }
+
+  /// The request has gone. Whether its dial goes on for the pool: if the janitor can run it, and if
+  /// there is room for another dial beside it.
+  fn goes_on(&mut self, slot: &Arc<Slot<P>>, inner: &Inner<P>) -> bool {
+    self.janitor != 0
+      && inner.permits.is_one_left()
+      && self.tell_machine(slot, inner, |pool, now, want, tell| {
+        pool.goes_on(now, want, tell).then_some(Stage::Late)
+      })
+  }
+
+  /// Takes the request's entry out of its slot, gives back what was in it, and says what becomes of
+  /// the dial. `false`: the machine wants nothing of that, and the dial is what it was.
+  fn tell_machine(
+    &mut self,
+    slot: &Arc<Slot<P>>,
+    inner: &Inner<P>,
+    tells: impl FnOnce(
+      &mut Machine<P>,
+      Instant,
+      Want,
+      &mut dyn FnMut(usize, PoolGo<P>),
+    ) -> Option<Stage>,
+  ) -> bool {
+    let now = (inner.now)();
+    let mut after = AfterLock::new();
+    let mut k3: Option<(Arc<Mark>, Option<Instant>)> = None;
+
+    let stage = {
+      let mut guard = slot.lock_state();
+      let state = &mut *guard;
+      let idle_before = state.pool.idle();
+
+      if let Some(key) = self.key.take() {
+        state.pool.cancel(key);
+        k3 = cleanup_entry_in_lock(state, inner, now, self.want, key, &mut after);
+      }
+
+      let stage = {
+        let mut tell =
+          |waiter, go| tell_waiter(&mut state.entries, waiter, go, None, &mut after, inner);
+        tells(&mut state.pool, now, self.want, &mut tell)
+      };
+
+      finish_cs(state, inner, now, idle_before, &mut after);
+      if let Some((mark, _)) = &k3 {
+        if state.pool.idle() == 0 || after.will_close_mark(mark) {
+          k3 = None;
+        } else {
+          k3 = Some((Arc::clone(mark), state.pool.deadline()));
+        }
+      }
+      stage
+    };
+    if let Some(stage) = stage {
+      self.stage = stage;
+    }
+
+    after.run(slot, inner);
+    if let Some((mark, deadline)) = k3 {
+      after_park_idle(inner, now, &mark, deadline);
+    }
+    stage.is_some()
   }
 
   /// Disarms the guard when the dial finishes and hands out its fields.
   fn disarm(mut self) -> (Weak<Slot<P>>, Want, Option<usize>, Option<Permit>) {
-    self.armed = false;
+    self.stage = Stage::Over;
     (
       mem::take(&mut self.slot),
       self.want,
@@ -765,10 +847,10 @@ impl<P: Protocol> DialGuard<P> {
 
 impl<P: Protocol> Drop for DialGuard<P> {
   fn drop(&mut self) {
-    if !self.armed {
+    let stage = mem::replace(&mut self.stage, Stage::Over);
+    if stage == Stage::Over {
       return;
     }
-    self.armed = false;
     // Return the permit before locking the slot so woken waiters see it immediately.
     drop(self.permit.take());
 
@@ -778,52 +860,39 @@ impl<P: Protocol> Drop for DialGuard<P> {
     let Some(inner) = slot.inner.upgrade() else {
       return;
     };
-
-    let now = (inner.now)();
-    let mut after = AfterLock::new();
-    let mut k3: Option<(Arc<Mark>, Option<Instant>)> = None;
-
-    {
-      let mut guard = slot.lock_state();
-      let state = &mut *guard;
-      let idle_before = state.pool.idle();
-
-      if let Some(key) = self.key.take() {
-        state.pool.cancel(key);
-        k3 = cleanup_entry_in_lock(state, &inner, now, self.want, key, &mut after);
+    self.tell_machine(&slot, &inner, |pool, now, want, tell| {
+      if stage == Stage::Late {
+        // Nobody gets a connection here, so none can come back.
+        let _ = pool.late_dialed(now, want, Dialed::Failed, tell);
+      } else {
+        pool.gave_up(now, want, tell);
       }
+      Some(Stage::Over)
+    });
+  }
+}
 
-      {
-        let mut tell =
-          |waiter, go| tell_waiter(&mut state.entries, waiter, go, None, &mut after, &inner);
-        state.pool.gave_up(now, self.want, &mut tell);
-      }
+/// A dial without a request: a task of its own if the request has got something else meanwhile, and
+/// inside of a [`LateDial`] if it has gone.
+///
+/// The two are not run in the same way. Of the first kind there can be as many as there are
+/// requests, and each is under way for those who wait. The janitor would have to do their handshakes
+/// one after another.
+struct LooseDial<P: Protocol> {
+  connect: Option<BoxConnect<P>>,
+  guard: Option<DialGuard<P>>,
+}
 
-      finish_cs(state, &inner, now, idle_before, &mut after);
-      if let Some((mark, _)) = &k3 {
-        if state.pool.idle() == 0 || after.will_close_mark(mark) {
-          k3 = None;
-        } else {
-          k3 = Some((Arc::clone(mark), state.pool.deadline()));
-        }
-      }
-    }
-
-    after.run(&slot, &inner);
-    if let Some((mark, deadline)) = k3 {
-      after_park_idle(&inner, now, &mark, deadline);
+impl<P: Protocol> LooseDial<P> {
+  fn new(connect: BoxConnect<P>, guard: DialGuard<P>) -> Self {
+    Self {
+      connect: Some(connect),
+      guard: Some(guard),
     }
   }
 }
 
-/// Spawned task for a dial whose originating request already took a parked connection.
-struct DetachedDial<T: Tasks, P: Protocol> {
-  connect: Option<BoxConnect<P>>,
-  guard: DialGuard<P>,
-  _tasks: PhantomData<fn() -> T>,
-}
-
-impl<T: Tasks, P: Protocol> Future for DetachedDial<T, P> {
+impl<P: Protocol> Future for LooseDial<P> {
   type Output = ();
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
@@ -836,20 +905,57 @@ impl<T: Tasks, P: Protocol> Future for DetachedDial<T, P> {
       Poll::Ready(result) => {
         // Drop the finished connect future before settling the dial under the slot lock.
         this.connect = None;
-        let guard = mem::replace(
-          &mut this.guard,
-          DialGuard {
-            slot: Weak::new(),
-            want: Want::new(),
-            key: None,
-            permit: None,
-            armed: false,
-          },
-        );
-        settle_dial_detached::<P>(guard, result);
+        if let Some(guard) = this.guard.take() {
+          settle_loose_dial::<P>(guard, result);
+        }
         Poll::Ready(())
       }
     }
+  }
+}
+
+/// A dial that goes on for the pool after its request has gone. The janitor runs it.
+///
+/// If it is dropped the dial ends, and nobody hears of that.
+pub(super) struct LateDial<P: Protocol> {
+  dial: LooseDial<P>,
+  /// The janitor that may run it.
+  janitor: u32,
+  until: Option<Instant>,
+  /// Its waker. Set from the start, so that the janitor polls it once.
+  mark: Arc<Mark>,
+}
+
+impl<P: Protocol> LateDial<P> {
+  fn new(connect: BoxConnect<P>, guard: DialGuard<P>, inner: &Inner<P>) -> Self {
+    Self {
+      janitor: guard.janitor,
+      dial: LooseDial::new(connect, guard),
+      until: (inner.now)().checked_add(LATE),
+      mark: Mark::new_set(Arc::clone(&inner.janitor)),
+    }
+  }
+
+  /// The number of the janitor that may run it.
+  pub(super) fn janitor(&self) -> u32 {
+    self.janitor
+  }
+
+  /// When its time is over.
+  pub(super) fn until(&self) -> Option<Instant> {
+    self.until
+  }
+
+  /// Polls it if it was woken. `true`: it is over, by itself or by its clock, and is to be dropped.
+  pub(super) fn poll(&mut self, now: Instant) -> bool {
+    if self.mark.take() {
+      let waker = Waker::from(Arc::clone(&self.mark));
+      let mut cx = Context::from_waker(&waker);
+      if Pin::new(&mut self.dial).poll(&mut cx).is_ready() {
+        return true;
+      }
+    }
+    self.until.is_some_and(|until| until <= now)
   }
 }
 
@@ -1183,8 +1289,9 @@ fn settle_dial_owner<T: Tasks, P: Protocol>(
   action
 }
 
-/// Settles a dial whose originating request already took another connection.
-fn settle_dial_detached<P: Protocol>(guard: DialGuard<P>, result: Result<Established<P>, Error>) {
+/// Settles a dial without a request.
+fn settle_loose_dial<P: Protocol>(guard: DialGuard<P>, result: Result<Established<P>, Error>) {
+  let is_late = guard.stage == Stage::Late;
   let (slot_weak, want, _key, permit) = guard.disarm();
   let Some(slot) = slot_weak.upgrade() else {
     drop(result);
@@ -1210,7 +1317,7 @@ fn settle_dial_detached<P: Protocol>(guard: DialGuard<P>, result: Result<Establi
     let idle_before = state.pool.idle();
 
     let mut fresh_exclusive = matches!(prepared.outcome, Dialed::Exclusive(_));
-    let mut settled = {
+    let surplus = {
       let mut tell = |waiter, order| {
         if fresh_exclusive && matches!(order, Go::Take(_)) {
           fresh_exclusive = false;
@@ -1233,11 +1340,16 @@ fn settle_dial_detached<P: Protocol>(guard: DialGuard<P>, result: Result<Establi
           );
         }
       };
-      state
-        .pool
-        .dialed(now, want, None, prepared.outcome, &mut tell)
+      let pool = &mut state.pool;
+      if is_late {
+        pool.late_dialed(now, want, prepared.outcome, &mut tell)
+      } else {
+        pool
+          .dialed(now, want, None, prepared.outcome, &mut tell)
+          .surplus()
+      }
     };
-    if let Some(surplus) = settled.surplus() {
+    if let Some(surplus) = surplus {
       after.close_shared.push(surplus);
     } else if prepared.is_shared {
       wake_janitor_for_shared = true;

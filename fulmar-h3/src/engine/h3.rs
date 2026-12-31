@@ -1709,6 +1709,13 @@ impl<Ro: Role> Conn<Ro> {
           return;
         }
         Read::End => {
+          if self.streams.get(slot).is_some_and(|s| s.tunnel) {
+            self.sync_datagrams(sc);
+            self.drain_datagrams_in(sc);
+            if matches!(self.stage, Stage::Closing | Stage::Closed) {
+              return;
+            }
+          }
           let fin_res = self.core.handle_stream_fin(h3_stream_id(id));
           #[cfg(test)]
           let fin_blind = sc.faults.fin_blind;
@@ -2254,6 +2261,8 @@ impl<Ro: Role> Conn<Ro> {
       );
       return;
     }
+    self.flush_datagrams_for_finish(slot, sc);
+
     let started = self.core.start_data(h3_id, 0, true);
     self.flush(sc);
     if started.is_err() {
@@ -3374,6 +3383,10 @@ impl<Ro: Role> Conn<Ro> {
       .get(slot)
       .is_some_and(|s| s.tx == TxState::Ending)
     {
+      if self.datagram_finish_blocked(slot) {
+        self.look(slot, sc.now, sc.timeouts);
+        return Offer::Held { wrote: false };
+      }
       match self.quic.send_stream(id).finish() {
         Ok(()) => {
           if let Some(s) = self.streams.get_mut(slot) {
@@ -3452,6 +3465,7 @@ impl<Ro: Role> Conn<Ro> {
       s.raw.end = false;
     }
     self.drop_out_datagrams(slot, sc);
+    self.clear_datagram_finish_waiter(slot);
     self.remove_from_sched(slot, place);
 
     #[cfg(test)]
@@ -3547,6 +3561,7 @@ impl<Ro: Role> Conn<Ro> {
         s.rest = QuicBytes::new();
       }
       self.drop_out_datagrams(slot, sc);
+      self.clear_datagram_finish_waiter(slot);
       self.look(slot, sc.now, sc.timeouts);
       self.free(slot, sc);
       return;
@@ -3609,6 +3624,7 @@ impl<Ro: Role> Conn<Ro> {
         }
         if tx != TxState::Done {
           self.drop_out_datagrams(slot, sc);
+          self.clear_datagram_finish_waiter(slot);
           self.remove_from_sched(slot, place);
         }
         if !Ro::IS_CLIENT {
@@ -3686,6 +3702,7 @@ impl<Ro: Role> Conn<Ro> {
         }
         if tx != TxState::Done {
           self.drop_out_datagrams(slot, sc);
+          self.clear_datagram_finish_waiter(slot);
           self.remove_from_sched(slot, place);
         }
         if !Ro::IS_CLIENT {
@@ -3727,6 +3744,7 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     if self.lost.is_some() || self.ended_local || self.drained_from_quic {
+      self.clear_datagram_finish_waiter(slot);
       if let Some(s) = self.streams.get_mut(slot) {
         s.clear_body_clock();
         if matches!(rx, RxState::Head | RxState::Body) {
@@ -3834,6 +3852,7 @@ impl<Ro: Role> Conn<Ro> {
     for slot in pending {
       if self.streams.get(slot).is_some_and(Stream::can_free) {
         let place = self.streams.get(slot).map_or(SchedPlace::None, |s| s.sched);
+        self.clear_datagram_finish_waiter(slot);
         self.remove_from_sched(slot, place);
         self.wait_queue.remove_slot(slot);
         let _ = self.streams.remove(slot);
@@ -4364,6 +4383,8 @@ impl<Ro: Role> Conn<Ro> {
       self.queue_piece(slot, Piece::from_owned(bytes, true), sc);
     }
 
+    self.flush_datagrams_for_finish(slot, sc);
+
     let started = self.core.start_data(h3_id, 0, true);
     self.flush(sc);
     if self.stage == Stage::Closing {
@@ -4374,7 +4395,6 @@ impl<Ro: Role> Conn<Ro> {
         if let Some(s) = self.streams.get_mut(slot) {
           s.tx = TxState::Ending;
         }
-        self.drop_out_datagrams(slot, sc);
         self.ensure_listed(slot);
         self.look(slot, sc.now, sc.timeouts);
         self.fresh = true;

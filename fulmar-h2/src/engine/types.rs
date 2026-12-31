@@ -594,6 +594,8 @@ impl RequestSettings {
   }
 
   /// Sets whether to send `expect: 100-continue` and hold the body until `100` or `continue_wait`.
+  ///
+  /// Has no effect when `end` is `true` or on `CONNECT` requests.
   #[must_use]
   #[inline]
   pub const fn with_expects_continue(mut self, yes: bool) -> Self {

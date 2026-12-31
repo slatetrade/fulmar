@@ -2,7 +2,7 @@
 
 use super::stream::{NetStream, timeout_error};
 #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
-use crate::tls::{ClientHandshake, TlsClient};
+use crate::tls::{ClientHandshake, TlsClient, protocols};
 use crate::{
   dial::{ConnectFailed, earlier_deadline, family_label, unprocessed},
   eyeballs::{Eyeballs, Next},
@@ -256,14 +256,42 @@ impl Dialer {
     until: Option<Instant>,
   ) -> Result<NetStream, Error> {
     #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+    if to.is_tls() {
+      let offer = protocols(offer)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed))?;
+      return self.dial_names(to, offer.as_slice(), until);
+    }
+    #[cfg(not(any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    let _ = offer;
+    self.dial_names(to, &[], until)
+  }
+
+  /// Connects to `to` and returns a configured [`NetStream`], offering raw ALPN protocol `names`
+  /// (best one first) for an `https` origin.
+  ///
+  /// For a plain `http` origin `names` has no effect, just as `offer` in [`dial`](Self::dial).
+  /// Each name must be 1 to 255 octets long and the deduplicated list must fit within
+  /// `fulmar_tls::MAX_ALPN_BYTES` encoded octets; repeated names are sent once. `until` bounds
+  /// the entire dial across resolution, TCP connect, proxy tunnel, and TLS handshake, in addition
+  /// to each step's own timeout.
+  ///
+  /// Nothing is resolved for an `https` origin that is refused with [`ErrorKind::InvalidMessage`].
+  /// Every failure returned by `dial_names` has retry class [`RetryClass::Unprocessed`].
+  pub fn dial_names(
+    &self,
+    to: &Origin,
+    names: &[&[u8]],
+    until: Option<Instant>,
+  ) -> Result<NetStream, Error> {
+    #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
     let handshake = if to.is_tls() {
-      Some(ClientHandshake::new(self.tls()?, to.host(), offer)?)
+      Some(ClientHandshake::new(self.tls()?, to.host(), names)?)
     } else {
       None
     };
     #[cfg(not(any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     {
-      let _ = offer;
+      let _ = names;
       if to.is_tls() {
         return Err(Error::new(
           ErrorKind::InvalidMessage,

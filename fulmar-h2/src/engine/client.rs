@@ -263,7 +263,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     if end {
       flags |= FLAG_END_ANNOUNCED;
     }
-    if settings.expects_continue() && !end {
+    if settings.expects_continue() && !end && !is_connect {
       flags |= FLAG_EXPECTS_CONTINUE;
     }
     if shares {
@@ -561,6 +561,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
             if slot.send_state == SendState::Flush && slot.queue.is_empty() {
               needs_ended = true;
             }
+          }
+          if !end && slot.flag(FLAG_REQ_ANY_CONNECT) {
+            slot.response_head.start(now);
+            start_resp_head = slot.response_head.end();
           }
         }
         self.clocks.note(start_resp_head);

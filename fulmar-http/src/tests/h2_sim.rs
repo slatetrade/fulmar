@@ -2,8 +2,8 @@
 
 use crate::{
   AcceptorOptions, Body, BodyLength, ClientOptions, ConnectInfo, DialOptions, Error, ErrorKind,
-  Exchange, Limit, Limits, Origin, Phase, PoolLimits, Request, Response, RetryClass, ServeOptions,
-  ServerOptions, StatusCode, Timeouts, Version,
+  Exchange, Limit, Limits, Origin, Phase, PoolLimits, Request, Response, RetryClass, SendError,
+  ServeOptions, ServerOptions, StatusCode, Timeouts, Version,
   client::Client,
   http1::{Connector, Http},
   server::{AcceptSource, Incoming, serve_with},
@@ -14,7 +14,7 @@ use fulmar_h2::{
   proto::{H2Error, Limits as H2Limits, StreamId},
 };
 use fulmar_net::{ClientPool, Dialer, Forward, LazyTimer, NetStream};
-use futures_util::future::poll_fn;
+use futures_util::future::{join_all, poll_fn};
 use http_sim::{
   End, Plan, Side,
   h2::{H2Server, PeerEvent, ScriptControl, raw_goaway},
@@ -44,14 +44,16 @@ type DialFn = Arc<dyn Fn(Origin, Vec<Version>) -> DialFuture + Send + Sync>;
 /// Simulated [`Connector`] invoking a user-supplied async factory for each dial and recording
 /// counts and offered ALPN lists.
 #[derive(Clone)]
-struct SimConnector {
+pub(super) struct SimConnector {
   dials: Arc<AtomicUsize>,
   offered: Arc<Mutex<Vec<Vec<Version>>>>,
   dial_fn: DialFn,
 }
 
 impl SimConnector {
-  fn new(f: impl Fn(Origin, Vec<Version>) -> DialFuture + Send + Sync + 'static) -> Self {
+  pub(super) fn new(
+    f: impl Fn(Origin, Vec<Version>) -> DialFuture + Send + Sync + 'static,
+  ) -> Self {
     Self {
       dials: Arc::new(AtomicUsize::new(0)),
       offered: Arc::new(Mutex::new(Vec::new())),
@@ -78,6 +80,11 @@ impl Connector<TokioNet> for SimConnector {
   async fn dial_forward(&self, _origin: &Origin) -> Result<Option<Forward<TokioNet>>, Error> {
     Ok(None)
   }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn is_proxied(&self, _to: &Origin) -> bool {
+    false
+  }
 }
 
 fn plain_options() -> ClientOptions {
@@ -95,6 +102,15 @@ fn make_client(
   connector: SimConnector,
   options: ClientOptions,
 ) -> (Client<Http<TokioNet, SimConnector>>, Arc<AtomicUsize>) {
+  make_client_with(connector, options, |http| http)
+}
+
+/// As [`make_client`], with `more` in the protocol.
+pub(super) fn make_client_with(
+  connector: SimConnector,
+  options: ClientOptions,
+  more: impl FnOnce(Http<TokioNet, SimConnector>) -> Http<TokioNet, SimConnector>,
+) -> (Client<Http<TokioNet, SimConnector>>, Arc<AtomicUsize>) {
   let dials = connector.dials();
   let split = options.validate_and_split().unwrap();
   let dummy_dialer = Dialer::<TokioNet>::new(DialOptions::new()).unwrap();
@@ -107,11 +123,11 @@ fn make_client(
     split.config.versions,
     split.h2_prior_knowledge,
   );
-  let pool = ClientPool::new(proto, split.pool, &split.timeouts);
+  let pool = ClientPool::new(more(proto), split.pool, &split.timeouts);
   (Client::new(pool, split.config), dials)
 }
 
-fn boxed_with_version(end: End, version: Option<Version>) -> NetStream<TokioTcp> {
+pub(super) fn boxed_with_version(end: End, version: Option<Version>) -> NetStream<TokioTcp> {
   let mut info = ConnectInfo::new(None);
   if let Some(v) = version {
     info = info.with_version(v);
@@ -150,7 +166,7 @@ impl Rng {
 }
 
 /// Spawns a simple bare `H2Server` that answers every completed stream with `200 OK` and its path.
-fn spawn_h2_echo_server(end: End, max_streams: u32) -> tokio::task::JoinHandle<()> {
+pub(super) fn spawn_h2_echo_server(end: End, max_streams: u32) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
     let mut server = H2Server::with_limits(
       end,
@@ -369,6 +385,82 @@ async fn one_dial_for_an_origin_that_nobody_knows() {
       task.await.unwrap();
     }
     assert_eq!(dials.load(Ordering::SeqCst), 1);
+  }
+}
+
+/// Every caller waits for 80 ms, and that is less than a connection takes. A dial outlives its
+/// request, so only the first few of 100 go without an answer.
+#[tokio::test(start_paused = true)]
+async fn callers_who_wait_for_less_than_a_connection_takes() {
+  const fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+  }
+  // How long a connection takes, whether the first dial hangs because its first packet is lost, how
+  // long it is until the next caller comes, and how many go without an answer.
+  for (takes, the_first_hangs, gap, lost) in [
+    (5, true, 4, 3),
+    // As across an ocean, and so that nothing else happens in the moment when it is there.
+    (102, false, 4, 7),
+    (102, false, 50, 2),
+    // The next one comes when the one before it has gone.
+    (102, false, 0, 2),
+  ] {
+    for version in [Version::Http11, Version::H2] {
+      let label = format!("{version:?}, {takes} ms, one each {gap} ms");
+      let begun = AtomicUsize::new(0);
+      let connector = SimConnector::new(move |_to, _alpn| {
+        let number = begun.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+          if the_first_hangs && number == 0 {
+            pending::<()>().await;
+          }
+          tokio::time::sleep(ms(takes)).await;
+          let (client, server) = link(number as u64, Plan::new());
+          drop(match version {
+            Version::H2 => spawn_h2_echo_server(server, 100),
+            _ => spawn_h1_echo_server(server, 100, false, None),
+          });
+          Ok(boxed_with_version(client, Some(version)))
+        })
+      });
+      let options = plain_options().with_total_timeout(ms(80));
+      let (client, _) = make_client(connector, options);
+      // Whoever has an answer reads it to its end. Over HTTP/1.1 the connection is free only then.
+      let call = async || {
+        let request = Request::get("https://far.example/").unwrap();
+        let answer = client.send_request(request).await?;
+        assert_eq!(answer.into_body().collect(64).await.unwrap(), &b"/"[..]);
+        Ok::<(), SendError>(())
+      };
+      let answers = if gap == 0 {
+        let mut answers = Vec::new();
+        for _ in 0..100 {
+          answers.push(call().await);
+        }
+        answers
+      } else {
+        let callers = (0..100).map(|caller| {
+          let call = &call;
+          async move {
+            tokio::time::sleep(ms(caller * gap)).await;
+            call().await
+          }
+        });
+        join_all(callers).await
+      };
+      for (caller, answer) in answers.into_iter().enumerate() {
+        match answer {
+          Ok(()) => assert!(caller >= lost, "{label}: {caller}"),
+          Err(failed) => {
+            assert!(caller < lost, "{label}: {caller}, {failed:?}");
+            let (error, request) = failed.into_parts();
+            assert_eq!(error.kind(), ErrorKind::Timeout(Phase::Total), "{label}");
+            assert_eq!(error.retry_class(), RetryClass::Unprocessed, "{label}");
+            assert!(request.is_some(), "{label}: nothing of it was sent");
+          }
+        }
+      }
+    }
   }
 }
 

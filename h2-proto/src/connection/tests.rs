@@ -1925,59 +1925,27 @@ fn never_indexed_flag_is_preserved_on_the_wire_and_forwarded() {
 }
 
 #[test]
-fn non_repeatable_headers_supplier_fails_before_queueing_anything() {
+fn a_head_is_walked_once() {
   use core::cell::Cell;
 
-  struct DrainingSupplier(Cell<bool>);
-  impl Headers for DrainingSupplier {
+  struct Once(Cell<u32>);
+  impl Headers for Once {
     fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), Error> {
-      if !self.0.replace(true) {
-        for &(n, v) in &GET_REQ {
-          f(HeaderField::new(n.as_bytes(), v.as_bytes()));
-        }
+      self.0.set(self.0.get() + 1);
+      for (name, value) in GET_REQ {
+        f(HeaderField::new(name.as_bytes(), value.as_bytes()));
       }
       Ok(())
     }
   }
 
-  struct MutatingSupplier(Cell<u8>);
-  impl Headers for MutatingSupplier {
-    fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), Error> {
-      let call = self.0.get();
-      self.0.set(call + 1);
-      f(HeaderField::new(b":method", b"GET"));
-      f(HeaderField::new(b":scheme", b"https"));
-      f(HeaderField::new(b":authority", b"a.example"));
-      if call == 0 {
-        f(HeaderField::new(b":path", b"/first"));
-      } else {
-        f(HeaderField::new(b":path", b"/mutated"));
-      }
-      Ok(())
-    }
-  }
-
-  // 1. Draining supplier yields 0 fields on the second walk -> InvalidState,
-  // nothing queued, connection stays open.
-  let (mut client, _server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
-  let _ = drain_tx(&mut client, usize::MAX);
-  let err = client
-    .send_request(&DrainingSupplier(Cell::new(false)), true)
-    .unwrap_err();
-  assert!(matches!(err, Error::InvalidState(_)));
-  assert!(client.poll_transmit().is_none());
-  assert!(!client.is_closed());
-
-  // 2. Mutating supplier alters a field mid-encode after encoder moved ->
-  // fails with InternalError, queues no HEADERS (only GOAWAY), closes cleanly.
-  let err2 = client
-    .send_request(&MutatingSupplier(Cell::new(0)), true)
-    .unwrap_err();
-  assert_eq!(err2, Error::Protocol(H2Error::InternalError));
-  assert!(client.is_closed());
-  let wire = drain_tx(&mut client, usize::MAX);
-  let (_, raw) = crate::frame::decode_frame(&wire, DEFAULT_MAX_FRAME_SIZE).expect("goaway");
-  assert!(matches!(raw, RawFrame::GoAway(_)));
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  let head = Once(Cell::new(0));
+  client.send_request(&head, true).expect("request");
+  assert_eq!(head.0.get(), 1);
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+  assert_eq!(cap.headers.len(), 1);
 }
 
 #[test]
@@ -4785,6 +4753,77 @@ fn a_head_larger_than_the_send_queue_leaves_no_trace() {
   assert_eq!(cap.headers[0].fields, cap.headers[1].fields);
 }
 
+/// What the table of the client's encoder has, from the newest entry on.
+fn known_to(client: &Driven<Client>) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let encoder = &client.core.hpack_encoder;
+  (0..encoder.table_len())
+    .filter_map(|index| encoder.table_entry(index))
+    .map(|(name, value)| (name.to_vec(), value.to_vec()))
+    .collect()
+}
+
+/// Sends trailers without a field while the queue has room for `left` octets. Their block
+/// is `update` alone, since the server has allowed tables of these `sizes`, one after the
+/// other.
+fn send_empty_trailers(sizes: &[u32], update: &[u8], left: usize) {
+  let ours = Limits::for_client().with_max_outbound_octets(200);
+  let (mut client, mut server) = handshake_pair(ours, Limits::for_server(), 4096);
+  let head = get_with(&[("x-one", "1111 1111 1111"), ("x-two", "2222 2222 2222")]);
+  arrives(&mut client, &mut server, &head);
+  let sid = client.send_request(&POST_REQ, false).expect("post");
+  let mut cap = Captured::default();
+  pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+  for &size in sizes {
+    resize(&mut client, &mut server, size);
+  }
+  let known = known_to(&client);
+  assert_eq!(known.is_empty(), sizes.contains(&0));
+
+  let none: [(&str, &str); 0] = [];
+  let needed = FRAME_HEADER_LEN + update.len();
+  fill_send_queue(&mut client, left + 1);
+  let waiting = client.core.tx.queued_octets();
+  let mut answer = client.send_trailers(sid, &none);
+  if left < needed {
+    assert_eq!(
+      answer,
+      Err(Error::WouldBlock),
+      "{needed} octets, room for {left}"
+    );
+    assert_eq!(client.core.tx.queued_octets(), waiting);
+    assert_eq!(known_to(&client), known);
+    let _ = drain_tx(&mut client, usize::MAX);
+    answer = client.send_trailers(sid, &none);
+  }
+  assert_eq!(answer, Ok(()), "{needed} octets, room for {left}");
+
+  // What has filled the queue is no real frame, and stays here.
+  let mut out = drain_tx(&mut client, usize::MAX);
+  let frame = out.split_off(out.len() - needed);
+  assert_eq!(frame[FRAME_HEADER_LEN..], *update);
+  let mut cap = Captured::default();
+  let taken = server.handle_bytes(&frame, |item| cap.push_item(item));
+  assert_eq!(taken, Ok(needed));
+  assert!(cap.headers[0].is_trailers && cap.headers[0].fields.is_empty());
+  arrives(&mut client, &mut server, &head);
+}
+
+#[test]
+fn empty_trailers_need_room_for_the_header_of_their_frame() {
+  for left in 8..=10 {
+    send_empty_trailers(&[], &[], left);
+  }
+}
+
+#[test]
+fn empty_trailers_need_room_for_an_update_of_the_tables_size() {
+  for left in 8..=12 {
+    send_empty_trailers(&[0], &[0x20], left);
+    send_empty_trailers(&[120], &[0x3f, 89], left);
+    send_empty_trailers(&[0, 120], &[0x20, 0x3f, 89], left);
+  }
+}
+
 #[test]
 fn a_full_event_queue_stops_in_front_of_the_next_frame() {
   // Three places. Frames that leave no event pass while they are taken, and so
@@ -5301,4 +5340,317 @@ fn the_streams_with_a_priority_stay_sorted() {
     PriorityTrackResult::Inserted
   );
   assert_eq!(set.as_slice(), [9, 11, 15]);
+}
+
+type Lines<'a> = Vec<(&'a str, &'a str)>;
+
+/// Sends `head`, and looks whether the server reads the same and has every entry that
+/// the client's table has, at the same index.
+fn arrives(client: &mut Driven<Client>, server: &mut Driven<Server>, head: &Lines<'_>) {
+  client
+    .send_request(&head.as_slice(), true)
+    .expect("a good head");
+  let mut cap = Captured::default();
+  pump(client, server, 4096, 4096, &mut cap).expect("the tables are in step");
+  let read = &cap.headers[0].fields;
+  let read: Vec<(&[u8], &[u8])> = read.iter().map(|(n, v)| (&n[..], &v[..])).collect();
+  let sent: Vec<(&[u8], &[u8])> = head
+    .iter()
+    .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
+    .collect();
+  assert_eq!(read, sent);
+  let encoder = &client.core.hpack_encoder;
+  for index in 0..encoder.table_len() {
+    let theirs = server.core.hpack_decoder.table_entry(index);
+    assert_eq!(encoder.table_entry(index), theirs, "entry {index}");
+  }
+  let sid = cap.headers[0].stream_id;
+  server
+    .send_response(sid, &[(":status", "204")], true)
+    .expect("answer");
+  pump(server, client, 4096, 4096, &mut Captured::default()).expect("s->c");
+  while client.poll_event().is_some() || server.poll_event().is_some() {}
+}
+
+/// Fails to send a head because of `fault`, and looks whether that leaves the queue as it
+/// was.
+fn fails(client: &mut Driven<Client>, head: &Lines<'_>, fault: Fault) {
+  let head = match fault {
+    Fault::Wrong(at) => {
+      let mut head = head.clone();
+      head.insert(at, ("X-Upper", "not in HTTP/2"));
+      head
+    }
+    Fault::Long(at) => {
+      let mut head = head.clone();
+      head.insert(at.max(4), ("x-long", LONG));
+      head
+    }
+    Fault::NoRoom(left) => {
+      fill_send_queue(client, left + 1);
+      head.clone()
+    }
+  };
+  let before = client.core.tx.queued_octets();
+  let answer = client.send_request(&head.as_slice(), true);
+  match fault {
+    Fault::Wrong(_) => assert!(matches!(answer, Err(Error::InvalidHeaders(_)))),
+    Fault::Long(_) => assert_eq!(answer, Err(Error::HeaderListTooLarge)),
+    Fault::NoRoom(_) => assert_eq!(answer, Err(Error::WouldBlock)),
+  }
+  assert_eq!(client.core.tx.queued_octets(), before);
+  assert_eq!(client.active_local_streams(), 0);
+  if matches!(fault, Fault::NoRoom(_)) {
+    // No real frames.
+    let _ = drain_tx(client, usize::MAX);
+  }
+}
+
+#[derive(Debug, Copy, Clone)]
+enum Fault {
+  /// A field at this place that HTTP/2 does not allow.
+  Wrong(usize),
+  /// A field at this place that makes the list too long for the peer.
+  Long(usize),
+  /// So many octets are left in the queue.
+  NoRoom(usize),
+}
+
+const LONG: &str = match core::str::from_utf8(&[b'~'; 2_000]) {
+  Ok(long) => long,
+  Err(_) => "",
+};
+
+/// A pair whose tables have `table` octets.
+fn pair_with_tables(table: u32) -> (Driven<Client>, Driven<Server>) {
+  let ours = Limits::for_client().with_encoder_table_size(table);
+  let theirs = Limits::for_server()
+    .with_header_table_size(table)
+    .with_max_header_list_size(2_000);
+  handshake_pair(ours, theirs, 4096)
+}
+
+/// The server allows a table of another size, and the client has heard of it. Its next
+/// block has to say so.
+fn resize(client: &mut Driven<Client>, server: &mut Driven<Server>, table: u32) {
+  let update = SettingsUpdate::new().with_header_table_size(table);
+  server.update_settings(update).expect("settings");
+  let mut cap = Captured::default();
+  pump(server, client, 4096, 4096, &mut cap).expect("s->c");
+  pump(client, server, 4096, 4096, &mut cap).expect("c->s");
+  while client.poll_event().is_some() || server.poll_event().is_some() {}
+}
+
+fn get_with<'a>(more: &[(&'a str, &'a str)]) -> Lines<'a> {
+  let mut head = GET_REQ.to_vec();
+  head.extend_from_slice(more);
+  head
+}
+
+#[test]
+fn a_head_that_fails_leaves_the_tables_in_step() {
+  let first = get_with(&[("x-one", "1111 1111 1111"), ("x-two", "2222 2222 2222")]);
+  let failing = get_with(&[
+    ("x-three", "3333 3333 3333"),
+    ("x-one", "1111 1111 1111"),
+    ("x-four", "4444 4444 4444"),
+    ("x-five", "5555 5555 5555"),
+  ]);
+  // The tables hold nothing, one entry, three, or all.
+  // Under Miri, run a smaller grid so the test fits the per-test budget.
+  let (tables, resized, no_room_step) = if cfg!(miri) {
+    (&[170][..], &[true][..], 12)
+  } else {
+    (&[0, 60, 170, 4_096][..], &[false, true][..], 3)
+  };
+  for &table in tables {
+    for &is_resized in resized {
+      let places = failing.len();
+      let faults = (0..=places)
+        .flat_map(|at| [Fault::Wrong(at), Fault::Long(at)])
+        // The block takes 71 octets at least.
+        .chain((0..70).step_by(no_room_step).map(Fault::NoRoom));
+      for fault in faults {
+        let (mut client, mut server) = pair_with_tables(table);
+        arrives(&mut client, &mut server, &first);
+        if is_resized {
+          resize(&mut client, &mut server, table / 2);
+        }
+        let known = client.core.hpack_encoder.table_len();
+        fails(&mut client, &failing, fault);
+        assert!(client.core.hpack_encoder.table_len() <= known);
+        for head in [&first, &failing, &first] {
+          arrives(&mut client, &mut server, head);
+        }
+      }
+    }
+  }
+}
+
+mod in_step {
+  use proptest::prelude::*;
+
+  use super::*;
+
+  #[derive(Debug, Clone)]
+  enum Step {
+    Good(Vec<(usize, usize)>),
+    Fails(Vec<(usize, usize)>, Fault),
+    Resize(u32),
+  }
+
+  const NAMES: [&str; 5] = ["x-a", "accept", "cookie", "x-longer-name", "user-agent"];
+  const VALUES: [&str; 6] = ["", "1", "two", "a value", "another value, longer", "*/*"];
+
+  fn step() -> impl Strategy<Value = Step> {
+    let lines = || prop::collection::vec((0..NAMES.len(), 0..VALUES.len()), 0..=8);
+    let fault = prop_oneof![
+      (0usize..=4).prop_map(Fault::Wrong),
+      (0usize..=4).prop_map(Fault::Long),
+      (0usize..=20).prop_map(Fault::NoRoom),
+    ];
+    prop_oneof![
+      4 => lines().prop_map(Step::Good),
+      4 => (lines(), fault).prop_map(|(lines, fault)| Step::Fails(lines, fault)),
+      1 => (0u32..=300).prop_map(Step::Resize),
+    ]
+  }
+
+  proptest! {
+    #![proptest_config(ProptestConfig {
+      cases: if cfg!(miri) { 1 } else { 128 },
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn whatever_fails_in_between(steps in prop::collection::vec(step(), 1..=25)) {
+      let (mut client, mut server) = pair_with_tables(300);
+      let head = |lines: &[(usize, usize)]| {
+        let more = lines.iter().map(|&(name, value)| (NAMES[name], VALUES[value]));
+        get_with(&more.collect::<Vec<_>>())
+      };
+      for step in steps {
+        match step {
+          Step::Good(lines) => arrives(&mut client, &mut server, &head(&lines)),
+          Step::Fails(lines, fault) => {
+            let mut head = head(&lines);
+            // Long enough for any `NoRoom`, whatever the table knows.
+            head.push(("x-end", "0123456789 0123456789 0123456789"));
+            fails(&mut client, &head, fault);
+          }
+          Step::Resize(table) => resize(&mut client, &mut server, table),
+        }
+      }
+      arrives(&mut client, &mut server, &head(&[(0, 0), (1, 1), (0, 0)]));
+    }
+  }
+}
+
+mod known_fields {
+  use proptest::prelude::*;
+
+  use super::*;
+  use crate::{hpack::IndexingPolicy, validate::tag_of};
+
+  /// Right and wrong ones, and one that is right behind an `:authority` alone.
+  const LINES: [(&str, &str); 14] = [
+    ("accept", "*/*"),
+    ("host", "a.example"),
+    ("content-length", "0"),
+    ("content-length", "none"),
+    ("te", "trailers"),
+    ("te", "gzip"),
+    ("x-token", "0123456789"),
+    ("X-Upper", "x"),
+    ("connection", "close"),
+    ("x-space", " x"),
+    (":path", "/again"),
+    (":unknown", "x"),
+    ("", "x"),
+    ("cookie", "a=b"),
+  ];
+
+  const LIST: usize = 420;
+
+  proptest! {
+    #![proptest_config(ProptestConfig {
+      cases: if cfg!(miri) { 2 } else { 256 },
+      failure_persistence: None,
+      ..ProptestConfig::default()
+    })]
+
+    /// A field may come written out, with indexing or without, and by its index, and the
+    /// table may shrink and grow. The verdict is always that of the octets.
+    #[test]
+    fn the_way_of_a_field_does_not_matter(
+      heads in prop::collection::vec(
+        (
+          prop::collection::vec((0..LINES.len(), 0..6), 0..=5),
+          prop_oneof![5 => Just(None), 1 => (0u32..=300).prop_map(Some)],
+        ),
+        1..=20,
+      ),
+    ) {
+      let limits = Limits::for_server()
+        .with_header_table_size(300)
+        .with_max_header_list_size(LIST as u32);
+      let (_client, mut server) = handshake_pair(Limits::for_client(), limits, 4096);
+      let mut encoder = HpackEncoder::new(300);
+      let mut ids = (1u32..).step_by(2);
+      for (lines, table) in heads {
+        if let Some(size) = table {
+          encoder.set_max_table_size(size).expect("size");
+        }
+        let mut head: Vec<(&str, &str, IndexingPolicy)> = GET_REQ
+          .map(|(name, value)| (name, value, IndexingPolicy::Index))
+          .to_vec();
+        head.extend(lines.iter().map(|&(line, policy)| {
+          let (name, value) = LINES[line];
+          let policy = match policy {
+            0 => IndexingPolicy::WithoutIndexing,
+            1 => IndexingPolicy::NeverIndex,
+            _ => IndexingPolicy::Index,
+          };
+          (name, value, policy)
+        }));
+        let mut block = Vec::new();
+        let mut judge = HeaderValidator::new(MessageKind::Request, ValidationConfig::inbound());
+        let mut listed = 0;
+        for &(name, value, policy) in &head {
+          let (name, value) = (name.as_bytes(), value.as_bytes());
+          encoder.encode_field_vec(name, value, policy, &mut block).expect("encode");
+          let _ = judge.observe(name, value, Tag::NONE);
+          listed += name.len() + value.len() + ENTRY_OVERHEAD;
+        }
+        let sid = StreamId::new(ids.next().expect("id")).expect("id");
+        let mut frame = vec![0; FRAME_HEADER_LEN + block.len()];
+        encode_headers(sid, &block, true, true, None, &mut frame).expect("HEADERS");
+        let mut cap = Captured::default();
+        let taken = server.handle_bytes(&frame, |item| cap.push_item(item));
+        prop_assert_eq!(taken, Ok(frame.len()));
+
+        let came = (cap.headers.len(), cap.rejected.len(), cap.too_large.len());
+        let right = match judge.finish() {
+          _ if listed > LIST => (0, 0, 1),
+          Ok(_) => (1, 0, 0),
+          Err(_) => (0, 1, 0),
+        };
+        prop_assert_eq!(came, right, "{:?}", head);
+        let decoder = &server.core.hpack_decoder;
+        for index in 0.. {
+          let Some((name, value)) = decoder.table_entry(index) else {
+            break;
+          };
+          let tag = decoder.table_tag(index).expect("tag");
+          prop_assert!(tag.is_none() || tag == tag_of(name, value));
+        }
+        if came.1 == 0 {
+          server.reset_stream(sid, H2Error::Cancel).expect("reset");
+        }
+        let _ = drain_tx(&mut server, usize::MAX);
+        while server.poll_event().is_some() {}
+      }
+    }
+  }
 }

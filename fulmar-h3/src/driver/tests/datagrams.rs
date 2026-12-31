@@ -1565,3 +1565,390 @@ fn where_it_wants_to_go() {
     None
   );
 }
+
+type ManualUdpTunnel = (
+  UdpTunnel,
+  <fulmar_proto::mux::Threads as fulmar_proto::mux::Sharing>::Ref<
+    fulmar_proto::mux::InboundCell<fulmar_proto::mux::Threads>,
+  >,
+  <fulmar_proto::mux::Threads as fulmar_proto::mux::Sharing>::Ref<
+    crate::driver::datagrams::TunnelDatagrams<fulmar_proto::mux::Threads>,
+  >,
+);
+
+fn make_manual_udp_tunnel(stream_cap: usize, dg_cap: usize) -> ManualUdpTunnel {
+  use crate::{
+    driver::{
+      datagrams::TunnelDatagrams,
+      owner::Hub,
+      tunnel::{OutboundCell, TunnelInner},
+    },
+    engine::{Client, ConnId, Stats, StreamKey},
+  };
+  use fulmar_proto::mux::{InboundCell, Sharing, Threads};
+  use std::time::Instant;
+
+  let certs = make_certs();
+  let cfg = make_client_config(
+    &certs,
+    Limits::client().with_datagram_buffer(dg_cap),
+    Timeouts::client(),
+    None,
+  );
+  let hub = <Threads as Sharing>::Ref::from(Hub::<Client, Threads>::new(
+    Stats::default(),
+    Instant::now,
+    cfg,
+  ));
+  let key = StreamKey {
+    conn: ConnId {
+      index: 0,
+      generation: 1,
+    },
+    index: 0,
+    generation: 1,
+  };
+  let inbound = InboundCell::<Threads>::new(stream_cap, Instant::now);
+  let outbound = OutboundCell::<Threads>::new();
+  let dg = TunnelDatagrams::<Threads>::new(dg_cap);
+  let tunnel = Tunnel::from_inner(TunnelInner::new_client(
+    hub,
+    key,
+    inbound.clone(),
+    outbound,
+    Some(dg.clone()),
+  ));
+  (UdpTunnel::new(tunnel), inbound, dg)
+}
+
+#[test]
+fn udp_tunnel_waits_for_datagram_list_end() {
+  use fulmar_proto::Error;
+  use std::{collections::VecDeque, sync::atomic::AtomicUsize, task::Wake};
+
+  struct CountWaker(AtomicUsize);
+  impl Wake for CountWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  // 1. Clean stream FIN while datagram list is empty and not yet ended -> Pending, then datagram,
+  // then Closed once the list ends.
+  {
+    let (mut udp, inbound, dg) = make_manual_udp_tunnel(64 * 1024, 64 * 1024);
+    let _ = inbound.end(Ok(None));
+
+    let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
+
+    let mut arriving = VecDeque::from([Bytes::copy_from_slice(b"\x00after-fin")]);
+    let (dropped, w1) = dg.inbound.push_in(&mut arriving);
+    assert_eq!(dropped, 0);
+    if let Some(w) = w1 {
+      w.wake();
+    }
+    if let Some(w) = dg.end_in() {
+      w.wake();
+    }
+    assert!(wakes.0.load(Ordering::Acquire) >= 1);
+
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"after-fin"),
+      other => panic!("expected datagram after FIN, got {other:?}"),
+    }
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Err(err)) => assert_eq!(err.kind(), ErrorKind::Closed),
+      other => panic!("expected Closed after list ended, got {other:?}"),
+    }
+  }
+
+  // 2. Stream error while datagram list is open -> Pending, then datagram, then Closed.
+  {
+    let (mut udp, inbound, dg) = make_manual_udp_tunnel(64 * 1024, 64 * 1024);
+    let _ = inbound.end(Err(Error::new(ErrorKind::Reset, RetryClass::Unknown)));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
+
+    let mut arriving = VecDeque::from([Bytes::copy_from_slice(b"\x00after-err")]);
+    let _ = dg.inbound.push_in(&mut arriving);
+    let _ = dg.end_in();
+
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"after-err"),
+      other => panic!("expected datagram after stream error, got {other:?}"),
+    }
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Err(err)) => assert_eq!(err.kind(), ErrorKind::Closed),
+      other => panic!("expected Closed after list ended, got {other:?}"),
+    }
+  }
+
+  // 3. Stream end mid-capsule still returns Protocol immediately even if the datagram list is open.
+  {
+    let (mut udp, inbound, _dg) = make_manual_udp_tunnel(64 * 1024, 64 * 1024);
+    let mut chunks = VecDeque::from([Bytes::copy_from_slice(b"\x00\x0a\x00ab")]);
+    let _ = inbound.push(&mut chunks, 5);
+    let _ = inbound.end(Ok(None));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Err(err)) => assert_eq!(err.kind(), ErrorKind::Protocol),
+      other => panic!("expected immediate Protocol on truncated capsule, got {other:?}"),
+    }
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn send_then_close_flushes_datagrams() {
+  // Part 1: 10 datagrams of 1,000 octets followed by `close()` in the same poll -> all 10 arrive,
+  // then Closed (verified in both client->server and server->client directions).
+  {
+    let env = SimEnv::new(192);
+    let (cli, cli_drv, mut ep, handle, srv_drv) =
+      env.connect_pair(256 * 1024, 256 * 1024, true).await;
+    let (ctun, stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+    let c_udp = UdpTunnel::new(ctun);
+    let mut s_udp = UdpTunnel::new(stun);
+
+    while c_udp.max_payload().is_none_or(|m| m < 1_000) {
+      ::tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    for i in 0u8..10 {
+      let pkt = vec![i; 1_000];
+      c_udp.send(&pkt).unwrap();
+    }
+    c_udp.close();
+
+    let mut received = Vec::new();
+    loop {
+      match bounded(s_udp.recv()).await {
+        Ok(pkt) => received.push(pkt),
+        Err(err) => {
+          assert_eq!(err.kind(), ErrorKind::Closed);
+          break;
+        }
+      }
+    }
+    assert_eq!(
+      received.len(),
+      10,
+      "all 10 datagrams must arrive before Closed"
+    );
+    for (i, pkt) in received.iter().enumerate() {
+      assert_eq!(pkt.len(), 1_000);
+      assert_eq!(pkt[0], i as u8);
+    }
+
+    s_udp.close();
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    drop(ep);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+
+  // Server->client direction: 10 datagrams of 1,000 octets + `close()` in the same poll.
+  {
+    let env = SimEnv::new(193);
+    let (cli, cli_drv, mut ep, handle, srv_drv) =
+      env.connect_pair(256 * 1024, 256 * 1024, true).await;
+    let (ctun, stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+    let mut c_udp = UdpTunnel::new(ctun);
+    let s_udp = UdpTunnel::new(stun);
+
+    while s_udp.max_payload().is_none_or(|m| m < 1_000) {
+      ::tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    for i in 0u8..10 {
+      let pkt = vec![i.wrapping_add(100); 1_000];
+      s_udp.send(&pkt).unwrap();
+    }
+    s_udp.close();
+
+    let mut received = Vec::new();
+    loop {
+      match bounded(c_udp.recv()).await {
+        Ok(pkt) => received.push(pkt),
+        Err(err) => {
+          assert_eq!(err.kind(), ErrorKind::Closed);
+          break;
+        }
+      }
+    }
+    assert_eq!(
+      received.len(),
+      10,
+      "all 10 server datagrams must arrive before Closed"
+    );
+    for (i, pkt) in received.iter().enumerate() {
+      assert_eq!(pkt.len(), 1_000);
+      assert_eq!(pkt[0], (i as u8).wrapping_add(100));
+    }
+
+    c_udp.close();
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    drop(ep);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+
+  // Part 2: 200 KB (200 datagrams of 1,000 octets) + `close()` in the same poll -> some arrive,
+  // then Closed, and handed_over == received + dropped.
+  {
+    let env = SimEnv::new(194);
+    let (cli, cli_drv, mut ep, handle, srv_drv) =
+      env.connect_pair(256 * 1024, 256 * 1024, true).await;
+    let (ctun, stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+    let c_udp = UdpTunnel::new(ctun);
+    let mut s_udp = UdpTunnel::new(stun);
+
+    while c_udp.max_payload().is_none_or(|m| m < 1_000) {
+      ::tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let handed_over = 200u64;
+    for i in 0..handed_over {
+      let pkt = vec![(i & 0xff) as u8; 1_000];
+      c_udp.send(&pkt).unwrap();
+    }
+    c_udp.close();
+
+    let mut received = 0u64;
+    loop {
+      match bounded(s_udp.recv()).await {
+        Ok(pkt) => {
+          assert_eq!(pkt.len(), 1_000);
+          received = received.saturating_add(1);
+        }
+        Err(err) => {
+          assert_eq!(err.kind(), ErrorKind::Closed);
+          break;
+        }
+      }
+    }
+    assert!(received > 0, "some datagrams from 200 KB burst must arrive");
+    assert!(
+      received < handed_over,
+      "200 KB burst exceeds QUIC 16 KiB datagram queue so some must drop"
+    );
+
+    // Allow both drivers to publish final stats.
+    ::tokio::time::sleep(Duration::from_millis(20)).await;
+    let cs = cli.stats();
+    let ss = handle.stats();
+    let dropped = cs
+      .http_datagrams_dropped_out()
+      .saturating_add(ss.http_datagrams_dropped_in());
+    assert_eq!(
+      received.saturating_add(dropped),
+      handed_over,
+      "handed_over ({handed_over}) must equal received ({received}) + dropped_out ({}) + dropped_in ({})",
+      cs.http_datagrams_dropped_out(),
+      ss.http_datagrams_dropped_in()
+    );
+
+    s_udp.close();
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    drop(ep);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+}
+
+#[test]
+fn udp_tunnel_yields_under_unknown_traffic() {
+  use std::{collections::VecDeque, sync::atomic::AtomicUsize, task::Wake};
+
+  struct CountWaker(AtomicUsize);
+  impl Wake for CountWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  // 1. After 64 unknown-context datagrams without a UDP payload, poll_recv wakes itself and
+  // returns Pending rather than starving the task.
+  {
+    let (mut udp, _inbound, dg) = make_manual_udp_tunnel(64 * 1024, 256 * 1024);
+    let mut items = VecDeque::new();
+    for _ in 0..100 {
+      items.push_back(Bytes::copy_from_slice(b"\x01skip"));
+    }
+    items.push_back(Bytes::copy_from_slice(b"\x00good"));
+    let (dropped, _) = dg.inbound.push_in(&mut items);
+    assert_eq!(dropped, 0);
+
+    let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
+    assert_eq!(
+      wakes.0.load(Ordering::Acquire),
+      1,
+      "must self-wake after 64 skipped datagrams"
+    );
+
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"good"),
+      other => panic!("second poll must deliver the valid datagram, got {other:?}"),
+    }
+  }
+
+  // 2. After 64 KiB of unknown stream capsules without a UDP payload, poll_recv wakes itself and
+  // returns Pending rather than starving the task.
+  {
+    let (mut udp, inbound, _dg) = make_manual_udp_tunnel(128 * 1024, 64 * 1024);
+    // 40,000 empty unknown capsules (1-byte varint type 0x3e, length 0) = 80,000 octets (> 64 KiB),
+    // followed by one valid DATAGRAM capsule carrying Context ID 0 + "after-64k".
+    let mut raw = Vec::with_capacity(80_064);
+    for _ in 0..40_000 {
+      raw.extend_from_slice(&[0x3e, 0x00]);
+    }
+    let mut tail = [0u8; 32];
+    let tail_len = encode_datagram_capsule(b"\x00after-64k", &mut tail).unwrap();
+    raw.extend_from_slice(&tail[..tail_len]);
+    let held = raw.len();
+    let mut chunks = VecDeque::from([Bytes::from(raw)]);
+    assert!(inbound.push(&mut chunks, held).is_some());
+
+    let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
+    assert_eq!(
+      wakes.0.load(Ordering::Acquire),
+      1,
+      "must self-wake after 64 KiB of unknown capsules"
+    );
+
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"after-64k"),
+      other => panic!("second poll must deliver the valid capsule, got {other:?}"),
+    }
+  }
+}

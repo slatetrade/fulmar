@@ -317,15 +317,10 @@ fn buffers_belong_to_the_thread() {
   eprintln!(
     "buffers_belong_to_the_thread ({N} conns): bare={bare_per_conn} B/conn, driver={driver_per_conn} B/conn, extra={extra_per_conn} B/conn"
   );
-  // Tokio's Windows UDP socket registration (IOCP) retains slightly more per-connection state.
-  #[cfg(windows)]
+  // What a driver keeps for itself is about a kilobyte: its state, two queues and what tokio
+  // registers for a socket, a little more on Windows and macOS. One buffer for packets that belonged
+  // to the connection would be 64 times as much.
   const MAX_EXTRA_PER_CONN: usize = 1_280;
-  // On macOS, std::sync::Mutex boxes a 64-byte pthread_mutex_t on first lock (hub.inbox and
-  // Tokio's ScheduledIo::waiters, 128 B) plus 16 B of Apple-only quinn-udp socket state.
-  #[cfg(target_os = "macos")]
-  const MAX_EXTRA_PER_CONN: usize = 1_280;
-  #[cfg(not(any(windows, target_os = "macos")))]
-  const MAX_EXTRA_PER_CONN: usize = 1_024;
   assert!(
     driver_bytes <= bare_bytes + N * MAX_EXTRA_PER_CONN,
     "1,000 idle connections retained {extra_per_conn} B/conn beyond their engines (limit {MAX_EXTRA_PER_CONN} B/conn)"

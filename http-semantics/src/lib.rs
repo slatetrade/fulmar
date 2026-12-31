@@ -43,12 +43,14 @@ extern crate std;
 // siblings they are — names this root does not re-export. In `h1-proto` the
 // same three links resolved only because that root re-exports all three, so the
 // summary read as self-contained while depending on a list one file away.
+pub mod alt_svc;
 pub mod auth;
 pub mod coding;
 pub mod conditional;
 pub mod date;
 pub mod forwarding;
 pub mod grammar;
+pub mod huffman;
 pub mod media;
 pub mod method;
 pub mod multipart;

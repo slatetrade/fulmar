@@ -186,6 +186,31 @@ pub(crate) const fn memory(limits: &Limits, so_far: Reserved) -> Reserved {
     .and::<Entry>(most_entries(limits))
 }
 
+/// The room of a header block that is being encoded.
+pub(crate) struct HeadRoom {
+  /// How many octets of the block a frame of the peer takes.
+  max_frag: usize,
+  /// How many octets of the block have their room.
+  ready: usize,
+}
+
+impl HeadRoom {
+  /// How many octets of a header block fit into `octets` with the headers of its frames.
+  #[inline]
+  fn without_headers(&self, octets: usize) -> usize {
+    let frame = self.max_frag.saturating_add(FRAME_HEADER_LEN);
+    let frames = if octets <= frame {
+      1
+    } else {
+      octets.div_ceil(frame)
+    };
+    // A last frame without a place for its first octet does not count.
+    octets
+      .saturating_sub(frames.saturating_mul(FRAME_HEADER_LEN))
+      .max(frames.saturating_sub(1).saturating_mul(self.max_frag))
+  }
+}
+
 /// The queue of outbound octets.
 pub(crate) struct TxEngine<A: Allocator = Global> {
   /// What waits lies in `start..end`.
@@ -377,32 +402,93 @@ impl<A: Allocator> TxEngine<A> {
     Ok(())
   }
 
-  /// Asks for all that a header block of at most `most` octets needs, before its
-  /// first field is encoded: a place in the queue, room for the frames, and memory.
-  /// Returns where the block goes. Nothing has changed until
+  /// Asks whether one more header block may wait, and returns the room that it has
+  /// already. Its fields are encoded where they will wait, and nothing has changed until
   /// [`TxEngine::end_header_block`].
-  pub(crate) fn begin_header_block(
-    &mut self,
-    most: usize,
-    max_frag: usize,
-  ) -> Result<&mut [u8], Error> {
-    let framed = framed_header_block_len(most, max_frag)?;
+  pub(crate) fn begin_header_block(&self, max_frag: usize) -> Result<HeadRoom, Error> {
     if self.queued_header_blocks >= self.max_header_blocks {
       return Err(Error::WouldBlock);
     }
-    self.ask_room(framed)?;
-    self.ask_memory(framed)?;
+    let mut room = HeadRoom { max_frag, ready: 0 };
+    room.ready = self.ready_for_head(&room);
+    Ok(room)
+  }
+
+  /// How many octets of a header block have their memory, and are within the bound of
+  /// what we may send.
+  #[inline]
+  fn ready_for_head(&self, room: &HeadRoom) -> usize {
+    let memory = self.octets.len().saturating_sub(self.end);
+    room.without_headers(memory.min(self.free_for_own()))
+  }
+
+  #[inline]
+  const fn free_for_own(&self) -> usize {
+    self.max_own_octets.saturating_sub(self.own_octets)
+  }
+
+  /// Returns the room of a header block behind its first `at` octets: `more` at least, or
+  /// all that it may still have if that is less.
+  ///
+  /// An empty one does not say whether the header of the first frame is within the bound. A
+  /// block without an octet has to ask [`TxEngine::ask_room`] for that.
+  #[inline]
+  pub(crate) fn header_block_room(
+    &mut self,
+    room: &mut HeadRoom,
+    at: usize,
+    more: usize,
+  ) -> Result<&mut [u8], Error> {
+    // Also at zero, since the header of the first frame needs its room.
+    if at.saturating_add(more) >= room.ready {
+      self.grow_header_block(room, at, more)?;
+    }
     let from = self.end.saturating_add(FRAME_HEADER_LEN);
+    let ready = from.saturating_add(room.ready);
     let octets = self.octets.as_mut();
     Ok(
       octets
-        .get_mut(from..from.saturating_add(most))
+        .get_mut(from.saturating_add(at)..ready)
         .unwrap_or(&mut []),
     )
   }
 
+  #[cold]
+  fn grow_header_block(
+    &mut self,
+    room: &mut HeadRoom,
+    at: usize,
+    more: usize,
+  ) -> Result<(), Error> {
+    let most = room.without_headers(self.free_for_own());
+    let need = framed_header_block_len(at.saturating_add(more).min(most), room.max_frag)?;
+    if self.octets.len().saturating_sub(self.end) < need {
+      // What the block has so far moves along.
+      let begun = if at > 0 {
+        FRAME_HEADER_LEN.saturating_add(at)
+      } else {
+        0
+      };
+      if !self.make_room(begun, need.saturating_sub(begun)) {
+        return Err(Error::NoMemory);
+      }
+    }
+    room.ready = self.ready_for_head(room);
+    Ok(())
+  }
+
+  /// The answer for a header block of at least `len` octets that is too long for the
+  /// room that ours may have.
+  #[cold]
+  pub(crate) fn no_header_block_room(&self, room: &HeadRoom, len: usize) -> Error {
+    match framed_header_block_len(len, room.max_frag) {
+      Ok(framed) => self.no_room(framed.max(self.free_for_own().saturating_add(1))),
+      Err(err) => err,
+    }
+  }
+
   /// Queues the header block of `len` octets that lies where
-  /// [`TxEngine::begin_header_block`] has said.
+  /// [`TxEngine::header_block_room`] has said.
   pub(crate) fn end_header_block(
     &mut self,
     stream_id: StreamId,
@@ -412,6 +498,9 @@ impl<A: Allocator> TxEngine<A> {
     end_stream: bool,
   ) -> Result<(), Error> {
     let framed = framed_header_block_len(len, max_frag)?;
+    if !self.entries.has_places(1) {
+      return Err(Error::NoMemory);
+    }
     let end = self.end.saturating_add(framed);
     let octets = self
       .octets
@@ -538,36 +627,34 @@ impl<A: Allocator> TxEngine<A> {
   #[inline]
   fn ask_memory(&mut self, more: usize) -> Result<(), Error> {
     if !self.entries.has_places(1)
-      || (self.octets.len().saturating_sub(self.end) < more && !self.make_room(more))
+      || (self.octets.len().saturating_sub(self.end) < more && !self.make_room(0, more))
     {
       return Err(Error::NoMemory);
     }
     Ok(())
   }
 
-  /// Makes room for `more` octets behind the last one.
+  /// Makes room for `more` octets behind the last one and the `begun` behind that, which
+  /// belong to a header block that is not in the queue yet.
   #[cold]
-  fn make_room(&mut self, more: usize) -> bool {
-    let waiting = self.end.saturating_sub(self.start);
+  fn make_room(&mut self, begun: usize, more: usize) -> bool {
+    let end = self.end.saturating_add(begun);
+    let waiting = end.saturating_sub(self.start);
     let have = self.octets.len();
     // Once as much is gone as still waits, a move to the front pays for itself.
     if self.start < waiting || waiting.saturating_add(more) > have {
       let ample = have.saturating_mul(2).max(FIRST_OCTETS);
-      if self
-        .octets
-        .grow(self.end.saturating_add(more), ample)
-        .is_ok()
-      {
+      if self.octets.grow(end.saturating_add(more), ample).is_ok() {
         return true;
       }
     }
-    if let Some(octets) = self.octets.as_mut().get_mut(..self.end)
+    if let Some(octets) = self.octets.as_mut().get_mut(..end)
       && self.start > 0
       && self.start <= octets.len()
     {
       octets.copy_within(self.start.., 0);
+      self.end = self.end.saturating_sub(self.start);
       self.start = 0;
-      self.end = waiting;
     }
     self
       .octets
@@ -664,7 +751,7 @@ pub(crate) fn build_data_header(
 #[inline]
 pub(crate) fn framed_header_block_len(block_len: usize, max_frag: usize) -> Result<usize, Error> {
   let max_frag = max_frag.max(1);
-  let frames = if block_len == 0 {
+  let frames = if block_len <= max_frag {
     1usize
   } else {
     let q = block_len.checked_div(max_frag).unwrap_or(0);

@@ -12,7 +12,7 @@ use derive_more::{IsVariant, TryUnwrap};
 use super::table::{Blocks, memory};
 use super::{
   DEFAULT_MAX_HEADER_LIST_SIZE, DynamicTable, ENTRY_OVERHEAD, EntryMeta,
-  HEADER_LIST_OVERRUN_FACTOR, HeaderField, HpackError, huffman, int,
+  HEADER_LIST_OVERRUN_FACTOR, HeaderField, HpackError, Tag, huffman, int,
   static_table::{self, STATIC_TABLE_LEN},
   table::{AnyTable, Memory, Table, on_table, validate_buffers},
 };
@@ -284,7 +284,8 @@ cfg_heap! {
           max_header_list_size,
         );
       }
-      FixedScratch(self.as_mut().get_mut(..end).unwrap_or(&mut [])).decode_huffman_at(
+      // What is behind `end` makes the last octets faster, and says nothing.
+      FixedScratch(self.as_mut()).decode_huffman_at(
         offset,
         raw,
         decoded_list_size,
@@ -308,7 +309,7 @@ fn classify_unwritten_huffman(
   already_field_bytes: usize,
   max_header_list_size: Option<usize>,
 ) -> Result<HuffOutcome, HpackError> {
-  let decoded_len = measure_huffman_len(raw)?;
+  let decoded_len = huffman::decoded_len(raw)?;
   if field_size_exceeds(
     decoded_list_size,
     already_field_bytes,
@@ -441,7 +442,7 @@ impl DecoderState {
     on_field: F,
   ) -> Result<DecodeStatus, HpackError>
   where
-    F: FnMut(HeaderField<'_>),
+    F: FnMut(HeaderField<'_>, Tag) -> Tag,
   {
     if self.invalidated {
       return Err(HpackError::DecoderInvalidated);
@@ -504,12 +505,19 @@ cfg_heap! {
     /// `max_header_list_size` after finishing the block with the dynamic table
     /// synchronized. Any `Err` permanently invalidates the decoder.
     #[inline]
-    pub fn decode<F>(&mut self, block: &[u8], on_field: F) -> Result<DecodeStatus, HpackError>
+    pub fn decode<F>(
+      &mut self,
+      block: &[u8],
+      mut on_field: F,
+    ) -> Result<DecodeStatus, HpackError>
     where
       F: FnMut(HeaderField<'_>),
     {
       let res = on_table!(&mut self.table.0, table => {
-        self.state.decode(table, block, &mut self.scratch, on_field)
+        self.state.decode(table, block, &mut self.scratch, |field, _| {
+          on_field(field);
+          Tag::NONE
+        })
       });
       self.scratch.idle();
       res
@@ -588,6 +596,11 @@ cfg_heap! {
 
     /// The entry of the table with 0-based index `rel_index`, `0` being the newest.
     #[cfg(test)]
+    pub(crate) fn table_tag(&self, rel_index: usize) -> Option<Tag> {
+      self.table.get_tagged(rel_index).map(|(_, _, tag)| tag)
+    }
+
+    #[cfg(test)]
     pub(crate) fn table_entry(&self, rel_index: usize) -> Option<(&[u8], &[u8])> {
       self.table.get(rel_index)
     }
@@ -609,7 +622,7 @@ cfg_heap! {
     #[inline]
     pub(crate) fn decode<F>(&mut self, block: &[u8], on_field: F) -> Result<DecodeStatus, HpackError>
     where
-      F: FnMut(HeaderField<'_>),
+      F: FnMut(HeaderField<'_>, Tag) -> Tag,
     {
       let res = self
         .state
@@ -716,14 +729,17 @@ impl<'a> Decoder<'a> {
     &mut self,
     block: &[u8],
     scratch: &mut [u8],
-    on_field: F,
+    mut on_field: F,
   ) -> Result<DecodeStatus, HpackError>
   where
     F: FnMut(HeaderField<'_>),
   {
     let mut scratch = FixedScratch(scratch);
     on_table!(&mut self.table.0, table => {
-      self.state.decode(table, block, &mut scratch, on_field)
+      self.state.decode(table, block, &mut scratch, |field, _| {
+        on_field(field);
+        Tag::NONE
+      })
     })
   }
 }
@@ -751,23 +767,20 @@ fn split_wire_string(input: &[u8]) -> Result<(bool, &[u8], usize), HpackError> {
 }
 
 #[inline]
-fn lookup_pair<M: Memory>(table: &Table<M>, index: usize) -> Result<(&[u8], &[u8]), HpackError> {
+fn lookup_pair<M: Memory>(
+  table: &Table<M>,
+  index: usize,
+) -> Result<(&[u8], &[u8], Tag), HpackError> {
   if index == 0 {
     return Err(HpackError::InvalidIndex);
   }
   if index <= STATIC_TABLE_LEN {
-    static_table::entry(index).ok_or(HpackError::InvalidIndex)
+    let (name, value) = static_table::entry(index).ok_or(HpackError::InvalidIndex)?;
+    Ok((name, value, static_table::tag(index)))
   } else {
-    table.get_hpack(index).ok_or(HpackError::InvalidIndex)
-  }
-}
-
-#[inline]
-fn measure_huffman_len(raw: &[u8]) -> Result<usize, HpackError> {
-  match huffman::decode(raw, &mut []) {
-    Ok(n) => Ok(n),
-    Err(HpackError::Buffer(detail)) => Ok(detail.needed()),
-    Err(err) => Err(err),
+    table
+      .get_hpack_tagged(index)
+      .ok_or(HpackError::InvalidIndex)
   }
 }
 
@@ -778,7 +791,7 @@ fn parse_over_budget_val<'b>(rest: &mut &'b [u8]) -> Result<OverBudgetVal<'b>, H
     .get(consumed..)
     .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
   if val_huff {
-    let n = measure_huffman_len(raw_val)?;
+    let n = huffman::decoded_len(raw_val)?;
     Ok(OverBudgetVal::Huffman(raw_val, n))
   } else {
     Ok(OverBudgetVal::Raw(raw_val))
@@ -885,7 +898,7 @@ impl DecoderState {
           scratch_slice.len(),
         )))?,
     };
-    table.insert(name_slice, val_slice)
+    table.insert(name_slice, val_slice, Tag::NONE)
   }
 
   #[inline]
@@ -897,7 +910,7 @@ impl DecoderState {
     mut on_field: F,
   ) -> Result<DecodeStatus, HpackError>
   where
-    F: FnMut(HeaderField<'_>),
+    F: FnMut(HeaderField<'_>, Tag) -> Tag,
   {
     let mut rest = block;
     let mut seen_header_field = false;
@@ -919,7 +932,7 @@ impl DecoderState {
           .get(consumed..)
           .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
         let idx = usize::try_from(idx_u64).map_err(|_| HpackError::InvalidIndex)?;
-        let (name, value) = lookup_pair(table, idx)?;
+        let (name, value, tag) = lookup_pair(table, idx)?;
         if field_size_exceeds(
           decoded_list_size,
           name.len(),
@@ -933,7 +946,7 @@ impl DecoderState {
         decoded_list_size =
           add_decoded_field_size(decoded_list_size, name.len(), value.len(), overrun_cap)?;
         if !overflowed {
-          on_field(HeaderField::new(name, value));
+          let _ = on_field(HeaderField::new(name, value), tag);
         }
       } else if (first & 0xe0) == 0x20 {
         // RFC 7541 §6.3: Dynamic Table Size Update (5-bit prefix).
@@ -985,7 +998,7 @@ impl DecoderState {
               .get(str_consumed..)
               .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
             if is_huff {
-              let n = measure_huffman_len(raw_name)?;
+              let n = huffman::decoded_len(raw_name)?;
               OverBudgetName::Huffman(raw_name, n)
             } else {
               OverBudgetName::Raw(raw_name)
@@ -1258,10 +1271,12 @@ impl DecoderState {
               }
               NameSrc::DynamicIndex(_) => return Err(HpackError::InvalidIndex),
             };
-            table.insert(name_slice, val_slice)?;
-            if deliver {
-              on_field(HeaderField::new(name_slice, val_slice));
-            }
+            let tag = if deliver {
+              on_field(HeaderField::new(name_slice, val_slice), Tag::NONE)
+            } else {
+              Tag::NONE
+            };
+            table.insert(name_slice, val_slice, tag)?;
           }
           LiteralMode::WithoutIndex | LiteralMode::NeverIndex => {
             if !overflowed {
@@ -1292,7 +1307,7 @@ impl DecoderState {
               } else {
                 HeaderField::new(name_slice, val_slice)
               };
-              on_field(field);
+              let _ = on_field(field, Tag::NONE);
             }
           }
         }

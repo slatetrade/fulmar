@@ -877,7 +877,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       }
       match slot.recv_state {
         RecvState::Head => {
-          if Ro::IS_CLIENT {
+          if Ro::IS_CLIENT && !slot.response_head.runs() {
             slot.response_head.start(now);
             start_resp_head = slot.response_head.end();
           }

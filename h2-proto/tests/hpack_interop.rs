@@ -382,6 +382,8 @@ fn verify_roundtrip_story(path: &Path, table_sizes: &[u32], modes: &[HuffmanMode
             IndexingPolicy::NeverIndex
           } else if i % 5 == 0 {
             IndexingPolicy::WithoutIndexing
+          } else if i % 2 == 0 {
+            IndexingPolicy::Auto
           } else {
             IndexingPolicy::Index
           };

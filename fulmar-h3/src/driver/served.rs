@@ -14,8 +14,8 @@ use crate::{
     tunnel::OutboundCell,
   },
   engine::{
-    BodyRead, BodyRule, Code, ConnId, Engine, InboundRequest, MaySend, RecvMeta, SendRefused,
-    Server, ShardId, StreamKey, is_datagram_protocol,
+    BodyRead, BodyRule, Code, ConnId, DatagramError, Engine, InboundRequest, MaySend, RecvMeta,
+    SendRefused, Server, ShardId, StreamKey, is_datagram_protocol,
   },
 };
 use core::{
@@ -203,6 +203,9 @@ pub(crate) trait ServerEngine: BodyReader {
   fn finish(&mut self, key: StreamKey, trailers: Option<Fields>) -> Result<(), SendRefused>;
   fn reset(&mut self, key: StreamKey, code: Code);
   fn wait_longer(&mut self, key: StreamKey, from: Instant);
+  fn send_datagram(&mut self, _key: StreamKey, _payload: Bytes) -> Result<(), DatagramError> {
+    Err(DatagramError::Unsupported)
+  }
   fn take_datagram(&mut self, _key: StreamKey) -> Option<Bytes> {
     None
   }
@@ -282,6 +285,9 @@ impl ServerEngine for EngineServerOps<'_> {
   fn wait_longer(&mut self, key: StreamKey, from: Instant) {
     self.engine.wait_longer(key, from);
   }
+  fn send_datagram(&mut self, key: StreamKey, payload: Bytes) -> Result<(), DatagramError> {
+    self.engine.send_datagram(self.now, key, payload)
+  }
   fn take_datagram(&mut self, key: StreamKey) -> Option<Bytes> {
     self.engine.take_datagram(key)
   }
@@ -293,6 +299,34 @@ impl ServerEngine for EngineServerOps<'_> {
   }
   fn note_datagrams_dropped_out(&mut self, count: u64) {
     self.engine.note_datagrams_dropped_out(count);
+  }
+}
+
+fn flush_outbound_server_datagrams<S: Sharing, E: ServerEngine>(
+  key: StreamKey,
+  dg: &TunnelDatagrams<S>,
+  engine: &mut E,
+) {
+  let mut items = VecDeque::new();
+  let list_dropped = dg.outbound.take_all(&mut items);
+  engine.note_datagrams_dropped_out(list_dropped);
+  while let Some(payload) = items.pop_front() {
+    if let Err(err) = engine.send_datagram(key, payload) {
+      engine.note_datagrams_dropped_out(1);
+      match err {
+        DatagramError::Closed => {
+          let rem = items.len() as u64;
+          items.clear();
+          let more = dg.end_out();
+          engine.note_datagrams_dropped_out(rem.saturating_add(more));
+          break;
+        }
+        DatagramError::Unsupported => {
+          dg.set_max(MaySend::Never);
+        }
+        DatagramError::TooLarge => {}
+      }
+    }
   }
 }
 
@@ -723,6 +757,7 @@ pub(crate) fn feed<S: Sharing, E: ServerEngine>(
       if let Some(port) = ports.get_mut(key) {
         port.out = None;
         if let Some(dg) = port.datagrams.as_deref() {
+          flush_outbound_server_datagrams(key, dg, engine);
           engine.note_datagrams_dropped_out(dg.end_out());
         }
       }
@@ -965,6 +1000,14 @@ pub(crate) fn released_closed<S: Sharing, E: ServerEngine>(
   wake: &mut Vec<Waker>,
 ) {
   if let Some(mut port) = ports.remove(key) {
+    if let Some(dg) = port.datagrams.take() {
+      flush_outbound_server_datagrams(key, &dg, engine);
+      let (dropped, w) = dg.end_both();
+      engine.note_datagrams_dropped_out(dropped);
+      if let Some(w) = w {
+        wake.push(w);
+      }
+    }
     if let Some(out) = port.out.take() {
       let taken = out.drain_for_close();
       if let Some(w) = taken.waker {
@@ -974,13 +1017,6 @@ pub(crate) fn released_closed<S: Sharing, E: ServerEngine>(
         let _ = engine.send(key, Bytes::from(taken.data));
       }
       let _ = engine.finish(key, None);
-    }
-    if let Some(dg) = port.datagrams.take() {
-      let (dropped, w) = dg.end_both();
-      engine.note_datagrams_dropped_out(dropped);
-      if let Some(w) = w {
-        wake.push(w);
-      }
     }
     port.reads = false;
     engine.release(key);

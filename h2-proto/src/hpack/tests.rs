@@ -139,7 +139,7 @@ fn huffman_roundtrips_all_256_bytes_and_rejects_eos_and_bad_padding() {
   let m = huffman::decode(&expected_www, &mut dec).unwrap();
   assert_eq!(&dec[..m], b"www.example.com");
 
-  // Undersized encode destination left completely untouched.
+  // Undersized encode destination reports the exact length, and nothing is written behind it.
   for have in 0..expected_www.len() {
     let mut dst = [0xcc; 16];
     assert_eq!(
@@ -149,7 +149,7 @@ fn huffman_roundtrips_all_256_bytes_and_rejects_eos_and_bad_padding() {
         have
       )))
     );
-    assert!(dst.iter().all(|&b| b == 0xcc));
+    assert!(dst[have..].iter().all(|&b| b == 0xcc));
   }
 
   // Undersized decode destination reports exact needed length for valid Huffman.
@@ -229,6 +229,35 @@ fn static_table_matches_rfc7541_appendix_a() {
       .find(|&candidate| static_table::entry(candidate).is_some_and(|(n, _)| n == name))
       .unwrap();
     assert_eq!(static_table::find_name(name), Some(first));
+  }
+}
+
+#[test]
+fn an_entry_of_the_static_table_is_found_by_its_name_and_then_its_value() {
+  for index in 1..=static_table::STATIC_TABLE_LEN {
+    let (name, _) = static_table::entry(index).unwrap();
+    let first = static_table::find_name(name).unwrap();
+    let lowest = (1..).find(|&index| static_table::entry(index).unwrap().0 == name);
+    assert_eq!(Some(first), lowest);
+    // Another name with the same length, and one that is shorter.
+    let mut other = [0u8; 32];
+    let other = &mut other[..name.len()];
+    other.copy_from_slice(name);
+    for at in 0..other.len() {
+      other[at] ^= 0x80;
+      assert_eq!(static_table::find_name(other), None);
+      other[at] ^= 0x80;
+      let shorter = &name[..at];
+      assert!(shorter == b"accept" || static_table::find_name(shorter).is_none());
+    }
+    for other in 1..=static_table::STATIC_TABLE_LEN {
+      let (_, value) = static_table::entry(other).unwrap();
+      assert_eq!(
+        static_table::with_value(first, value),
+        static_table::find_name_value(name, value)
+      );
+    }
+    assert_eq!(static_table::with_value(first, b"another"), None);
   }
 }
 
@@ -1681,6 +1710,7 @@ fn an_encoder_without_memory_sends_without_indexing() {
         value.as_bytes(),
         IndexingPolicy::Index,
         &mut wire,
+        |tag| tag,
       )
       .expect("no memory is no error");
     match wire[0] {

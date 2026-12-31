@@ -1,7 +1,9 @@
 //! Tokio-based behavioral tests for [`ClientPool`].
 
+mod late;
+
 use super::super::{
-  ClientPool, Home, Lease, RuntimeSleep, RuntimeTasks, Tasks, checkout::PoolCore,
+  ClientPool, Home, Lease, RuntimeId, RuntimeSleep, RuntimeTasks, Tasks, checkout::PoolCore,
 };
 use crate::{Change, Established, Exclusive, LazyTimer, Parking, Protocol, SharedConnection};
 use agnostic_lite::{RuntimeLite, tokio::TokioRuntime};
@@ -2217,6 +2219,10 @@ impl Tasks for CountingTokioTasks {
   fn spawn(task: impl Future<Output = ()> + Send + 'static) {
     WARM_TEST_SPAWNS.fetch_add(1, Ordering::SeqCst);
     TokioRuntime::spawn_detach(task);
+  }
+
+  fn runtime() -> Option<RuntimeId> {
+    RuntimeTasks::<TokioRuntime>::runtime()
   }
 }
 
