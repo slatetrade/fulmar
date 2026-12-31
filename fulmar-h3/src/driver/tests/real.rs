@@ -29,6 +29,7 @@ use core::{
 use fulmar_net::LazyTimer;
 use fulmar_proto::{
   Error, ErrorKind, Request, Response, RetryClass, StatusCode, Timeouts, Version,
+  pool::Shared as _,
 };
 #[cfg(feature = "smol")]
 use std::task::Wake;
@@ -539,9 +540,12 @@ async fn run_the_port_is_free<R: RealRuntime>() {
     let stop_task = R::spawn(stop);
     // The owner may be in the middle of a round, and take a datagram before the order. That he has
     // stopped is seen by the connection that is there: it takes no new requests any more.
-    R::timeout(Duration::from_secs(5), async {
-      while cli1.is_open() {
-        R::sleep(Duration::from_millis(1)).await;
+    R::timeout(Duration::from_secs(5), {
+      let c = cli1.clone();
+      async move {
+        while c.is_open() {
+          R::sleep(Duration::from_millis(1)).await;
+        }
       }
     })
     .await
