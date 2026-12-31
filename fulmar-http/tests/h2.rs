@@ -2242,23 +2242,23 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
     async move {
       let (tcp, _) = listener.accept().await.unwrap();
       let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+      let mut handlers = Vec::new();
       while let Some(mut ex) = conn.next_request().await.unwrap() {
         let path = ex.request().head().path().to_owned();
         let tighten_tx = std::sync::Arc::clone(&tighten_tx);
         let pc_ready_tx = std::sync::Arc::clone(&pc_ready_tx);
         let pc_done_tx = std::sync::Arc::clone(&pc_done_tx);
-        tokio::spawn(async move {
+        handlers.push(tokio::spawn(async move {
           match path.as_str() {
             "/tighten-inline" => {
               ex.set_max_body(Some(4));
-              let err = ex
-                .request_mut()
-                .body_mut()
+              let (req, resp) = ex.into_parts();
+              let err = req
+                .into_body()
                 .collect(64)
                 .await
                 .expect_err("5-byte inlined body must exceed set_max_body(Some(4))");
               assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
-              let (_req, resp) = ex.into_parts();
               resp
                 .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
                 .await
@@ -2378,7 +2378,10 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
             }
             other => panic!("unexpected path {other}"),
           }
-        });
+        }));
+      }
+      for h in handlers {
+        h.await.unwrap();
       }
     }
   });
@@ -2539,9 +2542,10 @@ async fn h2_upgrade_rewrites_101_strips_connection_fields_and_recovers_on_refusa
   let srv = tokio::spawn(async move {
     let (tcp, _) = listener.accept().await.unwrap();
     let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+    let mut handlers = Vec::new();
     while let Some(ex) = conn.next_request().await.unwrap() {
       let path = ex.request().head().path().to_owned();
-      tokio::spawn(async move {
+      handlers.push(tokio::spawn(async move {
         let (_req, resp) = ex.into_parts();
         match path.as_str() {
           "/tunnel" => {
@@ -2585,7 +2589,10 @@ async fn h2_upgrade_rewrites_101_strips_connection_fields_and_recovers_on_refusa
           }
           other => panic!("unexpected path {other}"),
         }
-      });
+      }));
+    }
+    for h in handlers {
+      h.await.unwrap();
     }
   });
 

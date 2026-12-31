@@ -4655,9 +4655,10 @@ async fn set_max_body_rejects_inlined_body_and_honors_exact_and_wider_limits() {
   .unwrap();
 
   let srv_task = tokio::spawn(async move {
+    let mut handlers = Vec::new();
     while let Some(mut ex) = server.next_request().await.unwrap() {
       let path = ex.request().head().path().to_owned();
-      tokio::spawn(async move {
+      handlers.push(tokio::spawn(async move {
         match path.as_str() {
           "/tighten-data" => {
             ex.set_max_body(Some(4));
@@ -4746,7 +4747,10 @@ async fn set_max_body_rejects_inlined_body_and_honors_exact_and_wider_limits() {
           }
           other => panic!("unexpected path {other}"),
         }
-      });
+      }));
+    }
+    for h in handlers {
+      h.await.unwrap();
     }
   });
 
@@ -4823,10 +4827,11 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
   let srv_task = tokio::spawn({
     let abc_sent_rx = Arc::clone(&abc_sent_rx);
     async move {
+      let mut handlers = Vec::new();
       while let Some(ex) = server.next_request().await.unwrap() {
         let path = ex.request().head().path().to_owned();
         let abc_sent_rx = Arc::clone(&abc_sent_rx);
-        tokio::spawn(async move {
+        handlers.push(tokio::spawn(async move {
           let (_req, resp) = ex.into_parts();
           match path.as_str() {
             "/overrun" => {
@@ -4905,7 +4910,10 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
             }
             other => panic!("unexpected path {other}"),
           }
-        });
+        }));
+      }
+      for h in handlers {
+        h.await.unwrap();
       }
     }
   });

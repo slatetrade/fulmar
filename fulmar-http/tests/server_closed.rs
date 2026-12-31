@@ -638,9 +638,10 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http2() {
   let srv = tokio::spawn(async move {
     let (tcp, _) = listener.accept().await.unwrap();
     let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+    let mut handlers = Vec::new();
     while let Some(ex) = conn.next_request().await.unwrap() {
       let path = ex.request().head().path().to_owned();
-      tokio::spawn(async move {
+      handlers.push(tokio::spawn(async move {
         let (_req, resp) = ex.into_parts();
         match path.as_str() {
           "/overrun" => {
@@ -721,7 +722,10 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http2() {
           }
           other => panic!("unexpected path {other}"),
         }
-      });
+      }));
+    }
+    for h in handlers {
+      h.await.unwrap();
     }
   });
 
