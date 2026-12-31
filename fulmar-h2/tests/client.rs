@@ -4575,28 +4575,28 @@ fn request_settings_with_limit_for_overrides_per_wait_timeouts() {
     let wire = peer.take_tx();
     eng.receive(t0, &wire, |_| {}).expect("recv heads");
 
-    let mut failed: Vec<(StreamKey, ErrorKind)> = Vec::new();
+    let mut late: Vec<StreamKey> = Vec::new();
     eng
       .handle_deadline(t0 + Duration::from_secs(3), |item| {
-        if let Inbound::Failed(f) = item {
-          failed.push((f.key(), f.fault().kind()));
+        if let Inbound::BodyLate(k) = item {
+          late.push(k);
         }
       })
       .expect("3s");
-    assert_eq!(failed, vec![(k_short, ErrorKind::Timeout(Phase::Body))]);
+    assert_eq!(late, vec![k_short]);
     eng.release(t0 + Duration::from_secs(3), k_short);
     let _ = flush_to_peer(&mut eng, &mut peer, t0 + Duration::from_secs(3), &mut exp);
 
-    failed.clear();
+    late.clear();
     eng
       .handle_deadline(t0 + Duration::from_secs(60), |item| {
-        if let Inbound::Failed(f) = item {
-          failed.push((f.key(), f.fault().kind()));
+        if let Inbound::BodyLate(k) = item {
+          late.push(k);
         }
       })
       .expect("60s");
     assert!(
-      failed.is_empty(),
+      late.is_empty(),
       "Wait::Body None override must stay alive past connection default"
     );
     eng.release(t0 + Duration::from_secs(60), k_none);

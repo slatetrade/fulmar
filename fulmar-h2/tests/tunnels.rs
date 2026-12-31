@@ -3468,34 +3468,40 @@ async fn connect_websocket_error_paths_and_bad_200_reset() {
     });
 
     for bad_uri in ["not a uri", "http://sim.test/ws", "https://sim.test/ws"] {
-      let err = conn
+      let err = match conn
         .connect_websocket::<TokioRt>(bad_uri, ClientOptions::new())
         .await
-        .err()
-        .expect("non-ws or malformed URI must fail");
+      {
+        Ok(_) => panic!("non-ws or malformed URI must fail"),
+        Err(err) => err,
+      };
       assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
       assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
       assert!(err.into_parts().1.is_none());
     }
 
     for (name, value) in [("bad\r\nname", "v"), ("connection", "upgrade")] {
-      let err = conn
+      let err = match conn
         .connect_websocket::<TokioRt>(
           "ws://sim.test/bad-extra",
           ClientOptions::new().with_extra_header(name, value),
         )
         .await
-        .err()
-        .expect("forbidden or malformed extra header must fail");
+      {
+        Ok(_) => panic!("forbidden or malformed extra header must fail"),
+        Err(err) => err,
+      };
       assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
       assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
     }
 
-    let err = conn
+    let err = match conn
       .connect_websocket::<TokioRt>("ws://sim.test/no-ext-connect", ClientOptions::new())
       .await
-      .err()
-      .expect("peer without SETTINGS_ENABLE_CONNECT_PROTOCOL must fail");
+    {
+      Ok(_) => panic!("peer without SETTINGS_ENABLE_CONNECT_PROTOCOL must fail"),
+      Err(err) => err,
+    };
     assert_eq!(err.error().kind(), ErrorKind::InvalidMessage);
     assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
     assert_eq!(conn.stats().open(), 0);
@@ -3574,11 +3580,13 @@ async fn connect_websocket_error_paths_and_bad_200_reset() {
     });
 
     // Non-2xx refusal carries the response head in Error::head().
-    let err = conn
+    let err = match conn
       .connect_websocket::<TokioRt>("ws://sim.test/refused", ClientOptions::new())
       .await
-      .err()
-      .expect("403 must fail connect_websocket");
+    {
+      Ok(_) => panic!("403 must fail connect_websocket"),
+      Err(err) => err,
+    };
     assert_eq!(err.error().kind(), ErrorKind::Protocol);
     assert_eq!(err.error().retry_class(), RetryClass::Unknown);
     let head = err
@@ -3589,14 +3597,16 @@ async fn connect_websocket_error_paths_and_bad_200_reset() {
     assert_eq!(head.fields().get("x-reason"), Some(b"denied".as_slice()));
 
     // 200 OK carrying an unrequested subprotocol fails with Protocol + head and resets with CANCEL.
-    let err = conn
+    let err = match conn
       .connect_websocket::<TokioRt>(
         "ws://sim.test/bad-200",
         ClientOptions::new().with_subprotocols(["chat"]),
       )
       .await
-      .err()
-      .expect("unrequested subprotocol must fail connect_websocket");
+    {
+      Ok(_) => panic!("unrequested subprotocol must fail connect_websocket"),
+      Err(err) => err,
+    };
     assert_eq!(err.error().kind(), ErrorKind::Protocol);
     assert_eq!(err.error().retry_class(), RetryClass::Unknown);
     let head = err

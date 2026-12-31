@@ -1495,9 +1495,9 @@ async fn h1_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
     assert!(text2.starts_with("HTTP/1.1 200 OK\r\n"), "{text2:?}");
     assert!(text2.ends_with("\r\n\r\nraised:32"), "{text2:?}");
 
-    // Client (c): sends 2 of 10 bytes then holds open so Wait::Body fires at 60 ms.
+    // Client (c): sends 2 of 6 bytes (within connection max_body 8) then holds open so Wait::Body fires at 60 ms.
     let mut c3 = TcpStream::connect(addr).await.unwrap();
-    c3.write_all(b"POST /stall HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhi")
+    c3.write_all(b"POST /stall HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nhi")
       .await
       .unwrap();
     timeout(Duration::from_secs(3), srv)
@@ -1873,7 +1873,7 @@ async fn serve_upgraded_connection_frees_slot_and_escapes_drain_and_drop() {
 
     // Drive `serve_fut` until the handler has spawned the detached upgraded task and returned,
     // then drop `serve_fut` directly.
-    tokio::pin!(serve_fut);
+    let mut serve_fut = Box::pin(serve_fut);
     tokio::select! {
       _ = &mut serve_fut => panic!("serve must not end while stop is pending"),
       res = upgraded_rx => res.unwrap(),

@@ -722,16 +722,21 @@ async fn body_writer_empty_send_trailers_and_drop_cut_http2() {
   .unwrap();
   let drv = tokio::spawn(driver);
 
-  // Overrun, underrun, drop-exact, drop-unknown: client must see an error on body read.
+  // Overrun, underrun, drop-exact, drop-unknown: client must see an error (either reset before
+  // send_request finishes, or error while reading the response body).
   for path in ["/overrun", "/underrun", "/drop-exact", "/drop-unknown"] {
-    let resp = client
+    match client
       .send_request(Request::get(&format!("http://127.0.0.1:{}{path}", addr.port())).unwrap())
       .await
-      .unwrap();
-    assert!(
-      resp.into_body().collect(1024).await.is_err(),
-      "{path}: truncated/aborted H2 BodyWriter must fail on client"
-    );
+    {
+      Err(_) => {}
+      Ok(resp) => {
+        assert!(
+          resp.into_body().collect(1024).await.is_err(),
+          "{path}: truncated/aborted H2 BodyWriter must fail on client"
+        );
+      }
+    }
   }
 
   // Trailers + empty send no-op.

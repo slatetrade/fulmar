@@ -2228,12 +2228,15 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
     )
     .with_timeouts(Timeouts::server().with_body(Some(Duration::from_secs(30))));
 
+  let (tighten_tx, tighten_rx) = oneshot::channel::<()>();
   let (pc_ready_tx, pc_ready_rx) = oneshot::channel::<()>();
   let (pc_done_tx, pc_done_rx) = oneshot::channel::<()>();
+  let tighten_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tighten_tx)));
   let pc_ready_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(pc_ready_tx)));
   let pc_done_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(pc_done_tx)));
 
   let srv = tokio::spawn({
+    let tighten_tx = std::sync::Arc::clone(&tighten_tx);
     let pc_ready_tx = std::sync::Arc::clone(&pc_ready_tx);
     let pc_done_tx = std::sync::Arc::clone(&pc_done_tx);
     async move {
@@ -2241,6 +2244,7 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
       let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
       while let Some(mut ex) = conn.next_request().await.unwrap() {
         let path = ex.request().head().path().to_owned();
+        let tighten_tx = std::sync::Arc::clone(&tighten_tx);
         let pc_ready_tx = std::sync::Arc::clone(&pc_ready_tx);
         let pc_done_tx = std::sync::Arc::clone(&pc_done_tx);
         tokio::spawn(async move {
@@ -2248,6 +2252,9 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
             "/tighten" => {
               ex.set_max_body(Some(4));
               ex.set_limit_for(Wait::ResponseHead, Some(Duration::from_millis(1)));
+              if let Some(tx) = tighten_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+              }
               let err = loop {
                 match ex.request_mut().body_mut().data().await {
                   Some(Ok(_)) => {}
@@ -2368,16 +2375,28 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
   let (client, driver) = H2ClientConnection::new::<TokioNet>(stream, &H2Options::client()).unwrap();
   let drv = tokio::spawn(driver);
 
-  // 1. Tighten max_body (4 vs 5 bytes).
-  let resp = client
-    .send_request(
-      Request::post(&format!("http://127.0.0.1:{}/tighten", addr.port()))
-        .unwrap()
-        .with_body("hello"),
-    )
-    .await
-    .unwrap();
-  assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
+  // 1. Tighten max_body (4 vs 5 streamed bytes).
+  {
+    let (mut tx, body) = Body::channel(4);
+    let req_task = tokio::spawn({
+      let client = client.clone();
+      async move {
+        client
+          .send_request(
+            Request::post(&format!("http://127.0.0.1:{}/tighten", addr.port()))
+              .unwrap()
+              .with_body(body),
+          )
+          .await
+      }
+    });
+    tx.send(Bytes::from(b"he".to_vec())).await.unwrap();
+    tighten_rx.await.unwrap();
+    let _ = tx.send(Bytes::from(b"llo".to_vec())).await;
+    tx.finish(None);
+    let resp = req_task.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::CONTENT_TOO_LARGE);
+  }
 
   // 2. Disable max_body (None vs 32 bytes) and read via request_mut().
   let resp = client
@@ -2424,10 +2443,9 @@ async fn h2_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
 
   // 5. Responder::peer_closed on client cancellation/reset.
   {
-    let req_fut = client.send_request(
+    let mut req_fut = Box::pin(client.send_request(
       Request::get(&format!("http://127.0.0.1:{}/peer-closed", addr.port())).unwrap(),
-    );
-    tokio::pin!(req_fut);
+    ));
     tokio::select! {
       _ = &mut req_fut => panic!("server must not answer /peer-closed"),
       res = pc_ready_rx => res.unwrap(),
