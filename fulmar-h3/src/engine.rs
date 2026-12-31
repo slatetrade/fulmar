@@ -34,9 +34,9 @@ use crate::{
     stream::{Core, CriticalOut, EV_HEAD, GoAwayStep, RxState, SchedLists, StreamSlab, WaitQueue},
   },
   quic::{
-    ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint,
+    ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Early, Endpoint,
     EndpointConfig, EndpointEvent, Incoming, QuicBuffer, QuicBytes, QuicClientConfig, QuicEvent,
-    QuicTransmit, RandomConnectionIdGenerator, StreamId, VarInt,
+    QuicTransmit, RandomConnectionIdGenerator, StreamId, VarInt, early,
     tls::{ClientAttempt, ServerAttempt},
   },
 };
@@ -630,6 +630,12 @@ impl Engine<Client> {
       && let Some(d) = c.doubt.as_mut()
       && !d.empty
     {
+  /// Returns `true` while the handshake of `conn` goes on and requests that are
+  /// [marked for it](RequestSettings::with_early_data) go out in early data.
+  pub fn takes_early(&self, conn: ConnId) -> bool {
+    self.get(conn).is_some_and(Conn::is_early)
+  }
+
       d.empty = true;
       true
     } else {
@@ -2255,6 +2261,7 @@ impl<Ro: Role> Engine<Ro> {
       #[cfg(feature = "net")]
       accepted_by_driver: false,
       lost: None,
+    let has_early_keys = early(&quic) == Early::Open;
       ended_local: false,
       drained_from_quic: false,
       critical: [
@@ -2321,8 +2328,10 @@ impl<Ro: Role> Engine<Ro> {
     }
     self.handshakes = self.handshakes.saturating_add(1);
 
-    // K0: a server starts its HTTP/3 core immediately so SETTINGS leave with its first flight.
-    if !Ro::IS_CLIENT {
+    // K0: a server starts its HTTP/3 core immediately so SETTINGS leave with its first flight. So
+    // does a client that can send early data. The server's SETTINGS count with their default values
+    // until they come (RFC 9114 section 7.2.4.2).
+    if !Ro::IS_CLIENT || has_early_keys {
       let _ = self.with_conn_wall(id, "start", false, |conn, sc| {
         conn.start_core(sc);
       });
@@ -2414,12 +2423,13 @@ impl<Ro: Role> Engine<Ro> {
               break;
             };
             did = true;
-            on_event_inner(conn, event, handshakes, &mut sc);
+            on_event_inner(conn, event, state, handshakes, &mut sc);
           }
           did
         })
       };
       match step1 {
+        let state = &self.state;
         Ok(did) => moved |= did,
         Err(Fell) => {
           self.fell(id, "poll");
@@ -2521,7 +2531,7 @@ impl<Ro: Role> Engine<Ro> {
               let Some(event) = conn.quic.poll() else {
                 break;
               };
-              on_event_inner(conn, event, handshakes, &mut sc);
+              on_event_inner(conn, event, state, handshakes, &mut sc);
             }
           })
         };
@@ -2529,6 +2539,7 @@ impl<Ro: Role> Engine<Ro> {
           if let Some(conn) = self.get_mut(id) {
             conn.drained_from_quic = true;
           }
+          let state = &self.state;
           self.fell(id, "poll");
           return;
         }
@@ -2907,6 +2918,7 @@ fn on_event_inner<Ro: Role>(
         conn.in_handshakes = false;
         *handshakes = handshakes.saturating_sub(1);
       }
+  state: &RoleState,
       conn.setup = true;
       if Ro::IS_CLIENT {
         conn.peer_idle_timeout = conn
@@ -2919,8 +2931,6 @@ fn on_event_inner<Ro: Role>(
           conn.last_heard_at = Some(sc.now);
         }
         conn.start_core(sc);
-      } else {
-        conn.open_critical(sc);
       }
     }
     QuicEvent::ConnectionLost { reason } => {
@@ -2930,10 +2940,15 @@ fn on_event_inner<Ro: Role>(
         sc.stats.handshakes_failed = sc.stats.handshakes_failed.saturating_add(1);
       }
       let tls_failure = conn.attempt.take_failure();
+        if early(&conn.quic) == Early::Refused {
+          conn.early_refused(state.new_core(), sc);
+        }
+        // It has started already if early data was taken.
       let classified = classify_lost(reason.clone(), conn.was_connected, tls_failure);
       if conn.why.is_none() {
         conn.why = Some(classified.clone());
       }
+      conn.open_critical(sc);
       let why = conn.why.clone().unwrap_or(classified);
       let end = if conn.ended_local {
         conn

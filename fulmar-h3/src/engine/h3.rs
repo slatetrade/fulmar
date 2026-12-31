@@ -18,10 +18,10 @@ use crate::{
       response_priority_override, validate_request_head,
     },
     stream::{
-      COALESCE_LIMIT, CRITICAL_LIMIT, EV_BODY_LATE, EV_FAILED, EV_HEAD, EV_READABLE, EV_SENT,
-      EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS, Piece, RxState,
-      SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream, TUNNEL_END_TIMEOUT,
-      TxState, WRITE_PROGRESS_THRESHOLD,
+      COALESCE_LIMIT, CRITICAL_LIMIT, Core, CriticalOut, EV_BODY_LATE, EV_FAILED, EV_HEAD,
+      EV_READABLE, EV_SENT, EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS,
+      Piece, RxState, SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream,
+      TUNNEL_END_TIMEOUT, TxState, WRITE_PROGRESS_THRESHOLD,
     },
     types::{
       BodyRead, BodyRule, Code, Event, InboundRequest, InboundResponse, InvalidHead, OpenRefused,
@@ -334,6 +334,48 @@ impl<Ro: Role> Conn<Ro> {
       self.clk_connect = None;
       sc.events.push_back(Event::Connected(self.id));
     }
+  }
+
+  /// On a client: its handshake goes on, and what is allowed to goes out in early data.
+  pub(crate) fn is_early(&self) -> bool {
+    Ro::IS_CLIENT && self.core_started && !self.setup && self.stage == Stage::Handshake
+  }
+
+  /// RFC 8470 section 4: clients "MUST NOT send unsafe methods (or methods whose safety is not
+  /// known) in early data".
+  fn may_go_early(&self, slot: u32) -> bool {
+    self.streams.get(slot).is_some_and(|s| {
+      s.req_settings.early_data()
+        && s.req_end
+        && s.head.as_ref().is_some_and(|head| head.method().is_safe())
+    })
+  }
+
+  /// The server has refused early data. QUIC has forgotten every stream of ours, and their numbers
+  /// begin again.
+  ///
+  /// Whether somebody has acted on what was in them is open (RFC 8470 section 4), so each of those
+  /// requests fails, and its caller decides.
+  pub(crate) fn early_refused(&mut self, core: Core, sc: &mut Scratch<'_>) {
+    self.ids.clear();
+    for slot in self.streams.all_indices() {
+      // The number goes first: the next request gets it, and an old stream that is released later
+      // must not take it out of the table.
+      if self.streams.forget_id(slot) {
+        let end = End::Attempt(ErrorKind::Connect);
+        self.cancel_with_end(slot, Code::REQUEST_CANCELLED, end, sc);
+      }
+    }
+    self.core = core;
+    self.core_started = false;
+    self.critical = [
+      StreamRole::ControlOut,
+      StreamRole::QpackEncOut,
+      StreamRole::QpackDecOut,
+    ]
+    .map(CriticalOut::new);
+    self.critical_open_count = 0;
+    self.clk_critical = None;
   }
 
   /// Records the first [`End`] that closed this connection to new requests.
@@ -3792,7 +3834,8 @@ impl<Ro: Role> Conn<Ro> {
 
   /// Pre-opens up to 128 bidirectional QUIC stream IDs on a client.
   pub(crate) fn refill_ids(&mut self) -> bool {
-    if !Ro::IS_CLIENT || !self.was_connected || self.stage != Stage::Open {
+    let is_open = self.was_connected && self.stage == Stage::Open;
+    if !Ro::IS_CLIENT || !(is_open || self.is_early()) {
       return false;
     }
     let mut moved = false;
@@ -3879,7 +3922,7 @@ impl<Ro: Role> Conn<Ro> {
         continue;
       }
 
-      if self.stage != Stage::Open {
+      if self.stage != Stage::Open && !(self.is_early() && self.may_go_early(slot)) {
         continue;
       }
 
