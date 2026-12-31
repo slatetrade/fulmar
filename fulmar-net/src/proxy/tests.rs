@@ -634,3 +634,156 @@ fn from_env_by_a_lookup() {
     ProxyOptions::from_lookup(lookup_map(&[("ALL_PROXY", "socks5://127.0.0.1:1080")])).unwrap_err();
   assert_eq!(err.option(), "ALL_PROXY");
 }
+
+#[test]
+fn with_authorization_replaces_credentials_validates_rfc9110_and_redacts_debug() {
+  let http_origin = Origin::parse("http://origin.example").unwrap();
+  let https_origin = Origin::parse("https://origin.example").unwrap();
+
+  // 1. Shared endpoint (`ProxyOptions::new`): replaces URI Basic credentials for both http & https.
+  let shared = ProxyOptions::new("http://alice:uri-secret@proxy-host.internal:8080")
+    .unwrap()
+    .with_authorization("Bearer custom-auth-secret")
+    .unwrap();
+  assert_eq!(
+    shared.route(&http_origin).unwrap().authorization(),
+    Some(b"Bearer custom-auth-secret".as_slice())
+  );
+  assert_eq!(
+    shared.route(&https_origin).unwrap().authorization(),
+    Some(b"Bearer custom-auth-secret".as_slice())
+  );
+
+  // `ProxyOptions::Debug` prints only presence booleans and rule counts, never credentials or host.
+  for rendered in [format!("{shared:?}"), format!("{shared:#?}")] {
+    assert!(rendered.contains("has_http_proxy: true"), "{rendered}");
+    assert!(rendered.contains("has_https_proxy: true"), "{rendered}");
+    assert!(
+      rendered.contains("has_http_authorization: true"),
+      "{rendered}"
+    );
+    assert!(
+      rendered.contains("has_https_authorization: true"),
+      "{rendered}"
+    );
+    for secret in ["alice", "uri-secret", "custom-auth-secret", "proxy-host"] {
+      assert!(
+        !rendered.contains(secret),
+        "ProxyOptions::Debug leaked {secret:?}: {rendered}"
+      );
+    }
+  }
+
+  // 2. Separate endpoints (`from_lookup`): updates both distinct endpoints, plus single-scheme cases.
+  let lookup = |pairs: &[(&str, &str)]| {
+    let map: HashMap<String, String> = pairs
+      .iter()
+      .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+      .collect();
+    move |name: &str| map.get(name).cloned()
+  };
+
+  let distinct = ProxyOptions::from_lookup(lookup(&[
+    ("HTTP_PROXY", "http://u1:p1@p-http.internal:8080"),
+    ("HTTPS_PROXY", "http://u2:p2@p-https.internal:8443"),
+  ]))
+  .unwrap()
+  .unwrap()
+  .with_authorization("Basic\tabc def")
+  .unwrap();
+  assert_eq!(
+    distinct.route(&http_origin).unwrap().authorization(),
+    Some(b"Basic\tabc def".as_slice())
+  );
+  assert_eq!(
+    distinct.route(&https_origin).unwrap().authorization(),
+    Some(b"Basic\tabc def".as_slice())
+  );
+
+  let http_only = ProxyOptions::from_lookup(lookup(&[("HTTP_PROXY", "http://p1:8080")]))
+    .unwrap()
+    .unwrap()
+    .with_authorization(b"Bearer \x80")
+    .unwrap();
+  assert_eq!(
+    http_only.route(&http_origin).unwrap().authorization(),
+    Some(b"Bearer \x80".as_slice())
+  );
+  assert!(http_only.route(&https_origin).is_none());
+
+  let https_only = ProxyOptions::from_lookup(lookup(&[("HTTPS_PROXY", "http://p2:8080")]))
+    .unwrap()
+    .unwrap()
+    .with_authorization("Token xyz")
+    .unwrap();
+  assert!(https_only.route(&http_origin).is_none());
+  assert_eq!(
+    https_only.route(&https_origin).unwrap().authorization(),
+    Some(b"Token xyz".as_slice())
+  );
+
+  // 3. RFC 9110 §5.5 validation: empty, leading/trailing SP/HTAB, CR, LF, NUL, CTL, DEL are refused.
+  let base = ProxyOptions::new("http://p:8080").unwrap();
+  for bad in [
+    b"".as_slice(),
+    b" Bearer secret",
+    b"\tBearer secret",
+    b"Bearer secret ",
+    b"Bearer secret\t",
+    b"Bearer secret\r\nX-Injected: 1",
+    b"Bearer secret\r",
+    b"Bearer secret\n",
+    b"Bearer secret\0",
+    b"Bearer secret\x1F",
+    b"Bearer secret\x7F",
+  ] {
+    let err = base.clone().with_authorization(bad).unwrap_err();
+    assert_eq!(
+      err.option(),
+      "authorization",
+      "expected refusal for {bad:?}"
+    );
+    let disp = err.to_string();
+    let dbg = format!("{err:?} {err:#?}");
+    assert!(!disp.contains("secret") && !dbg.contains("secret"));
+    assert!(!disp.contains("Injected") && !dbg.contains("Injected"));
+  }
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn forward_debug_redacts_authorization_and_into_parts_preserves_it() {
+  use super::Forward;
+  use crate::NetStream;
+  use agnostic_net::{TcpListener as _, TcpStream as _};
+  use fulmar_proto::{Bytes, ConnectInfo};
+  use std::net::{Ipv4Addr, SocketAddr};
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .await
+      .unwrap();
+  let addr = listener.local_addr().unwrap();
+  let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+  let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
+    .await
+    .unwrap();
+  let (_srv, _) = accept.await.unwrap();
+  let stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+  let auth = Bytes::copy_from_slice(b"Bearer async-forward-secret");
+  let forward = Forward::<TokioNet>::new(stream, Some(auth.clone()));
+
+  for rendered in [format!("{forward:?}"), format!("{forward:#?}")] {
+    assert!(rendered.contains("has_authorization: true"), "{rendered}");
+    assert!(
+      !rendered.contains("async-forward-secret"),
+      "Forward::Debug leaked secret: {rendered}"
+    );
+  }
+
+  let (_stream, got_auth) = forward.into_parts();
+  assert_eq!(got_auth, Some(auth));
+}
