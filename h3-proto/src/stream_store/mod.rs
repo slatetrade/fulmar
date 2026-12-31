@@ -7,6 +7,8 @@ use crate::event::StreamId;
 
 type StreamMap = hashbrown::HashMap<StreamId, usize>;
 
+const EMPTY_SLOT: usize = usize::MAX;
+
 /// A `slab::Slab<(StreamId, S)>` holding the streams plus a
 /// `hashbrown::HashMap<StreamId, slab-key>` index: O(1) insert / remove / lookup, and it
 /// grows as streams come.
@@ -14,14 +16,14 @@ type StreamMap = hashbrown::HashMap<StreamId, usize>;
 /// A slab key is the stream's stable slot index, which the connection uses for its
 /// FIFO of parked peer-reset cancellations.
 ///
-/// Mode invariant:
-/// - When `index` is empty, `slab` holds 0 or 1 stream; if 1, `last` holds its `(id, key)`.
-/// - When `index` is non-empty, `index` holds every live `(id, key)` in `slab`, and `last`
-///   is either `None` or one of those live `(id, key)` pairs.
+/// `last_slot != EMPTY_SLOT` caches the most recently accessed `(StreamId, slab-key)`
+/// pair in 16 bytes (no enum discriminant) so back-to-back operations on the active
+/// stream skip map hashing.
 pub(crate) struct SlabStore<S> {
   slab: slab::Slab<(StreamId, S)>,
   index: StreamMap,
-  last: Option<(StreamId, usize)>,
+  last_id: StreamId,
+  last_slot: usize,
 }
 
 impl<S> SlabStore<S> {
@@ -30,19 +32,16 @@ impl<S> SlabStore<S> {
     Self {
       slab: slab::Slab::new(),
       index: StreamMap::default(),
-      last: None,
+      last_id: StreamId::new(0),
+      last_slot: EMPTY_SLOT,
     }
   }
 
   /// A shared reference to the stream stored under `id`, if any.
   #[inline]
   pub(crate) fn get(&self, id: StreamId) -> Option<&S> {
-    let k = if let Some((last_id, k)) = self.last
-      && last_id == id
-    {
-      k
-    } else if self.index.is_empty() {
-      return None;
+    let k = if self.last_slot != EMPTY_SLOT && self.last_id == id {
+      self.last_slot
     } else {
       *self.index.get(&id)?
     };
@@ -58,15 +57,12 @@ impl<S> SlabStore<S> {
   /// The slot index of the stream stored under `id`, and the stream.
   #[inline]
   pub(crate) fn get_mut_indexed(&mut self, id: StreamId) -> Option<(usize, &mut S)> {
-    let k = if let Some((last_id, k)) = self.last
-      && last_id == id
-    {
-      k
-    } else if self.index.is_empty() {
-      return None;
+    let k = if self.last_slot != EMPTY_SLOT && self.last_id == id {
+      self.last_slot
     } else {
       let k = *self.index.get(&id)?;
-      self.last = Some((id, k));
+      self.last_id = id;
+      self.last_slot = k;
       k
     };
     self.slab.get_mut(k).map(|(_, s)| (k, s))
@@ -86,30 +82,16 @@ impl<S> SlabStore<S> {
       return;
     }
     let k = self.slab.insert((id, s));
-    if self.index.is_empty() {
-      if let Some((prev_id, prev_k)) = self.last {
-        self.index.insert(prev_id, prev_k);
-        self.index.insert(id, k);
-      }
-    } else {
-      self.index.insert(id, k);
-    }
-    self.last = Some((id, k));
+    self.index.insert(id, k);
+    self.last_id = id;
+    self.last_slot = k;
   }
 
   /// Removes and returns the stream stored under `id`, freeing its slot.
   #[inline]
   pub(crate) fn remove(&mut self, id: StreamId) -> Option<S> {
-    if self.index.is_empty() {
-      let (last_id, k) = self.last?;
-      if last_id != id {
-        return None;
-      }
-      self.last = None;
-      return self.slab.try_remove(k).map(|(_, s)| s);
-    }
-    if self.last.is_some_and(|(last_id, _)| last_id == id) {
-      self.last = None;
+    if self.last_slot != EMPTY_SLOT && self.last_id == id {
+      self.last_slot = EMPTY_SLOT;
     }
     let k = self.index.remove(&id)?;
     self.slab.try_remove(k).map(|(_, s)| s)
@@ -118,13 +100,11 @@ impl<S> SlabStore<S> {
   /// Removes and returns the stream in slot `index`, freeing the slot.
   #[inline]
   pub(crate) fn remove_at(&mut self, index: usize) -> Option<(StreamId, S)> {
-    if self.last.is_some_and(|(_, k)| k == index) {
-      self.last = None;
+    if self.last_slot == index {
+      self.last_slot = EMPTY_SLOT;
     }
     let (id, s) = self.slab.try_remove(index)?;
-    if !self.index.is_empty() {
-      self.index.remove(&id);
-    }
+    self.index.remove(&id);
     Some((id, s))
   }
 
