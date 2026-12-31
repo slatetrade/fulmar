@@ -744,3 +744,62 @@ fn nothing_of_the_connection_is_printed() {
     assert!(!text.contains("83, 69, 67"), "{text}");
   }
 }
+
+#[test]
+fn consume_overrun_reports_counts_and_min_window_pins_partial_record_len() {
+  for (_, provider) in common::suites() {
+    let (mut client, mut server) = connected_over(&provider);
+
+    // 1. Truncated single TLS record reports exact record length via `NeedRoom::min_window()`.
+    let sealed = server.seal(b"0123456789");
+    assert!(sealed.len() > 6, "TLS record must exceed header + 1 byte");
+    for cut in [5usize, 6, sealed.len() - 1] {
+      let mut partial_client = connected_over(&provider);
+      let rec = partial_client.1.seal(b"0123456789");
+      let cut = cut.min(rec.len() - 1);
+      partial_client.0.rx.extend_from_slice(&rec[..cut]);
+      match partial_client
+        .0
+        .io
+        .process(&mut partial_client.0.rx, &mut partial_client.0.out)
+      {
+        Ok(RxEvent::NeedInput(need)) => {
+          assert_eq!(
+            need.min_window(),
+            Some(rec.len()),
+            "partial record of {cut}/{} bytes must ask for exact record end",
+            rec.len()
+          );
+        }
+        other => panic!("expected NeedInput for partial record cut={cut}, got {other:?}"),
+      }
+      partial_client.0.rx.extend_from_slice(&rec[cut..]);
+      assert_eq!(
+        partial_client
+          .0
+          .io
+          .process(&mut partial_client.0.rx, &mut partial_client.0.out),
+        Ok(RxEvent::Plaintext)
+      );
+      assert_eq!(
+        partial_client.0.io.plaintext_mut(&mut partial_client.0.rx),
+        b"0123456789"
+      );
+    }
+
+    // 2. Real `RecordIo::consume` overrun reports exact `requested()` and `available()` counts.
+    client.rx.extend_from_slice(&sealed);
+    assert_eq!(
+      client.io.process(&mut client.rx, &mut client.out),
+      Ok(RxEvent::Plaintext)
+    );
+    assert_eq!(client.io.plaintext_mut(&mut client.rx), b"0123456789");
+    match client.io.consume(&mut client.rx, 11) {
+      Err(RecordIoError::ConsumeOverrun(overrun)) => {
+        assert_eq!(overrun.requested(), 11);
+        assert_eq!(overrun.available(), 10);
+      }
+      other => panic!("expected ConsumeOverrun(11, 10), got {other:?}"),
+    }
+  }
+}

@@ -732,6 +732,42 @@ mod tests {
     assert_eq!(&buf[..n], &[0xD1, 0x00]); // FIN + RSV1 + RSV3 + text
   }
 
+  #[test]
+  fn non_minimal_length_accessors_report_used_and_minimal_bytes() {
+    // 2-byte extended encoding for length 125 (fits in 7-bit base field -> minimal_bytes = 0).
+    let err = FrameHeader::decode(&[0x82, 126, 0x00, 125]).unwrap_err();
+    match err {
+      DecodeError::NonMinimalLength(detail) => {
+        assert_eq!(detail.value(), 125);
+        assert_eq!(detail.used_bytes(), 2);
+        assert_eq!(detail.minimal_bytes(), 0);
+      }
+      other => panic!("expected NonMinimalLength, got {other:?}"),
+    }
+
+    // 8-byte extended encoding for length 125 (minimal_bytes = 0).
+    let err = FrameHeader::decode(&[0x82, 127, 0, 0, 0, 0, 0, 0, 0, 125]).unwrap_err();
+    match err {
+      DecodeError::NonMinimalLength(detail) => {
+        assert_eq!(detail.value(), 125);
+        assert_eq!(detail.used_bytes(), 8);
+        assert_eq!(detail.minimal_bytes(), 0);
+      }
+      other => panic!("expected NonMinimalLength, got {other:?}"),
+    }
+
+    // 8-byte extended encoding for length 65_535 (fits in 16-bit extended field -> minimal_bytes = 2).
+    let err = FrameHeader::decode(&[0x82, 127, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]).unwrap_err();
+    match err {
+      DecodeError::NonMinimalLength(detail) => {
+        assert_eq!(detail.value(), 65_535);
+        assert_eq!(detail.used_bytes(), 8);
+        assert_eq!(detail.minimal_bytes(), 2);
+      }
+      other => panic!("expected NonMinimalLength, got {other:?}"),
+    }
+  }
+
   mod properties {
     use super::*;
     use proptest::{prelude::*, test_runner::TestCaseError};
