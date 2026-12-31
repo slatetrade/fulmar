@@ -54,10 +54,10 @@ pub(crate) fn is_sensitive_header(name: &str) -> bool {
   )
 }
 
-/// Owned `(name, value, never_index)` field used internally by the QPACK dynamic
-/// codec. Field values are raw bytes so RFC 9110 §5.5 `obs-text`
-/// (`0x80..=0xFF`) is preserved verbatim.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+/// Owned `(name, value, never_index)` field used by QPACK dynamic-table tests.
+/// Field values are raw bytes so RFC 9110 §5.5 `obs-text` (`0x80..=0xFF`) is
+/// preserved verbatim.
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct OwnedHeaderField {
   pub(crate) name: std::string::String,
@@ -65,7 +65,7 @@ pub(crate) struct OwnedHeaderField {
   pub(crate) never_index: bool,
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 impl core::fmt::Debug for OwnedHeaderField {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("OwnedHeaderField")
@@ -76,7 +76,7 @@ impl core::fmt::Debug for OwnedHeaderField {
   }
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 impl OwnedHeaderField {
   #[inline]
   pub(crate) fn new(name: &str, value: &[u8], never_index: bool) -> Self {
@@ -102,8 +102,8 @@ pub use decode::{FieldLines, Pair, decode_field_section_into};
 pub use dynamic::MAX_QPACK_BLOCKED_STREAMS;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) use dynamic::{
-  DynamicDecodeError, DynamicPrefix, DynamicQpack, MAX_SENT_FIELD_SECTION_BYTES, QpackDecoder,
-  QpackEncoder,
+  DecodedSection, DynamicDecodeError, DynamicPrefix, DynamicQpack, EMPTY_DECODED,
+  MAX_SENT_FIELD_SECTION_BYTES, QpackDecoder, QpackEncoder,
 };
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) use dynamic::{

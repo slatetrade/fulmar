@@ -984,7 +984,7 @@ struct RequestFrames<'a, Ro: Role> {
   qpack_dec: Option<&'a mut qpack::QpackDecoder>,
   /// Disjoint borrow of the transient decoded-lines buffer for dynamic QPACK
   /// field sections.
-  qpack_decoded: Option<&'a mut Vec<qpack::OwnedHeaderField>>,
+  qpack_decoded: Option<&'a mut qpack::DecodedSection>,
   replay_prefix: Option<qpack::DynamicPrefix>,
   /// The largest field section that is taken.
   limits: SectionLimits,
@@ -1472,8 +1472,11 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
     match src {
       SectionSource::Static(section) => self.items.decode_section(section),
       SectionSource::Dynamic => {
-        let lines = self.qpack_decoded.as_deref().map_or(&[][..], Vec::as_slice);
-        Ok(qpack::field_lines_from_dynamic(lines))
+        let section = self
+          .qpack_decoded
+          .as_deref()
+          .unwrap_or(&qpack::EMPTY_DECODED);
+        Ok(qpack::field_lines_from_dynamic(section))
       }
     }
   }
@@ -2118,10 +2121,7 @@ impl<Ro: Role> Drop for RequestFrames<'_, Ro> {
   fn drop(&mut self) {
     self.drain_for_errors();
     if let Some(decoded) = self.qpack_decoded.as_deref_mut() {
-      decoded.clear();
-      if decoded.capacity() > 64 {
-        decoded.shrink_to(64);
-      }
+      decoded.clear_and_trim();
     }
   }
 }
