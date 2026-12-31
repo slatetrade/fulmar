@@ -330,3 +330,33 @@ fn an_empty_result_is_null() {
     }
   }
 }
+
+fn rpc_prefixed_methods_encode_and_round_trip<C: JsonCodec>() {
+  struct RpcDiscover;
+  impl RpcMethod for RpcDiscover {
+    const METHOD: &'static str = "rpc.discover";
+    type Params = ();
+    type Output = ();
+  }
+
+  let mut call_buf = Vec::new();
+  encode_call::<RpcDiscover, C>(9, None, &mut call_buf).expect("encodes rpc. call");
+  match classify(&call_buf, &Limits::new()).expect("classifies rpc. call") {
+    Inbound::Single(Message::Request { id, method, .. }) => {
+      assert_eq!(id.as_u64(), Some(9));
+      assert!(method.eq_str("rpc.discover"));
+    }
+    other => panic!("unexpected classification: {other:?}"),
+  }
+
+  let mut notif_buf = Vec::new();
+  encode_notification::<RpcDiscover, C>(None, &mut notif_buf).expect("encodes rpc. notification");
+  match classify(&notif_buf, &Limits::new()).expect("classifies rpc. notification") {
+    Inbound::Single(Message::Notification { method, .. }) => {
+      assert!(method.eq_str("rpc.discover"));
+    }
+    other => panic!("unexpected classification: {other:?}"),
+  }
+}
+
+both_codecs!(rpc_prefixed_methods_encode_and_round_trip);
