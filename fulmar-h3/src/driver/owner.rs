@@ -2790,6 +2790,13 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       if let Some(extended) = tunnel_mode {
         if head.status().is_success() {
           let body_buffer = self.hub.config.limits().body_buffer();
+          let mut arrived = VecDeque::new();
+          let read_res = self.engine.read_body(now, key, body_buffer, &mut arrived);
+          let initial_end = match read_res {
+            Ok(BodyRead::End) => Some(Ok(self.engine.take_trailers(key))),
+            Ok(BodyRead::More | BodyRead::Wait) => None,
+            Err(err) => Some(Err(err)),
+          };
           let inbound = InboundCell::<S>::new(body_buffer, self.hub.clock);
           let outbound = OutboundCell::<S>::new();
           if let Some(ports) = self.ports.as_mut() {
@@ -2799,6 +2806,8 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
               } else {
                 push_or_wake(lease, outbound.fail());
               }
+              port.arrived.append(&mut arrived);
+              port.end = initial_end;
               port.cell = Some(inbound.clone());
               port.reads = true;
               port.tunnel = true;

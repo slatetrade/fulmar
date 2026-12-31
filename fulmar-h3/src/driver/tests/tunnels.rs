@@ -4663,3 +4663,476 @@ async fn a_thousand_tunnels() {
   bounded(drv_task).await.unwrap();
   env.stop_pump();
 }
+
+#[::tokio::test(start_paused = true)]
+async fn refused_connect_with_streamed_body_releases_stream() {
+  for (idx, (use_start, lose_connection)) in
+    [(true, false), (false, false), (true, true), (false, true)]
+      .into_iter()
+      .enumerate()
+  {
+    let (mut env, mut ep, srv_drv) = SimTunnelHarness::start(
+      13_000 + idx as u64,
+      Plan::new().with_delay(ONE_WAY..ONE_WAY),
+      |c| {
+        ServerOptions::new(c.server.clone())
+          .with_extended_connect(true)
+          .with_timeouts(Timeouts::server().with_idle(Some(Duration::from_millis(500))))
+      },
+    );
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(srv_drv);
+
+    let (started_tx, started_rx) = ::tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = ::tokio::sync::oneshot::channel::<()>();
+    let srv_task = ::tokio::spawn(async move {
+      let mut conn = ep.accept().await.expect("server accept");
+      let ex = conn
+        .next_request()
+        .await
+        .expect("accept request")
+        .expect("CONNECT request");
+      let (_req, responder) = ex.into_parts();
+      if use_start {
+        let mut writer = responder
+          .start(
+            Response::new(StatusCode::FORBIDDEN).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .expect("start streamed 403 refusal");
+        writer
+          .send(fulmar_proto::Bytes::from(vec![b'x'; 64]))
+          .await
+          .expect("send first refusal chunk");
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        drop(writer);
+      } else {
+        let (mut tx, body) = fulmar_proto::Body::channel(4096);
+        responder
+          .respond(Response::new(StatusCode::FORBIDDEN).with_body(body))
+          .await
+          .expect("respond channel 403 refusal");
+        tx.send(fulmar_proto::Bytes::from(vec![b'x'; 64]))
+          .await
+          .expect("send first channel chunk");
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        drop(tx);
+      }
+      // After client cancellation / connection loss, `next_request()` must end cleanly.
+      let _ = conn.next_request().await;
+    });
+
+    let (cli, cli_drv) = env
+      .connect_client(
+        Limits::client(),
+        Timeouts::client().with_idle(Some(Duration::from_secs(30))),
+      )
+      .await;
+    let req = Request::get("https://localhost/refuse")
+      .unwrap()
+      .with_upgrade("chat")
+      .unwrap();
+    let Switch::Refused(resp) = bounded(cli.open_tunnel(req)).await.unwrap() else {
+      panic!("expected 403 refusal (use_start={use_start}, lose_connection={lose_connection})");
+    };
+    let (head, body, _) = resp.into_parts();
+    assert_eq!(head.status(), StatusCode::FORBIDDEN);
+    bounded(started_rx).await.unwrap();
+
+    if lose_connection {
+      env
+        .world
+        .lock()
+        .unwrap()
+        .set_plan(Plan::new().with_loss(1000));
+      drop(body);
+      cli_drv.abort();
+      drop(cli);
+      // Let the server's 500 ms idle timeout declare the connection lost.
+      ::tokio::time::sleep(Duration::from_secs(2)).await;
+      let _ = release_tx.send(());
+    } else {
+      // Client drops the refusal body without reading it to the end -> sends STOP_SENDING.
+      drop(body);
+      ::tokio::time::sleep(Duration::from_millis(100)).await;
+      let _ = release_tx.send(());
+      ::tokio::time::sleep(Duration::from_millis(100)).await;
+      assert_eq!(
+        handle.stats().streams(),
+        0,
+        "streamed refusal leaked slot (use_start={use_start})"
+      );
+      cli.shutdown();
+      drop(cli);
+      bounded(cli_drv).await.unwrap().unwrap();
+    }
+
+    bounded(srv_task).await.unwrap();
+    assert_eq!(
+      handle.stats().streams(),
+      0,
+      "stream must be released (use_start={use_start}, lose_connection={lose_connection})"
+    );
+    assert_eq!(
+      bounded(handle.shutdown(None)).await,
+      0,
+      "shutdown(None) must return 0 (use_start={use_start}, lose_connection={lose_connection})"
+    );
+    bounded(drv_task).await.unwrap();
+    env.stop_pump();
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn server_tunnel_peer_reset_cancels_open_send_half() {
+  let codes = [
+    Code::NO_ERROR.get(),
+    Code::CONNECT_ERROR.get(),
+    Code::REQUEST_REJECTED.get(),
+    0x4242,
+  ];
+  let (mut env, mut ep, srv_drv) =
+    SimTunnelHarness::start(13_100, Plan::new().with_delay(ONE_WAY..ONE_WAY), |c| {
+      ServerOptions::new(c.server.clone())
+        .with_extended_connect(true)
+        .with_limits(Limits::server().with_send_window(64 * 1024))
+    });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(srv_drv);
+
+  let (tun_tx, mut tun_rx) = ::tokio::sync::mpsc::unbounded_channel::<Tunnel>();
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.expect("accept");
+    while let Ok(Some(ex)) = conn.next_request().await {
+      let (_req, responder) = ex.into_parts();
+      let tun = responder
+        .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+        .await
+        .expect("upgrade");
+      let _ = tun_tx.send(tun);
+    }
+  });
+
+  let c_addr = env.next_client_addr();
+  let mut bare = SimBarePeer::client(
+    env.world.clone(),
+    c_addr,
+    env.server_addr,
+    &env.certs,
+    Limits::client().with_stream_window(16 * 1024),
+  );
+  bare.peer.auto_read = false;
+  bare
+    .pump_until(Duration::from_secs(5), |p| p.connected)
+    .await;
+  bare.peer.open_h3_critical(&[(0x08, 1)]);
+  bare.pump_for(Duration::from_millis(100)).await;
+
+  // Part A: for each of the four non-abort codes, peer RESET_STREAM alone must wake a blocked
+  // server writer and cancel the server's open send half with `REQUEST_CANCELLED`.
+  for (i, code) in codes.into_iter().enumerate() {
+    let sid = bare.peer.open_bi().expect("open_bi");
+    let path = format!("/reset-{i}");
+    bare
+      .peer
+      .write(
+        sid,
+        &encode_extended_connect_headers(path.as_bytes(), b"raw"),
+      )
+      .unwrap();
+    bare.step();
+
+    let mut tun = loop {
+      bare.step();
+      if let Ok(t) = tun_rx.try_recv() {
+        break t;
+      }
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    let tun_task = ::tokio::spawn(async move {
+      let chunk = vec![0xabu8; 16 * 1024];
+      let write_err = loop {
+        match tun.write_all(&chunk).await {
+          Ok(()) => {}
+          Err(err) => break err,
+        }
+      };
+      let mut rbuf = [0u8; 16];
+      let read_err = tun
+        .read(&mut rbuf)
+        .await
+        .expect_err("read half must fail after peer reset");
+      (write_err, read_err)
+    });
+
+    // Let the server fill the peer's 16 KiB stream window and park in `poll_write`.
+    bare.pump_for(Duration::from_millis(150)).await;
+    assert!(
+      !tun_task.is_finished(),
+      "server writer must be parked on flow control before peer reset (code={code:#x})"
+    );
+
+    // Send RESET_STREAM alone (no STOP_SENDING).
+    bare.peer.reset(sid, code);
+    let (_write_err, _read_err) = bare.pump_join(tun_task, Duration::from_secs(5)).await;
+    bare
+      .pump_until(Duration::from_secs(5), |p| {
+        p.streams.get(&sid).and_then(|s| s.reset_code) == Some(Code::REQUEST_CANCELLED.get())
+      })
+      .await;
+    bare.pump_for(Duration::from_millis(50)).await;
+    assert_eq!(
+      handle.stats().streams(),
+      0,
+      "stream must be released after peer reset (code={code:#x})"
+    );
+  }
+
+  // Part B: with `tx == TxState::Ending` (server already closed its send half while bytes remain
+  // queued behind peer flow control), peer RESET_STREAM(H3_NO_ERROR) must let our FIN finish cleanly.
+  {
+    let sid = bare.peer.open_bi().expect("open_bi");
+    bare
+      .peer
+      .write(sid, &encode_extended_connect_headers(b"/ending", b"raw"))
+      .unwrap();
+    bare.step();
+
+    let mut tun = loop {
+      bare.step();
+      if let Ok(t) = tun_rx.try_recv() {
+        break t;
+      }
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    let payload = pattern(0x5a, 32 * 1024);
+    let expected = payload.clone();
+    let close_task = ::tokio::spawn(async move {
+      tun.write_all(&payload).await.expect("write final payload");
+      tun.close().await.expect("clean close into Ending");
+      tun
+    });
+    let tun = bare.pump_join(close_task, Duration::from_secs(5)).await;
+    // Server's `tx` is now `Ending` with bytes queued behind peer's 16 KiB stream window.
+    bare.peer.reset(sid, Code::NO_ERROR.get());
+    bare.pump_for(Duration::from_millis(100)).await;
+
+    // Now drain `sid` on the peer: full payload + clean FIN must arrive with no RESET_STREAM.
+    bare
+      .pump_until(Duration::from_secs(5), |p| {
+        p.drain_stream(sid);
+        p.streams.get(&sid).is_some_and(|s| s.fin)
+      })
+      .await;
+    let st = bare.peer.streams.get(&sid).expect("peer stream state");
+    assert_eq!(st.reset_code, None, "Ending send half must not be reset");
+    let (saw_headers, data) = decode_h3_stream(&st.recv);
+    assert!(saw_headers);
+    assert_eq!(data, expected);
+    drop(tun);
+    bare.pump_for(Duration::from_millis(100)).await;
+    assert_eq!(handle.stats().streams(), 0);
+  }
+
+  let shut = ::tokio::spawn(async move { handle.shutdown(Some(Duration::from_secs(2))).await });
+  assert_eq!(bare.pump_join(shut, Duration::from_secs(5)).await, 0);
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  env.stop_pump();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn client_tunnel_delivers_octets_before_same_batch_connection_close() {
+  let certs = make_certs();
+  let start = LazyTimer::<TokioRuntime>::now();
+  let world = SimWorld::new(13_200, start);
+  world
+    .lock()
+    .unwrap()
+    .set_plan(Plan::new().with_delay(ONE_WAY..ONE_WAY));
+  let s_addr = sim_addr(1, 443);
+  let c_addr = sim_addr(2, 40_200);
+  let (pump_stop, pump_task) = spawn_sim_pump(world.clone());
+
+  let mut bare = SimBarePeer::server(world.clone(), s_addr, &certs, Limits::server());
+  let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+  let cli_io = SimSocket::bind(world.clone(), c_addr);
+  let mut cfut = pin!(Connecting::<SimUdp>::with_socket(
+    s_addr,
+    SERVER_NAME,
+    c_cfg,
+    cli_io,
+  ));
+  let (cli, cli_drv) = loop {
+    bare.step();
+    let mut cx = Context::from_waker(Waker::noop());
+    if let Poll::Ready(res) = cfut.as_mut().poll(&mut cx) {
+      break res.unwrap();
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  };
+  let cli_drv_task = ::tokio::spawn(cli_drv);
+  bare.peer.open_h3_critical(&[(0x08, 1)]);
+  bare.pump_for(Duration::from_millis(100)).await;
+
+  let req = Request::get("https://localhost/same-batch")
+    .unwrap()
+    .with_upgrade("raw")
+    .unwrap();
+  let open_task = ::tokio::spawn(async move {
+    let sw = cli.open_tunnel(req).await;
+    (cli, sw)
+  });
+
+  // Wait until the peer server receives the CONNECT request HEADERS.
+  bare
+    .pump_until(Duration::from_secs(5), |p| {
+      p.opened_bi.front().is_some_and(|sid| {
+        p.streams
+          .get(sid)
+          .is_some_and(|st| decode_h3_stream(&st.recv).0)
+      })
+    })
+    .await;
+  let sid = bare.peer.opened_bi.pop_front().expect("CONNECT stream");
+
+  // Send 200 OK HEADERS + DATA frame and CONNECTION_CLOSE at the exact same simulated instant so
+  // both datagrams arrive in the same client `poll_recv` batch.
+  let payload = b"first-frame-before-close";
+  let mut frame = encode_response_headers(b"200", None);
+  frame.extend_from_slice(&encode_data(payload));
+  bare.peer.write(sid, &frame).unwrap();
+  bare.step();
+  let now = LazyTimer::<TokioRuntime>::now();
+  bare.peer.close_app(now, Code::NO_ERROR.get());
+  bare.step();
+
+  let (cli, sw) = bare.pump_join(open_task, Duration::from_secs(5)).await;
+  let Switch::Switched(head, mut tun) = sw.expect("open_tunnel must switch on 200") else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+
+  let mut got = vec![0u8; payload.len()];
+  bounded(tun.read_exact(&mut got))
+    .await
+    .expect("first frame arriving with 2xx + CONNECTION_CLOSE must be delivered");
+  assert_eq!(got.as_slice(), payload);
+
+  let mut tail = [0u8; 8];
+  let err = bounded(tun.read(&mut tail))
+    .await
+    .expect_err("connection close error must follow initial frame");
+  assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+
+  drop(tun);
+  drop(cli);
+  let _ = bounded(cli_drv_task).await;
+  pump_stop.store(true, Ordering::Release);
+  pump_task.abort();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn server_half_closed_tunnel_counts_as_one_place() {
+  let (mut env, mut ep, srv_drv) =
+    SimTunnelHarness::start(13_300, Plan::new().with_delay(ONE_WAY..ONE_WAY), |c| {
+      ServerOptions::new(c.server.clone())
+        .with_extended_connect(true)
+        .with_limits(Limits::server().with_max_request_streams(2))
+    });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(srv_drv);
+
+  let (closed_tx, closed_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.expect("accept");
+    let mut closed_tx = Some(closed_tx);
+    let mut tun_tasks = Vec::new();
+    while let Ok(Some(ex)) = conn.next_request().await {
+      let (req, responder) = ex.into_parts();
+      if req.head().method() == &Method::CONNECT {
+        let mut tun = responder
+          .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+          .await
+          .expect("upgrade");
+        // Close the server send half while keeping the tunnel open for reads.
+        tun.close().await.expect("half-close server tunnel");
+        if let Some(tx) = closed_tx.take() {
+          let _ = tx.send(());
+        }
+        tun_tasks.push(::tokio::spawn(async move {
+          let mut buf = [0u8; 64];
+          let n = tun.read(&mut buf).await.expect("read client EOF");
+          assert_eq!(n, 0);
+        }));
+      } else {
+        let path = req.head().path().to_owned();
+        let body = if path == "/first" {
+          "first-ok"
+        } else {
+          "second-ok"
+        };
+        responder
+          .respond(Response::new(StatusCode::OK).with_body(body))
+          .await
+          .expect("respond GET");
+      }
+    }
+    for t in tun_tasks {
+      t.await.unwrap();
+    }
+  });
+
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+
+  // Stream 0: open a tunnel whose server send half immediately closes while client keeps sending open.
+  let req = Request::get("https://localhost/half")
+    .unwrap()
+    .with_upgrade("raw")
+    .unwrap();
+  let Switch::Switched(head, mut ctun) = bounded(cli.open_tunnel(req)).await.unwrap() else {
+    panic!("expected Switched");
+  };
+  assert_eq!(head.status(), StatusCode::OK);
+  bounded(closed_rx).await.unwrap();
+  let mut eof = [0u8; 8];
+  assert_eq!(bounded(ctun.read(&mut eof)).await.unwrap(), 0);
+
+  // Stream 4: consume and release the second initial bidi stream slot.
+  let r1 = bounded(cli.send_request(Request::get("https://localhost/first").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(r1.status(), StatusCode::OK);
+  assert_eq!(r1.into_body().collect(64).await.unwrap(), b"first-ok");
+  ::tokio::time::sleep(Duration::from_millis(100)).await;
+
+  // Stream 8: requires `MAX_STREAMS(3)` from the server. If the half-closed tunnel counted as two
+  // places (`kept == 1` plus QUIC's open recv half), `max_concurrent_streams` would shrink to 1
+  // and this request would stall waiting for a stream.
+  let r2 = ::tokio::time::timeout(
+    Duration::from_secs(2),
+    cli.send_request(Request::get("https://localhost/second").unwrap()),
+  )
+  .await
+  .expect("second GET must not stall behind a half-closed tunnel holding one place")
+  .unwrap();
+  assert_eq!(r2.status(), StatusCode::OK);
+  assert_eq!(r2.into_body().collect(64).await.unwrap(), b"second-ok");
+
+  bounded(ctun.close()).await.unwrap();
+  drop(ctun);
+  cli.shutdown();
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  assert_eq!(bounded(handle.shutdown(None)).await, 0);
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  env.stop_pump();
+}
