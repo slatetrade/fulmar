@@ -70,13 +70,24 @@ impl<T: agnostic_net::TcpStream, C: Clock> fmt::Debug for UpgradeInnerErr<T, C> 
 /// dropped while pending.
 struct LoopSlotGuard<'a, T: agnostic_net::TcpStream, C: Clock> {
   link: &'a Arc<Link<T, C>>,
+  armed: bool,
 }
 
 impl<T: agnostic_net::TcpStream, C: Clock> Drop for LoopSlotGuard<'_, T, C> {
   fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
     let taken = {
-      let _core = sync::lock(&self.link.core);
-      self.link.fan().slot(Party::Loop).take()
+      let mut core = sync::lock(&self.link.core);
+      let bit = Party::Loop.bit();
+      core.waiting &= !bit;
+      if (core.has_waker & bit) != 0 {
+        core.has_waker &= !bit;
+        self.link.fan().slot(Party::Loop).take()
+      } else {
+        None
+      }
     };
     drop(taken);
   }
@@ -87,14 +98,25 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for LoopSlotGuard<'_, T, C> {
 struct WriterSlotGuard<'a, T: agnostic_net::TcpStream, C: Clock> {
   link: &'a Arc<Link<T, C>>,
   exchange_no: u64,
+  armed: bool,
 }
 
 impl<T: agnostic_net::TcpStream, C: Clock> Drop for WriterSlotGuard<'_, T, C> {
   fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
     let taken = {
-      let core = sync::lock(&self.link.core);
+      let mut core = sync::lock(&self.link.core);
       if core.exchange_no == self.exchange_no {
-        self.link.fan().slot(Party::Writer).take()
+        let bit = Party::Writer.bit();
+        core.waiting &= !bit;
+        if (core.has_waker & bit) != 0 {
+          core.has_waker &= !bit;
+          self.link.fan().slot(Party::Writer).take()
+        } else {
+          None
+        }
       } else {
         None
       }
@@ -120,7 +142,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for PeerClosedGuard<'_, T, C> {
       let mut core = sync::lock(&self.link.core);
       if core.exchange_no == self.exchange_no {
         core.peer_closed_waiter = false;
-        self.link.fan().slot(Party::Writer).take()
+        let bit = Party::Writer.bit();
+        core.waiting &= !bit;
+        if (core.has_waker & bit) != 0 {
+          core.has_waker &= !bit;
+          self.link.fan().slot(Party::Writer).take()
+        } else {
+          None
+        }
       } else {
         None
       }
@@ -293,25 +322,55 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
   pub(super) async fn next_request(
     &mut self,
   ) -> Result<Option<(Request, ResponderInner<T, C>)>, Error> {
-    let _guard = LoopSlotGuard { link: &self.link };
+    let mut guard = LoopSlotGuard {
+      link: &self.link,
+      armed: false,
+    };
+    let mut woken_once = false;
     #[cfg(fulmar_loom)]
     let faults = self.link.faults;
 
     let outcome = poll_fn(|cx| {
-      self.link.poll_party(Party::Loop, cx, |core, waker| {
-        let (out, drop_io, wake_self) = core.pump(
-          Party::Loop,
-          waker,
-          PumpGoal::NextRequest,
-          #[cfg(fulmar_loom)]
-          faults,
-        );
-        let ready = match out {
-          PumpOutcome::Pending => None,
-          other => Some(other),
-        };
-        (ready, drop_io, wake_self)
-      })
+      guard.armed = true;
+      let poll = if woken_once && self.link.is_drive_idle() {
+        self
+          .link
+          .poll_party_try_first(Party::Loop, cx, |core, waker| {
+            let (out, drop_io, wake_self) = core.pump(
+              Party::Loop,
+              waker,
+              PumpGoal::NextRequest,
+              #[cfg(fulmar_loom)]
+              faults,
+            );
+            let ready = match out {
+              PumpOutcome::Pending => None,
+              other => Some(other),
+            };
+            (ready, drop_io, wake_self)
+          })
+      } else {
+        self.link.poll_party(Party::Loop, cx, |core, waker| {
+          let (out, drop_io, wake_self) = core.pump(
+            Party::Loop,
+            waker,
+            PumpGoal::NextRequest,
+            #[cfg(fulmar_loom)]
+            faults,
+          );
+          let ready = match out {
+            PumpOutcome::Pending => None,
+            other => Some(other),
+          };
+          (ready, drop_io, wake_self)
+        })
+      };
+      if poll.is_ready() {
+        guard.armed = false;
+      } else {
+        woken_once = true;
+      }
+      poll
     })
     .await;
 
@@ -343,13 +402,20 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
 
   pub(super) async fn drive_with<F: Future>(&mut self, work: F) -> F::Output {
     let mut work = pin!(work);
-    let _guard = LoopSlotGuard { link: &self.link };
+    let mut guard = LoopSlotGuard {
+      link: &self.link,
+      armed: false,
+    };
     #[cfg(fulmar_loom)]
     let faults = self.link.faults;
 
     poll_fn(|cx| {
       let work_poll = work.as_mut().poll(cx);
-      let _ = self.link.poll_party(Party::Loop, cx, |core, waker| {
+      if work_poll.is_ready() && !guard.armed && self.link.is_drive_idle() {
+        return work_poll;
+      }
+      guard.armed = true;
+      let drive_poll = self.link.poll_party(Party::Loop, cx, |core, waker| {
         let (out, drop_io, wake_self) = core.pump(
           Party::Loop,
           waker,
@@ -363,6 +429,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
         };
         (ready, drop_io, wake_self)
       });
+      if drive_poll.is_ready() {
+        guard.armed = false;
+      }
       work_poll
     })
     .await
@@ -445,16 +514,18 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
       return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
     }
 
-    let _guard = WriterSlotGuard {
+    let mut guard = WriterSlotGuard {
       link: &self.link,
       exchange_no: self.exchange_no,
+      armed: false,
     };
     let mut queued = false;
     #[cfg(fulmar_loom)]
     let faults = self.link.faults;
 
     poll_fn(|cx| {
-      self.link.poll_party(Party::Writer, cx, |core, waker| {
+      guard.armed = true;
+      let poll = self.link.poll_party(Party::Writer, cx, |core, waker| {
         if !queued {
           if core.closed
             || core.io_failed
@@ -502,7 +573,11 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
           _ => Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
         };
         (ready, drop_io, wake_self)
-      })
+      });
+      if poll.is_ready() {
+        guard.armed = false;
+      }
+      poll
     })
     .await
   }
@@ -535,7 +610,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     let early_turn = false;
 
     poll_fn(|cx| {
-      self.link.poll_party(Party::Writer, cx, |core, waker| {
+      let try_first = staged.is_some();
+      let step = |core: &mut Core<T, C>, waker: &Waker| {
         if let Some((head, data, trailers)) = staged.take() {
           if core.closed
             || core.io_failed
@@ -641,7 +717,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
             )
           }
         }
-      })
+      };
+      if try_first {
+        self.link.poll_party_try_first(Party::Writer, cx, step)
+      } else {
+        self.link.poll_party(Party::Writer, cx, step)
+      }
     })
     .await
   }
@@ -1648,16 +1729,18 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodyWriterInner<T, C> {
       return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
     }
 
-    let _guard = WriterSlotGuard {
+    let mut guard = WriterSlotGuard {
       link: &self.link,
       exchange_no: self.exchange_no,
+      armed: false,
     };
     let mut piece = Some(data);
     #[cfg(fulmar_loom)]
     let faults = self.link.faults;
 
     poll_fn(|cx| {
-      self.link.poll_party(Party::Writer, cx, |core, waker| {
+      guard.armed = true;
+      let poll = self.link.poll_party(Party::Writer, cx, |core, waker| {
         if core.closed
           || core.io_failed
           || core.turn == Turn::Gone
@@ -1711,7 +1794,11 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodyWriterInner<T, C> {
           _ if wake_self => (None, drop_io, true),
           _ => (Some(Ok(())), drop_io, false),
         }
-      })
+      });
+      if poll.is_ready() {
+        guard.armed = false;
+      }
+      poll
     })
     .await
   }
