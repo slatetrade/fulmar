@@ -225,6 +225,14 @@ impl<U: Udp> Dialing<U> {
   pub fn heard(&self) -> bool {
     self.heard
   }
+
+  /// [`Connecting::early`] of its first attempt that has one.
+  pub fn early(&self) -> Option<ClientConnection> {
+    let DialingState::Racing { attempts, .. } = &self.state else {
+      return None;
+    };
+    attempts.iter().find_map(|(_, attempt)| attempt.early())
+  }
 }
 
 impl<U: Udp> fmt::Debug for Dialing<U> {

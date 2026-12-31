@@ -366,6 +366,7 @@ pub(crate) struct ServerExchange<S: Sharing> {
   pub(crate) responder: ServerResponder<S>,
   pub(crate) request: Request,
   pub(crate) info: Arc<ConnectInfo>,
+  pub(crate) is_early: bool,
 }
 
 /// Generic internal responder for one incoming HTTP/3 request.
@@ -952,6 +953,11 @@ impl ServerEndpoint {
 
   /// The next connection, its handshake over. `None`: the server has stopped, and no other will
   /// come. Safe to cancel.
+  ///
+  /// With [early data](crate::ServerOptions::with_early_data) on, a connection may come before its
+  /// handshake is over: its first request is early then. **[`info`](ServerConnection::info) names no
+  /// certificate of the client for it.** If the server stops before the handshake is over, such a
+  /// request is cut off, and its client sends it again.
   pub async fn accept(&mut self) -> Option<ServerConnection> {
     self
       .inner
@@ -1288,6 +1294,9 @@ impl ServerConnection {
 
   /// Connection metadata, including peer address, local address, [`Version::H3`](fulmar_proto::Version::H3),
   /// and TLS details with client certificates if presented.
+  ///
+  /// Nothing about TLS if the connection came before its handshake was over. Then
+  /// [`Exchange::info`] has it, for each request behind the handshake.
   pub fn info(&self) -> &Arc<ConnectInfo> {
     &self.inner.info
   }
@@ -1327,9 +1336,19 @@ impl Exchange {
     &mut self.inner.request
   }
 
-  /// Connection metadata for the underlying HTTP/3 connection.
+  /// Connection metadata for the underlying HTTP/3 connection. Nothing about TLS if the request
+  /// [is early](Self::is_early).
   pub fn info(&self) -> &ConnectInfo {
     &self.inner.info
+  }
+
+  /// Whether the request came before the handshake was over. **Then anybody may have recorded it and
+  /// sent it again.** Whoever cannot bear that answers 425 (Too Early), and the client sends the
+  /// request once more behind the handshake.
+  ///
+  /// `false` unless the server [takes early data](crate::ServerOptions::with_early_data).
+  pub const fn is_early(&self) -> bool {
+    self.inner.is_early
   }
 
   /// Splits this exchange into its [`Request`] and [`Responder`].

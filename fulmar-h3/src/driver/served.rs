@@ -291,7 +291,7 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
   Received<Server, S>: Send,
 {
   let Some(conn) = state.conns.get(key.conn()) else {
-    // Client did not allow our three critical streams (RFC 9114 §6.2), so it was never Connected.
+    // Its first request brings a connection along, so this is one that nobody knows any more.
     engine.reset(key, Code::REQUEST_REJECTED);
     engine.release(key);
     return;
@@ -299,7 +299,8 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
   let Some(req) = engine.take_request(key) else {
     return;
   };
-  let (is_end, expects, req_head) = (req.is_end(), req.expects_continue(), req.into_head());
+  let (is_end, expects, is_early) = (req.is_end(), req.expects_continue(), req.is_early());
+  let req_head = req.into_head();
   let is_connect = req_head.method() == &Method::CONNECT;
   let is_head = req_head.method() == &Method::HEAD;
   let content_length = if is_connect {
@@ -376,6 +377,7 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
     responder,
     request: Request::from_parts(req_head, body, RequestOptions::default()),
     info: Arc::clone(&conn.info),
+    is_early,
   };
   ports.insert(key, port);
   hand(conn, exchange);
