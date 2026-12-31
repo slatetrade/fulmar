@@ -43,6 +43,19 @@
 - **`CONNECT` ignores `with_expect_continue(true)`:** `CONNECT` requests carry no message body, so `expect: 100-continue` is neither set internally nor emitted on the wire, preventing a `2xx` response from closing the client sending half.
 - **Bounded omitted-body draining on servers:** draining a `Body::channel` or `BodyWriter` attached to a `HEAD`, `204`, or `304` response is bounded to 32 KiB or 64 pieces per stream per owner round and requeued via the stream pull waker so a continuously writing handler cannot starve other streams on the connection.
 - **Hub state published ahead of answers:** the owner now publishes connection openness and stream capacity before handing over failed answers, so a pooled caller observing a failed answer on a draining connection immediately sees it as closed.
+## `fulmar-h3` — sharded HTTP/3 server on several sockets
+
+### Added
+
+- `bind_shards(address, n)` for binding `1..=256` UDP sockets on one address (using Linux `SO_REUSEPORT` behind an unshared probe bind for `n > 1`, returning `Unsupported` on other systems for `n > 1`, and `InvalidInput` for `0` or `> 256`).
+- `ServerConnection::shard(&self) -> engine::ShardId` reporting the owning driver shard, plus optional second shard-count argument in `examples/server.rs`.
+- Multi-shard `ServerEndpoint::new` (`1..=256` sockets on one local address sharing one `Arc<ServerConfig>`), bounded per-shard foreign-datagram forwarding inboxes (`1,024` slots, preserving stateless-reset suppression when full and handling locally when the target shard has closed), last-shard accept-queue closure, multi-shard `EndpointHandle::shutdown` / summed `stats()`, and `H3_SCALE=1` two-shard driver scaling measurement in `tests/shards.rs`.
+
+### Changed
+
+- `Engine::<Server>::new` now rejects `shard >= config.shards()` with `ErrorKind::Internal` (`RetryClass::Unprocessed`), and `Engine::one` drops foreign datagrams longer than the endpoint's `max_udp_payload_size` (counting them in `Stats::foreign_dropped`).
+- `h3_engine_datagrams` fuzz target runs with two server shards to exercise `poll_foreign` and forwarded datagrams.
+
 ## `fulmar-h3` — tunnels, and WebSocket over HTTP/3
 
 ### Added

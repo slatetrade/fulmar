@@ -19,8 +19,9 @@ Built over the Sans-I/O [`h3-proto`] core.
 
 ## Status
 
-Async HTTP/3 client, server, `ClientPool` connector, plain and RFC 9220 Extended `CONNECT`
-tunnels, and WebSocket over HTTP/3 on both `tokio` and `smol`.
+Async HTTP/3 client, sharded multi-socket server (`bind_shards` on Linux `SO_REUSEPORT`),
+`ClientPool` connector, plain and RFC 9220 Extended `CONNECT` tunnels, and WebSocket over HTTP/3
+on both `tokio` and `smol`.
 
 ## Features
 

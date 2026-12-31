@@ -18,6 +18,7 @@ default = ["tls-aws-lc-rs", "tokio"]
 # Internal feature enabling the runtime-agnostic driver without selecting a runtime.
 net = [
   "dep:quinn-udp",
+  "dep:socket2",
   "dep:agnostic-lite",
   "dep:agnostic-net",
   "dep:fulmar-net",
@@ -73,6 +74,7 @@ fulmar-trace.workspace = true
 fulmar-tls = { workspace = true, features = ["std", "rustls"] }
 quinn-proto.workspace = true
 quinn-udp = { workspace = true, optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 fulmar-net = { workspace = true, optional = true }
 futures-util = { workspace = true, features = ["std", "io"], optional = true }
 fulmar-reactor = { workspace = true, optional = true }
