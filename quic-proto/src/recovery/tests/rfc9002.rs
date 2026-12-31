@@ -619,8 +619,12 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
           "seed={seed} lost packets mismatch on ack in {space:?}"
         );
       } else if let Some(due) = rec.deadline(&view) {
-        if due.as_nanos() >= now_ns && due.as_nanos() - now_ns <= 10_000 * MS {
-          now_ns = due.as_nanos().saturating_add(US);
+        let fire_ns = model
+          .deadline(&view)
+          .map_or(due.as_nanos(), |m| due.as_nanos().max(m.ceil() as u64))
+          .saturating_add(US);
+        if fire_ns >= now_ns && fire_ns - now_ns <= 10_000 * MS {
+          now_ns = fire_ns;
           let mut rec_lost = Vec::new();
           let _ = rec.handle_deadline(Time::from_nanos(now_ns), &view, |pn, fate| {
             if fate == Fate::Lost {
@@ -636,6 +640,7 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
 
       // Check invariants after every step.
       assert_eq!(rec.in_flight(), model.in_flight, "seed={seed} in_flight");
+      assert_eq!(rec.pto_count(), model.pto_count, "seed={seed} pto_count");
       let srtt_diff = (rec.rtt().as_nanos() as f64 - model.smoothed_rtt).abs();
       let var_diff = (rec.rtt_var().as_nanos() as f64 - model.rtt_var).abs();
       assert!(
