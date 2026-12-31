@@ -4591,8 +4591,10 @@ fn old_path_probe_clock_after_small_migration() {
       "probe deadline must belong to the QUIC connection"
     );
 
-    // Advance halfway to the old probe clock and deliver a small (< 400 octet) datagram from `ca2`.
-    let mid = net.now() + pto_at.duration_since(net.now()) / 2;
+    // Deliver a small (< 400 octet) datagram from `ca2` 20 ms before the old probe clock. The ACK
+    // for it is due 25 ms after it, so the probe clock comes first whatever the measured RTT is.
+    let mid = pto_at - Duration::from_millis(20);
+    assert!(mid > net.now());
     let _ = net.advance(mid);
     let ck3 = client
       .request(

@@ -254,8 +254,19 @@ impl<Ro: Role> Conn<Ro> {
       .datagrams
       .as_deref_mut()
       .is_some_and(|cdg| core::mem::replace(&mut cdg.arrived, false));
-    if !arrived || matches!(self.stage, Stage::Closing | Stage::Closed) {
+    if !arrived {
       return false;
+    }
+    self.drain_datagrams_in(sc)
+  }
+
+  /// Drains any inbound QUIC datagrams buffered in `self.quic` into their tunnel queues.
+  pub(crate) fn drain_datagrams_in(&mut self, sc: &mut Scratch<'_>) -> bool {
+    if matches!(self.stage, Stage::Closing | Stage::Closed) {
+      return false;
+    }
+    if let Some(cdg) = self.datagrams.as_deref_mut() {
+      cdg.arrived = false;
     }
     let limit = sc.limits.datagram_buffer();
     let mut did = false;

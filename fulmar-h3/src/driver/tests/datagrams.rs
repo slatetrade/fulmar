@@ -1566,10 +1566,7 @@ fn where_it_wants_to_go() {
   );
 }
 
-fn make_manual_udp_tunnel(
-  stream_cap: usize,
-  dg_cap: usize,
-) -> (
+type ManualUdpTunnel = (
   UdpTunnel,
   <fulmar_proto::mux::Threads as fulmar_proto::mux::Sharing>::Ref<
     fulmar_proto::mux::InboundCell<fulmar_proto::mux::Threads>,
@@ -1577,7 +1574,9 @@ fn make_manual_udp_tunnel(
   <fulmar_proto::mux::Threads as fulmar_proto::mux::Sharing>::Ref<
     crate::driver::datagrams::TunnelDatagrams<fulmar_proto::mux::Threads>,
   >,
-) {
+);
+
+fn make_manual_udp_tunnel(stream_cap: usize, dg_cap: usize) -> ManualUdpTunnel {
   use crate::{
     driver::{
       datagrams::TunnelDatagrams,
@@ -1923,11 +1922,11 @@ fn udp_tunnel_yields_under_unknown_traffic() {
   // returns Pending rather than starving the task.
   {
     let (mut udp, inbound, _dg) = make_manual_udp_tunnel(128 * 1024, 64 * 1024);
-    // 40,000 empty unknown capsules (type 0x42, length 0) = 80,000 octets (> 64 KiB), followed by
-    // one valid DATAGRAM capsule carrying Context ID 0 + "ok".
+    // 40,000 empty unknown capsules (1-byte varint type 0x3e, length 0) = 80,000 octets (> 64 KiB),
+    // followed by one valid DATAGRAM capsule carrying Context ID 0 + "after-64k".
     let mut raw = Vec::with_capacity(80_064);
     for _ in 0..40_000 {
-      raw.extend_from_slice(&[0x42, 0x00]);
+      raw.extend_from_slice(&[0x3e, 0x00]);
     }
     let mut tail = [0u8; 32];
     let tail_len = encode_datagram_capsule(b"\x00after-64k", &mut tail).unwrap();
