@@ -658,7 +658,20 @@ fn probe_stopping<F: Future>(mut fut: Pin<&mut F>, state: &ServeState) -> Option
   None
 }
 
+#[cfg(feature = "h2")]
 enum StoppedAction {
+  ShutdownAndContinue,
+  Over,
+}
+
+enum H1Next<N: Net> {
+  Ready(Result<Option<fulmar_h1::Exchange<N>>, Error>),
+  Signal(Phase),
+}
+
+enum H1LoopStep<N: Net> {
+  Exchange(fulmar_h1::Exchange<N>, bool),
+  End,
   ShutdownAndContinue,
   Over,
 }
@@ -742,6 +755,10 @@ async fn run_h1_connection<N, H, F>(
   H: Fn(Exchange<N>) -> F,
   F: Future<Output = ()>,
 {
+  let Some((h1_conn, alt_svc)) = connection.h1_parts_mut() else {
+    return;
+  };
+  let alt_svc = alt_svc.clone();
   let mut shut_down = false;
   let mut served_any = false;
 
@@ -751,7 +768,7 @@ async fn run_h1_connection<N, H, F>(
       return;
     }
     if phase == Phase::Stopping && !shut_down && served_any {
-      connection.shutdown();
+      h1_conn.shutdown();
       shut_down = true;
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
@@ -761,49 +778,81 @@ async fn run_h1_connection<N, H, F>(
     // `next_request()` future without blocking before calling `shutdown()`. A buffered or
     // synchronously self-waking request completes (or advances into partial-head state) and is
     // answered with `Connection: close`, while a silent socket stays `Idle` and closes at 0 ms.
-    let (next, stopping) = if !shut_down {
-      let outcome = {
-        let mut req_fut = pin!(connection.next_request());
-        match race_signal(req_fut.as_mut(), wait_sig.as_mut()).await {
-          Either::Left(res) => Ok((res, false)),
-          Either::Right(Phase::Stopping) if !served_any => {
-            match probe_stopping(req_fut.as_mut(), state) {
-              Some(res) => Ok((res, true)),
-              None if state.phase() == Phase::Over => Err(StoppedAction::Over),
-              None => Err(StoppedAction::ShutdownAndContinue),
+    let step = if !shut_down {
+      let mut req_fut = pin!(h1_conn.next_request());
+      match poll_fn(|cx| {
+        if let Some(phase) = wait_sig.check_ready() {
+          return Poll::Ready(H1Next::Signal(phase));
+        }
+        if let Poll::Ready(res) = req_fut.as_mut().poll(cx) {
+          return Poll::Ready(H1Next::Ready(res));
+        }
+        if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+          return Poll::Ready(H1Next::Signal(phase));
+        }
+        Poll::Pending
+      })
+      .await
+      {
+        H1Next::Ready(Ok(Some(exchange))) => H1LoopStep::Exchange(exchange, false),
+        H1Next::Ready(Ok(None)) => H1LoopStep::End,
+        H1Next::Ready(Err(err)) => {
+          fulmar_trace::debug!(error = %err, "server connection ended");
+          H1LoopStep::End
+        }
+        H1Next::Signal(Phase::Stopping) if !served_any => {
+          match probe_stopping(req_fut.as_mut(), state) {
+            Some(Ok(Some(exchange))) => H1LoopStep::Exchange(exchange, true),
+            Some(Ok(None)) => H1LoopStep::End,
+            Some(Err(err)) => {
+              fulmar_trace::debug!(error = %err, "server connection ended");
+              H1LoopStep::End
             }
+            None if state.phase() == Phase::Over => H1LoopStep::Over,
+            None => H1LoopStep::ShutdownAndContinue,
           }
-          Either::Right(Phase::Stopping) => Err(StoppedAction::ShutdownAndContinue),
-          Either::Right(Phase::Over | Phase::Running) => Err(StoppedAction::Over),
         }
-      };
-      match outcome {
-        Ok(pair) => pair,
-        Err(StoppedAction::Over) => return,
-        Err(StoppedAction::ShutdownAndContinue) => {
-          if state.phase() == Phase::Over {
-            return;
-          }
-          connection.shutdown();
-          shut_down = true;
-          wait_sig.as_mut().get_mut().advance_to(Phase::Over);
-          continue;
-        }
+        H1Next::Signal(Phase::Stopping) => H1LoopStep::ShutdownAndContinue,
+        H1Next::Signal(Phase::Over | Phase::Running) => H1LoopStep::Over,
       }
     } else {
-      let req_fut = pin!(connection.next_request());
-      match race_signal(req_fut, wait_sig.as_mut()).await {
-        Either::Left(res) => (res, false),
-        Either::Right(_) => return,
+      let mut req_fut = pin!(h1_conn.next_request());
+      match poll_fn(|cx| {
+        if let Some(phase) = wait_sig.check_ready() {
+          return Poll::Ready(H1Next::Signal(phase));
+        }
+        if let Poll::Ready(res) = req_fut.as_mut().poll(cx) {
+          return Poll::Ready(H1Next::Ready(res));
+        }
+        if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+          return Poll::Ready(H1Next::Signal(phase));
+        }
+        Poll::Pending
+      })
+      .await
+      {
+        H1Next::Ready(Ok(Some(exchange))) => H1LoopStep::Exchange(exchange, false),
+        H1Next::Ready(Ok(None)) => H1LoopStep::End,
+        H1Next::Ready(Err(err)) => {
+          fulmar_trace::debug!(error = %err, "server connection ended");
+          H1LoopStep::End
+        }
+        H1Next::Signal(_) => H1LoopStep::Over,
       }
     };
 
-    let exchange = match next {
-      Ok(Some(exchange)) => exchange,
-      Ok(None) => break,
-      Err(err) => {
-        fulmar_trace::debug!(error = %err, "server connection ended");
-        break;
+    let (h1_exchange, stopping) = match step {
+      H1LoopStep::Exchange(exchange, stopping) => (exchange, stopping),
+      H1LoopStep::End => break,
+      H1LoopStep::Over => return,
+      H1LoopStep::ShutdownAndContinue => {
+        if state.phase() == Phase::Over {
+          return;
+        }
+        h1_conn.shutdown();
+        shut_down = true;
+        wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+        continue;
       }
     };
     served_any = true;
@@ -814,10 +863,12 @@ async fn run_h1_connection<N, H, F>(
       return;
     }
     if stopping {
-      connection.shutdown();
+      h1_conn.shutdown();
       shut_down = true;
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
     }
+
+    let exchange = Exchange::from_h1(h1_exchange, alt_svc.clone());
 
     // Keep the handler future outside `drive_with` so that when `stop` interrupts `drive_with`
     // only the borrow of `connection` is dropped, `shutdown()` runs immediately, and `work`
@@ -825,33 +876,62 @@ async fn run_h1_connection<N, H, F>(
     let mut work = pin!(handler(exchange));
     if !shut_down {
       let interrupted = {
-        let drive_fut = pin!(connection.drive_with(work.as_mut()));
-        match race_signal(drive_fut, wait_sig.as_mut()).await {
-          Either::Left(()) => None,
-          Either::Right(sig) => Some(sig),
-        }
+        let mut drive_fut = pin!(h1_conn.drive_with(work.as_mut()));
+        poll_fn(|cx| {
+          if let Some(phase) = wait_sig.check_ready() {
+            return Poll::Ready(Some(phase));
+          }
+          if drive_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+          }
+          if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+            return Poll::Ready(Some(phase));
+          }
+          Poll::Pending
+        })
+        .await
       };
       if let Some(sig) = interrupted {
         if sig == Phase::Over {
           return;
         }
-        connection.shutdown();
+        h1_conn.shutdown();
         shut_down = true;
         wait_sig.as_mut().get_mut().advance_to(Phase::Over);
-        let drive_fut = pin!(connection.drive_with(work));
-        if matches!(
-          race_signal(drive_fut, wait_sig.as_mut()).await,
-          Either::Right(_)
-        ) {
+        let mut drive_fut = pin!(h1_conn.drive_with(work));
+        let stopped = poll_fn(|cx| {
+          if let Some(phase) = wait_sig.check_ready() {
+            return Poll::Ready(Some(phase));
+          }
+          if drive_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+          }
+          if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+            return Poll::Ready(Some(phase));
+          }
+          Poll::Pending
+        })
+        .await;
+        if stopped.is_some() {
           return;
         }
       }
     } else {
-      let drive_fut = pin!(connection.drive_with(work));
-      if matches!(
-        race_signal(drive_fut, wait_sig.as_mut()).await,
-        Either::Right(_)
-      ) {
+      let mut drive_fut = pin!(h1_conn.drive_with(work));
+      let stopped = poll_fn(|cx| {
+        if let Some(phase) = wait_sig.check_ready() {
+          return Poll::Ready(Some(phase));
+        }
+        if drive_fut.as_mut().poll(cx).is_ready() {
+          return Poll::Ready(None);
+        }
+        if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
+          return Poll::Ready(Some(phase));
+        }
+        Poll::Pending
+      })
+      .await;
+      if stopped.is_some() {
         return;
       }
     }

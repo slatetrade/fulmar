@@ -26,7 +26,7 @@ use fulmar_proto::{
 use std::{
   fmt,
   future::{Future, poll_fn},
-  pin::pin,
+  pin::{Pin, pin},
   sync::Arc,
   task::{Context, Poll, Waker},
   time::{Duration, Instant},
@@ -290,54 +290,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
     }
   }
 
-  pub(super) async fn next_request(
-    &mut self,
-  ) -> Result<Option<(Request, ResponderInner<T, C>)>, Error> {
-    let _guard = LoopSlotGuard { link: &self.link };
-    #[cfg(fulmar_loom)]
-    let faults = self.link.faults;
-
-    let outcome = poll_fn(|cx| {
-      self.link.poll_party(Party::Loop, cx, |core, waker| {
-        let (out, drop_io, wake_self) = core.pump(
-          Party::Loop,
-          waker,
-          PumpGoal::NextRequest,
-          #[cfg(fulmar_loom)]
-          faults,
-        );
-        let ready = match out {
-          PumpOutcome::Pending => None,
-          other => Some(other),
-        };
-        (ready, drop_io, wake_self)
-      })
-    })
-    .await;
-
-    match outcome {
-      PumpOutcome::Request {
-        head,
-        exchange_no,
-        body_len,
-        has_body,
-      } => {
-        let body = if has_body {
-          Body::from_source(Box::new(ServerBodySource::new(
-            Arc::clone(&self.link),
-            exchange_no,
-            body_len,
-          )))
-        } else {
-          Body::empty()
-        };
-        let request = Request::from_parts(head, body, RequestOptions::default());
-        let responder = ResponderInner::new(Arc::clone(&self.link), exchange_no);
-        Ok(Some((request, responder)))
-      }
-      PumpOutcome::ConnOver(Some(err)) => Err(err),
-      PumpOutcome::ConnOver(None) => Ok(None),
-      _ => Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)),
+  pub(super) fn next_request(&mut self) -> NextRequestFuture<'_, T, C> {
+    NextRequestFuture {
+      guard: LoopSlotGuard { link: &self.link },
     }
   }
 
@@ -511,561 +466,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     wait_peer_closed(&self.link, self.exchange_no).await;
   }
 
-  pub(super) async fn respond(self, response: Response) -> Result<(), Error> {
-    let (head, body, _info) = response.into_parts();
-    match body.into_parts() {
-      BodyParts::Known { data, trailers } => self.respond_known(head, data, trailers).await,
-      other => self.respond_streamed(head, other).await,
+  pub(super) fn respond(self, response: Response) -> RespondFuture<T, C> {
+    RespondFuture {
+      state: RespondState::Init(Some((self, response))),
     }
-  }
-
-  async fn respond_known(
-    mut self,
-    head: fulmar_proto::ResponseHead,
-    data: Bytes,
-    trailers: Option<Fields>,
-  ) -> Result<(), Error> {
-    let mut guard = ConsumingWriterGuard::new(Arc::clone(&self.link), self.exchange_no);
-    let mut staged = Some((head, data, trailers));
-    #[cfg(fulmar_loom)]
-    let faults = self.link.faults;
-    #[cfg(fulmar_loom)]
-    let early_turn = faults.early_turn;
-    #[cfg(not(fulmar_loom))]
-    let early_turn = false;
-
-    poll_fn(|cx| {
-      self.link.poll_party(Party::Writer, cx, |core, waker| {
-        if let Some((head, data, trailers)) = staged.take() {
-          if core.closed
-            || core.io_failed
-            || core.turn == Turn::Gone
-            || core.exchange_no != self.exchange_no
-          {
-            self.armed = false;
-            core.writer_done = true;
-            let now = core.now_monotonic();
-            core.settle_turn(now, early_turn);
-            return (Some(Err(core.write_error_or_closed())), None, false);
-          }
-
-          let now = core.now_monotonic();
-          let body_len = BodyLength::Exact(u64::try_from(data.len()).unwrap_or(u64::MAX));
-          let has_trailers = trailers.as_ref().is_some_and(|t| !t.is_empty());
-          let start = ResponseStart::new(head.status())
-            .with_fields(FieldList::from(head.fields()))
-            .with_body(body_len)
-            .with_trailers(has_trailers);
-
-          let head_res = date::with_date(|d| {
-            core
-              .output
-              .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))
-          });
-
-          if let Err(err) = head_res {
-            let error = stage_to_error(err, core);
-            return (Some(Err(error)), None, false);
-          }
-
-          if core.engine.takes_body() {
-            let coalesce = core.io.as_ref().is_none_or(|io| !io.is_write_vectored());
-            if !data.is_empty() {
-              let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-              if let Err(err) = core
-                .output
-                .frame_and_push(data, coalesce, |buf| core.engine.frame_data(len, buf))
-              {
-                self.armed = false;
-                core.engine.give_up(now);
-                core.writer_done = true;
-                let drop_io = core.take_and_abort();
-                core.settle_turn(now, early_turn);
-                return (Some(Err(stage_to_error(err, core))), drop_io, false);
-              }
-            }
-            let list = trailers
-              .as_ref()
-              .map_or(FieldList::default(), FieldList::from);
-            if let Err(err) = core
-              .output
-              .write_with(|buf| core.engine.finish(now, list, buf))
-            {
-              self.armed = false;
-              core.engine.give_up(now);
-              core.writer_done = true;
-              let drop_io = core.take_and_abort();
-              core.settle_turn(now, early_turn);
-              return (Some(Err(stage_to_error(err, core))), drop_io, false);
-            }
-          }
-
-          self.armed = false;
-          guard.mode = WriterDropMode::CompleteQueued;
-          core.writer_state = WriterState::Complete;
-          core.detach_unread_body(now);
-        }
-
-        let (out, drop_io, wake_self) = core.pump(
-          Party::Writer,
-          waker,
-          PumpGoal::WriteFlush,
-          #[cfg(fulmar_loom)]
-          faults,
-        );
-        match out {
-          PumpOutcome::Pending => (None, drop_io, wake_self),
-          PumpOutcome::WriteReady => {
-            guard.mode = WriterDropMode::Done;
-            core.writer_done = true;
-            let now = core.now_monotonic();
-            core.settle_turn(now, early_turn);
-            (Some(Ok(())), drop_io, wake_self)
-          }
-          PumpOutcome::WriteErr(err) => {
-            guard.mode = WriterDropMode::Done;
-            core.writer_done = true;
-            let now = core.now_monotonic();
-            core.settle_turn(now, early_turn);
-            (Some(Err(err)), drop_io, wake_self)
-          }
-          _ => {
-            guard.mode = WriterDropMode::Done;
-            core.writer_done = true;
-            let now = core.now_monotonic();
-            core.settle_turn(now, early_turn);
-            (
-              Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
-              drop_io,
-              wake_self,
-            )
-          }
-        }
-      })
-    })
-    .await
-  }
-
-  async fn respond_streamed(
-    mut self,
-    head: fulmar_proto::ResponseHead,
-    parts: BodyParts,
-  ) -> Result<(), Error> {
-    let body = Body::from(parts);
-    let expected = body.length();
-    let mut body = Some(body);
-    let has_trailers = matches!(expected, BodyLength::Unknown);
-    let mut guard = ConsumingWriterGuard::new(Arc::clone(&self.link), self.exchange_no);
-
-    #[cfg(fulmar_loom)]
-    let faults = self.link.faults;
-    #[cfg(fulmar_loom)]
-    let early_turn = faults.early_turn;
-    #[cfg(not(fulmar_loom))]
-    let early_turn = false;
-
-    enum StreamStage {
-      BeforeHead,
-      Streaming {
-        takes_body: bool,
-        send_high_water: usize,
-        sent: u64,
-      },
-      Flushing,
-    }
-
-    let mut stage = StreamStage::BeforeHead;
-    let mut head_opt = Some(head);
-
-    poll_fn(|cx| {
-      // Phase 1: queue response head in one critical section.
-      if matches!(stage, StreamStage::BeforeHead) {
-        let Some(head) = head_opt.take() else {
-          return Poll::Ready(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)));
-        };
-
-        let init = self.link.poll_party(Party::Writer, cx, |core, _waker| {
-          if core.closed
-            || core.io_failed
-            || core.turn == Turn::Gone
-            || core.exchange_no != self.exchange_no
-          {
-            self.armed = false;
-            core.writer_done = true;
-            let now = core.now_monotonic();
-            core.settle_turn(now, early_turn);
-            return (Some(Err(core.write_error_or_closed())), None, false);
-          }
-
-          let now = core.now_monotonic();
-          let status = head.status();
-          let start = ResponseStart::new(status)
-            .with_fields(FieldList::from(head.fields()))
-            .with_body(expected)
-            .with_trailers(has_trailers);
-
-          let head_res = date::with_date(|d| {
-            core
-              .output
-              .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))
-          });
-
-          if let Err(err) = head_res {
-            let error = stage_to_error(err, core);
-            return (Some(Err(error)), None, false);
-          }
-
-          let takes_body = core.engine.takes_body();
-          let forbids_body = core.req_is_head
-            || status == StatusCode::NO_CONTENT
-            || status == StatusCode::NOT_MODIFIED
-            || (!takes_body && expected != BodyLength::Exact(0));
-          let send_high_water = core.send_high_water;
-
-          self.armed = false;
-          if takes_body {
-            guard.mode = WriterDropMode::CutSending;
-            core.writer_state = WriterState::Sending;
-          } else {
-            guard.mode = WriterDropMode::CompleteQueued;
-            core.writer_state = WriterState::Complete;
-            core.detach_unread_body(now);
-          }
-          (
-            Some(Ok((forbids_body, takes_body, send_high_water))),
-            None,
-            false,
-          )
-        });
-
-        match init {
-          Poll::Pending => return Poll::Pending,
-          Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-          Poll::Ready(Ok((forbids_body, takes_body, send_high_water))) => {
-            if forbids_body {
-              // Drop the application's body source outside the lock.
-              drop(body.take());
-              stage = StreamStage::Flushing;
-            } else if !takes_body {
-              if let Some(done) = body.take() {
-                complete_body(done);
-              }
-              stage = StreamStage::Flushing;
-            } else {
-              stage = StreamStage::Streaming {
-                takes_body,
-                send_high_water,
-                sent: 0,
-              };
-            }
-          }
-        }
-      }
-
-      // Phase 2: pull pieces outside the lock and queue/pump in bounded rounds.
-      if let StreamStage::Streaming {
-        takes_body,
-        send_high_water,
-        sent,
-      } = &mut stage
-      {
-        let mut hit_round_limit = false;
-        let mut transitioned_to_flushing = false;
-
-        for _ in 0..MAX_STREAM_ROUNDS {
-          // Ensure output is below the high-water mark before pulling more from the source.
-          let room_poll = self.link.poll_party(Party::Writer, cx, |core, waker| {
-            let (out, drop_io, wake_self) = core.pump(
-              Party::Writer,
-              waker,
-              PumpGoal::WriteRoom,
-              #[cfg(fulmar_loom)]
-              faults,
-            );
-            match out {
-              PumpOutcome::Pending => (None, drop_io, wake_self),
-              PumpOutcome::WriteReady => {
-                (Some(Ok(core.output_waiting_bytes())), drop_io, wake_self)
-              }
-              PumpOutcome::WriteErr(err) => {
-                guard.mode = WriterDropMode::Done;
-                core.writer_done = true;
-                let now = core.now_monotonic();
-                core.settle_turn(now, early_turn);
-                (Some(Err(err)), drop_io, wake_self)
-              }
-              _ => {
-                guard.mode = WriterDropMode::Done;
-                core.writer_done = true;
-                let now = core.now_monotonic();
-                core.settle_turn(now, early_turn);
-                (
-                  Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
-                  drop_io,
-                  wake_self,
-                )
-              }
-            }
-          });
-
-          let waiting_now = match room_poll {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(err)) => {
-              drop(body.take());
-              return Poll::Ready(Err(err));
-            }
-            Poll::Ready(Ok(w)) => w,
-          };
-
-          // Poll the application's body source OUTSIDE the lock with the writer's own waker.
-          let budget = send_high_water.saturating_sub(waiting_now);
-          let mut batch: Vec<Bytes> = Vec::new();
-          let mut batch_bytes: usize = 0;
-          let mut source_done = false;
-          let mut source_more = false;
-          let mut source_err: Option<Error> = None;
-          let mut length_err = false;
-
-          if let Some(src) = body.as_mut() {
-            loop {
-              match src.poll_data(cx) {
-                Poll::Pending => break,
-                Poll::Ready(Some(Err(err))) => {
-                  source_err = Some(err);
-                  break;
-                }
-                Poll::Ready(Some(Ok(piece))) => {
-                  let piece_u64 = u64::try_from(piece.len()).unwrap_or(u64::MAX);
-                  let projected = sent
-                    .saturating_add(u64::try_from(batch_bytes).unwrap_or(u64::MAX))
-                    .saturating_add(piece_u64);
-                  if let BodyLength::Exact(max) = expected
-                    && projected > max
-                  {
-                    length_err = true;
-                    break;
-                  }
-                  batch_bytes = batch_bytes.saturating_add(piece.len());
-                  batch.push(piece);
-                  if let BodyLength::Exact(max) = expected
-                    && projected == max
-                  {
-                    source_done = true;
-                    break;
-                  }
-                  if batch_bytes >= budget {
-                    source_more = true;
-                    break;
-                  }
-                }
-                Poll::Ready(None) => {
-                  let projected =
-                    sent.saturating_add(u64::try_from(batch_bytes).unwrap_or(u64::MAX));
-                  if let BodyLength::Exact(max) = expected
-                    && projected < max
-                  {
-                    length_err = true;
-                    break;
-                  }
-                  source_done = true;
-                  break;
-                }
-              }
-            }
-          } else {
-            source_done = true;
-          }
-
-          let trailers = if source_done && has_trailers {
-            body.as_mut().and_then(Body::trailers)
-          } else {
-            None
-          };
-
-          // Queue the batch (or handle source/length failure) under one lock and pump.
-          enum BatchStep {
-            GoFlushing,
-            MoreBelowMark,
-            Failed(Error),
-          }
-
-          let step = self.link.poll_party(Party::Writer, cx, |core, waker| {
-            let now = core.now_monotonic();
-
-            if let Some(err) = source_err.take() {
-              let wrapped = Error::new(ErrorKind::BodySource, RetryClass::Unknown).with_source(err);
-              guard.mode = WriterDropMode::Done;
-              core.record_conn_error(wrapped.clone());
-              core.engine.give_up(now);
-              core.writer_done = true;
-              let drop_io = core.take_and_abort();
-              core.settle_turn(now, early_turn);
-              return (Some(BatchStep::Failed(wrapped)), drop_io, false);
-            }
-
-            if length_err {
-              let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
-              guard.mode = WriterDropMode::Done;
-              core.engine.give_up(now);
-              core.writer_done = true;
-              let drop_io = core.take_and_abort();
-              core.settle_turn(now, early_turn);
-              return (Some(BatchStep::Failed(err)), drop_io, false);
-            }
-
-            if core.closed || core.io_failed || core.turn == Turn::Gone {
-              guard.mode = WriterDropMode::Done;
-              core.writer_done = true;
-              core.settle_turn(now, early_turn);
-              return (
-                Some(BatchStep::Failed(core.write_error_or_closed())),
-                None,
-                false,
-              );
-            }
-
-            let coalesce = core.io.as_ref().is_none_or(|io| !io.is_write_vectored());
-            if *takes_body {
-              for piece in batch.drain(..) {
-                let len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
-                if let Err(err) = core
-                  .output
-                  .frame_and_push(piece, coalesce, |buf| core.engine.frame_data(len, buf))
-                {
-                  guard.mode = WriterDropMode::Done;
-                  core.engine.give_up(now);
-                  core.writer_done = true;
-                  let drop_io = core.take_and_abort();
-                  core.settle_turn(now, early_turn);
-                  return (
-                    Some(BatchStep::Failed(stage_to_error(err, core))),
-                    drop_io,
-                    false,
-                  );
-                }
-                *sent = sent.saturating_add(len);
-              }
-            }
-
-            if source_done || core.engine.body_is_full() {
-              let list = trailers
-                .as_ref()
-                .map_or(FieldList::default(), FieldList::from);
-              if let Err(err) = core
-                .output
-                .write_with(|buf| core.engine.finish(now, list, buf))
-              {
-                guard.mode = WriterDropMode::Done;
-                core.engine.give_up(now);
-                core.writer_done = true;
-                let drop_io = core.take_and_abort();
-                core.settle_turn(now, early_turn);
-                return (
-                  Some(BatchStep::Failed(stage_to_error(err, core))),
-                  drop_io,
-                  false,
-                );
-              }
-              guard.mode = WriterDropMode::CompleteQueued;
-              core.writer_state = WriterState::Complete;
-              core.detach_unread_body(now);
-              return (Some(BatchStep::GoFlushing), None, false);
-            }
-
-            let (out, drop_io, wake_self) = core.pump(
-              Party::Writer,
-              waker,
-              PumpGoal::WriteOnce,
-              #[cfg(fulmar_loom)]
-              faults,
-            );
-            match out {
-              PumpOutcome::WriteErr(err) => {
-                guard.mode = WriterDropMode::Done;
-                core.writer_done = true;
-                core.settle_turn(now, early_turn);
-                (Some(BatchStep::Failed(err)), drop_io, wake_self)
-              }
-              _ => {
-                let waiting_after = core.output_waiting_bytes();
-                if source_more && waiting_after < *send_high_water {
-                  (Some(BatchStep::MoreBelowMark), drop_io, wake_self)
-                } else {
-                  // Keep `fan.writer` registered when output is at/above the mark
-                  // or waiting on the socket.
-                  (None, drop_io, wake_self)
-                }
-              }
-            }
-          });
-
-          match step {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(BatchStep::Failed(err)) => {
-              drop(body.take());
-              return Poll::Ready(Err(err));
-            }
-            Poll::Ready(BatchStep::GoFlushing) => {
-              if let Some(done) = body.take() {
-                complete_body(done);
-              }
-              transitioned_to_flushing = true;
-              break;
-            }
-            Poll::Ready(BatchStep::MoreBelowMark) => {
-              hit_round_limit = true;
-            }
-          }
-        }
-
-        if transitioned_to_flushing {
-          stage = StreamStage::Flushing;
-        } else if hit_round_limit {
-          cx.waker().wake_by_ref();
-          return Poll::Pending;
-        }
-      }
-
-      // Phase 3: wait until the kernel has the entire response.
-      self.link.poll_party(Party::Writer, cx, |core, waker| {
-        let (out, drop_io, wake_self) = core.pump(
-          Party::Writer,
-          waker,
-          PumpGoal::WriteFlush,
-          #[cfg(fulmar_loom)]
-          faults,
-        );
-        match out {
-          PumpOutcome::Pending => (None, drop_io, wake_self),
-          PumpOutcome::WriteReady => {
-            guard.mode = WriterDropMode::Done;
-            core.writer_done = true;
-            let now = core.now_monotonic();
-            core.settle_turn(now, early_turn);
-            (Some(Ok(())), drop_io, wake_self)
-          }
-          PumpOutcome::WriteErr(err) => {
-            guard.mode = WriterDropMode::Done;
-            core.writer_done = true;
-            let now = core.now_monotonic();
-            core.settle_turn(now, early_turn);
-            (Some(Err(err)), drop_io, wake_self)
-          }
-          _ => {
-            guard.mode = WriterDropMode::Done;
-            core.writer_done = true;
-            let now = core.now_monotonic();
-            core.settle_turn(now, early_turn);
-            (
-              Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
-              drop_io,
-              wake_self,
-            )
-          }
-        }
-      })
-    })
-    .await
   }
 
   pub(super) async fn start(
@@ -1892,5 +1296,718 @@ fn stage_to_error<T: agnostic_net::TcpStream, C: Clock>(
         Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown).with_source(h1_err)
       }
     }
+  }
+}
+
+/// Named future for [`ServerConnInner::next_request`], avoiding intermediate
+/// coroutine moves of [`PumpOutcome`] and [`Request`].
+pub(super) struct NextRequestFuture<'a, T: agnostic_net::TcpStream, C: Clock> {
+  guard: LoopSlotGuard<'a, T, C>,
+}
+
+impl<T: agnostic_net::TcpStream, C: Clock> Future for NextRequestFuture<'_, T, C> {
+  type Output = Result<Option<(Request, ResponderInner<T, C>)>, Error>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let link = self.guard.link;
+    #[cfg(fulmar_loom)]
+    let faults = link.faults;
+
+    let outcome = link.poll_party(Party::Loop, cx, |core, waker| {
+      let (out, drop_io, wake_self) = core.pump(
+        Party::Loop,
+        waker,
+        PumpGoal::NextRequest,
+        #[cfg(fulmar_loom)]
+        faults,
+      );
+      let ready = match out {
+        PumpOutcome::Pending => None,
+        other => Some(other),
+      };
+      (ready, drop_io, wake_self)
+    });
+
+    match outcome {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(PumpOutcome::Request {
+        head,
+        exchange_no,
+        body_len,
+        has_body,
+      }) => {
+        let body = if has_body {
+          Body::from_source(Box::new(ServerBodySource::new(
+            Arc::clone(link),
+            exchange_no,
+            body_len,
+          )))
+        } else {
+          Body::empty()
+        };
+        let request = Request::from_parts(head, body, RequestOptions::default());
+        let responder = ResponderInner::new(Arc::clone(link), exchange_no);
+        Poll::Ready(Ok(Some((request, responder))))
+      }
+      Poll::Ready(PumpOutcome::ConnOver(Some(err))) => Poll::Ready(Err(err)),
+      Poll::Ready(PumpOutcome::ConnOver(None)) => Poll::Ready(Ok(None)),
+      Poll::Ready(_) => Poll::Ready(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
+    }
+  }
+}
+
+/// Named future for [`ResponderInner::respond`]: holds `(ResponderInner, Response)`
+/// once, keeps the cold streamed state boxed off the fast-path frame, and skips
+/// allocating [`ConsumingWriterGuard`] when a known body flushes on its first poll.
+pub(super) struct RespondFuture<T: agnostic_net::TcpStream, C: Clock> {
+  state: RespondState<T, C>,
+}
+
+enum RespondState<T: agnostic_net::TcpStream, C: Clock> {
+  Init(Option<(ResponderInner<T, C>, Response)>),
+  FlushKnown(ConsumingWriterGuard<T, C>),
+  Streamed(Box<RespondStreamed<T, C>>),
+}
+
+impl<T: agnostic_net::TcpStream, C: Clock> Future for RespondFuture<T, C> {
+  type Output = Result<(), Error>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
+    match &mut this.state {
+      RespondState::Init(slot) => {
+        let Some((mut responder, response)) = slot.take() else {
+          return Poll::Ready(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)));
+        };
+        let (head, body, _info) = response.into_parts();
+        match body.into_parts() {
+          BodyParts::Known { data, trailers } => {
+            #[cfg(fulmar_loom)]
+            let faults = responder.link.faults;
+            #[cfg(fulmar_loom)]
+            let early_turn = faults.early_turn;
+            #[cfg(not(fulmar_loom))]
+            let early_turn = false;
+
+            let poll = responder.link.poll_party(Party::Writer, cx, |core, waker| {
+              if core.closed
+                || core.io_failed
+                || core.turn == Turn::Gone
+                || core.exchange_no != responder.exchange_no
+              {
+                responder.armed = false;
+                core.writer_done = true;
+                let now = core.now_monotonic();
+                core.settle_turn(now, early_turn);
+                return (Some(Err(core.write_error_or_closed())), None, false);
+              }
+
+              let now = core.now_monotonic();
+              let body_len = BodyLength::Exact(u64::try_from(data.len()).unwrap_or(u64::MAX));
+              let has_trailers = trailers.as_ref().is_some_and(|t| !t.is_empty());
+              let start = ResponseStart::new(head.status())
+                .with_fields(FieldList::from(head.fields()))
+                .with_body(body_len)
+                .with_trailers(has_trailers);
+
+              let head_res = date::with_date(|d| {
+                core
+                  .output
+                  .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))
+              });
+
+              if let Err(err) = head_res {
+                let error = stage_to_error(err, core);
+                return (Some(Err(error)), None, false);
+              }
+
+              if core.engine.takes_body() {
+                let coalesce = core.io.as_ref().is_none_or(|io| !io.is_write_vectored());
+                if !data.is_empty() {
+                  let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                  if let Err(err) = core
+                    .output
+                    .frame_and_push(data, coalesce, |buf| core.engine.frame_data(len, buf))
+                  {
+                    responder.armed = false;
+                    core.engine.give_up(now);
+                    core.writer_done = true;
+                    let drop_io = core.take_and_abort();
+                    core.settle_turn(now, early_turn);
+                    return (Some(Err(stage_to_error(err, core))), drop_io, false);
+                  }
+                }
+                let list = trailers
+                  .as_ref()
+                  .map_or(FieldList::default(), FieldList::from);
+                if let Err(err) = core
+                  .output
+                  .write_with(|buf| core.engine.finish(now, list, buf))
+                {
+                  responder.armed = false;
+                  core.engine.give_up(now);
+                  core.writer_done = true;
+                  let drop_io = core.take_and_abort();
+                  core.settle_turn(now, early_turn);
+                  return (Some(Err(stage_to_error(err, core))), drop_io, false);
+                }
+              }
+
+              responder.armed = false;
+              core.writer_state = WriterState::Complete;
+              core.detach_unread_body(now);
+
+              let (out, drop_io, wake_self) = core.pump(
+                Party::Writer,
+                waker,
+                PumpGoal::WriteFlush,
+                #[cfg(fulmar_loom)]
+                faults,
+              );
+              match out {
+                PumpOutcome::Pending => (None, drop_io, wake_self),
+                PumpOutcome::WriteReady => {
+                  core.writer_done = true;
+                  let now = core.now_monotonic();
+                  core.settle_turn(now, early_turn);
+                  (Some(Ok(())), drop_io, wake_self)
+                }
+                PumpOutcome::WriteErr(err) => {
+                  core.writer_done = true;
+                  let now = core.now_monotonic();
+                  core.settle_turn(now, early_turn);
+                  (Some(Err(err)), drop_io, wake_self)
+                }
+                _ => {
+                  core.writer_done = true;
+                  let now = core.now_monotonic();
+                  core.settle_turn(now, early_turn);
+                  (
+                    Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
+                    drop_io,
+                    wake_self,
+                  )
+                }
+              }
+            });
+
+            match poll {
+              Poll::Ready(res) => Poll::Ready(res),
+              Poll::Pending => {
+                let mut guard =
+                  ConsumingWriterGuard::new(Arc::clone(&responder.link), responder.exchange_no);
+                guard.mode = WriterDropMode::CompleteQueued;
+                this.state = RespondState::FlushKnown(guard);
+                Poll::Pending
+              }
+            }
+          }
+          other => {
+            let mut streamed = Box::new(RespondStreamed::new(responder, head, other));
+            let poll = streamed.poll(cx);
+            if poll.is_pending() {
+              this.state = RespondState::Streamed(streamed);
+            }
+            poll
+          }
+        }
+      }
+      RespondState::FlushKnown(guard) => {
+        #[cfg(fulmar_loom)]
+        let faults = guard.link.faults;
+        #[cfg(fulmar_loom)]
+        let early_turn = faults.early_turn;
+        #[cfg(not(fulmar_loom))]
+        let early_turn = false;
+
+        guard.link.poll_party(Party::Writer, cx, |core, waker| {
+          let (out, drop_io, wake_self) = core.pump(
+            Party::Writer,
+            waker,
+            PumpGoal::WriteFlush,
+            #[cfg(fulmar_loom)]
+            faults,
+          );
+          match out {
+            PumpOutcome::Pending => (None, drop_io, wake_self),
+            PumpOutcome::WriteReady => {
+              guard.mode = WriterDropMode::Done;
+              core.writer_done = true;
+              let now = core.now_monotonic();
+              core.settle_turn(now, early_turn);
+              (Some(Ok(())), drop_io, wake_self)
+            }
+            PumpOutcome::WriteErr(err) => {
+              guard.mode = WriterDropMode::Done;
+              core.writer_done = true;
+              let now = core.now_monotonic();
+              core.settle_turn(now, early_turn);
+              (Some(Err(err)), drop_io, wake_self)
+            }
+            _ => {
+              guard.mode = WriterDropMode::Done;
+              core.writer_done = true;
+              let now = core.now_monotonic();
+              core.settle_turn(now, early_turn);
+              (
+                Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
+                drop_io,
+                wake_self,
+              )
+            }
+          }
+        })
+      }
+      RespondState::Streamed(streamed) => streamed.poll(cx),
+    }
+  }
+}
+
+enum StreamStage {
+  BeforeHead,
+  Streaming {
+    takes_body: bool,
+    send_high_water: usize,
+    sent: u64,
+  },
+  Flushing,
+}
+
+struct RespondStreamed<T: agnostic_net::TcpStream, C: Clock> {
+  responder: ResponderInner<T, C>,
+  guard: ConsumingWriterGuard<T, C>,
+  head_opt: Option<fulmar_proto::ResponseHead>,
+  body: Option<Body>,
+  expected: BodyLength,
+  has_trailers: bool,
+  stage: StreamStage,
+}
+
+impl<T: agnostic_net::TcpStream, C: Clock> RespondStreamed<T, C> {
+  fn new(
+    responder: ResponderInner<T, C>,
+    head: fulmar_proto::ResponseHead,
+    parts: BodyParts,
+  ) -> Self {
+    let body = Body::from(parts);
+    let expected = body.length();
+    let has_trailers = matches!(expected, BodyLength::Unknown);
+    let guard = ConsumingWriterGuard::new(Arc::clone(&responder.link), responder.exchange_no);
+    Self {
+      responder,
+      guard,
+      head_opt: Some(head),
+      body: Some(body),
+      expected,
+      has_trailers,
+      stage: StreamStage::BeforeHead,
+    }
+  }
+
+  fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+    #[cfg(fulmar_loom)]
+    let faults = self.responder.link.faults;
+    #[cfg(fulmar_loom)]
+    let early_turn = faults.early_turn;
+    #[cfg(not(fulmar_loom))]
+    let early_turn = false;
+
+    // Phase 1: queue response head in one critical section.
+    if matches!(self.stage, StreamStage::BeforeHead) {
+      let Some(head) = self.head_opt.take() else {
+        return Poll::Ready(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)));
+      };
+
+      let expected = self.expected;
+      let has_trailers = self.has_trailers;
+      let exchange_no = self.responder.exchange_no;
+      let init = self
+        .responder
+        .link
+        .poll_party(Party::Writer, cx, |core, _waker| {
+          if core.closed
+            || core.io_failed
+            || core.turn == Turn::Gone
+            || core.exchange_no != exchange_no
+          {
+            self.responder.armed = false;
+            core.writer_done = true;
+            let now = core.now_monotonic();
+            core.settle_turn(now, early_turn);
+            return (Some(Err(core.write_error_or_closed())), None, false);
+          }
+
+          let now = core.now_monotonic();
+          let status = head.status();
+          let start = ResponseStart::new(status)
+            .with_fields(FieldList::from(head.fields()))
+            .with_body(expected)
+            .with_trailers(has_trailers);
+
+          let head_res = date::with_date(|d| {
+            core
+              .output
+              .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))
+          });
+
+          if let Err(err) = head_res {
+            let error = stage_to_error(err, core);
+            return (Some(Err(error)), None, false);
+          }
+
+          let takes_body = core.engine.takes_body();
+          let forbids_body = core.req_is_head
+            || status == StatusCode::NO_CONTENT
+            || status == StatusCode::NOT_MODIFIED
+            || (!takes_body && expected != BodyLength::Exact(0));
+          let send_high_water = core.send_high_water;
+
+          self.responder.armed = false;
+          if takes_body {
+            self.guard.mode = WriterDropMode::CutSending;
+            core.writer_state = WriterState::Sending;
+          } else {
+            self.guard.mode = WriterDropMode::CompleteQueued;
+            core.writer_state = WriterState::Complete;
+            core.detach_unread_body(now);
+          }
+          (
+            Some(Ok((forbids_body, takes_body, send_high_water))),
+            None,
+            false,
+          )
+        });
+
+      match init {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+        Poll::Ready(Ok((forbids_body, takes_body, send_high_water))) => {
+          if forbids_body {
+            // Drop the application's body source outside the lock.
+            drop(self.body.take());
+            self.stage = StreamStage::Flushing;
+          } else if !takes_body {
+            if let Some(done) = self.body.take() {
+              complete_body(done);
+            }
+            self.stage = StreamStage::Flushing;
+          } else {
+            self.stage = StreamStage::Streaming {
+              takes_body,
+              send_high_water,
+              sent: 0,
+            };
+          }
+        }
+      }
+    }
+
+    // Phase 2: pull pieces outside the lock and queue/pump in bounded rounds.
+    if let StreamStage::Streaming {
+      takes_body,
+      send_high_water,
+      sent,
+    } = &mut self.stage
+    {
+      let mut hit_round_limit = false;
+      let mut transitioned_to_flushing = false;
+
+      for _ in 0..MAX_STREAM_ROUNDS {
+        // Ensure output is below the high-water mark before pulling more from the source.
+        let room_poll = self
+          .responder
+          .link
+          .poll_party(Party::Writer, cx, |core, waker| {
+            let (out, drop_io, wake_self) = core.pump(
+              Party::Writer,
+              waker,
+              PumpGoal::WriteRoom,
+              #[cfg(fulmar_loom)]
+              faults,
+            );
+            match out {
+              PumpOutcome::Pending => (None, drop_io, wake_self),
+              PumpOutcome::WriteReady => {
+                (Some(Ok(core.output_waiting_bytes())), drop_io, wake_self)
+              }
+              PumpOutcome::WriteErr(err) => {
+                self.guard.mode = WriterDropMode::Done;
+                core.writer_done = true;
+                let now = core.now_monotonic();
+                core.settle_turn(now, early_turn);
+                (Some(Err(err)), drop_io, wake_self)
+              }
+              _ => {
+                self.guard.mode = WriterDropMode::Done;
+                core.writer_done = true;
+                let now = core.now_monotonic();
+                core.settle_turn(now, early_turn);
+                (
+                  Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
+                  drop_io,
+                  wake_self,
+                )
+              }
+            }
+          });
+
+        let waiting_now = match room_poll {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(Err(err)) => {
+            drop(self.body.take());
+            return Poll::Ready(Err(err));
+          }
+          Poll::Ready(Ok(w)) => w,
+        };
+
+        // Poll the application's body source OUTSIDE the lock with the writer's own waker.
+        let budget = send_high_water.saturating_sub(waiting_now);
+        let mut batch: Vec<Bytes> = Vec::new();
+        let mut batch_bytes: usize = 0;
+        let mut source_done = false;
+        let mut source_more = false;
+        let mut source_err: Option<Error> = None;
+        let mut length_err = false;
+
+        if let Some(src) = self.body.as_mut() {
+          loop {
+            match src.poll_data(cx) {
+              Poll::Pending => break,
+              Poll::Ready(Some(Err(err))) => {
+                source_err = Some(err);
+                break;
+              }
+              Poll::Ready(Some(Ok(piece))) => {
+                let piece_u64 = u64::try_from(piece.len()).unwrap_or(u64::MAX);
+                let projected = sent
+                  .saturating_add(u64::try_from(batch_bytes).unwrap_or(u64::MAX))
+                  .saturating_add(piece_u64);
+                if let BodyLength::Exact(max) = self.expected
+                  && projected > max
+                {
+                  length_err = true;
+                  break;
+                }
+                batch_bytes = batch_bytes.saturating_add(piece.len());
+                batch.push(piece);
+                if let BodyLength::Exact(max) = self.expected
+                  && projected == max
+                {
+                  source_done = true;
+                  break;
+                }
+                if batch_bytes >= budget {
+                  source_more = true;
+                  break;
+                }
+              }
+              Poll::Ready(None) => {
+                let projected = sent.saturating_add(u64::try_from(batch_bytes).unwrap_or(u64::MAX));
+                if let BodyLength::Exact(max) = self.expected
+                  && projected < max
+                {
+                  length_err = true;
+                  break;
+                }
+                source_done = true;
+                break;
+              }
+            }
+          }
+        } else {
+          source_done = true;
+        }
+
+        let trailers = if source_done && self.has_trailers {
+          self.body.as_mut().and_then(Body::trailers)
+        } else {
+          None
+        };
+
+        enum BatchStep {
+          GoFlushing,
+          MoreBelowMark,
+          Failed(Error),
+        }
+
+        let step = self
+          .responder
+          .link
+          .poll_party(Party::Writer, cx, |core, waker| {
+            let now = core.now_monotonic();
+
+            if let Some(err) = source_err.take() {
+              let wrapped = Error::new(ErrorKind::BodySource, RetryClass::Unknown).with_source(err);
+              self.guard.mode = WriterDropMode::Done;
+              core.record_conn_error(wrapped.clone());
+              core.engine.give_up(now);
+              core.writer_done = true;
+              let drop_io = core.take_and_abort();
+              core.settle_turn(now, early_turn);
+              return (Some(BatchStep::Failed(wrapped)), drop_io, false);
+            }
+
+            if length_err {
+              let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+              self.guard.mode = WriterDropMode::Done;
+              core.engine.give_up(now);
+              core.writer_done = true;
+              let drop_io = core.take_and_abort();
+              core.settle_turn(now, early_turn);
+              return (Some(BatchStep::Failed(err)), drop_io, false);
+            }
+
+            if core.closed || core.io_failed || core.turn == Turn::Gone {
+              self.guard.mode = WriterDropMode::Done;
+              core.writer_done = true;
+              core.settle_turn(now, early_turn);
+              return (
+                Some(BatchStep::Failed(core.write_error_or_closed())),
+                None,
+                false,
+              );
+            }
+
+            let coalesce = core.io.as_ref().is_none_or(|io| !io.is_write_vectored());
+            if *takes_body {
+              for piece in batch.drain(..) {
+                let len = u64::try_from(piece.len()).unwrap_or(u64::MAX);
+                if let Err(err) = core
+                  .output
+                  .frame_and_push(piece, coalesce, |buf| core.engine.frame_data(len, buf))
+                {
+                  self.guard.mode = WriterDropMode::Done;
+                  core.engine.give_up(now);
+                  core.writer_done = true;
+                  let drop_io = core.take_and_abort();
+                  core.settle_turn(now, early_turn);
+                  return (
+                    Some(BatchStep::Failed(stage_to_error(err, core))),
+                    drop_io,
+                    false,
+                  );
+                }
+                *sent = sent.saturating_add(len);
+              }
+            }
+
+            if source_done || core.engine.body_is_full() {
+              let list = trailers
+                .as_ref()
+                .map_or(FieldList::default(), FieldList::from);
+              if let Err(err) = core
+                .output
+                .write_with(|buf| core.engine.finish(now, list, buf))
+              {
+                self.guard.mode = WriterDropMode::Done;
+                core.engine.give_up(now);
+                core.writer_done = true;
+                let drop_io = core.take_and_abort();
+                core.settle_turn(now, early_turn);
+                return (
+                  Some(BatchStep::Failed(stage_to_error(err, core))),
+                  drop_io,
+                  false,
+                );
+              }
+              self.guard.mode = WriterDropMode::CompleteQueued;
+              core.writer_state = WriterState::Complete;
+              core.detach_unread_body(now);
+              return (Some(BatchStep::GoFlushing), None, false);
+            }
+
+            let (out, drop_io, wake_self) = core.pump(
+              Party::Writer,
+              waker,
+              PumpGoal::WriteOnce,
+              #[cfg(fulmar_loom)]
+              faults,
+            );
+            match out {
+              PumpOutcome::WriteErr(err) => {
+                self.guard.mode = WriterDropMode::Done;
+                core.writer_done = true;
+                core.settle_turn(now, early_turn);
+                (Some(BatchStep::Failed(err)), drop_io, wake_self)
+              }
+              _ => {
+                let waiting_after = core.output_waiting_bytes();
+                if source_more && waiting_after < *send_high_water {
+                  (Some(BatchStep::MoreBelowMark), drop_io, wake_self)
+                } else {
+                  (None, drop_io, wake_self)
+                }
+              }
+            }
+          });
+
+        match step {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(BatchStep::Failed(err)) => {
+            drop(self.body.take());
+            return Poll::Ready(Err(err));
+          }
+          Poll::Ready(BatchStep::GoFlushing) => {
+            if let Some(done) = self.body.take() {
+              complete_body(done);
+            }
+            transitioned_to_flushing = true;
+            break;
+          }
+          Poll::Ready(BatchStep::MoreBelowMark) => {
+            hit_round_limit = true;
+          }
+        }
+      }
+
+      if transitioned_to_flushing {
+        self.stage = StreamStage::Flushing;
+      } else if hit_round_limit {
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+      }
+    }
+
+    // Phase 3: wait until the kernel has the entire response.
+    self
+      .responder
+      .link
+      .poll_party(Party::Writer, cx, |core, waker| {
+        let (out, drop_io, wake_self) = core.pump(
+          Party::Writer,
+          waker,
+          PumpGoal::WriteFlush,
+          #[cfg(fulmar_loom)]
+          faults,
+        );
+        match out {
+          PumpOutcome::Pending => (None, drop_io, wake_self),
+          PumpOutcome::WriteReady => {
+            self.guard.mode = WriterDropMode::Done;
+            core.writer_done = true;
+            let now = core.now_monotonic();
+            core.settle_turn(now, early_turn);
+            (Some(Ok(())), drop_io, wake_self)
+          }
+          PumpOutcome::WriteErr(err) => {
+            self.guard.mode = WriterDropMode::Done;
+            core.writer_done = true;
+            let now = core.now_monotonic();
+            core.settle_turn(now, early_turn);
+            (Some(Err(err)), drop_io, wake_self)
+          }
+          _ => {
+            self.guard.mode = WriterDropMode::Done;
+            core.writer_done = true;
+            let now = core.now_monotonic();
+            core.settle_turn(now, early_turn);
+            (
+              Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
+              drop_io,
+              wake_self,
+            )
+          }
+        }
+      })
   }
 }
