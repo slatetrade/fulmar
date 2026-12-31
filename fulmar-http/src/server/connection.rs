@@ -482,6 +482,21 @@ impl<N: Net> Exchange<N> {
     }
   }
 
+  /// Whether the request came before the handshake was over. **Then anybody may have recorded it and
+  /// sent it again.** Whoever cannot bear that answers 425 (Too Early), and the client sends the
+  /// request once more behind the handshake.
+  ///
+  /// `false` over HTTP/1.1 and HTTP/2, and over HTTP/3 unless the server takes early data.
+  pub const fn is_early(&self) -> bool {
+    match &self.inner {
+      ExchangeInner::Http11(_) => false,
+      #[cfg(feature = "h2")]
+      ExchangeInner::H2 { .. } => false,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, .. } => exchange.is_early(),
+    }
+  }
+
   /// Overrides one timeout for this exchange only.
   ///
   /// [`Wait::ResponseHead`] has no effect on a server.
