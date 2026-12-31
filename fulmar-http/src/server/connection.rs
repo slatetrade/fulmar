@@ -497,7 +497,8 @@ impl<N: Net> Exchange<N> {
 
   /// Overrides the request body size limit for this exchange only.
   ///
-  /// Must be called before the request body is first read.
+  /// Must be called before the request body is first read, taken out or replaced. The last limit
+  /// counts.
   pub fn set_max_body(&mut self, bytes: Option<u64>) {
     match &mut self.inner {
       ExchangeInner::Http11(exchange) => exchange.set_max_body(bytes),
