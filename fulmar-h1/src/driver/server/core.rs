@@ -3,7 +3,7 @@
 use crate::{
   driver::{
     output::{Output, StageError},
-    sync::{self, AtomicWaker, Mutex},
+    sync::{self, AtomicBool, AtomicWaker, Mutex, Ordering},
   },
   engine::{self, Close, FieldList, InputFor, OutError, RequestView, ResponseStart, ServerEvent},
 };
@@ -85,32 +85,97 @@ pub(super) enum Party {
   Writer,
 }
 
+/// Per-party waker slot paired with a parked flag so unparked parties pay no
+/// `AtomicWaker` RMWs on wakeup or completion.
+pub(super) struct PartySlot {
+  parked: AtomicBool,
+  waker: AtomicWaker,
+}
+
+impl PartySlot {
+  fn new() -> Self {
+    Self {
+      parked: AtomicBool::new(false),
+      waker: AtomicWaker::new(),
+    }
+  }
+
+  #[inline]
+  pub(super) fn is_parked(&self) -> bool {
+    self.parked.load(Ordering::Acquire)
+  }
+
+  /// Registers `waker` and marks this party parked before acquiring `core`.
+  #[inline]
+  pub(super) fn park(&self, waker: &Waker) {
+    self.waker.register_by_ref(waker);
+    self.parked.store(true, Ordering::Release);
+  }
+
+  /// Clears the parked flag and removes any registered waker under `core`'s
+  /// lock so the caller can drop it after unlocking.
+  #[inline]
+  pub(super) fn unpark_and_take(&self) -> Option<Waker> {
+    self.parked.store(false, Ordering::Release);
+    self.waker.take()
+  }
+
+  /// Clears the parked flag and removes any registered waker only if this
+  /// party is currently marked parked.
+  #[inline]
+  pub(super) fn take_if_parked(&self) -> Option<Waker> {
+    if self.parked.load(Ordering::Acquire) {
+      self.parked.store(false, Ordering::Release);
+      self.waker.take()
+    } else {
+      None
+    }
+  }
+
+  /// Wakes this party if parked, avoiding `AtomicWaker` RMWs when unparked.
+  #[inline]
+  pub(super) fn wake(&self) {
+    if self.parked.load(Ordering::Acquire) && self.parked.swap(false, Ordering::AcqRel) {
+      self.waker.wake();
+    }
+  }
+}
+
 /// Fan-out waker registering all three parties with one stable socket and timer waker.
 ///
 /// The transport and timer always see a [`Waker`] backed by this struct so a
 /// party dropped after polling never strands the other two, and any ready I/O
 /// or timer event wakes whichever party is currently waiting.
 pub(super) struct FanOut {
-  connection: AtomicWaker,
-  reader: AtomicWaker,
-  writer: AtomicWaker,
+  connection: PartySlot,
+  reader: PartySlot,
+  writer: PartySlot,
 }
 
 impl FanOut {
   pub(super) fn new() -> Self {
     Self {
-      connection: AtomicWaker::new(),
-      reader: AtomicWaker::new(),
-      writer: AtomicWaker::new(),
+      connection: PartySlot::new(),
+      reader: PartySlot::new(),
+      writer: PartySlot::new(),
     }
   }
 
   #[inline]
-  pub(super) fn slot(&self, party: Party) -> &AtomicWaker {
+  pub(super) fn slot(&self, party: Party) -> &PartySlot {
     match party {
       Party::Loop => &self.connection,
       Party::Reader => &self.reader,
       Party::Writer => &self.writer,
+    }
+  }
+
+  #[inline]
+  pub(super) fn any_other_parked(&self, me: Party) -> bool {
+    match me {
+      Party::Loop => self.reader.is_parked() || self.writer.is_parked(),
+      Party::Reader => self.connection.is_parked() || self.writer.is_parked(),
+      Party::Writer => self.connection.is_parked() || self.reader.is_parked(),
     }
   }
 
@@ -157,6 +222,7 @@ pub(super) struct Link<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) core: Mutex<Core<T, C>>,
   fan: Arc<FanOut>,
   fan_waker: Waker,
+  drive_idle: AtomicBool,
   pub(super) info: Arc<ConnectInfo>,
   #[cfg(fulmar_loom)]
   pub(super) faults: FaultSwitches,
@@ -200,10 +266,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     );
     let fan = Arc::new(FanOut::new());
     let fan_waker = Waker::from(Arc::clone(&fan));
+    let drive_idle = AtomicBool::new(core.is_drive_idle());
     Arc::new(Self {
       core: Mutex::new(core),
       fan,
       fan_waker,
+      drive_idle,
       info,
       #[cfg(fulmar_loom)]
       faults: FaultSwitches::default(),
@@ -222,13 +290,20 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     let core = Core::new_at(stream, limits, timeouts, clock, info.tls().is_some(), None);
     let fan = Arc::new(FanOut::new());
     let fan_waker = Waker::from(Arc::clone(&fan));
+    let drive_idle = AtomicBool::new(core.is_drive_idle());
     Arc::new(Self {
       core: Mutex::new(core),
       fan,
       fan_waker,
+      drive_idle,
       info,
       faults,
     })
+  }
+
+  #[inline]
+  pub(super) fn is_drive_idle(&self) -> bool {
+    self.drive_idle.load(Ordering::Acquire)
   }
 
   #[inline]
@@ -314,7 +389,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     let late_waker = false;
 
     if !late_waker {
-      self.fan().slot(party).register_by_ref(cx.waker());
+      self.fan().slot(party).park(cx.waker());
     }
 
     #[cfg(fulmar_loom)]
@@ -333,28 +408,42 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
 
     let (ready, before, after, taken_waker, drop_io, wake_self) = {
       let mut core = sync::lock(&self.core);
-      let before = core.levels();
-      let (ready, drop_io, wake_self) = f(&mut core, io_waker);
-      let taken_waker = if ready.is_some() && !late_take {
-        self.fan().slot(party).take()
+      let track_levels = self.fan.any_other_parked(party);
+      let before = if track_levels {
+        Some(core.levels())
       } else {
         None
       };
-      let after = core.levels();
+      let (ready, drop_io, wake_self) = f(&mut core, io_waker);
+      let taken_waker = if ready.is_some() && !late_take {
+        self.fan().slot(party).unpark_and_take()
+      } else {
+        None
+      };
+      self
+        .drive_idle
+        .store(core.is_drive_idle(), Ordering::Release);
+      let after = if track_levels && self.fan.any_other_parked(party) {
+        Some(core.levels())
+      } else {
+        None
+      };
       (ready, before, after, taken_waker, drop_io, wake_self)
     };
 
     if ready.is_some() && late_take {
-      drop(self.fan().slot(party).take());
+      drop(self.fan().slot(party).unpark_and_take());
     }
 
     if ready.is_none() && late_waker {
-      self.fan().slot(party).register_by_ref(cx.waker());
+      self.fan().slot(party).park(cx.waker());
     }
 
     drop(taken_waker);
     drop(drop_io);
-    self.tell(party, before, after);
+    if let (Some(before), Some(after)) = (before, after) {
+      self.tell(party, before, after);
+    }
     if wake_self {
       cx.waker().wake_by_ref();
     }
@@ -363,6 +452,72 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       Some(value) => Poll::Ready(value),
       None => Poll::Pending,
     }
+  }
+
+  /// Optimistic variant of [`poll_party`](Self::poll_party) for polls expected
+  /// to complete synchronously: locks `core` without registering a waker first,
+  /// and falls back to `poll_party` only if `f` returns `None` without `wake_self`.
+  pub(super) fn poll_party_try_first<R>(
+    &self,
+    party: Party,
+    cx: &mut Context<'_>,
+    mut f: impl FnMut(&mut Core<T, C>, &Waker) -> (Option<R>, Option<NetStream<T>>, bool),
+  ) -> Poll<R> {
+    #[cfg(fulmar_loom)]
+    if self.faults.late_waker || self.faults.late_take {
+      return self.poll_party(party, cx, f);
+    }
+
+    #[cfg(fulmar_loom)]
+    let io_waker = if self.faults.own_waker {
+      cx.waker()
+    } else {
+      &self.fan_waker
+    };
+    #[cfg(not(fulmar_loom))]
+    let io_waker = &self.fan_waker;
+
+    let (ready, before, after, taken_waker, drop_io, wake_self) = {
+      let mut core = sync::lock(&self.core);
+      let track_levels = self.fan.any_other_parked(party);
+      let before = if track_levels {
+        Some(core.levels())
+      } else {
+        None
+      };
+      let (ready, drop_io, wake_self) = f(&mut core, io_waker);
+      let taken_waker = if ready.is_some() {
+        self.fan().slot(party).take_if_parked()
+      } else {
+        None
+      };
+      self
+        .drive_idle
+        .store(core.is_drive_idle(), Ordering::Release);
+      let after = if track_levels && self.fan.any_other_parked(party) {
+        Some(core.levels())
+      } else {
+        None
+      };
+      (ready, before, after, taken_waker, drop_io, wake_self)
+    };
+
+    drop(taken_waker);
+    drop(drop_io);
+    if let (Some(before), Some(after)) = (before, after) {
+      self.tell(party, before, after);
+    }
+    if wake_self {
+      cx.waker().wake_by_ref();
+    }
+
+    if let Some(value) = ready {
+      return Poll::Ready(value);
+    }
+    if wake_self {
+      return Poll::Pending;
+    }
+    self.poll_party(party, cx, f)
   }
 
   /// Runs steps 2 through 6 for a dropped handle or future.
@@ -383,7 +538,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
 
     let (active, before, after, taken_waker, drop_io) = {
       let mut core = sync::lock(&self.core);
-      let before = core.levels();
+      let track_levels = self.fan.any_other_parked(party);
+      let before = if track_levels {
+        Some(core.levels())
+      } else {
+        None
+      };
       let (active, clear_slot, mut drop_io) = act(&mut core);
       if !active {
         return;
@@ -394,11 +554,18 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
         drop_io = core.take_and_abort();
       }
       let taken_waker = if clear_slot {
-        self.fan().slot(party).take()
+        self.fan().slot(party).unpark_and_take()
       } else {
         None
       };
-      let after = core.levels();
+      self
+        .drive_idle
+        .store(core.is_drive_idle(), Ordering::Release);
+      let after = if track_levels && self.fan.any_other_parked(party) {
+        Some(core.levels())
+      } else {
+        None
+      };
       (true, before, after, taken_waker, drop_io)
     };
 
@@ -413,7 +580,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       return;
     }
 
-    self.tell(party, before, after);
+    if let (Some(before), Some(after)) = (before, after) {
+      self.tell(party, before, after);
+    }
     if party == Party::Writer {
       self.fan().slot(Party::Loop).wake();
     }
@@ -641,6 +810,16 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
   pub(super) fn output_waiting_bytes(&self) -> usize {
     let in_stream = self.io.as_ref().map_or(0, NetStream::waiting);
     self.output.len().saturating_add(in_stream)
+  }
+
+  /// Whether `PumpGoal::Drive` has no work left for this connection.
+  #[inline]
+  pub(super) fn is_drive_idle(&self) -> bool {
+    self.closed
+      || (self.turn != Turn::Out
+        && self.engine.input_for() != InputFor::Drain
+        && self.output_empty()
+        && !self.engine.owes_output())
   }
 
   /// Whether no outbound bytes still wait to be written, or the transport has
@@ -1525,7 +1704,8 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
         && self.output_empty()
         && !self.engine.owes_output();
       let allow_timer = (!matches!(goal, PumpGoal::Drive) || driving_work) && !idle_in_drive;
-      let round_moved_so_far = moved || asks_before != self.asks();
+      let asks_changed = !moved && asks_before != self.asks();
+      let round_moved_so_far = moved || asks_changed;
       if allow_timer
         && !round_moved_so_far
         && let Some(d) = match (self.engine.deadline(), self.write_wait_deadline) {
@@ -1557,7 +1737,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
       self.settle_turn(now, early_turn);
 
-      if !moved && asks_before == self.asks() {
+      if !moved && !asks_changed && asks_before == self.asks() {
         self.settle_windows();
         return (PumpOutcome::Pending, drop_io, false);
       }
@@ -1592,12 +1772,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
         None
       }
       PumpGoal::Drive => {
-        if self.closed
-          || (self.turn != Turn::Out
-            && self.engine.input_for() != InputFor::Drain
-            && self.output_empty()
-            && !self.engine.owes_output())
-        {
+        if self.is_drive_idle() {
           Some(PumpOutcome::DriveDone)
         } else {
           None
