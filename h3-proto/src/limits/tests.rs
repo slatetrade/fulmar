@@ -64,3 +64,19 @@ fn a_number_that_cannot_be_is_the_nearest_that_can() {
   assert_ne!(within, Limits::new());
   assert_eq!(Limits::default(), Limits::new());
 }
+
+#[test]
+fn streams_that_wait_for_the_table_leave_a_buffer() {
+  let limits = Limits::new;
+  let pairs = [
+    (limits().with_qpack(4_096, 16, 0), 17),
+    (limits().with_qpack(4_096, 4, 0).with_max_held_heads(4), 5),
+    (limits().with_max_held_heads(4).with_qpack(4_096, 4, 0), 5),
+    (limits().with_qpack(4_096, 3, 0).with_max_held_heads(4), 4),
+    // Without a table nobody waits for it.
+    (limits().with_qpack(0, 16, 0), 16),
+  ];
+  for (limits, heads) in pairs {
+    assert_eq!(limits.max_held_heads(), heads, "{limits:?}");
+  }
+}
