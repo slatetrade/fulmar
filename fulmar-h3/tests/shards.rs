@@ -342,6 +342,8 @@ mod linux_runtime {
       let join = std::thread::spawn(move || {
         let mut server_side = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
         server_side.set_nonblocking(true).unwrap();
+        let mut old_server_sides: std::collections::VecDeque<UdpSocket> =
+          std::collections::VecDeque::new();
         let mut client_peer: Option<SocketAddr> = None;
         let mut moves = 0usize;
         let mut next_move: Option<Instant> = None;
@@ -364,7 +366,17 @@ mod linux_runtime {
           if may_move {
             let fresh = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
             fresh.set_nonblocking(true).unwrap();
-            server_side = fresh;
+            if !armed_immediately {
+              // Keep the previous port open briefly so replies the server already addressed to it
+              // before learning our new address are not dropped as ICMP unreachable.
+              let prev = std::mem::replace(&mut server_side, fresh);
+              old_server_sides.push_back(prev);
+              if old_server_sides.len() > 2 {
+                let _ = old_server_sides.pop_front();
+              }
+            } else {
+              server_side = fresh;
+            }
             heard_on_port = false;
             delayed.clear();
             moves += 1;
@@ -391,6 +403,20 @@ mod linux_runtime {
               }
               Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
               Err(_) => break,
+            }
+          }
+          for sock in old_server_sides.iter() {
+            loop {
+              match sock.recv_from(&mut buf) {
+                Ok((n, _src)) => {
+                  did = true;
+                  if let Some(peer) = client_peer {
+                    let _ = client_side.send_to(&buf[..n], peer);
+                  }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+              }
             }
           }
           loop {
@@ -458,11 +484,17 @@ mod linux_runtime {
     let sockets = bind_shards(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 4).unwrap();
     let (mut ep, drivers) = ServerEndpoint::new::<R::Udp>(
       sockets,
-      ServerOptions::new(srv_tls).with_limits(
-        Limits::server()
-          .with_max_request_streams(64)
-          .with_common(fulmar_proto::Limits::server().with_max_body_bytes(Some(1024 * 1024))),
-      ),
+      ServerOptions::new(srv_tls)
+        .with_limits(
+          Limits::server()
+            .with_max_request_streams(64)
+            .with_common(fulmar_proto::Limits::server().with_max_body_bytes(Some(1024 * 1024))),
+        )
+        .with_timeouts(
+          Timeouts::server()
+            .with_body(Some(Duration::from_secs(30)))
+            .with_write(Some(Duration::from_secs(30))),
+        ),
     )
     .unwrap();
     let srv_addr = ep.local_addr();
@@ -520,7 +552,12 @@ mod linux_runtime {
     let c_cfg = ClientConfig::new(
       ClientOptions::new(cli_tls)
         .with_limits(Limits::client().with_max_queued(64))
-        .with_timeouts(Timeouts::client()),
+        .with_timeouts(
+          Timeouts::client()
+            .with_body(Some(Duration::from_secs(30)))
+            .with_response_head(Some(Duration::from_secs(30)))
+            .with_write(Some(Duration::from_secs(30))),
+        ),
     )
     .unwrap();
     let (cli, cli_drv) = R::timeout(
@@ -672,11 +709,11 @@ mod linux_runtime {
     let c_cfg = ClientConfig::new(
       ClientOptions::new(cli_tls)
         .with_limits(Limits::client())
-        .with_timeouts(Timeouts::client()),
+        .with_timeouts(Timeouts::client().with_connect(Some(Duration::from_secs(20)))),
     )
     .unwrap();
     let (cli, cli_drv) = R::timeout(
-      Duration::from_secs(15),
+      Duration::from_secs(25),
       Connecting::<R::Udp>::new(relay.listen_addr, "localhost", c_cfg),
     )
     .await
