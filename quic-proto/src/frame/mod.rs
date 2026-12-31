@@ -118,6 +118,11 @@ pub struct AckRange {
 }
 
 impl AckRange {
+  pub(crate) const ZERO: Self = Self {
+    smallest: 0,
+    largest: 0,
+  };
+
   /// Creates an inclusive packet number range `[smallest, largest]`.
   ///
   /// Returns [`FrameError::InvalidAckRange`] if `smallest > largest` or
@@ -152,6 +157,13 @@ pub struct EcnCounts {
 }
 
 impl EcnCounts {
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  pub(crate) const ZERO: Self = Self {
+    ect0: 0,
+    ect1: 0,
+    ecn_ce: 0,
+  };
+
   /// Creates ECN counts, verifying each count fits within `0..=varint::MAX`.
   #[inline]
   pub const fn new(ect0: u64, ect1: u64, ecn_ce: u64) -> Result<Self, FrameError> {

@@ -3,6 +3,11 @@
 use core::fmt;
 use derive_more::IsVariant;
 
+/// There is no memory: the allocator has refused, or a bound is reached.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
+#[error("no memory")]
+pub struct NoMemory;
+
 /// Detail payload: an output buffer was too small for the bytes a call needed.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[error("output buffer too small: needed {needed} bytes, had {have}")]

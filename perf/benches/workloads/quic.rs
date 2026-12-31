@@ -9,10 +9,15 @@
 //!   offset, explicit length, and 64-byte payload.
 //! - `quic_ack_1`, `quic_ack_8`, `quic_ack_64`: `frame::decode_frame` plus full
 //!   infallible traversal of `AckFrame::ranges()` for 1, 8, and 64 ranges.
+//! - `quic_recovery_ack_1000`: `n` packets placed in flight (500 at `lo`, 1,000
+//!   at `hi`) and one `ACK` acknowledging every second packet.
+//! - `quic_received_in_order`: `n` pairs of in-order eliciting packets received,
+//!   each followed by encoding an `ACK` for two and pruning the range.
 
 use std::hint::black_box;
 
 use quic_proto::{
+  __bench::{BenchReceived, BenchRecovery},
   AckRange, ConnectionId, EncodedPacketNumber, Frame, PacketNumberLen, ShortHeader, StreamFrame,
   frame::{decode_frame, encode_ack},
   packet::decode_packet,
@@ -125,4 +130,44 @@ pub(super) fn ack_8(n: usize, region: &mut Region<'_>) {
 
 pub(super) fn ack_64(n: usize, region: &mut Region<'_>) {
   ack_ranges_workload(64, n, region);
+}
+
+pub(super) fn recovery_ack_1000(n: usize, region: &mut Region<'_>) {
+  // Acknowledge every second packet: 0, 2, 4, ..., n-2 (descending).
+  let mut ranges = Vec::with_capacity(n / 2);
+  let mut pn = 0u64;
+  while (pn as usize) < n {
+    ranges.push(AckRange::new(pn, pn).expect("ack range"));
+    pn += 2;
+  }
+  ranges.reverse();
+
+  let mut wire = vec![0u8; 16 + ranges.len() * 8];
+  let len = encode_ack(8, &ranges, None, &mut wire).expect("encode ack");
+  let (_, Frame::Ack(ack)) = decode_frame(&wire[..len]).expect("decode ack") else {
+    panic!("expected ACK frame");
+  };
+
+  let mut bench = BenchRecovery::new(n).expect("reserve bench recovery");
+  assert!(bench.run_ack_every_second(&ack) > 0);
+
+  region(&mut || {
+    black_box(bench.run_ack_every_second(black_box(&ack)));
+  });
+}
+
+pub(super) fn received_in_order(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchReceived::new();
+  let mut out = [0u8; 64];
+  assert!(bench.run_in_order_pair(1_000_000, &mut out) > 0);
+
+  let mut now_ns = 2_000_000u64;
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      now_ns = now_ns.wrapping_add(1_000_000);
+      acc = acc.wrapping_add(bench.run_in_order_pair(black_box(now_ns), black_box(&mut out)));
+    }
+    black_box(acc);
+  });
 }

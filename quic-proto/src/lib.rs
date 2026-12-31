@@ -35,9 +35,40 @@ extern crate alloc as std;
 #[allow(unused_extern_crates)]
 extern crate std;
 
+// Must precede any use of `cfg_heap!`.
+#[macro_use]
+mod macros;
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[allow(dead_code)]
+pub(crate) mod block;
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[allow(dead_code)]
+pub(crate) mod ring;
+
+cfg_heap! {
+  pub use block::Reserved;
+}
+
 /// Cross-cutting error building blocks and RFC 9000 §20.1 transport error codes.
 pub mod error;
-pub use error::{BufferTooSmallDetail, TransportError, TruncatedDetail};
+pub use error::{BufferTooSmallDetail, NoMemory, TransportError, TruncatedDetail};
+
+/// Monotonic driver-provided timestamps for QUIC recovery and timers.
+pub mod time;
+pub use time::Time;
+
+/// Resource limits and congestion-control selection.
+pub mod limits;
+pub use limits::{CongestionAlgorithm, DEFAULT_MAX_ITEMS, DEFAULT_MAX_PACKETS_IN_FLIGHT, Limits};
+
+#[allow(dead_code)]
+pub(crate) mod received;
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[allow(dead_code)]
+pub(crate) mod recovery;
 
 /// QUIC variable-length integer codec (RFC 9000 §16).
 pub mod varint;
@@ -82,3 +113,23 @@ pub use transport_params::{
   MIN_ACTIVE_CONNECTION_ID_LIMIT, MIN_MAX_UDP_PAYLOAD_SIZE, PreferredAddress, TransportParameters,
   TransportParamsError,
 };
+
+/// Link-time `no_panic` forwarders for `tests/no_panic.rs`. Gated behind
+/// `test-no-panic`, doc-hidden, and exempt from semver.
+#[cfg(feature = "test-no-panic")]
+#[doc(hidden)]
+pub mod no_panic_internals;
+
+/// Fuzz harness hooks for `quic-proto/fuzz`. Gated behind `cfg(fuzzing)`,
+/// doc-hidden, and exempt from semver.
+#[cfg(all(fuzzing, any(feature = "alloc", feature = "std")))]
+#[doc(hidden)]
+#[path = "fuzz_hooks.rs"]
+pub mod __fuzz;
+
+/// Internal benchmark hooks for workspace Callgrind measurements. Doc-hidden
+/// and exempt from semver.
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[doc(hidden)]
+#[path = "bench_hooks.rs"]
+pub mod __bench;
