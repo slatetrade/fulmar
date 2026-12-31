@@ -4422,3 +4422,404 @@ fn what_is_due_comes_before_migration() {
   assert_eq!(server.stats().panics(), 0);
   assert_eq!(client.stats().panics(), 0);
 }
+
+#[test]
+fn old_path_probe_clock_after_small_migration() {
+  fn run_case(isolate: bool, assert_raw_panics: bool) {
+    const BODY_LEN: usize = 100 * 1024;
+    let payload: Vec<u8> = (0..BODY_LEN)
+      .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+      .collect();
+
+    let start = epoch();
+    let certs = Ed25519Certs::new(fast_provider());
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(Arc::new(certs.client.clone()))
+        .with_limits(default_test_limits(false))
+        .isolate_panics(isolate),
+    )
+    .unwrap();
+    let s_cfg = ServerConfig::new(
+      ServerOptions::new(Arc::new(certs.server.clone()))
+        .with_limits(
+          default_test_limits(true)
+            .with_common(fulmar_proto::Limits::server().with_max_body_bytes(Some(256 * 1024))),
+        )
+        .isolate_panics(isolate),
+    )
+    .unwrap();
+    let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+    let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+
+    let mut net = SimNet::new(7_002, start);
+    net.set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10)));
+    let ca1 = addr("192.0.2.1:50711");
+    let ca2 = addr("192.0.2.1:50712");
+    let sa = addr("192.0.2.2:443");
+
+    let (cid, sid) = connect_pair(&mut net, &mut client, ca1, &mut server, sa);
+
+    // Complete one exchange and let delayed ACKs settle so handshake is confirmed and no ACK is
+    // pending when the client sends its small migrating datagram.
+    let ck1 = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/warm"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let (mut ce, mut se) = (Vec::new(), Vec::new());
+    let limit = net.now() + Duration::from_secs(5);
+    drive_pair(
+      &mut net,
+      (&mut client, ca1),
+      (&mut server, sa),
+      limit,
+      (&mut ce, &mut se),
+      |_, _, _, se| se.iter().any(|e| matches!(e, Event::Head(_))),
+    );
+    let sk1 = se
+      .iter()
+      .find_map(|e| match e {
+        Event::Head(k) => Some(*k),
+        _ => None,
+      })
+      .expect("warmup request");
+    assert!(server.take_request(sk1).is_some());
+    server
+      .respond(
+        net.now(),
+        sk1,
+        &ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(0),
+        true,
+      )
+      .unwrap();
+    server.release(net.now(), sk1);
+    let limit = net.now() + Duration::from_secs(5);
+    drive_pair(
+      &mut net,
+      (&mut client, ca1),
+      (&mut server, sa),
+      limit,
+      (&mut ce, &mut se),
+      |_, _, ce, _| ce.iter().any(|e| matches!(e, Event::Head(k) if *k == ck1)),
+    );
+    assert_eq!(
+      client
+        .take_response(ck1)
+        .expect("warmup response")
+        .head()
+        .status(),
+      StatusCode::OK
+    );
+    client.release(net.now(), ck1);
+
+    let settle = net.now() + Duration::from_millis(80);
+    drive_pair(
+      &mut net,
+      (&mut client, ca1),
+      (&mut server, sa),
+      settle,
+      (&mut ce, &mut se),
+      |_, _, _, _| false,
+    );
+
+    // Send a second request and drop every packet of the server's response so the server holds an
+    // ack-eliciting packet in flight on `ca1` with its loss-detection probe clock strictly ahead.
+    let ck2 = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/in-flight"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    ce.clear();
+    se.clear();
+    let limit = net.now() + Duration::from_secs(5);
+    drive_pair(
+      &mut net,
+      (&mut client, ca1),
+      (&mut server, sa),
+      limit,
+      (&mut ce, &mut se),
+      |_, _, _, se| se.iter().any(|e| matches!(e, Event::Head(_))),
+    );
+    let sk2 = se
+      .iter()
+      .find_map(|e| match e {
+        Event::Head(k) => Some(*k),
+        _ => None,
+      })
+      .expect("in-flight request");
+    assert!(server.take_request(sk2).is_some());
+    server
+      .respond(
+        net.now(),
+        sk2,
+        &ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(0),
+        true,
+      )
+      .unwrap();
+    server.release(net.now(), sk2);
+
+    let mut buf = Vec::with_capacity(16_384);
+    let mut dropped = 0usize;
+    while server.poll_transmit(net.now(), 10, &mut buf).is_some() {
+      dropped += 1;
+    }
+    assert!(dropped > 0, "server must put its response packet in flight");
+
+    let pto_at = server
+      .poll_timeout()
+      .expect("server probe clock must be armed");
+    assert!(
+      pto_at > net.now() && pto_at < net.now() + Duration::from_secs(5),
+      "probe clock must sit strictly ahead of now"
+    );
+    assert_eq!(
+      server.get_mut(sid).unwrap().quic.poll_timeout(),
+      Some(pto_at),
+      "probe deadline must belong to the QUIC connection"
+    );
+
+    // Advance halfway to the old probe clock and deliver a small (< 400 octet) datagram from `ca2`.
+    let mid = net.now() + pto_at.duration_since(net.now()) / 2;
+    let _ = net.advance(mid);
+    let ck3 = client
+      .request(
+        mid,
+        cid,
+        make_req(Method::GET, "https://localhost/100k"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut migrated = Vec::new();
+    while client.poll_transmit(mid, 1, &mut buf).is_some() {
+      migrated.push(buf.clone());
+    }
+    assert!(!migrated.is_empty(), "client must emit a 1-RTT datagram");
+    let migrated_bytes: usize = migrated.iter().map(Vec::len).sum();
+    assert!(
+      migrated_bytes < 400,
+      "migrating datagram must stay below 400 octets (got {migrated_bytes})"
+    );
+
+    for d in &migrated {
+      server.handle_datagrams(mid, &RecvMeta::new(ca2), d);
+    }
+    assert_eq!(server.get(sid).unwrap().quic.remote_address(), ca2);
+    assert!(
+      server.get(sid).unwrap().moved,
+      "server must record pending move before transmitting to the new address"
+    );
+    assert_eq!(
+      server.get_mut(sid).unwrap().quic.poll_timeout(),
+      Some(pto_at),
+      "old path's probe clock must stay armed after small migration"
+    );
+
+    // The first transmit probes the previous address (`ca1`) and must not clear `moved`.
+    let first_tx = server
+      .poll_transmit(mid, 1, &mut buf)
+      .expect("server must first probe previous address");
+    assert_eq!(first_tx.destination(), ca1);
+    assert!(
+      server.get(sid).unwrap().moved,
+      "transmit to previous address must not clear moved"
+    );
+    assert_eq!(
+      server.get_mut(sid).unwrap().quic.poll_timeout(),
+      Some(pto_at)
+    );
+
+    // Advance to the old probe clock while nothing has gone out to `ca2`.
+    let _ = net.advance(pto_at);
+    if assert_raw_panics {
+      let err = catch_unwind(AssertUnwindSafe(|| {
+        server.get_mut(sid).unwrap().quic.handle_timeout(pto_at);
+      }))
+      .expect_err("raw quinn-proto must trip its validation assertion without the mend");
+      let msg = err
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+      assert!(
+        msg.contains("peer_completed_address_validation"),
+        "unexpected panic message: {msg}"
+      );
+      return;
+    }
+
+    server.handle_timeout(pto_at);
+    let after_pto = pto_at + Duration::from_millis(5);
+    let _ = net.advance(after_pto);
+    server.handle_timeout(after_pto);
+
+    assert_eq!(server.stats().panics(), 0);
+    assert_eq!(server.stage(sid), Stage::Open);
+    assert_eq!(server.get(sid).unwrap().quic.remote_address(), ca2);
+    #[cfg(debug_assertions)]
+    assert!(
+      !server.get(sid).unwrap().moved,
+      "stale probe clock must have fired and consumed moved"
+    );
+
+    // Now answer the migrated request with 100 KB; the client validates `ca2` and receives all of
+    // it without any panic.
+    se.clear();
+    while let Some(ev) = server.poll_event() {
+      se.push(ev);
+    }
+    let sk3 = se
+      .iter()
+      .find_map(|e| match e {
+        Event::Head(k) => Some(*k),
+        _ => None,
+      })
+      .expect("server must decode migrated request");
+    assert!(server.take_request(sk3).is_some());
+    server
+      .respond(
+        after_pto,
+        sk3,
+        &ResponseHead::new(StatusCode::OK),
+        BodyLength::Exact(BODY_LEN as u64),
+        false,
+      )
+      .unwrap();
+
+    let mut s_off = 0usize;
+    let mut s_writable = true;
+    let mut s_released = false;
+    let mut c_got = Vec::with_capacity(BODY_LEN);
+    let mut c_done = false;
+    let mut chunk = Vec::new();
+    let deadline = net.now() + Duration::from_secs(10);
+
+    while !c_done {
+      while s_writable && s_off < BODY_LEN {
+        let end = (s_off + 16 * 1024).min(BODY_LEN);
+        match server.send(net.now(), sk3, Bytes::copy_from_slice(&payload[s_off..end])) {
+          Ok(more) => {
+            s_writable = more;
+            s_off = end;
+            if s_off == BODY_LEN {
+              server.finish(net.now(), sk3, None).unwrap();
+              server.release(net.now(), sk3);
+              s_released = true;
+            }
+          }
+          Err(e) => panic!("server.send failed: {e:?}"),
+        }
+      }
+
+      flush_engine(&mut client, ca2, &mut net, 10, &mut buf);
+      flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+
+      while let Some(ev) = server.poll_event() {
+        match ev {
+          Event::Writable(k) if k == sk3 => s_writable = true,
+          Event::Closed(_, err) => panic!("server connection closed unexpectedly: {err}"),
+          _ => {}
+        }
+      }
+      while let Some(ev) = client.poll_event() {
+        match ev {
+          Event::Head(k) if k == ck3 => {
+            while let Some(r) = client.take_response(k) {
+              if !r.is_interim() {
+                assert_eq!(r.head().status(), StatusCode::OK);
+                loop {
+                  chunk.clear();
+                  match client.read_body_into(net.now(), k, 32 * 1024, &mut chunk) {
+                    Ok(BodyRead::More) => c_got.extend_from_slice(&chunk),
+                    Ok(BodyRead::Wait) => {
+                      c_got.extend_from_slice(&chunk);
+                      break;
+                    }
+                    Ok(BodyRead::End) => {
+                      c_got.extend_from_slice(&chunk);
+                      client.release(net.now(), k);
+                      c_done = true;
+                      break;
+                    }
+                    Err(e) => panic!("client read_body_into failed: {e}"),
+                  }
+                }
+              }
+            }
+          }
+          Event::Readable(k) if k == ck3 => loop {
+            chunk.clear();
+            match client.read_body_into(net.now(), k, 32 * 1024, &mut chunk) {
+              Ok(BodyRead::More) => c_got.extend_from_slice(&chunk),
+              Ok(BodyRead::Wait) => {
+                c_got.extend_from_slice(&chunk);
+                break;
+              }
+              Ok(BodyRead::End) => {
+                c_got.extend_from_slice(&chunk);
+                client.release(net.now(), k);
+                c_done = true;
+                break;
+              }
+              Err(e) => panic!("client read_body_into failed: {e}"),
+            }
+          },
+          Event::Closed(_, err) => panic!("client connection closed unexpectedly: {err}"),
+          _ => {}
+        }
+      }
+      if c_done {
+        break;
+      }
+
+      let next_at = [net.next(), client.poll_timeout(), server.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+        .expect("transfer stalled");
+      assert!(next_at <= deadline, "100 KB transfer timed out");
+      for a in net.advance(next_at) {
+        if a.to() == ca2 {
+          deliver_arrival(&mut client, next_at, &a);
+        } else if a.to() == sa {
+          deliver_arrival(&mut server, next_at, &a);
+        }
+      }
+      if client.poll_timeout().is_some_and(|t| t <= next_at) {
+        client.handle_timeout(next_at);
+      }
+      if server.poll_timeout().is_some_and(|t| t <= next_at) {
+        server.handle_timeout(next_at);
+      }
+    }
+
+    assert!(s_released);
+    assert_eq!(c_got.len(), BODY_LEN);
+    assert_eq!(c_got, payload);
+    assert!(
+      server.get(sid).unwrap().quic.stats().frame_rx.path_response > 0,
+      "new path must be validated via PATH_RESPONSE"
+    );
+    client.release(net.now(), ck2);
+    assert_eq!(server.stats().panics(), 0);
+    assert_eq!(client.stats().panics(), 0);
+  }
+
+  #[cfg(debug_assertions)]
+  run_case(false, true);
+  run_case(true, false);
+  run_case(false, false);
+}
