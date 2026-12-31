@@ -2370,8 +2370,8 @@ fn a_flood_of_connections_smol() {
 async fn h3_set_max_body_on_inlined_request_tokio() {
   use agnostic_net::TcpListener as _;
   use fulmar_h3::{
-    Limits as H3Limits, ServerEndpoint, ServerOptions as H3ServerOptions,
-    engine::ClientConfig as H3ClientConfig,
+    ClientOptions as H3ClientOptions, Limits as H3Limits, ServerEndpoint,
+    ServerOptions as H3ServerOptions, engine::ClientConfig as H3ClientConfig,
   };
   use fulmar_http::{
     AcceptorOptions, ErrorKind, Exchange, Limit, Limits, Request, Response, ServeOptions,
@@ -2469,7 +2469,7 @@ async fn h3_set_max_body_on_inlined_request_tokio() {
     },
   ));
 
-  let h3_cfg = Arc::new(H3ClientConfig::new(quic_client));
+  let h3_cfg = H3ClientConfig::new(H3ClientOptions::new(quic_client)).unwrap();
   let (h3_client, h3_drv) =
     fulmar_h3::Connecting::<fulmar_h3::tokio::TokioUdp>::new(udp_addr, "localhost", h3_cfg)
       .await
@@ -2501,7 +2501,8 @@ async fn h3_set_max_body_on_inlined_request_tokio() {
 async fn h3_body_writer_exact_length_tokio() {
   use agnostic_net::TcpListener as _;
   use fulmar_h3::{
-    ServerEndpoint, ServerOptions as H3ServerOptions, engine::ClientConfig as H3ClientConfig,
+    ClientOptions as H3ClientOptions, ServerEndpoint, ServerOptions as H3ServerOptions,
+    engine::ClientConfig as H3ClientConfig,
   };
   use fulmar_http::{
     AcceptorOptions, BodyLength, Bytes, ErrorKind, Exchange, Request, Response, ServeOptions,
@@ -2631,7 +2632,7 @@ async fn h3_body_writer_exact_length_tokio() {
     },
   ));
 
-  let h3_cfg = Arc::new(H3ClientConfig::new(quic_client));
+  let h3_cfg = H3ClientConfig::new(H3ClientOptions::new(quic_client)).unwrap();
   let (h3_client, h3_drv) =
     fulmar_h3::Connecting::<fulmar_h3::tokio::TokioUdp>::new(udp_addr, "localhost", h3_cfg)
       .await

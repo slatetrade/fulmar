@@ -4938,12 +4938,12 @@ async fn set_max_body_rejects_inlined_body_and_honors_exact_and_wider_limits() {
   let mut sent = Vec::new();
   let trailers = || Some(vec![("x-tr".to_owned(), "1".to_owned())]);
   for (path, expected_status, expected_body, with_body) in [
-    ("/tighten-data", 413u16, b"" as &[u8], true),
-    ("/tighten-collect", 413, b"", true),
-    ("/exact-limit", 200, b"exact-ok", true),
-    ("/wider-limit", 200, b"wider-ok", true),
-    ("/none-limit", 200, b"none-ok", true),
-    ("/no-body", 200, b"empty-ok", false),
+    ("/tighten-data", "413", b"" as &[u8], true),
+    ("/tighten-collect", "413", b"", true),
+    ("/exact-limit", "200", b"exact-ok", true),
+    ("/wider-limit", "200", b"wider-ok", true),
+    ("/none-limit", "200", b"none-ok", true),
+    ("/no-body", "200", b"empty-ok", false),
   ] {
     let sid = if with_body {
       cli
@@ -5165,15 +5165,15 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
           if stream_id == sid_under {
             under_ended = true;
           } else if stream_id == sid_exact {
-            assert_eq!(st.status(), Some(200));
+            assert_eq!(st.status(), Some("200"));
             assert_eq!(st.data, b"abcde");
             exact_done = true;
           } else if stream_id == sid_head {
-            assert_eq!(st.status(), Some(200));
+            assert_eq!(st.status(), Some("200"));
             assert!(st.data.is_empty());
             head_done = true;
           } else if stream_id == sid_unknown {
-            assert_eq!(st.status(), Some(200));
+            assert_eq!(st.status(), Some("200"));
             assert_eq!(st.data, b"hello");
             unknown_done = true;
           }
