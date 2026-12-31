@@ -3,6 +3,7 @@ mod doc_check;
 mod handshake_diff;
 mod hpack_data;
 mod miri_test;
+mod outside_check;
 mod qpack_data;
 mod quote_check;
 mod report;
@@ -189,6 +190,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       };
       miri_test::run(&crate_name, filter, gate.as_ref())?;
     }
+    "outside-check" => {
+      if args.next().is_some() {
+        return Err("outside-check takes no arguments".into());
+      }
+      outside_check::run()?;
+    }
     "unsafe-check" => {
       if args.next().is_some() {
         return Err("unsafe-check takes no arguments".into());
@@ -225,6 +232,7 @@ Usage:
   cargo run -p xtask -- handshake-diff <base-rev> [head-rev]
   cargo run -p xtask -- quote-check [--fetch] [--include-ignored] [<spec-dir>]
   cargo run -p xtask -- doc-check [--require-all] [--bless]
+  cargo run -p xtask -- outside-check
   cargo run -p xtask -- shim-check
   cargo run -p xtask -- miri-test <crate> [<test-name-filter> | --skip <test-name-filter>]
   cargo run -p xtask -- miri-test --borrows <stacked|tree> [--canary <feature>] <crate> [<test-name-filter> | --skip <test-name-filter>]
@@ -323,6 +331,13 @@ the same two budgets. Such a run owns `MIRIFLAGS` outright and refuses one the
 caller set, because the flags are the gate. `--canary <feature>` runs that one
 `canary-…` feature in place of `--all-features`, which is how the job runs its
 canary, whose failure it then checks for miri's own words.
+
+`outside-check` ensures production library code does not ask the operating
+system for time or randomness (`Instant::now(`, `SystemTime::now(`,
+`RandomState`, `getrandom`, `rand::rng(`, `thread_rng(`) outside the allowlist
+in `xtask/src/outside_check.rs`, where each entry carries its reason. It reads
+tokens rather than lines so comments and literals are ignored, skips items and
+modules gated solely on `test`, and fails on stale allowlist entries too.
 
 `unsafe-check` holds where `unsafe` may be written: every library crate root at
 `forbid` or `deny` of `unsafe_code`; an `allow`, `expect` or `warn` of it only

@@ -235,6 +235,9 @@ jobs:
       # nightly-only doc-continuity check would vanish silently the day this
       # job is edited, and a green run would not say so.
       - run: cargo run -p xtask -- doc-check --require-all
+      # Ensure production library files do not ask the system for time or
+      # randomness outside xtask/src/outside_check.rs's allowlist.
+      - run: cargo run -p xtask -- outside-check
 
   # Split into three jobs that run side by side: `http-semantics`'s feature
   # powerset, the rest up to `fulmar-h3`, and what stands on `fulmar-proto` and
