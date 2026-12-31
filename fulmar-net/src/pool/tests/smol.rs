@@ -185,6 +185,8 @@ impl SharedConnection for SmolShared {
 
 enum SmolPlan {
   Exclusive(Arc<SmolExclCtrl>),
+  /// It takes so long.
+  After(Duration, Arc<SmolExclCtrl>),
   Shared(Arc<SmolSharedCtrl>),
 }
 
@@ -217,6 +219,10 @@ impl Protocol for SmolMockProto {
       Some(SmolPlan::Exclusive(ctrl)) => Box::pin(std::future::ready(Ok(Established::Exclusive(
         SmolExcl::new(ctrl),
       )))),
+      Some(SmolPlan::After(delay, ctrl)) => Box::pin(async move {
+        ::smol::Timer::after(delay).await;
+        Ok(Established::Exclusive(SmolExcl::new(ctrl)))
+      }),
       Some(SmolPlan::Shared(ctrl)) => {
         Box::pin(std::future::ready(Ok(Established::Shared(SmolShared {
           ctrl,
@@ -419,6 +425,39 @@ fn the_janitor_closes_the_old_and_the_dead_smol() {
     }
     assert_eq!(counts.opened(), counts.closed());
   });
+}
+
+/// The executor of smol goes on without the thread that has begun the dial, so there is no runtime
+/// that could end before it.
+#[test]
+fn a_request_goes_outside_of_its_runtime_smol() {
+  let counts = SmolCounts::new();
+  let ctrl = SmolExclCtrl::new(Arc::clone(&counts));
+  let delay = Duration::from_millis(50);
+  let plans = vec![SmolPlan::After(delay, Arc::clone(&ctrl))];
+  let proto = SmolMockProto::new(true, Arc::clone(&counts), plans);
+  let limits = PoolLimits::default();
+  let pool = ClientPool::<SmolRuntime, SmolMockProto>::new(proto, limits, &Timeouts::client());
+  let target = origin("late-thread.example");
+
+  let mut request = Box::pin(pool.checkout(&target, Want::new()));
+  ::smol::block_on(std::future::poll_fn(|cx| {
+    assert!(request.as_mut().poll(cx).is_pending());
+    Poll::Ready(())
+  }));
+  std::thread::scope(|scope| scope.spawn(move || drop(request)).join().unwrap());
+  assert_eq!(pool.stats().dialing(), 1);
+
+  let until = std::time::Instant::now() + Duration::from_secs(20);
+  while pool.stats().idle() == 0 {
+    assert!(std::time::Instant::now() < until, "{:?}", pool.stats());
+    std::thread::sleep(Duration::from_millis(5));
+  }
+  assert_eq!(pool.stats().dialing(), 0);
+  assert!(!ctrl.is_closed());
+  drop(pool);
+  assert!(ctrl.is_closed());
+  assert_eq!(counts.opened(), counts.closed());
 }
 
 #[test]
