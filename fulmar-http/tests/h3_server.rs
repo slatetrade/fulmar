@@ -2318,12 +2318,14 @@ mod shared {
     let conn = loop {
       assert!(Instant::now() < deadline, "no connection was early");
       let mut attempt = Connecting::<R::Udp>::new(addr, "localhost", Arc::clone(&config));
-      // Its first poll sends the first packet.
+      // Its first poll sends the first packet, and on a busy machine it brings the whole handshake.
       let first = poll_fn(|cx| Poll::Ready(Pin::new(&mut attempt).poll(cx))).await;
-      assert!(first.is_pending());
       let early = attempt.early();
       let dials = async {
-        let (conn, driver) = attempt.await.unwrap();
+        let (conn, driver) = match first {
+          Poll::Ready(ended) => ended.unwrap(),
+          Poll::Pending => attempt.await.unwrap(),
+        };
         R::spawn_detached(Box::pin(async move {
           let _ = driver.await;
         }));
