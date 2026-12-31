@@ -62,10 +62,9 @@ const fn class(facts: &Facts) -> RetryClass {
   }
   match facts.end {
     // The peer says that it has done nothing with this request. One that has begun to answer has
-    // read it, whatever it says afterwards.
-    End::GoAway | End::StreamReset(REQUEST_REJECTED | VERSION_FALLBACK) if !facts.answered => {
-      RetryClass::Unprocessed
-    }
+    // read it, whatever it says afterwards. `H3_VERSION_FALLBACK` is not among these words: it says
+    // that the operation cannot be served over HTTP/3, and not that nothing was done.
+    End::GoAway | End::StreamReset(REQUEST_REJECTED) if !facts.answered => RetryClass::Unprocessed,
     // The connection had been idle, and the peer has given no sign of life since. So it had
     // probably forgotten the connection. That is no proof.
     End::IdleTimeout | End::StatelessReset if facts.was_idle && !facts.heard && !facts.answered => {
