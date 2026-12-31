@@ -79,8 +79,12 @@ struct Rfc9002Model {
   rtt_var: f64,
   pto_count: u8,
   hs_acked: bool,
+  // Smooth Appendix B.5 `f64` window beside RFC 3465 §2.1 byte-counting window.
   cwnd: f64,
   ssthresh: f64,
+  cwnd_bc: u64,
+  ssthresh_bc: u64,
+  acked_bytes_bc: u64,
   recovery_start: Option<f64>,
   in_flight: u64,
   cap_pkts: [usize; 3],
@@ -89,7 +93,8 @@ struct Rfc9002Model {
 impl Rfc9002Model {
   fn new(client: bool, limits: Limits) -> Self {
     let d = INITIAL_DATAGRAM as f64;
-    let init_w = (10.0 * d).min((2.0 * d).max(14_720.0));
+    let init_w_u64 = (10 * INITIAL_DATAGRAM).min((2 * INITIAL_DATAGRAM).max(14_720));
+    let init_w = init_w_u64 as f64;
     Self {
       client,
       spaces: [ModelSpace::new(), ModelSpace::new(), ModelSpace::new()],
@@ -105,6 +110,9 @@ impl Rfc9002Model {
       hs_acked: false,
       cwnd: init_w,
       ssthresh: f64::INFINITY,
+      cwnd_bc: init_w_u64,
+      ssthresh_bc: u64::MAX,
+      acked_bytes_bc: 0,
       recovery_start: None,
       in_flight: 0,
       cap_pkts: [
@@ -199,6 +207,9 @@ impl Rfc9002Model {
     self.recovery_start = Some(now_ns);
     self.ssthresh = (self.cwnd * 0.5).max(2.0 * self.d);
     self.cwnd = self.ssthresh;
+    self.ssthresh_bc = (self.cwnd_bc / 2).max(2 * INITIAL_DATAGRAM);
+    self.cwnd_bc = self.ssthresh_bc;
+    self.acked_bytes_bc = 0;
   }
 
   fn detect_lost(
@@ -273,6 +284,8 @@ impl Rfc9002Model {
       }
       if persistent {
         self.cwnd = 2.0 * self.d;
+        self.cwnd_bc = 2 * INITIAL_DATAGRAM;
+        self.acked_bytes_bc = 0;
         self.recovery_start = None;
       }
     }
@@ -337,6 +350,15 @@ impl Rfc9002Model {
             self.cwnd += p.size as f64;
           } else {
             self.cwnd += self.d * (p.size as f64) / self.cwnd;
+          }
+          if self.cwnd_bc < self.ssthresh_bc {
+            self.cwnd_bc += p.size;
+          } else {
+            self.acked_bytes_bc += p.size;
+            while self.acked_bytes_bc >= self.cwnd_bc {
+              self.acked_bytes_bc -= self.cwnd_bc;
+              self.cwnd_bc += INITIAL_DATAGRAM;
+            }
           }
         }
       }
@@ -624,10 +646,15 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
         var_diff <= US as f64,
         "seed={seed} rtt_var diff {var_diff} ns > 1 us"
       );
+      assert_eq!(
+        rec.window(),
+        model.cwnd_bc,
+        "seed={seed} byte-counted cwnd mismatch"
+      );
       let win_diff = (rec.window() as f64 - model.cwnd).abs();
       assert!(
-        win_diff <= INITIAL_DATAGRAM as f64,
-        "seed={seed} cwnd diff {win_diff} > 1 datagram (int={} flt={:.1})",
+        win_diff <= 1.5 * INITIAL_DATAGRAM as f64,
+        "seed={seed} smooth cwnd diff {win_diff} > 1.5 datagrams (int={} flt={:.1})",
         rec.window(),
         model.cwnd
       );

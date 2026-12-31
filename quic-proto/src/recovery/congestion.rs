@@ -276,6 +276,12 @@ impl Cubic {
     self.window
   }
 
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn ssthresh(&self) -> u64 {
+    self.ssthresh
+  }
+
   #[inline]
   fn in_recovery(&self, sent_at: Time) -> bool {
     self.recovery_start.is_some_and(|start| sent_at <= start)

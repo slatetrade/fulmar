@@ -98,7 +98,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
   let mut sent_pns: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
   let mut invariant_err: Option<&'static str> = None;
 
-  let mut record_settle = |id: u32| {
+  let mut record_settle = |id: u32, _fate: crate::recovery::Fate| {
     if !live_items.remove(&id) {
       invariant_err = Some("settled an item that was not live");
     } else if !settled_items.insert(id) {
