@@ -1209,7 +1209,6 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                 }
                 Some(Poll::Ready(Err(err))) => {
                   self.fail(now, err, false);
-                  moved = true;
                   continue;
                 }
                 None | Some(Poll::Pending) => {}
