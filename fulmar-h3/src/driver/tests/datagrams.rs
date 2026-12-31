@@ -1565,3 +1565,143 @@ fn where_it_wants_to_go() {
     None
   );
 }
+
+fn make_manual_udp_tunnel(
+  stream_cap: usize,
+  dg_cap: usize,
+) -> (
+  UdpTunnel,
+  <fulmar_proto::mux::Threads as fulmar_proto::mux::Sharing>::Ref<
+    fulmar_proto::mux::InboundCell<fulmar_proto::mux::Threads>,
+  >,
+  <fulmar_proto::mux::Threads as fulmar_proto::mux::Sharing>::Ref<
+    crate::driver::datagrams::TunnelDatagrams<fulmar_proto::mux::Threads>,
+  >,
+) {
+  use crate::{
+    driver::{
+      datagrams::TunnelDatagrams,
+      owner::Hub,
+      tunnel::{OutboundCell, TunnelInner},
+    },
+    engine::{Client, ConnId, Stats, StreamKey},
+  };
+  use fulmar_proto::mux::{InboundCell, Sharing, Threads};
+  use std::time::Instant;
+
+  let certs = make_certs();
+  let cfg = make_client_config(
+    &certs,
+    Limits::client().with_datagram_buffer(dg_cap),
+    Timeouts::client(),
+    None,
+  );
+  let hub = <Threads as Sharing>::Ref::from(Hub::<Client, Threads>::new(
+    Stats::default(),
+    Instant::now,
+    cfg,
+  ));
+  let key = StreamKey {
+    conn: ConnId {
+      index: 0,
+      generation: 1,
+    },
+    index: 0,
+    generation: 1,
+  };
+  let inbound = InboundCell::<Threads>::new(stream_cap, Instant::now);
+  let outbound = OutboundCell::<Threads>::new();
+  let dg = TunnelDatagrams::<Threads>::new(dg_cap);
+  let tunnel = Tunnel::from_inner(TunnelInner::new_client(
+    hub,
+    key,
+    inbound.clone(),
+    outbound,
+    Some(dg.clone()),
+  ));
+  (UdpTunnel::new(tunnel), inbound, dg)
+}
+
+#[test]
+fn udp_tunnel_waits_for_datagram_list_end() {
+  use fulmar_proto::Error;
+  use std::{collections::VecDeque, sync::atomic::AtomicUsize, task::Wake};
+
+  struct CountWaker(AtomicUsize);
+  impl Wake for CountWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  // 1. Clean stream FIN while datagram list is empty and not yet ended -> Pending, then datagram,
+  // then Closed once the list ends.
+  {
+    let (mut udp, inbound, dg) = make_manual_udp_tunnel(64 * 1024, 64 * 1024);
+    let _ = inbound.end(Ok(None));
+
+    let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
+
+    let mut arriving = VecDeque::from([Bytes::from_static(b"\x00after-fin")]);
+    let (dropped, w1) = dg.inbound.push_in(&mut arriving);
+    assert_eq!(dropped, 0);
+    if let Some(w) = w1 {
+      w.wake();
+    }
+    if let Some(w) = dg.end_in() {
+      w.wake();
+    }
+    assert!(wakes.0.load(Ordering::Acquire) >= 1);
+
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"after-fin"),
+      other => panic!("expected datagram after FIN, got {other:?}"),
+    }
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Err(err)) => assert_eq!(err.kind(), ErrorKind::Closed),
+      other => panic!("expected Closed after list ended, got {other:?}"),
+    }
+  }
+
+  // 2. Stream error while datagram list is open -> Pending, then datagram, then Closed.
+  {
+    let (mut udp, inbound, dg) = make_manual_udp_tunnel(64 * 1024, 64 * 1024);
+    let _ = inbound.end(Err(Error::new(ErrorKind::Reset, RetryClass::Unknown)));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
+
+    let mut arriving = VecDeque::from([Bytes::from_static(b"\x00after-err")]);
+    let _ = dg.inbound.push_in(&mut arriving);
+    let _ = dg.end_in();
+
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"after-err"),
+      other => panic!("expected datagram after stream error, got {other:?}"),
+    }
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Err(err)) => assert_eq!(err.kind(), ErrorKind::Closed),
+      other => panic!("expected Closed after list ended, got {other:?}"),
+    }
+  }
+
+  // 3. Stream end mid-capsule still returns Protocol immediately even if the datagram list is open.
+  {
+    let (mut udp, inbound, _dg) = make_manual_udp_tunnel(64 * 1024, 64 * 1024);
+    let mut chunks = VecDeque::from([Bytes::from_static(b"\x00\x0a\x00ab")]);
+    let _ = inbound.push(&mut chunks, 5);
+    let _ = inbound.end(Ok(None));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Err(err)) => assert_eq!(err.kind(), ErrorKind::Protocol),
+      other => panic!("expected immediate Protocol on truncated capsule, got {other:?}"),
+    }
+  }
+}

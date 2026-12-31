@@ -134,6 +134,7 @@ pub struct UdpTunnel {
   decoder: CapsuleDecoder<'static>,
   pending: VecDeque<Bytes>,
   datagrams_ended: bool,
+  stream_end: Option<Error>,
   ended: bool,
 }
 
@@ -146,6 +147,7 @@ impl UdpTunnel {
       decoder: CapsuleDecoder::new(CAPSULE_CAP),
       pending: VecDeque::new(),
       datagrams_ended: false,
+      stream_end: None,
       ended: false,
     }
   }
@@ -241,15 +243,27 @@ impl UdpTunnel {
         }
       }
 
+      if let Some(err) = self.stream_end.as_ref() {
+        if self.datagrams_ended {
+          self.ended = true;
+          return Poll::Ready(Err(err.clone()));
+        }
+        return Poll::Pending;
+      }
+
       let mut stack = [0u8; STACK_READ_BUF];
       match Pin::new(&mut self.tunnel).poll_read(cx, &mut stack) {
         Poll::Ready(Ok(0)) => {
-          self.ended = true;
-          if self.decoder.fin().is_ok() {
+          if self.decoder.fin().is_err() {
+            self.ended = true;
+            self.tunnel.reset_in_place(Code::MESSAGE_ERROR);
+            return Poll::Ready(Err(Error::new(ErrorKind::Protocol, RetryClass::Unknown)));
+          }
+          self.stream_end = Some(closed_err());
+          if self.datagrams_ended {
+            self.ended = true;
             return Poll::Ready(Err(closed_err()));
           }
-          self.tunnel.reset_in_place(Code::MESSAGE_ERROR);
-          return Poll::Ready(Err(Error::new(ErrorKind::Protocol, RetryClass::Unknown)));
         }
         Poll::Ready(Ok(n)) => {
           let chunk = stack.get(..n).unwrap_or(&[]);
@@ -288,8 +302,11 @@ impl UdpTunnel {
           }
         }
         Poll::Ready(Err(_)) => {
-          self.ended = true;
-          return Poll::Ready(Err(closed_err()));
+          self.stream_end = Some(closed_err());
+          if self.datagrams_ended {
+            self.ended = true;
+            return Poll::Ready(Err(closed_err()));
+          }
         }
         Poll::Pending => return Poll::Pending,
       }
