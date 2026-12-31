@@ -24,8 +24,9 @@ pick() {
 }
 models="$(pick "${1:-}")"
 [ -n "$models" ] || stop "there is no group $1"
-names="$(cut -d' ' -f1 <<< "$groups" | paste -sd, - | sed 's/,/, /g')"
-grep -qF "group: [$names]" .github/workflows/ci.yml || stop "ci.yml has to run the groups [$names]"
+for g in $(cut -d' ' -f1 <<< "$groups"); do
+  grep -qF "ci/loom_h1.sh $g" .github/workflows/ci.yml || stop "ci.yml has to run group $g"
+done
 
 model() {
   timeout 20m cargo test -p fulmar-h1 --features tokio --lib --release -- "$@"

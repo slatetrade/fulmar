@@ -173,6 +173,14 @@ mod shared {
     }
   }
 
+  struct TriggerOnDrop(StopSignal);
+
+  impl Drop for TriggerOnDrop {
+    fn drop(&mut self) {
+      self.0.trigger();
+    }
+  }
+
   struct DropCounter(Arc<AtomicUsize>);
 
   impl Drop for DropCounter {
@@ -2198,11 +2206,14 @@ mod shared {
 
     let stop = StopSignal::new();
     let stop_srv = stop.clone();
+    let open_result = Arc::new(Mutex::new(None::<usize>));
+    let open_out = Arc::clone(&open_result);
     let done = StopSignal::new();
     let done_task = done.clone();
     let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new()).unwrap();
 
     R::spawn_detached(Box::pin(async move {
+      let _signal = TriggerOnDrop(done_task);
       let open = serve_with_http3::<R::Net, _, _, _>(
         listener,
         endpoint,
@@ -2227,8 +2238,7 @@ mod shared {
         stop_srv.wait(),
       )
       .await;
-      assert_eq!(open, 0);
-      done_task.trigger();
+      *open_out.lock().unwrap() = Some(open);
     }));
 
     let mut reply = Vec::new();
@@ -2260,6 +2270,7 @@ mod shared {
 
     stop.trigger();
     done.wait().await;
+    assert_eq!(*open_result.lock().unwrap(), Some(0));
     h3_drv_done.wait().await;
   }
 }
