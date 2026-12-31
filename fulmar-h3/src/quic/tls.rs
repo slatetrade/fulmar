@@ -1018,10 +1018,9 @@ fn without_greasing(mut parameters: &[u8]) -> Vec<u8> {
 
   let mut kept = Vec::with_capacity(parameters.len());
   while let Some((id, value, rest)) = parameter(parameters) {
-    if (id != GREASE_QUIC_BIT || !value.is_empty())
-      && let Some(one) = parameters.strip_suffix(rest)
-    {
-      kept.extend_from_slice(one);
+    if id != GREASE_QUIC_BIT || !value.is_empty() {
+      let len = parameters.len().saturating_sub(rest.len());
+      kept.extend_from_slice(parameters.get(..len).unwrap_or_default());
     }
     parameters = rest;
   }
