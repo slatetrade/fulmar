@@ -61,7 +61,7 @@ The core stays HTTP-status-agnostic: it reports the peer's HEADERS as
 
 | Feature | Default | Enables |
 |---------|:-------:|---------|
-| `std` | ✅ | `thiserror/std`, `bytes`, `slab`, `hashbrown`, `Connection`, and `decode_field_section` |
+| `std` | ✅ | `thiserror/std`, `bytes`, `slab`, `hashbrown`, and `Connection` |
 | `alloc` | | the same without `std` |
 | `no-atomic` | | `no_std` + `alloc` tier for cores without native atomic CAS (`thumbv6m` / Cortex-M0+), using `portable-atomic` (`critical-section`) instead of `bytes`; mutually exclusive with `std` / `alloc` |
 
@@ -80,9 +80,9 @@ has to hold, and the value itself holds the handles:
   pieces the connection keeps what has arrived, not what its frame announces, and
   gives the memory back when the section has been read.
 - **What waits to be sent** lies in one queue of at most 8 transmits of up to 2,048
-  octets, whose memory grows with what waits there at once. A driver that sends its
-  heads with the `_into` calls and its bodies with `start_data` leaves only small
-  frames in it.
+  octets, whose memory grows with what waits there at once. The payload of a body never
+  comes there, and a driver that sends its heads with the `_into` calls leaves only
+  small frames in it.
 - **Events and aborts** have as many places as the `Limits` say, and take memory when
   they are used.
 - **Streams** are kept in a store that grows as they come: HTTP/3 has no setting that
@@ -131,7 +131,7 @@ conn.start()?;
 // 2. Pump poll_transmit — the driver opens each new stream and writes bytes.
 while let Some(tx) = conn.poll_transmit() {
     // tx.kind() says Open{Uni,Request}, Existing(id), ResetStream, or StopSending.
-    // tx.segments() holds the wire slices (DATA transmits are two-segment vectored).
+    // tx.bytes() are the octets to write.
     // tx.fin() says whether to FIN. If the QUIC write accepts only `n` bytes,
     // call `conn.consume_transmit(n)` before polling again.
     // Report each newly opened stream id back:
@@ -187,8 +187,10 @@ if conn.peer_settings().is_some() {
 // 5. Drain events.
 while let Some(event) = conn.poll_event() { /* ... */ }
 
-// 6. Send tunnel payload.
-conn.send_data(b"hello websocket")?;
+// 6. Send tunnel payload: write start.header() on the tunnel's stream, and then the
+//    payload, which stays with the driver. `WouldBlock` while a head waits in the
+//    connection: pump poll_transmit first.
+let start = conn.start_data(b"hello websocket".len())?;
 conn.close();
 ```
 
@@ -230,21 +232,25 @@ A server's own SETTINGS offer Extended CONNECT. `set_extended_connect(false)` be
 
 ### Two ways out
 
-What a `General` connection sends can go one of two ways, and both give the same
+The heads of a `General` connection can go one of two ways, and both give the same
 octets:
 
-- **Through the connection:** `open_request`, `send_response`, `send_trailers`,
-  `send_data_on` and `finish` queue transmits for `poll_transmit`. A head has to fit
-  into 2,048 octets there.
+- **Through the connection:** `open_request`, `send_response`, `send_trailers` and
+  `finish` queue transmits for `poll_transmit`. A head has to fit into 2,048 octets
+  there.
 - **Through the driver:** `open_request_into`, `send_response_into` and
   `send_trailers_into` put a HEADERS frame behind what a `Vec<u8>` of the driver
-  holds, of any size that the peer allows, up to 1 MiB. `start_data(id, len, end)`
-  gives the header of a DATA frame whose payload the driver sends itself, and with
-  `end` the FIN follows. Nothing is queued, so nothing waits for `poll_transmit`; the
-  driver owes the stream these octets in the order of the calls.
+  holds, of any size that the peer allows, up to 1 MiB.
 
-On one stream they can follow each other, but not overtake: a call of the second kind is
-`Error::WouldBlock` while something of its stream waits for `poll_transmit`. What the
+**The payload of a body never enters the connection.** `start_data(id, len, end)`, and
+`start_data(len)` on a tunnel, gives the header of a DATA frame, and the driver sends the
+payload behind it itself. With `end` the FIN follows, in place of `finish`.
+
+With `start_data` and the calls of the second kind nothing is queued, so nothing waits
+for `poll_transmit`; the driver owes the stream these octets in the order of the calls.
+On one stream the two kinds can follow each other, but not overtake: `start_data` and the
+second kind are `Error::WouldBlock` while something of their stream waits for
+`poll_transmit`. What the
 connection sends by itself (SETTINGS, GOAWAY, QPACK, aborts) always comes from
 `poll_transmit`.
 
@@ -296,9 +302,9 @@ phase, so the driver-visible contract reduces to:
   / DATA).
 - **Handshaking**: the SETTINGS exchange and the CONNECT request/response run here.
   `open_with` / `accept_with` are gated as above (`WouldBlock` until ready); the
-  tunnel is not yet open, so `send_data` returns `Error::Closed`.
+  tunnel is not yet open, so `start_data` returns `Error::Closed`.
 - **Open**: the CONNECT exchange completed (`is_established()` is `true`);
-  `send_data` flows, and a repeat `open_with` / `accept_with` is a no-op `Ok(())`.
+  payload flows, and a repeat `open_with` / `accept_with` is a no-op `Ok(())`.
 - **Closing / Failed**: terminal — every send path returns `Error::Closed`. A
   clean peer request-stream FIN at a frame boundary *after* the CONNECT HEADERS is
   a *half-close* (`Event::PeerClosed`) and does **not** make the connection
@@ -365,8 +371,8 @@ Server Push is opt-in and available on `General` connections:
 - **Server**: watch `Event::MaxPushId(id)` / `peer_max_push_id()`, send
   promises on open client request streams via `send_push_promise`, open each
   promised unidirectional stream via `open_push_stream(stream_id, push_id)`,
-  and write its response via `send_response` / `send_data_on` / `finish`, or via
-  `send_response_into` / `start_data`. Watch
+  and write its response via `send_response` or `send_response_into`, and
+  `start_data`. Watch
   `Event::CancelPush(id)` and avoid sending cancelled pushes.
 
 ### ORIGIN and PRIORITY_UPDATE

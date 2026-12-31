@@ -1,4 +1,6 @@
+use core::ops::{Deref, DerefMut};
 use std::{
+  collections::VecDeque,
   string::{String, ToString},
   vec::Vec,
 };
@@ -25,27 +27,49 @@ const CONNECT_REQUEST: [(&str, &str); 5] = [
 /// The server's accepting response.
 const RESPONSE: [(&str, &str); 1] = [(":status", "200")];
 
+/// An interim response. A server can queue any number of them on a stream, so they are what
+/// waits in the ring where a test needs octets there: a body never does.
+const INTERIM: [(&str, &str); 1] = [(":status", "103")];
+
+/// The trailers of a message, which wait in the ring once for each stream and direction.
+const TRAILERS: [(&str, &str); 1] = [("x-checksum", "abc")];
+
 #[test]
 fn a_connection_keeps_its_buffers_elsewhere() {
   // The value holds state and handles, never the octets themselves. The widest part is
-  // the transmit ring, with one optional refcounted DATA body for each of its slots.
+  // the transmit ring, with what it knows of each of its slots.
   let size = core::mem::size_of::<Connection<Client>>();
   assert!(size <= 1312, "a connection takes {size} octets inline");
 }
 
-/// Fills the next free transmit slot with `n` zero bytes via `enqueue`, asserting
-/// it succeeds.
-fn push_tx(ring: &mut super::queue::TxRing, n: usize) {
+/// Fills the next free transmit slot with one octet for `kind`, asserting it succeeds.
+fn push_tx(ring: &mut super::queue::TxRing, kind: StreamKind) {
   ring
-    .enqueue(StreamKind::OpenRequest, false, |buf| {
-      let take = n.min(buf.len());
-      buf.get_mut(..take).map_or(Err(()), |slot| {
-        slot.fill(0);
-        Ok::<usize, ()>(take)
-      })
+    .enqueue(kind, false, |buf| {
+      buf.first_mut().map(|octet| *octet = 0).ok_or(())?;
+      Ok::<usize, ()>(1)
     })
     .map_err(|_| ())
     .expect("slot is free");
+}
+
+/// Queues octets of the stream `id` until the ring is full, as heads that wait there would.
+fn fill_ring<Ro: Role, Mo: Mode>(c: &mut Connection<Ro, Mo>, id: StreamId) {
+  while c.tx.has_capacity(1) {
+    push_tx(&mut c.tx, StreamKind::Existing(id));
+  }
+}
+
+/// Queues interim responses on `id` until the ring is full, and says how many there are.
+fn fill_with_interims(s: &mut Connection<Server, General>, id: StreamId) -> usize {
+  for queued in 0..=super::queue::TX_N {
+    let answer = s.send_response(id, &INTERIM[..], false);
+    if answer.is_err() {
+      assert_eq!(answer, Err(Error::WouldBlock));
+      return queued;
+    }
+  }
+  panic!("the ring has no end");
 }
 
 #[test]
@@ -56,7 +80,7 @@ fn the_ring_holds_tx_n_transmits() {
     assert!(ring.has_capacity(super::queue::TX_N));
     assert!(!ring.has_capacity(super::queue::TX_N + 1));
     for _ in 0..super::queue::TX_N {
-      push_tx(&mut ring, 1);
+      push_tx(&mut ring, StreamKind::OpenRequest);
     }
     assert!(!ring.has_capacity(1));
     let mut drained = 0usize;
@@ -65,7 +89,7 @@ fn the_ring_holds_tx_n_transmits() {
     }
     assert_eq!(drained, super::queue::TX_N);
     for _ in 0..3 {
-      push_tx(&mut ring, 1);
+      push_tx(&mut ring, StreamKind::OpenRequest);
     }
     while ring.poll().is_some() {}
   }
@@ -75,15 +99,12 @@ mod ring {
   use super::*;
   use crate::connection::queue::{TX_CAP, TX_N, TxRing};
   use proptest::prelude::*;
-  use std::collections::VecDeque;
 
   /// One use of the ring.
   #[derive(Debug, Clone, Copy)]
   enum Use {
     /// A transmit of so many octets.
     Send(usize),
-    /// A transmit of so many octets, with a body of five behind them.
-    Data(usize),
     /// The next transmit is lent out, and so many octets of it are written, or all.
     Write(usize),
     /// What waits for one of two streams is dropped.
@@ -92,8 +113,7 @@ mod ring {
 
   fn use_of() -> impl Strategy<Value = Use> {
     prop_oneof![
-      4 => prop_oneof![0usize..20, 90usize..100, 2_000usize..=TX_CAP].prop_map(Use::Send),
-      2 => (1usize..=9).prop_map(Use::Data),
+      6 => prop_oneof![0usize..20, 90usize..100, 2_000usize..=TX_CAP].prop_map(Use::Send),
       5 => prop_oneof![Just(usize::MAX), 0usize..2_100].prop_map(Use::Write),
       1 => (0u64..2).prop_map(|n| Use::Purge(4 * n)),
     ]
@@ -114,7 +134,7 @@ mod ring {
       for (at, one) in uses.into_iter().enumerate() {
         let id = StreamId::new(4 * (at as u64 % 2));
         match one {
-          Use::Send(len) | Use::Data(len) => {
+          Use::Send(len) => {
             let octets: Vec<u8> = (0..len)
               .map(|_| {
                 next = next.wrapping_add(1);
@@ -128,21 +148,15 @@ mod ring {
                 .copy_from_slice(&octets);
               Ok::<usize, ()>(len)
             };
-            let kind = StreamKind::Existing(id);
             let room = ring.has_capacity(1);
-            let (sent, body) = if let Use::Data(_) = one {
-              let body = bytes::Bytes::from_static(b"body!");
-              (ring.enqueue_data(kind, false, body, fill), &b"body!"[..])
-            } else {
-              (ring.enqueue(kind, false, fill), &b""[..])
-            };
+            let sent = ring.enqueue(StreamKind::Existing(id), false, fill);
             prop_assert_eq!(sent.is_ok(), room);
             if room {
-              waits.push_back((id, [octets.as_slice(), body].concat()));
+              waits.push_back((id, octets));
             }
           }
           Use::Write(len) => {
-            let lent = ring.poll().map(|t| (t.kind(), transmit_all_bytes(&t)));
+            let lent = ring.poll().map(|t| (t.kind(), t.bytes().to_vec()));
             let Some((id, octets)) = waits.pop_front() else {
               prop_assert_eq!(lent, None);
               continue;
@@ -225,6 +239,106 @@ struct Captured {
   fin: bool,
 }
 
+impl Captured {
+  fn of(t: &Transmit<'_>) -> Self {
+    Self {
+      kind: t.kind(),
+      bytes: t.bytes().to_vec(),
+      fin: t.fin(),
+    }
+  }
+}
+
+/// A connection with a driver around it, which carries the octets of a body: they go out
+/// behind the header that `start_data` gives, and behind all that waits in the connection.
+struct Driven<Ro: Role, Mo: Mode = Tunnel> {
+  conn: Connection<Ro, Mo>,
+  /// What the driver has taken over and not written yet.
+  out: VecDeque<Captured>,
+  /// The transmit of `out` that was polled last.
+  lent: Option<Captured>,
+}
+
+impl<Ro: Role, Mo: Mode> Driven<Ro, Mo> {
+  fn new(limits: Limits) -> Self {
+    Self {
+      conn: Connection::new(limits),
+      out: VecDeque::new(),
+      lent: None,
+    }
+  }
+
+  /// `Connection::poll_transmit`, behind what the driver has taken over.
+  fn poll_transmit(&mut self) -> Option<Transmit<'_>> {
+    self.lent = self.out.pop_front();
+    match &self.lent {
+      Some(t) => Some(Transmit::new(t.kind, &t.bytes, t.fin)),
+      None => self.conn.poll_transmit(),
+    }
+  }
+
+  /// `Connection::consume_transmit`, for the transmit that was polled last.
+  fn consume_transmit(&mut self, n: usize) {
+    match self.lent.take() {
+      Some(mut t) if n < t.bytes.len() => {
+        t.bytes.drain(..n);
+        self.out.push_front(t);
+      }
+      Some(_) => {}
+      None => self.conn.consume_transmit(n),
+    }
+  }
+
+  /// Takes over all that waits in the connection.
+  fn take_over(&mut self) {
+    while let Some(t) = self.conn.poll_transmit() {
+      self.out.push_back(Captured::of(&t));
+    }
+  }
+
+  /// Puts a DATA frame of `payload` on stream `id` behind what the driver has.
+  fn carry(&mut self, id: StreamId, start: &DataStart, payload: &[u8]) {
+    self.out.push_back(Captured {
+      kind: StreamKind::Existing(id),
+      bytes: [start.header(), payload].concat(),
+      fin: start.end_stream(),
+    });
+  }
+}
+
+impl<Ro: Role> Driven<Ro, Tunnel> {
+  fn send_data(&mut self, payload: &[u8]) -> Result<(), Error> {
+    self.take_over();
+    let start = self.conn.start_data(payload.len())?;
+    let id = self.conn.tunnel_id.expect("an open tunnel has a stream");
+    self.carry(id, &start, payload);
+    Ok(())
+  }
+}
+
+impl<Ro: Role> Driven<Ro, General> {
+  fn send_data_on(&mut self, id: StreamId, payload: &[u8]) -> Result<(), Error> {
+    self.take_over();
+    let start = self.conn.start_data(id, payload.len(), false)?;
+    self.carry(id, &start, payload);
+    Ok(())
+  }
+}
+
+impl<Ro: Role, Mo: Mode> Deref for Driven<Ro, Mo> {
+  type Target = Connection<Ro, Mo>;
+
+  fn deref(&self) -> &Self::Target {
+    &self.conn
+  }
+}
+
+impl<Ro: Role, Mo: Mode> DerefMut for Driven<Ro, Mo> {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.conn
+  }
+}
+
 /// Pairs a client and server connection over a single shared stream-id space
 /// (the same [`StreamId`] identifies a stream on both ends), routing transmits
 /// between them and recording the observable outcomes.
@@ -233,8 +347,8 @@ struct Captured {
 /// bidirectional (`4k`), the client's unidirectional streams are `2 + 4k`, and the
 /// server's are `3 + 4k`.
 struct Harness<Mo: Mode = Tunnel> {
-  client: Connection<Client, Mo>,
-  server: Connection<Server, Mo>,
+  client: Driven<Client, Mo>,
+  server: Driven<Server, Mo>,
   /// The next client-initiated unidirectional stream id (`2 + 4k`).
   next_client_uni: u64,
   /// The next server-initiated unidirectional stream id (`3 + 4k`).
@@ -289,8 +403,8 @@ enum Side {
 impl<Mo: Mode> Harness<Mo> {
   fn new() -> Self {
     Self {
-      client: Connection::new(Limits::new()),
-      server: Connection::new(Limits::new()),
+      client: Driven::new(Limits::new()),
+      server: Driven::new(Limits::new()),
       next_client_uni: 2,
       next_server_uni: 3,
       next_request: 0,
@@ -354,20 +468,7 @@ impl<Mo: Mode> Harness<Mo> {
         };
         match conn_tx {
           None => break,
-          Some(t) => {
-            // A DATA transmit is vectored (`[frame-header, body]`); concatenate the
-            // segments so the receiver sees the framed DATA as on the wire. Every
-            // other transmit is single-segment, so this is just its one slice.
-            let mut bytes = Vec::new();
-            for seg in t.segments() {
-              bytes.extend_from_slice(seg);
-            }
-            Captured {
-              kind: t.kind(),
-              bytes,
-              fin: t.fin(),
-            }
-          }
+          Some(t) => Captured::of(&t),
         }
       };
       self.route(from, captured);
@@ -657,6 +758,19 @@ impl Harness<Tunnel> {
 }
 
 impl Harness<General> {
+  /// Exchanges SETTINGS and opens a GET on `id`, which the server has seen and not
+  /// answered. Returns the id it opened on.
+  fn ask(&mut self, id: StreamId) -> StreamId {
+    self.exchange_settings();
+    self
+      .client
+      .open_request(id, &GET_REQUEST[..])
+      .expect("open_request");
+    self.pump();
+    assert_eq!(self.server_request_ids, [id], "the server has seen it");
+    id
+  }
+
   /// Brings up a GENERAL (non-CONNECT) request/response exchange to its final response
   /// on `id`: exchange SETTINGS, `open_request` a GET on `id`, then `send_response` a
   /// final 200. After this both the request and the final response have been observed,
@@ -696,7 +810,7 @@ fn client_server_connect_then_tunnel() {
 #[test]
 fn connect_tunnel_is_specialization_of_general_stream() {
   // A full CONNECT establish leaves exactly one stream in the store, named by the
-  // tunnel-slot pointer; tunnel send_data routes through the general per-id DATA path.
+  // tunnel-slot pointer.
   let mut h = Harness::new();
   h.run_until_established();
   let id = h.request_id.expect("request id");
@@ -718,10 +832,7 @@ fn connect_tunnel_is_specialization_of_general_stream() {
     Some(id),
     "server tunnel_id names the tunnel stream"
   );
-  // Tunnel send_data works and the byte reaches the server: it shares the general per-id
-  // DATA enqueue (`enqueue_data_on`), so the DATA frame travels the SAME per-id path the
-  // general body tests exercise.
-  h.client.send_data(b"tunneled").expect("tunnel send_data");
+  h.client.send_data(b"tunneled").expect("a tunnel's payload");
   h.pump();
   assert_eq!(h.server_rx, b"tunneled");
 }
@@ -768,43 +879,21 @@ fn request_body_and_response_body_flow_both_directions() {
   // SETTINGS + open GET on a driver-minted id + 200 final; returns the id.
   let id = h.establish_general_get(StreamId::new(0));
   // Client sends a request body chunk AFTER the request headers.
-  h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"ping"))
-    .expect("client body");
+  h.client.send_data_on(id, b"ping").expect("client body");
   h.pump();
   assert_eq!(h.server_rx, b"ping");
   // Server sends a response body chunk.
-  h.server
-    .send_data_on(id, bytes::Bytes::from_static(b"pong"))
-    .expect("server body");
+  h.server.send_data_on(id, b"pong").expect("server body");
   h.pump();
   assert_eq!(h.client_rx, b"pong");
-}
-
-#[test]
-fn send_data_zero_copy_vectored_output() {
-  let mut h = Harness::new();
-  let id = h.establish_general_get(StreamId::new(0));
-  // `send_data_on` takes `impl Into<DataBuf>` (`Bytes`). Zero-copy: the body slice in
-  // the transmit points into the held buffer.
-  let body = bytes::Bytes::from_static(b"hello world");
-  h.client.send_data_on(id, body).expect("send");
-  // The transmit is vectored: segment 0 = DATA frame header, segment 1 = body.
-  let t = h.client.poll_transmit().expect("transmit");
-  let segs = t.segments();
-  assert_eq!(segs.len(), 2);
-  assert!(!segs[0].is_empty(), "frame header segment");
-  assert_eq!(segs[1], b"hello world", "body segment (zero-copy)");
 }
 
 #[test]
 fn partial_write_resumes_from_offset() {
   let mut h = Harness::new();
   let id = h.establish_general_get(StreamId::new(0));
-  h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"abcdef"))
-    .unwrap();
-  // First poll: full vector. Simulate the driver writing only 2 total bytes.
+  h.client.send_trailers(id, &TRAILERS[..]).unwrap();
+  // First poll: all of it. Simulate the driver writing only 2 bytes.
   let total = h.client.poll_transmit().expect("t").len();
   assert!(total > 2);
   h.client.consume_transmit(2);
@@ -825,9 +914,7 @@ fn partial_write_then_poll_without_consume_advances() {
   // the same bytes forever.
   let mut h = Harness::new();
   let id = h.establish_general_get(StreamId::new(0));
-  h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"abcdef"))
-    .unwrap();
+  h.client.send_trailers(id, &TRAILERS[..]).unwrap();
   // Poll the full transmit, then report a partial write of 2 bytes.
   let total = h.client.poll_transmit().expect("t").len();
   assert!(total > 2);
@@ -849,9 +936,7 @@ fn partial_write_two_steps_then_advance_no_duplicate() {
   // duplication between them), and once fully written a poll-without-consume advances.
   let mut h = Harness::new();
   let id = h.establish_general_get(StreamId::new(0));
-  h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"abcdef"))
-    .unwrap();
+  h.client.send_trailers(id, &TRAILERS[..]).unwrap();
   let total = h.client.poll_transmit().expect("t").len();
   assert!(total > 4, "need room for two partial steps");
   // Step 1: write 1 byte, re-poll → remainder shrinks by exactly 1.
@@ -877,28 +962,6 @@ fn partial_write_two_steps_then_advance_no_duplicate() {
     h.client.poll_transmit().is_none(),
     "the transmit is fully written; a bare poll advances to None"
   );
-}
-
-#[test]
-fn partial_write_mid_body_yields_only_remaining_body() {
-  // A partial write that has fully written the frame header resumes mid-body: the
-  // next poll's header segment is empty and the body segment is the unwritten tail.
-  let mut h = Harness::new();
-  let id = h.establish_general_get(StreamId::new(0));
-  h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"abcdef"))
-    .unwrap();
-  let first = h.client.poll_transmit().expect("t");
-  let header_len = first.segments().first().map(|s| s.len()).expect("header");
-  let total = first.len();
-  // Consume the whole header plus the first body byte.
-  h.client.consume_transmit(header_len + 1);
-  let t2 = h.client.poll_transmit().expect("t2");
-  assert_eq!(t2.len(), total - header_len - 1);
-  let segs = t2.segments();
-  assert_eq!(segs.len(), 2, "still a vectored DATA transmit");
-  assert!(segs[0].is_empty(), "header fully written");
-  assert_eq!(segs[1], b"bcdef", "only the unwritten body tail remains");
 }
 
 #[test]
@@ -981,9 +1044,7 @@ fn dropped_interim_does_not_abandon_later_final_still_establishes() {
 fn trailers_after_body_both_directions() {
   let mut h = Harness::new();
   let id = h.establish_general_get(StreamId::new(0));
-  h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"x"))
-    .unwrap();
+  h.client.send_data_on(id, b"x").unwrap();
   h.client
     .send_trailers(id, &[("x-checksum", "abc")][..])
     .unwrap();
@@ -1077,7 +1138,7 @@ fn general_mode_malformed_request_before_response_resets_alone() {
     .send_response(id_b, &[(":status", "200")][..], true)
     .expect("send_response on the surviving stream B");
   h.server
-    .send_data_on(id_b, bytes::Bytes::from_static(b"still-ok"))
+    .send_data_on(id_b, b"still-ok")
     .expect("server body on B");
   h.pump();
   assert_eq!(
@@ -1110,11 +1171,9 @@ fn general_client_final_response_establishes_per_stream_without_connection_event
     "a general stream must NOT flip the connection to Open"
   );
   // Yet the per-stream entry IS established: DATA flows both ways.
-  h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"req-body"))
-    .expect("client body");
+  h.client.send_data_on(id, b"req-body").expect("client body");
   h.server
-    .send_data_on(id, bytes::Bytes::from_static(b"resp-body"))
+    .send_data_on(id, b"resp-body")
     .expect("server body");
   h.pump();
   assert_eq!(h.server_rx, b"req-body");
@@ -1150,23 +1209,15 @@ fn two_concurrent_request_streams_are_isolated() {
   h.server
     .send_response(id_b, &[(":status", "200")][..], true)
     .unwrap();
-  h.client
-    .send_data_on(id_a, bytes::Bytes::from_static(b"a-body"))
-    .unwrap();
-  h.client
-    .send_data_on(id_b, bytes::Bytes::from_static(b"b-body"))
-    .unwrap();
+  h.client.send_data_on(id_a, b"a-body").unwrap();
+  h.client.send_data_on(id_b, b"b-body").unwrap();
   h.pump();
   assert_eq!(h.server_rx_for(id_a), b"a-body");
   assert_eq!(h.server_rx_for(id_b), b"b-body");
   // Both streams remain usable: a trailing server→client body on each lands on the
   // right stream, proving per-stream isolation of the DATA path.
-  h.server
-    .send_data_on(id_a, bytes::Bytes::from_static(b"a-tail"))
-    .unwrap();
-  h.server
-    .send_data_on(id_b, bytes::Bytes::from_static(b"b-tail"))
-    .unwrap();
+  h.server.send_data_on(id_a, b"a-tail").unwrap();
+  h.server.send_data_on(id_b, b"b-tail").unwrap();
   h.pump();
   assert_eq!(h.client_rx_for(id_a), b"a-tail");
   assert_eq!(h.client_rx_for(id_b), b"b-tail");
@@ -1210,9 +1261,7 @@ fn two_concurrent_request_streams_reset_is_isolated() {
     "connection survives a per-stream reset"
   );
   assert!(h.server.stream_is_gone(id_a), "reset stream A is freed");
-  h.server
-    .send_data_on(id_b, bytes::Bytes::from_static(b"still-ok"))
-    .unwrap();
+  h.server.send_data_on(id_b, b"still-ok").unwrap();
   h.pump();
   assert_eq!(
     h.client_rx_for(id_b),
@@ -1282,9 +1331,7 @@ fn malformed_response_on_general_client_stream_resets_alone() {
   assert!(no_fin, "a RESET_STREAM is not a FIN");
   assert!(h.client.stream_is_gone(id_a), "reset stream A is freed");
   // Stream B is undisturbed: a trailing server body lands on it end to end.
-  h.server
-    .send_data_on(id_b, bytes::Bytes::from_static(b"still-ok"))
-    .unwrap();
+  h.server.send_data_on(id_b, b"still-ok").unwrap();
   h.pump();
   assert_eq!(
     h.client_rx_for(id_b),
@@ -2157,17 +2204,15 @@ fn send_response_on_condemned_general_stream_is_rejected() {
 }
 
 #[test]
-fn send_data_on_condemned_general_stream_is_rejected() {
-  // `send_data_on` on the condemned stream is rejected too — its guard (`guard_send_on`)
+fn start_data_on_condemned_general_stream_is_rejected() {
+  // `start_data` on the condemned stream is rejected too — its guard (`guard_send_on`)
   // materializes the deferred reset first, so the entry reads as unknown (`Error::Closed`).
-  // The DATA is never enqueued onto a condemned stream.
   let id = StreamId::new(0);
   let mut h = general_server_with_condemned_request(id);
-  let res = h.server.send_data_on(id, bytes::Bytes::from_static(b"x"));
   assert_eq!(
-    res,
+    h.server.start_data(id, 1, false),
     Err(Error::Closed),
-    "send_data_on must be rejected (Closed) on a condemned stream"
+    "start_data must be rejected (Closed) on a condemned stream"
   );
   assert!(
     h.server.stream_is_gone(id),
@@ -2188,8 +2233,8 @@ fn send_data_on_condemned_general_stream_is_rejected() {
 // #1 — a general-stream FIN error (`reset_stream` via `fail_or_reset_stream`) under a FULL
 // transmit ring must NOT drop the `RESET_STREAM`: it is recorded in the bounded retry queue
 // and materializes on a later `poll_transmit` once the ring drains.
-// #2 — a reset PURGES the stream's already-queued `Existing(id)` DATA/FIN, so no stale
-// same-stream transmit precedes the abort (and held bodies are freed).
+// #2 — a reset PURGES the stream's already-queued `Existing(id)` heads and FIN, so no stale
+// same-stream transmit precedes the abort.
 
 #[test]
 fn general_fin_error_reset_not_lost_under_full_tx_ring() {
@@ -2203,7 +2248,7 @@ fn general_fin_error_reset_not_lost_under_full_tx_ring() {
   let id_a = StreamId::new(0);
   h.server.provide_stream(StreamRole::Request, id_a);
   // Stream B: a real general request the client opens and the server observes, so the
-  // server can queue a response + body on it to FILL the ring.
+  // server can queue responses on it to FILL the ring.
   let id_b = StreamId::new(4);
   let get: &[(&str, &str)] = &[
     (":method", "GET"),
@@ -2214,24 +2259,13 @@ fn general_fin_error_reset_not_lost_under_full_tx_ring() {
   h.client.open_request(id_b, get).unwrap();
   h.pump();
   assert_eq!(h.server_request_ids, std::vec![id_b], "B observed");
-  // Drain the ring (setup transmits), then fill it: a final response on B (which also arms
-  // B's server send-state gate) plus DATA on B until the ring is FULL (`WouldBlock`).
+  // Drain the ring (setup transmits), then fill it with interim responses on B.
   while h.server.poll_transmit().is_some() {}
-  h.server
-    .send_response(id_b, &[(":status", "200")][..], true)
-    .expect("final response on B");
-  let mut filled = false;
-  for _ in 0..(super::queue::TX_N + 1) {
-    if h
-      .server
-      .send_data_on(id_b, bytes::Bytes::from_static(b"x"))
-      .is_err()
-    {
-      filled = true;
-      break;
-    }
-  }
-  assert!(filled, "the ring is full after the response + DATA on B");
+  assert_eq!(
+    fill_with_interims(&mut h.server, id_b),
+    super::queue::TX_N,
+    "the ring is full of responses on B"
+  );
   // A FIN before ANY HEADERS on A (`RequestIncomplete`): a stream-scoped reset whose wire
   // enqueue loses to the full ring. The connection survives.
   let _ = h.server.handle_stream_fin(id_a);
@@ -2261,25 +2295,25 @@ fn general_fin_error_reset_not_lost_under_full_tx_ring() {
 }
 
 #[test]
-fn reset_purges_queued_same_stream_data() {
-  // Condemning a stream PURGES its already-queued `Existing(id)` DATA so the RESET_STREAM
-  // supersedes — does not queue behind — the stale bytes. After the reset, `poll_transmit`
-  // yields the abort FIRST (no ordinary same-stream transmit precedes it) and the purged
-  // DATA is gone (its held body freed).
+fn reset_purges_queued_same_stream_octets() {
+  // Condemning a stream PURGES its already-queued `Existing(id)` transmits so the
+  // RESET_STREAM supersedes — does not queue behind — the stale bytes. After the reset,
+  // `poll_transmit` yields the abort FIRST (no ordinary same-stream transmit precedes it)
+  // and what was purged is gone.
   let mut h = Harness::new();
-  let id = h.establish_general_get(StreamId::new(0));
-  // Queue several response-body transmits on the stream WITHOUT pumping, so they sit in the
-  // ring ahead of any reset.
+  let id = h.ask(StreamId::new(0));
+  // Queue several transmits on the stream WITHOUT pumping, so they sit in the ring ahead of
+  // any reset.
   for _ in 0..3 {
     h.server
-      .send_data_on(id, bytes::Bytes::from_static(b"stale-body"))
-      .expect("queue response body");
+      .send_response(id, &INTERIM[..], false)
+      .expect("queue an interim response");
   }
-  // Condemn the stream (a driver-requested per-stream cancel). This purges the queued DATA
+  // Condemn the stream (a driver-requested per-stream cancel). This purges what is queued
   // and enqueues the RESET_STREAM.
   h.server.reset_stream(id, H3Error::RequestRejected.code());
   assert!(h.server.stream_is_gone(id), "the reset stream is freed");
-  // The FIRST transmit polled is the RESET_STREAM — NO `Existing(id)` DATA precedes it.
+  // The FIRST transmit polled is the RESET_STREAM — NO `Existing(id)` transmit precedes it.
   let first = {
     let t = h.server.poll_transmit().expect("a transmit after reset");
     (t.kind(), t.bytes().is_empty())
@@ -2287,12 +2321,12 @@ fn reset_purges_queued_same_stream_data() {
   assert!(
     matches!(first.0, StreamKind::ResetStream { id: rid, code }
       if rid == id && code == H3Error::RequestRejected.code()),
-    "the reset supersedes the queued DATA (it is the first transmit), got {:?}",
+    "the reset supersedes what is queued (it is the first transmit), got {:?}",
     first.0
   );
   assert!(first.1, "a RESET_STREAM carries no bytes");
   // Follow with STOP_SENDING while the peer's sending half is open (RFC 9114 §4.1.1),
-  // then no further transmits: the queued DATA was purged, not reordered behind the abort.
+  // then no further transmits: what was queued is purged, not reordered behind the abort.
   assert_eq!(
     h.server.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::StopSending {
@@ -2303,7 +2337,7 @@ fn reset_purges_queued_same_stream_data() {
   );
   assert!(
     h.server.poll_transmit().is_none(),
-    "the purged same-stream DATA is gone (only the stream abort remained)"
+    "what was purged of the stream is gone (only the abort remained)"
   );
 }
 
@@ -2356,7 +2390,7 @@ fn general_reset_id_late_bytes_are_absorbed_not_uni_classified() {
   // The peer's real control stream is intact: stream B is fully usable end to end, proving
   // control/QPACK state was not corrupted by the absorbed bytes.
   h.server
-    .send_data_on(id_b, bytes::Bytes::from_static(b"still-ok"))
+    .send_data_on(id_b, b"still-ok")
     .expect("server body on the surviving stream B");
   h.pump();
   assert_eq!(
@@ -2393,7 +2427,7 @@ fn general_reset_id_late_fin_is_absorbed_cleanly() {
   );
   // Stream B remains fully usable end to end.
   h.server
-    .send_data_on(id_b, bytes::Bytes::from_static(b"still-ok"))
+    .send_data_on(id_b, b"still-ok")
     .expect("server body on B");
   h.pump();
   assert_eq!(
@@ -2461,7 +2495,7 @@ fn many_reset_ids_first_reset_id_still_absorbed_under_churn() {
   );
   // The live stream still works end to end (control/QPACK uncorrupted).
   h.server
-    .send_data_on(live, bytes::Bytes::from_static(b"survivor"))
+    .send_data_on(live, b"survivor")
     .expect("server body on the surviving live stream");
   h.pump();
   assert_eq!(
@@ -2535,8 +2569,7 @@ fn server_body_before_final_response_is_rejected() {
   assert_eq!(h.server_request_ids, std::vec![id], "request observed");
   // No response sent yet: every server send path is rejected with H3_FRAME_UNEXPECTED.
   assert_eq!(
-    h.server
-      .send_data_on(id, bytes::Bytes::from_static(b"early")),
+    h.server.send_data_on(id, b"early"),
     Err(Error::Protocol(H3Error::FrameUnexpected)),
     "server body before the final response is premature DATA"
   );
@@ -2556,8 +2589,7 @@ fn server_body_before_final_response_is_rejected() {
     .send_response(id, &[(":status", "103")][..], false)
     .expect("interim response");
   assert_eq!(
-    h.server
-      .send_data_on(id, bytes::Bytes::from_static(b"still-early")),
+    h.server.send_data_on(id, b"still-early"),
     Err(Error::Protocol(H3Error::FrameUnexpected)),
     "after an interim-only response the body is still premature"
   );
@@ -2566,7 +2598,7 @@ fn server_body_before_final_response_is_rejected() {
     .send_response(id, &[(":status", "200")][..], true)
     .expect("final response");
   h.server
-    .send_data_on(id, bytes::Bytes::from_static(b"ok-body"))
+    .send_data_on(id, b"ok-body")
     .expect("body after the final response is allowed");
   h.server
     .send_trailers(id, &[("x", "y")][..])
@@ -2593,7 +2625,7 @@ fn client_request_body_before_any_response_is_allowed() {
   h.client.open_request(id, get).unwrap();
   // No response has been received: the client may still send request body, trailers, FIN.
   h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"req-body"))
+    .send_data_on(id, b"req-body")
     .expect("client request body before any response is allowed");
   h.client
     .send_trailers(id, &[("x", "y")][..])
@@ -2623,7 +2655,7 @@ fn general_server_receives_request_body_before_response() {
   // Client opens the request and sends its body — all BEFORE the server has responded.
   h.client.open_request(id, post).expect("open_request");
   h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"req-body"))
+    .send_data_on(id, b"req-body")
     .expect("client request body before any response");
   // Pump: the server observes the request HEADERS, then the request-body DATA — it yields
   // `Frame::Data`, not a premature-DATA error.
@@ -2807,34 +2839,23 @@ fn client_response_body_after_interim_is_still_premature() {
 
 // Reset-delivery LIVENESS: a mandatory pending reset must reach the wire even if the driver
 // stops its `poll_transmit` loop on the first `None`. The hazard: a reset that purges a ring
-// FULL of same-stream DATA tombstones every slot, but tombstones still count against the
+// FULL of one stream's transmits tombstones every slot, but tombstones still count against the
 // ring's `len`, so the reset cannot fit and is re-queued. `poll_transmit` drains the
 // tombstoned capacity FIRST, then retries the reset into it, so the reset materializes in
 // the SAME drain cycle.
 
 #[test]
-fn reset_not_stranded_when_ring_full_of_same_stream_data() {
+fn reset_not_stranded_when_ring_full_of_same_stream_transmits() {
   let mut h = Harness::new();
-  let id = h.establish_general_get(StreamId::new(0));
-  // Drain setup / HEADERS, then FILL the ring entirely with same-stream DATA on `id`.
+  let id = h.ask(StreamId::new(0));
+  // FILL the ring entirely with transmits on `id`.
   while h.server.poll_transmit().is_some() {}
-  let mut queued = 0usize;
-  for _ in 0..(super::queue::TX_N + 1) {
-    if h
-      .server
-      .send_data_on(id, bytes::Bytes::from_static(b"stale"))
-      .is_err()
-    {
-      break;
-    }
-    queued = queued.saturating_add(1);
-  }
   assert_eq!(
-    queued,
+    fill_with_interims(&mut h.server, id),
     super::queue::TX_N,
-    "the ring is full of same-stream DATA"
+    "the ring is full of the stream's transmits"
   );
-  // Condemn the stream: purge tombstones every queued DATA slot, but the abort cannot fit
+  // Condemn the stream: purge tombstones every queued slot, but the abort cannot fit
   // the still-full ring, so it is re-queued (not dropped).
   h.server.reset_stream(id, H3Error::RequestRejected.code());
   assert!(h.server.stream_is_gone(id), "the reset stream is freed");
@@ -2860,22 +2881,13 @@ fn reset_not_stranded_when_ring_full_of_same_stream_data() {
 #[test]
 fn poll_transmit_does_not_strand_reset_returning_none_first() {
   // A sharper form of the liveness invariant: the VERY FIRST `poll_transmit` after a reset
-  // purged a full ring of same-stream DATA must NOT return `None` — it must yield the
+  // purged a full ring of one stream's transmits must NOT return `None` — it must yield the
   // RESET_STREAM (the freed-by-tombstone capacity is visible to the reset retry in the same
   // drain cycle).
   let mut h = Harness::new();
-  let id = h.establish_general_get(StreamId::new(0));
+  let id = h.ask(StreamId::new(0));
   while h.server.poll_transmit().is_some() {}
-  for _ in 0..super::queue::TX_N {
-    h.server
-      .send_data_on(id, bytes::Bytes::from_static(b"stale"))
-      .expect("ring not yet full");
-  }
-  assert_eq!(
-    h.server.send_data_on(id, bytes::Bytes::from_static(b"x")),
-    Err(Error::WouldBlock),
-    "the ring is full"
-  );
+  assert_eq!(fill_with_interims(&mut h.server, id), super::queue::TX_N);
   h.server.reset_stream(id, H3Error::RequestRejected.code());
   let first = h
     .server
@@ -2915,38 +2927,37 @@ fn add_general_get(h: &mut Harness<General>, id: StreamId) -> StreamId {
 #[test]
 fn reset_not_stranded_behind_held_front_transmit() {
   let mut h = Harness::<General>::new();
-  // Two established general streams: A (the held-front stream) and B (the reset target).
-  let id_a = h.establish_general_get(StreamId::new(0));
-  let id_b = add_general_get(&mut h, StreamId::new(4));
-  // Drain setup + HEADERS so the ring holds only the DATA queued below.
+  // Two general streams that wait for their answers: A (the held-front stream) and B (the
+  // reset target).
+  let id_a = h.ask(StreamId::new(0));
+  let id_b = StreamId::new(4);
+  h.client
+    .open_request(id_b, &GET_REQUEST[..])
+    .expect("open_request B");
+  h.pump();
+  assert_eq!(h.server_request_ids, [id_a, id_b]);
   while h.server.poll_transmit().is_some() {}
-  // FILL the ring: A's DATA at the head, then B's DATA in every remaining slot. Polling A
+  // FILL the ring: A's transmit at the head, then B's in every remaining slot. Polling A
   // sets the held front; reset_stream(B) then purges every B slot but the abort cannot fit
   // the (still-full) ring — the held-front strand hazard.
   h.server
-    .send_data_on(id_a, bytes::Bytes::from_static(b"aaaa"))
-    .expect("DATA on A (head)");
-  let mut filled = false;
-  for _ in 0..super::queue::TX_N {
-    if h
-      .server
-      .send_data_on(id_b, bytes::Bytes::from_static(b"bbbb"))
-      .is_err()
-    {
-      filled = true;
-      break;
-    }
-  }
-  assert!(filled, "the ring is full (A at the head, B in the rest)");
+    .send_response(id_a, &INTERIM[..], false)
+    .expect("a response on A (head)");
+  assert_eq!(
+    fill_with_interims(&mut h.server, id_b),
+    super::queue::TX_N - 1,
+    "the ring is full (A at the head, B in the rest)"
+  );
   // Poll A: A's slot is now HELD at the ring front. While a front is held the byte-ring
   // capacity freed by purging B's slots is not reclaimable, so a ring-gated abort could not
   // fit — but the reset control channel is not ring-gated.
-  let first = h.server.poll_transmit().expect("A's DATA").kind();
+  let first = h.server.poll_transmit().expect("A's transmit").kind();
   assert!(
     matches!(first, StreamKind::Existing(rid) if rid == id_a),
-    "the held front is A's DATA, got {first:?}"
+    "the held front is A's, got {first:?}"
   );
-  // Reset B (queued behind the held front, ring full). Purges B's DATA, records the abort.
+  // Reset B (queued behind the held front, ring full). Purges B's transmits, records the
+  // abort.
   h.server.reset_stream(id_b, H3Error::RequestRejected.code());
   assert!(h.server.stream_is_gone(id_b), "B is freed");
   // Drive the driver's poll loop, STOPPING on the first `None` (no `consume_transmit`: the
@@ -3123,13 +3134,12 @@ fn server_sends_after_finish_are_rejected() {
   let id = h.establish_general_get(StreamId::new(0));
   // A body then the FIN are legal after the final response.
   h.server
-    .send_data_on(id, bytes::Bytes::from_static(b"body"))
+    .send_data_on(id, b"body")
     .expect("body after final response");
   h.server.finish(id).expect("finish closes the send half");
   // Everything after the FIN is rejected.
   assert_eq!(
-    h.server
-      .send_data_on(id, bytes::Bytes::from_static(b"more")),
+    h.server.send_data_on(id, b"more"),
     Err(Error::Protocol(H3Error::FrameUnexpected)),
     "body after finish is rejected"
   );
@@ -3167,7 +3177,7 @@ fn client_sends_after_finish_are_rejected_but_body_before_response_ok() {
   h.client.open_request(id, post).unwrap();
   // Body + trailers before any response: allowed (no regression).
   h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"req-body"))
+    .send_data_on(id, b"req-body")
     .expect("client body before any response is allowed");
   h.client
     .send_trailers(id, &[("x", "y")][..])
@@ -3176,8 +3186,7 @@ fn client_sends_after_finish_are_rejected_but_body_before_response_ok() {
   h.client.finish(id).expect("client finish");
   // After the client's own finish, further client sends are rejected.
   assert_eq!(
-    h.client
-      .send_data_on(id, bytes::Bytes::from_static(b"late")),
+    h.client.send_data_on(id, b"late"),
     Err(Error::Protocol(H3Error::FrameUnexpected)),
     "client body after its own finish is rejected"
   );
@@ -3191,7 +3200,7 @@ fn client_sends_after_finish_are_rejected_but_body_before_response_ok() {
 
 // ── a trailing section CLOSES the send state for further body / trailers. The per-stream
 // send FSM moves to `TrailersSent` on a successful `send_trailers`, so a following
-// `send_data_on` (DATA after trailers) or a second `send_trailers` (a second trailing
+// `start_data` (DATA after trailers) or a second `send_trailers` (a second trailing
 // section) is rejected — only the FIN may follow (RFC 9114 §4.1).
 
 #[test]
@@ -3201,14 +3210,13 @@ fn send_trailers_then_data_is_rejected() {
   let mut h = Harness::new();
   let id = h.establish_general_get(StreamId::new(0));
   h.server
-    .send_data_on(id, bytes::Bytes::from_static(b"body"))
+    .send_data_on(id, b"body")
     .expect("body after the final response is allowed");
   h.server
     .send_trailers(id, &[("x-checksum", "abc")][..])
     .expect("a single trailing section after the body is allowed");
   assert_eq!(
-    h.server
-      .send_data_on(id, bytes::Bytes::from_static(b"after-trailers")),
+    h.server.send_data_on(id, b"after-trailers"),
     Err(Error::Protocol(H3Error::FrameUnexpected)),
     "DATA after the trailing section is rejected"
   );
@@ -3221,7 +3229,7 @@ fn send_trailers_then_trailers_is_rejected() {
   let mut h = Harness::new();
   let id = h.establish_general_get(StreamId::new(0));
   h.server
-    .send_data_on(id, bytes::Bytes::from_static(b"body"))
+    .send_data_on(id, b"body")
     .expect("body after the final response is allowed");
   h.server
     .send_trailers(id, &[("x-checksum", "abc")][..])
@@ -3259,14 +3267,13 @@ fn client_trailers_then_body_is_rejected() {
   ];
   h.client.open_request(id, post).unwrap();
   h.client
-    .send_data_on(id, bytes::Bytes::from_static(b"req-body"))
+    .send_data_on(id, b"req-body")
     .expect("client request body is allowed");
   h.client
     .send_trailers(id, &[("x-checksum", "abc")][..])
     .expect("client request trailers are allowed");
   assert_eq!(
-    h.client
-      .send_data_on(id, bytes::Bytes::from_static(b"more-body")),
+    h.client.send_data_on(id, b"more-body"),
     Err(Error::Protocol(H3Error::FrameUnexpected)),
     "client body after its own trailers is rejected"
   );
@@ -3335,8 +3342,7 @@ fn send_response_interim_status_with_last_true_is_rejected() {
   // The contradiction did not arm the body gate: a body is still premature (the stream
   // never reached the final-response state).
   assert_eq!(
-    h.server
-      .send_data_on(id, bytes::Bytes::from_static(b"early")),
+    h.server.send_data_on(id, b"early"),
     Err(Error::Protocol(H3Error::FrameUnexpected)),
     "no body after a rejected (contradictory) interim response"
   );
@@ -3392,8 +3398,7 @@ fn interims_with_consistent_last_then_final_accepted() {
     .expect("interim 103 accepted");
   // Body before the final is still premature even after interims.
   assert_eq!(
-    h.server
-      .send_data_on(id, bytes::Bytes::from_static(b"early")),
+    h.server.send_data_on(id, b"early"),
     Err(Error::Protocol(H3Error::FrameUnexpected)),
     "body after interims but before the final is premature"
   );
@@ -3401,17 +3406,17 @@ fn interims_with_consistent_last_then_final_accepted() {
     .send_response(id, &[(":status", "200")][..], true)
     .expect("final 200 accepted");
   h.server
-    .send_data_on(id, bytes::Bytes::from_static(b"ok"))
+    .send_data_on(id, b"ok")
     .expect("body after the final response is allowed");
   assert!(!h.server.is_failed(), "the connection stays live");
 }
 
 #[test]
-fn send_data_before_established_errors() {
+fn start_data_before_established_errors() {
   // A fresh client (only `start`ed, no CONNECT exchange) cannot send tunnel DATA.
   let mut h = Harness::new();
   h.client.start().unwrap();
-  assert!(h.client.send_data(b"x").is_err());
+  assert_eq!(h.client.start_data(1), Err(Error::Closed));
 }
 
 #[test]
@@ -3469,7 +3474,7 @@ fn close_enqueues_fin_transmit() {
   assert!(t.bytes().is_empty());
   assert!(matches!(t.kind(), StreamKind::Existing(_)));
   // After close, further sends error.
-  assert!(h.client.send_data(b"x").is_err());
+  assert_eq!(h.client.start_data(1), Err(Error::Closed));
 }
 
 #[test]
@@ -3481,12 +3486,9 @@ fn close_under_transmit_backpressure_eventually_emits_fin() {
   let mut h = Harness::new();
   h.run_until_established();
   let req_id = h.request_id.expect("request id assigned");
-  // Fill the transmit ring completely (the ring holds TX_N slots).
-  for _ in 0..super::queue::TX_N {
-    h.client.send_data(b"x").expect("ring not yet full");
-  }
-  // The ring is now full; the next send would block.
-  assert_eq!(h.client.send_data(b"x"), Err(Error::WouldBlock));
+  fill_ring(&mut h.client, req_id);
+  // A body has to wait for the octets in front of it.
+  assert_eq!(h.client.start_data(1), Err(Error::WouldBlock));
   // Close under this backpressure: the FIN cannot be enqueued right now.
   h.client.close();
   // Drain via repeated poll_transmit; a fin:true transmit on the request stream
@@ -3550,7 +3552,7 @@ fn reset_enqueues_reset_event_and_closes() {
   h.client.handle_stream_reset(req_id, 0x010c);
   let ev = h.client.poll_event().expect("reset event");
   assert!(matches!(ev, Event::Reset(0x010c)));
-  assert!(h.client.send_data(b"x").is_err());
+  assert_eq!(h.client.start_data(1), Err(Error::Closed));
 }
 
 #[test]
@@ -3574,41 +3576,12 @@ fn data_split_across_transmits_reassembles() {
 }
 
 #[test]
-fn send_data_body_larger_than_slot_is_zero_copy_not_an_error() {
-  // The DATA body is held zero-copy in the refcounted `DataBuf`, so only the small
-  // frame header is bounded by a transmit slot: a body larger than `TX_CAP` is sent as
-  // a vectored transmit whose body segment is the whole payload.
-  let mut h = Harness::new();
-  h.run_until_established();
-  let big = std::vec![7u8; super::queue::TX_CAP + 1];
-  h.client
-    .send_data(&big)
-    .expect("an over-slot body is held zero-copy");
-  let t = h.client.poll_transmit().expect("vectored DATA transmit");
-  let segs = t.segments();
-  assert_eq!(segs.len(), 2, "DATA is vectored: [header, body]");
-  assert_eq!(
-    segs[1].len(),
-    big.len(),
-    "body segment is the whole payload"
-  );
-  assert!(segs[1].iter().all(|&b| b == 7));
-}
-
-#[test]
 fn filling_transmit_queue_returns_would_block() {
   let mut h = Harness::new();
-  h.run_until_established();
-  // After establishment the client's transmit ring is drained; fill it without
-  // draining. The ring holds TX_N slots, so by TX_N + 1 enqueues it is full.
-  let mut last = Ok(());
-  for _ in 0..(super::queue::TX_N + 1) {
-    last = h.client.send_data(b"x");
-    if last.is_err() {
-      break;
-    }
-  }
-  assert_eq!(last, Err(Error::WouldBlock));
+  let id = h.ask(StreamId::new(0));
+  // The ring is drained; fill it without draining. It holds TX_N slots, and the call after
+  // the last of them is `WouldBlock`.
+  assert_eq!(fill_with_interims(&mut h.server, id), super::queue::TX_N);
 }
 
 #[test]
@@ -5368,9 +5341,7 @@ fn send_trailers_with_malformed_section_is_rejected() {
     let mut h = Harness::new();
     let id = h.establish_general_get(StreamId::new(0));
     // A body precedes the trailers (the client send half is `RequestSent` throughout).
-    h.client
-      .send_data_on(id, bytes::Bytes::from_static(b"x"))
-      .expect("client body");
+    h.client.send_data_on(id, b"x").expect("client body");
     while h.client.poll_transmit().is_some() {}
 
     assert_eq!(
@@ -6105,17 +6076,17 @@ fn reset_is_idempotent_single_event() {
     None,
     "a repeated reset must not enqueue a second Reset event"
   );
-  assert!(h.client.send_data(b"x").is_err(), "still terminal");
+  assert_eq!(h.client.start_data(1), Err(Error::Closed), "still terminal");
 }
 
 #[test]
 fn out_of_order_calls_do_not_panic() {
   // Audit: no public method panics when called out of order. Exercise the
-  // degenerate orderings the guard matrix must tolerate: send_data before
+  // degenerate orderings the guard matrix must tolerate: start_data before
   // established, close before start, double close, FIN/reset on unknown ids, and
   // accept_with on a fresh server.
   let mut c = Connection::<Client>::new(Limits::new());
-  assert!(c.send_data(b"x").is_err(), "send before established");
+  assert!(c.start_data(1).is_err(), "send before established");
   c.close(); // close before start
   c.close(); // close twice
   let _ = c.handle_stream_fin(StreamId::new(123)); // FIN on an unknown id
@@ -6136,7 +6107,7 @@ fn provide_stream_second_request_id_coexists_and_keeps_the_tunnel_slot() {
   // A request stream is NO LONGER write-once-singular (the multi-stream core): a
   // SECOND request id gets its OWN store entry rather than failing the connection,
   // and `request_id` — the single CONNECT tunnel-slot pointer — keeps naming the
-  // FIRST id (so send_data / close / accept_with still target the original tunnel).
+  // FIRST id (so start_data / close / accept_with still target the original tunnel).
   // Re-providing the SAME (Request, id) is an idempotent no-op (the entry is kept).
   let mut c = Connection::<Client>::new(Limits::new());
   let id1 = StreamId::new(4);
@@ -6233,7 +6204,7 @@ fn close_before_provide_request_still_binds_first_id() {
 #[test]
 fn request_mid_frame_fin_is_terminal_and_signals_once() {
   // A request stream ending mid-frame enqueues ConnError(FrameError) AND
-  // makes the connection terminal, so a previously-ready `open_with` / `send_data`
+  // makes the connection terminal, so a previously-ready `open_with` / `start_data`
   // now returns Closed. A second fatal FIN must not enqueue a duplicate event.
   let mut c = client_after_peer_settings(&[0x08, 0x01]);
   let id = StreamId::new(0);
@@ -6264,9 +6235,9 @@ fn request_mid_frame_fin_is_terminal_and_signals_once() {
     "open_with after a fatal request FIN must be Closed"
   );
   assert_eq!(
-    c.send_data(b"x"),
+    c.start_data(1),
     Err(Error::Closed),
-    "send_data after a fatal request FIN must be Closed"
+    "start_data after a fatal request FIN must be Closed"
   );
   // A second fatal FIN must NOT enqueue a duplicate ConnError.
   let _ = c.handle_stream_fin(id);
@@ -6281,10 +6252,10 @@ fn request_mid_frame_fin_is_terminal_and_signals_once() {
 fn critical_stream_fin_is_terminal_and_signals_once() {
   // A critical (control) stream closing enqueues ConnError(ClosedCriticalStream)
   // AND makes the connection terminal, so an
-  // established tunnel's `send_data` now returns Closed. A second fatal FIN must
+  // established tunnel's `start_data` now returns Closed. A second fatal FIN must
   // not enqueue a duplicate event.
   //
-  // Drive a server to Established (so send_data would otherwise succeed), then FIN
+  // Drive a server to Established (so start_data would otherwise succeed), then FIN
   // the peer's inbound control stream (id 2, registered by the SETTINGS feed).
   let mut s = server_request_registered_no_peer_settings();
   let mut sc = [0u8; 128];
@@ -6299,9 +6270,8 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
   s.accept_with(&RESPONSE[..]).expect("accept_with succeeds");
   assert!(s.is_established());
   assert_eq!(s.poll_event(), Some(Event::Established));
-  s.send_data(b"ok")
-    .expect("send_data works while established");
   drain_transmits(&mut s);
+  s.start_data(2).expect("start_data works while established");
   assert!(!s.is_terminal(), "healthy before the critical-stream FIN");
   // FIN the inbound control stream: a closed critical stream.
   let _ = s.handle_stream_fin(StreamId::new(2));
@@ -6315,9 +6285,9 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
     "a critical-stream FIN makes the connection terminal"
   );
   assert_eq!(
-    s.send_data(b"x"),
+    s.start_data(1),
     Err(Error::Closed),
-    "send_data after a critical-stream FIN must be Closed"
+    "start_data after a critical-stream FIN must be Closed"
   );
   // A second critical-stream FIN must NOT enqueue a duplicate event.
   let _ = s.handle_stream_fin(StreamId::new(2));
@@ -6663,12 +6633,11 @@ fn lazy_second_headers_routes_through_fail_and_makes_terminal() {
   // A SECOND HEADERS frame on the established CONNECT tunnel is forbidden per
   // RFC 9114 §4.4 → H3_FRAME_UNEXPECTED surfaced LAZILY by `Frames::next`.
   // Routing through centralized `fail` makes the connection terminal, enqueues
-  // exactly one ConnError(FrameUnexpected), and makes `send_data` return Closed.
+  // exactly one ConnError(FrameUnexpected), and makes `start_data` return Closed.
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
   // The tunnel is Open: a send works right up until the fatal frame.
-  c.send_data(b"pre").expect("send_data works while Open");
-  drain_transmits(&mut c);
+  c.start_data(3).expect("start_data works while Open");
   let second = request_headers_frame(&RESPONSE[..]);
   let mut sc = std::vec![0u8; 512];
   {
@@ -6687,9 +6656,9 @@ fn lazy_second_headers_routes_through_fail_and_makes_terminal() {
     "a lazy fatal error makes the connection terminal"
   );
   assert_eq!(
-    c.send_data(b"post"),
+    c.start_data(4),
     Err(Error::Closed),
-    "send_data after a lazy fatal error must be Closed"
+    "start_data after a lazy fatal error must be Closed"
   );
   assert_eq!(
     c.poll_event(),
@@ -6706,7 +6675,7 @@ fn lazy_qpack_error_routes_through_fail_and_makes_terminal() {
   // pull) and must route through `fail`. The malformed FIRST HEADERS fails before
   // establishing, so the connection was `Handshaking`; the load-bearing assertions
   // are that it is now `Failed` (terminal — NOT merely un-established) with exactly
-  // one ConnError(QpackDecompressionFailed), and that `send_data` returns Closed
+  // one ConnError(QpackDecompressionFailed), and that `start_data` returns Closed
   // afterwards.
   let mut c = client_after_peer_settings(&[0x08, 0x01]);
   c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
@@ -6740,9 +6709,9 @@ fn lazy_qpack_error_routes_through_fail_and_makes_terminal() {
     "a lazy QPACK error makes the connection terminal (not merely un-established)"
   );
   assert_eq!(
-    c.send_data(b"post"),
+    c.start_data(4),
     Err(Error::Closed),
-    "send_data after a lazy QPACK error must be Closed"
+    "start_data after a lazy QPACK error must be Closed"
   );
   assert_eq!(
     c.poll_event(),
@@ -6816,9 +6785,9 @@ fn lazy_fatal_then_second_next_yields_no_trailing_data_frames_next_is_fused() {
     "the lazy fatal error makes the connection terminal"
   );
   assert_eq!(
-    c.send_data(b"post"),
+    c.start_data(4),
     Err(Error::Closed),
-    "send_data after the fused fatal error must be Closed"
+    "start_data after the fused fatal error must be Closed"
   );
   assert_eq!(
     c.poll_event(),
@@ -6938,9 +6907,9 @@ fn undrained_request_frames_drop_validates_trailing_forbidden_headers_server() {
     "accept_with after the drop-drain failure must be Closed"
   );
   assert_eq!(
-    s.send_data(b"x"),
+    s.start_data(1),
     Err(Error::Closed),
-    "send_data after the drop-drain failure must be Closed"
+    "start_data after the drop-drain failure must be Closed"
   );
   // Exactly one ConnError(MessageError) — the malformed bodyless trailers — is observable.
   assert_eq!(
@@ -6990,9 +6959,9 @@ fn undrained_request_frames_drop_validates_trailing_forbidden_frame_client() {
     "the trailing malformed trailers made the connection terminal on drop"
   );
   assert_eq!(
-    c.send_data(b"x"),
+    c.start_data(1),
     Err(Error::Closed),
-    "send_data after the drop-drain failure must be Closed"
+    "start_data after the drop-drain failure must be Closed"
   );
   // The fail transition clears the pending queue, so the `Established` queued by the
   // pulled response is DISCARDED — the connection is terminal-priority and
@@ -7074,10 +7043,7 @@ fn fail_cancels_a_deferred_close_fin() {
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
   // Fill the transmit ring so a subsequent close cannot enqueue its FIN now.
-  for _ in 0..super::queue::TX_N {
-    c.send_data(b"x").expect("ring not yet full");
-  }
-  assert_eq!(c.send_data(b"x"), Err(Error::WouldBlock), "ring is full");
+  fill_ring(&mut c, req_id);
   // Close under backpressure: the FIN is deferred (close_pending set).
   c.close();
   assert!(c.is_terminal(), "close enters Closing");
@@ -7126,10 +7092,7 @@ fn fail_via_lazy_error_cancels_a_deferred_close_fin() {
   // a malformed bodyless trailers section (a lazy `MessageError`), not a mid-frame FIN.
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
-  for _ in 0..super::queue::TX_N {
-    c.send_data(b"x").expect("ring not yet full");
-  }
-  assert_eq!(c.send_data(b"x"), Err(Error::WouldBlock), "ring is full");
+  fill_ring(&mut c, req_id);
   c.close(); // FIN deferred (close_pending set), phase Closing
   assert!(c.is_terminal());
   assert!(
@@ -7266,20 +7229,17 @@ fn open_with_before_start_enqueues_no_request_transmit() {
 }
 
 #[test]
-fn send_data_before_start_enqueues_no_data_transmit() {
-  // `send_data` before `start` must NOT enqueue a DATA frame ahead of our SETTINGS;
+fn start_data_before_start_is_closed() {
+  // `start_data` before `start` must NOT let a DATA frame go ahead of our SETTINGS;
   // it returns Closed.
   let mut c = Connection::<Client>::new(Limits::new());
   assert!(!c.is_started());
   assert_eq!(
-    c.send_data(b"x"),
+    c.start_data(1),
     Err(Error::Closed),
-    "send_data before start is a terminal usage error"
+    "start_data before start is a terminal usage error"
   );
-  assert!(
-    c.poll_transmit().is_none(),
-    "no DATA transmit may be enqueued before start"
-  );
+  assert!(c.poll_transmit().is_none(), "and nothing is queued");
 }
 
 #[test]
@@ -7328,18 +7288,18 @@ fn phase_progresses_created_handshaking_open_then_closing() {
 }
 
 #[test]
-fn send_data_in_handshaking_is_closed() {
-  // send_data's single guard is `phase == Open`. In Handshaking (started, peer
+fn start_data_in_handshaking_is_closed() {
+  // `start_data` wants `phase == Open`. In Handshaking (started, peer
   // SETTINGS in, request even bound — but the CONNECT exchange not yet complete)
-  // it must still be Closed, never enqueuing a DATA frame ahead of establishment.
+  // it must still be Closed, never letting a DATA frame go ahead of establishment.
   let mut c = client_after_peer_settings(&[0x08, 0x01]);
   c.provide_stream(StreamRole::Request, StreamId::new(0));
   c.open_with(&CONNECT_REQUEST[..]).expect("request enqueued");
   assert!(c.is_started() && !c.is_established(), "still Handshaking");
   assert_eq!(
-    c.send_data(b"x"),
+    c.start_data(1),
     Err(Error::Closed),
-    "send_data before Open must be Closed"
+    "start_data before Open must be Closed"
   );
   assert!(
     c.poll_transmit()
@@ -7477,10 +7437,7 @@ fn drain_on_drop_in_closing_with_forbidden_frame_fails_supersedes_close() {
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
   // Fill the transmit ring so the FIN cannot be enqueued immediately.
-  for _ in 0..super::queue::TX_N {
-    c.send_data(b"x").expect("ring not yet full");
-  }
-  assert_eq!(c.send_data(b"x"), Err(Error::WouldBlock), "ring is full");
+  fill_ring(&mut c, req_id);
   // Call close(): phase → Closing, close_pending is armed (FIN deferred).
   c.close();
   assert!(
@@ -7543,10 +7500,7 @@ fn drain_on_drop_in_closing_with_no_forbidden_frame_stays_closing() {
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
   // Fill the transmit ring so the FIN is deferred.
-  for _ in 0..super::queue::TX_N {
-    c.send_data(b"x").expect("ring not yet full");
-  }
-  assert_eq!(c.send_data(b"x"), Err(Error::WouldBlock), "ring is full");
+  fill_ring(&mut c, req_id);
   c.close();
   assert!(c.phase.is_closing(), "phase is Closing after close()");
   assert!(c.close_pending, "close_pending is armed");
@@ -9255,27 +9209,27 @@ fn terminal_conn_error_supersedes_a_previously_queued_peer_closed() {
 // ── poll_transmit is inert once Failed (no stale outbound bytes) ────────
 
 #[test]
-fn poll_transmit_is_inert_once_failed_and_drops_queued_data() {
-  // A DATA transmit queued while Open must NOT be written after a no-return fatal
-  // path makes the connection terminal. Establish the tunnel, `send_data` to queue a
-  // DATA transmit (do NOT poll it), then FIN the peer's inbound control stream (a
-  // no-return fatal path). `poll_transmit` must now yield None — the stale DATA is
-  // suppressed — and `poll_event` yields the terminal ConnError; the queued DATA must
+fn poll_transmit_is_inert_once_failed_and_drops_what_is_queued() {
+  // A transmit queued while Open must NOT be written after a no-return fatal
+  // path makes the connection terminal. Establish the tunnel, queue octets on its stream
+  // (do NOT poll them), then FIN the peer's inbound control stream (a
+  // no-return fatal path). `poll_transmit` must now yield None — the stale octets are
+  // suppressed — and `poll_event` yields the terminal ConnError; what is queued must
   // not drain from the tx ring on a terminal connection.
   let req_id = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(req_id);
-  // Queue a DATA transmit while Open, but do NOT poll it yet.
-  c.send_data(b"stale").expect("send_data works while Open");
+  // Queue transmits while Open, but do NOT poll them yet.
+  fill_ring(&mut c, req_id);
   // Fail via a no-return fatal path: FIN the inbound control stream (id 3).
   let _ = c.handle_stream_fin(StreamId::new(3));
   assert!(
     c.phase.is_failed(),
     "the critical-stream FIN makes it Failed"
   );
-  // poll_transmit is inert on a Failed connection: the queued DATA is NOT written.
+  // poll_transmit is inert on a Failed connection: what is queued is NOT written.
   assert!(
     c.poll_transmit().is_none(),
-    "a Failed connection emits no transmit (the stale DATA is suppressed)"
+    "a Failed connection emits no transmit (the stale octets are suppressed)"
   );
   // The terminal ConnError is the connection's last observable signal.
   assert_eq!(
@@ -9907,7 +9861,7 @@ fn client_requests_racing_a_goaway() {
     std::vec![below, at],
     "the GOAWAY purges no request already committed"
   );
-  c.send_data_on(below, bytes::Bytes::from_static(b"body"))
+  c.start_data(below, 4, false)
     .expect("below the limit, the request continues");
   c.handle_stream_reset(at, H3Error::RequestRejected.code());
   assert!(c.stream_is_gone(at), "the rejected request is freed");
@@ -9932,15 +9886,7 @@ fn goaway_on_an_open_tunnel_keeps_it_open_and_close_unchanged() {
     c.is_established(),
     "GOAWAY by itself does not close a connection"
   );
-  c.send_data(b"still flowing")
-    .expect("the accepted tunnel keeps sending");
-  let mut data = 0usize;
-  while let Some(t) = c.poll_transmit() {
-    if t.kind() == StreamKind::Existing(tunnel) && !t.fin() {
-      data += 1;
-    }
-  }
-  assert_eq!(data, 1, "the DATA went out on the tunnel");
+  c.start_data(13).expect("the accepted tunnel keeps sending");
   c.close();
   assert!(c.is_terminal(), "close() enters Closing as before");
   let mut fins = 0usize;
@@ -9952,7 +9898,7 @@ fn goaway_on_an_open_tunnel_keeps_it_open_and_close_unchanged() {
   assert_eq!(fins, 1, "close() sends exactly one FIN");
   c.close();
   assert!(c.poll_transmit().is_none(), "a second close() is a no-op");
-  assert_eq!(c.send_data(b"late"), Err(Error::Closed));
+  assert_eq!(c.start_data(4), Err(Error::Closed));
   // A lower GOAWAY arriving while Closing is still parsed.
   assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
   assert_eq!(c.peer_goaway(), Some(0));
@@ -10132,7 +10078,7 @@ fn server_goaway_keeps_the_accepted_tunnel_and_its_close() {
   // GOAWAY(4) leaves it to establish, carry DATA and close exactly as before — one
   // FIN, `Closing`, the send paths `Closed` — while a second request stream at 4 is
   // rejected.
-  let mut s = Connection::<Server>::new(Limits::new());
+  let mut s = Driven::<Server>::new(Limits::new());
   let control = start_and_open_setup(&mut s, 7);
   assert_eq!(
     feed_control(&mut s, &peer_control_settings(&[0x08, 0x01])),
@@ -10150,6 +10096,7 @@ fn server_goaway_keeps_the_accepted_tunnel_and_its_close() {
   s.close();
   let mut resets = Vec::new();
   let mut goaways = 0usize;
+  let mut payloads = 0usize;
   let mut tunnel_fins = 0usize;
   while let Some(t) = s.poll_transmit() {
     match t.kind() {
@@ -10163,6 +10110,7 @@ fn server_goaway_keeps_the_accepted_tunnel_and_its_close() {
         goaways += 1;
       }
       StreamKind::Existing(id) if id == tunnel && t.fin() => tunnel_fins += 1,
+      StreamKind::Existing(id) if id == tunnel && t.bytes().ends_with(b"tunnel") => payloads += 1,
       _ => {}
     }
   }
@@ -10171,9 +10119,10 @@ fn server_goaway_keeps_the_accepted_tunnel_and_its_close() {
     std::vec![(StreamId::new(4), H3Error::RequestRejected.code())]
   );
   assert_eq!(goaways, 1);
+  assert_eq!(payloads, 1);
   assert_eq!(tunnel_fins, 1, "close() sends exactly one FIN, as before");
   assert!(s.is_terminal(), "close() enters Closing, as before");
-  assert_eq!(s.send_data(b"late"), Err(Error::Closed));
+  assert_eq!(s.start_data(4), Err(Error::Closed));
   assert_eq!(s.poll_event(), Some(Event::Established));
   assert_eq!(s.poll_event(), None, "a rejection raises no event");
 }
@@ -10189,7 +10138,8 @@ fn client_opens_no_request_after_its_own_goaway() {
     Err(Error::GoingAway)
   );
   assert!(c.stream_is_gone(StreamId::new(4)), "nothing was registered");
-  c.send_data_on(StreamId::new(0), bytes::Bytes::from_static(b"body"))
+  drain_transmits(&mut c);
+  c.start_data(StreamId::new(0), 4, false)
     .expect("the request opened before the GOAWAY continues");
 }
 
@@ -10341,7 +10291,7 @@ fn server_goaway_reaches_the_client_end_to_end() {
     .send_response(accepted, &RESPONSE[..], true)
     .expect("the accepted request is answered");
   h.server
-    .send_data_on(accepted, bytes::Bytes::from_static(b"done"))
+    .send_data_on(accepted, b"done")
     .expect("its body flows");
   h.pump();
   assert_eq!(h.client_rx_for(accepted), b"done");
@@ -10392,7 +10342,7 @@ fn server_sends_no_goaway_once_request_stream_ids_are_spent() {
 
 #[test]
 fn a_pending_goaway_goes_out_once_purged_slots_free_the_ring() {
-  // The ring is full of one accepted stream's response, so `goaway()` defers its
+  // The ring is full of one accepted stream's responses, so `goaway()` defers its
   // frame; the stream is then reset, which purges every slot. Those slots still count
   // until the head passes them, so the retry must reclaim them first: otherwise it
   // finds no room, the poll after it empties the ring, and `poll_transmit` reports
@@ -10408,17 +10358,7 @@ fn a_pending_goaway_goes_out_once_purged_slots_free_the_ring() {
     let mut frames = s.handle_stream(id, &get, &mut sc).expect("request HEADERS");
     while frames.next().expect("request frame").is_some() {}
   }
-  s.send_response(id, &RESPONSE[..], true)
-    .expect("final response");
-  while s
-    .send_data_on(id, bytes::Bytes::from_static(b"body"))
-    .is_ok()
-  {}
-  assert_eq!(
-    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
-    Err(Error::WouldBlock),
-    "the ring is full"
-  );
+  assert_eq!(fill_with_interims(&mut s, id), super::queue::TX_N);
   assert_eq!(s.goaway(), Ok(Some(4)), "deferred: no room for the frame");
   s.reset_stream(id, 0x010c);
   let first = s.poll_transmit().map(|t| t.kind());
@@ -10591,14 +10531,6 @@ fn a_rejected_request_is_aborted_in_both_directions() {
 
 // ── GOAWAY scheduling, withdrawal and signal-cleanup tests ──────────────────────
 
-fn transmit_all_bytes(t: &Transmit<'_>) -> Vec<u8> {
-  let mut out = Vec::new();
-  for seg in t.segments() {
-    out.extend_from_slice(seg);
-  }
-  out
-}
-
 /// A General-mode server past setup and peer SETTINGS, with request stream 0
 /// accepted, its GET request observed, and its 200 response HEADERS already drained.
 /// Returns `(server, control_out_id, accepted_stream_id)`.
@@ -10689,18 +10621,18 @@ fn goaway_preserves_a_zero_progress_connect_request_once_stream_is_allocated() {
 }
 
 #[test]
-fn rejection_signal_with_zero_consume_does_not_duplicate_written_data() {
-  // Fully write a response DATA frame using implicit acknowledgment, then
+fn rejection_signal_with_zero_consume_does_not_duplicate_what_is_written() {
+  // Fully write a response's trailers using implicit acknowledgment, then
   // reject a late request, poll its `ResetStream` and `StopSending`, and report
-  // `consume_transmit(0)` for the empty signal. The DATA frame must already have been
-  // reclaimed before the rejection signal returned, so it is never re-emitted.
+  // `consume_transmit(0)` for the empty signal. The trailers must already have been
+  // reclaimed before the rejection signal returned, so they are never re-emitted.
   let (mut s, _control, accepted) = server_ready_for_response_data();
   assert_eq!(s.goaway(), Ok(Some(4)));
   assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"payload"))
-    .expect("queue response DATA");
+  s.send_trailers(accepted, &TRAILERS[..])
+    .expect("queue the trailers");
   {
-    let t = s.poll_transmit().expect("response DATA");
+    let t = s.poll_transmit().expect("the trailers");
     assert_eq!(t.kind(), StreamKind::Existing(accepted));
   }
   // Implicit acknowledgment: driver wrote all bytes without calling consume_transmit.
@@ -10724,15 +10656,18 @@ fn rejection_signal_with_zero_consume_does_not_duplicate_written_data() {
   s.consume_transmit(0);
   assert!(
     s.poll_transmit().is_none(),
-    "zero-byte consume on StopSending must not re-yield already-written DATA"
+    "zero-byte consume on StopSending must not re-yield what is written already"
   );
 
-  // Sibling: a partially written DATA frame stays intact across rejection signals whose
+  // Sibling: a partially written transmit stays intact across rejection signals whose
   // driver calls `consume_transmit(0)`.
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"hello world"))
-    .expect("queue second DATA");
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  s.send_trailers(accepted, &TRAILERS[..])
+    .expect("queue the trailers");
   let total = {
-    let t = s.poll_transmit().expect("second DATA");
+    let t = s.poll_transmit().expect("the trailers");
     assert_eq!(t.kind(), StreamKind::Existing(accepted));
     t.len()
   };
@@ -10756,19 +10691,19 @@ fn rejection_signal_with_zero_consume_does_not_duplicate_written_data() {
   );
   s.consume_transmit(0);
   {
-    let t = s.poll_transmit().expect("remaining DATA resumes");
+    let t = s.poll_transmit().expect("the remainder resumes");
     assert_eq!(t.kind(), StreamKind::Existing(accepted));
     assert_eq!(t.len(), total - 3, "exact unwritten remainder");
   }
   assert!(s.poll_transmit().is_none());
 
-  // Sibling: implicit-ack DATA followed by a stalled GOAWAY (`consume_transmit(0)` on
-  // GOAWAY) must not rewind the already-written DATA frame either.
+  // Sibling: implicit-ack trailers followed by a stalled GOAWAY (`consume_transmit(0)` on
+  // GOAWAY) must not rewind the already-written trailers either.
   let (mut s, control, accepted) = server_ready_for_response_data();
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"once"))
-    .expect("queue DATA");
+  s.send_trailers(accepted, &TRAILERS[..])
+    .expect("queue the trailers");
   {
-    let t = s.poll_transmit().expect("DATA");
+    let t = s.poll_transmit().expect("the trailers");
     assert_eq!(t.kind(), StreamKind::Existing(accepted));
   }
   assert_eq!(s.goaway(), Ok(Some(4)));
@@ -10779,32 +10714,35 @@ fn rejection_signal_with_zero_consume_does_not_duplicate_written_data() {
   }
   s.consume_transmit(0);
   {
-    let t = s.poll_transmit().expect("GOAWAY retried, not DATA");
+    let t = s.poll_transmit().expect("GOAWAY retried, not the trailers");
     assert_eq!(t.kind(), StreamKind::Existing(control));
     assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
   }
-  assert!(s.poll_transmit().is_none(), "DATA was never duplicated");
+  assert!(
+    s.poll_transmit().is_none(),
+    "the trailers were never duplicated"
+  );
 }
 
 #[test]
 fn flow_controlled_response_does_not_delay_goaway() {
   // An accepted response exhausts its QUIC stream credit (`consume_transmit(0)`),
-  // keeping its DATA at the head of the byte ring. `goaway()` must still reach the
-  // control stream on the next poll, and the blocked DATA resumes afterwards.
+  // keeping its trailers at the head of the byte ring. `goaway()` must still reach the
+  // control stream on the next poll, and the blocked trailers resume afterwards.
   let (mut s, control, accepted) = server_ready_for_response_data();
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"blocked response"))
-    .expect("queue DATA");
-  let expected_data = {
-    let t = s.poll_transmit().expect("initial DATA offer");
+  s.send_trailers(accepted, &TRAILERS[..])
+    .expect("queue the trailers");
+  let expected = {
+    let t = s.poll_transmit().expect("initial offer");
     assert_eq!(t.kind(), StreamKind::Existing(accepted));
-    transmit_all_bytes(&t)
+    t.bytes().to_vec()
   };
   s.consume_transmit(0);
   assert_eq!(s.goaway(), Ok(Some(4)));
   {
     let t = s
       .poll_transmit()
-      .expect("GOAWAY scheduled independently of blocked DATA");
+      .expect("GOAWAY scheduled independently of the blocked trailers");
     assert_eq!(t.kind(), StreamKind::Existing(control));
     assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
     assert!(!t.fin());
@@ -10812,17 +10750,17 @@ fn flow_controlled_response_does_not_delay_goaway() {
   {
     let t = s
       .poll_transmit()
-      .expect("blocked DATA resumes after GOAWAY");
+      .expect("the blocked trailers resume after GOAWAY");
     assert_eq!(t.kind(), StreamKind::Existing(accepted));
-    assert_eq!(transmit_all_bytes(&t), expected_data);
+    assert_eq!(t.bytes(), expected);
   }
   assert!(s.poll_transmit().is_none());
 }
 
 #[test]
 fn flow_controlled_client_request_does_not_delay_goaway() {
-  // Client-role counterpart of `flow_controlled_response_does_not_delay_goaway`: a
-  // flow-controlled request body on stream 0 cannot delay the client's GOAWAY(0) on its
+  // Client-role counterpart of `flow_controlled_response_does_not_delay_goaway`:
+  // flow-controlled trailers on stream 0 cannot delay the client's GOAWAY(0) on its
   // control stream.
   let mut c = Connection::<Client, General>::new(Limits::new());
   let control = start_and_open_setup(&mut c, 2);
@@ -10830,12 +10768,12 @@ fn flow_controlled_client_request_does_not_delay_goaway() {
   let req = StreamId::new(0);
   c.open_request(req, &GET_REQUEST[..]).expect("open request");
   assert_eq!(drain_transmits(&mut c), 1, "request HEADERS drained");
-  c.send_data_on(req, bytes::Bytes::from_static(b"blocked upload"))
-    .expect("queue request DATA");
-  let expected_data = {
-    let t = c.poll_transmit().expect("request DATA");
+  c.send_trailers(req, &TRAILERS[..])
+    .expect("queue the trailers");
+  let expected = {
+    let t = c.poll_transmit().expect("the trailers");
     assert_eq!(t.kind(), StreamKind::Existing(req));
-    transmit_all_bytes(&t)
+    t.bytes().to_vec()
   };
   c.consume_transmit(0);
   assert_eq!(c.goaway(), Ok(Some(0)));
@@ -10847,9 +10785,9 @@ fn flow_controlled_client_request_does_not_delay_goaway() {
     assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
   }
   {
-    let t = c.poll_transmit().expect("blocked request DATA resumes");
+    let t = c.poll_transmit().expect("the blocked trailers resume");
     assert_eq!(t.kind(), StreamKind::Existing(req));
-    assert_eq!(transmit_all_bytes(&t), expected_data);
+    assert_eq!(t.bytes(), expected);
   }
   assert!(c.poll_transmit().is_none());
 }
@@ -10936,8 +10874,8 @@ fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
 
   // Part B: partial writes on GOAWAY itself resume cleanly without resending written bytes.
   let (mut s, control, accepted) = server_ready_for_response_data();
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"after"))
-    .expect("queue DATA");
+  s.send_trailers(accepted, &TRAILERS[..])
+    .expect("queue the trailers");
   assert_eq!(s.goaway(), Ok(Some(4)));
   {
     let t = s.poll_transmit().expect("GOAWAY first offer");
@@ -10951,7 +10889,9 @@ fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
     assert_eq!(t.bytes(), &[0x01, 0x04]);
   }
   {
-    let t = s.poll_transmit().expect("DATA follows completed GOAWAY");
+    let t = s
+      .poll_transmit()
+      .expect("the trailers follow the completed GOAWAY");
     assert_eq!(t.kind(), StreamKind::Existing(accepted));
   }
   assert!(s.poll_transmit().is_none());
@@ -10959,8 +10899,8 @@ fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
   // Part C: if the control stream itself stalls (`consume_transmit(0)` on GOAWAY),
   // a writable response stream still gets a turn, then GOAWAY retries.
   let (mut s, control, accepted) = server_ready_for_response_data();
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"writable"))
-    .expect("queue DATA");
+  s.send_trailers(accepted, &TRAILERS[..])
+    .expect("queue the trailers");
   assert_eq!(s.goaway(), Ok(Some(4)));
   {
     let t = s.poll_transmit().expect("GOAWAY first offer");
@@ -10983,26 +10923,26 @@ fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
 }
 
 #[test]
-fn best_effort_rejections_do_not_starve_goaway_or_accepted_data() {
+fn best_effort_rejections_do_not_starve_goaway_or_an_accepted_response() {
   // With GOAWAY and an accepted response queued, a continuous arrival of
   // late requests (each adding ResetStream + StopSending) must not starve GOAWAY or
   // the accepted response.
   let (mut s, control, accepted) = server_ready_for_response_data();
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"must progress"))
-    .expect("queue accepted DATA");
+  s.send_trailers(accepted, &TRAILERS[..])
+    .expect("queue the trailers");
   assert_eq!(s.goaway(), Ok(Some(4)));
   let mut next_late = 4u64;
   s.provide_stream(StreamRole::Request, StreamId::new(next_late));
   next_late += 4;
 
   let mut saw_goaway_at = None;
-  let mut saw_data_at = None;
+  let mut saw_response_at = None;
   for step in 1..=8usize {
     let kind = s.poll_transmit().expect("work remains").kind();
     if kind == StreamKind::Existing(control) && saw_goaway_at.is_none() {
       saw_goaway_at = Some(step);
-    } else if kind == StreamKind::Existing(accepted) && saw_data_at.is_none() {
-      saw_data_at = Some(step);
+    } else if kind == StreamKind::Existing(accepted) && saw_response_at.is_none() {
+      saw_response_at = Some(step);
     }
     if step.is_multiple_of(2) {
       // Feed another late request as each rejection pair drains.
@@ -11016,9 +10956,9 @@ fn best_effort_rejections_do_not_starve_goaway_or_accepted_data() {
     "GOAWAY gets a turn right after the first rejection pair"
   );
   assert_eq!(
-    saw_data_at,
+    saw_response_at,
     Some(6),
-    "accepted response DATA gets a turn despite ongoing late requests"
+    "the accepted response gets a turn despite ongoing late requests"
   );
 }
 
@@ -12396,7 +12336,7 @@ fn qpack_stream_cancellation_survives_goaway_and_rejects_invalid_decoder_instruc
   assert!(!s.is_failed());
   assert_eq!(s.poll_event(), None);
   // Accepted lower-ID stream 0 continues and finishes cleanly.
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"ok"))
+  s.send_trailers(accepted, &TRAILERS[..])
     .expect("accepted stream still writable");
   s.finish(accepted).expect("finish accepted stream");
   assert_eq!(drain_transmits(&mut s), 2);
@@ -12626,23 +12566,23 @@ fn tunnel_reset_after_peer_reset_emits_only_reset_stream() {
 
 #[test]
 fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
-  // When a General client's upload is still open (or has queued upload DATA/FIN) and the
+  // When a General client's upload is still open (or has queued trailers or a FIN) and the
   // server resets the response stream with `H3_REQUEST_REJECTED` (e.g. during GOAWAY
-  // when a required abort displaced `STOP_SENDING`), the client must purge queued upload
-  // DATA and emit `RESET_STREAM(H3_REQUEST_CANCELLED)` without `STOP_SENDING` so the
+  // when a required abort displaced `STOP_SENDING`), the client must purge what the upload
+  // has queued and emit `RESET_STREAM(H3_REQUEST_CANCELLED)` without `STOP_SENDING` so the
   // upload terminates cleanly without blocking sibling streams.
   let s0 = StreamId::new(0);
   let s4 = StreamId::new(4);
 
-  // Case 1: unfinished upload with queued DATA + sibling stream DATA queued behind it.
+  // Case 1: unfinished upload with queued trailers + a sibling's queued behind them.
   let mut c = general_client_after_peer_settings();
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
   c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
   assert_eq!(drain_transmits(&mut c), 2);
-  c.send_data_on(s4, bytes::Bytes::from_static(b"rejected-upload"))
-    .expect("queue s4 upload");
-  c.send_data_on(s0, bytes::Bytes::from_static(b"sibling-upload"))
-    .expect("queue s0 upload");
+  c.send_trailers(s4, &TRAILERS[..])
+    .expect("queue s4 trailers");
+  c.send_trailers(s0, &TRAILERS[..])
+    .expect("queue s0 trailers");
   c.handle_stream_reset(s4, H3Error::RequestRejected.code());
   assert!(c.stream_is_gone(s4));
   assert!(!c.stream_is_gone(s0));
@@ -12661,7 +12601,7 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::Existing(s0)),
-    "purged s4 upload DATA must not transmit or block sibling s0"
+    "purged s4 trailers must not transmit or block sibling s0"
   );
   assert!(c.poll_transmit().is_none());
 
@@ -12682,8 +12622,7 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   let mut c = general_client_after_peer_settings();
   c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
   assert_eq!(drain_transmits(&mut c), 1);
-  c.send_data_on(s4, bytes::Bytes::from_static(b"queued-body"))
-    .expect("queue body");
+  c.send_trailers(s4, &TRAILERS[..]).expect("queue trailers");
   c.finish(s4).expect("queue fin");
   c.handle_stream_reset(s4, H3Error::RequestRejected.code());
   assert!(c.stream_is_gone(s4));
@@ -12714,13 +12653,10 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     c.open_request(id, &GET_REQUEST[..]).expect("open");
     assert_eq!(drain_transmits(&mut c), 1);
   }
-  c.send_data_on(
-    rejected_ids[5],
-    bytes::Bytes::from_static(b"overflow-upload"),
-  )
-  .expect("queue overflow upload");
-  c.send_data_on(s0, bytes::Bytes::from_static(b"surviving-sibling"))
-    .expect("queue sibling upload");
+  c.send_trailers(rejected_ids[5], &TRAILERS[..])
+    .expect("queue overflow trailers");
+  c.send_trailers(s0, &TRAILERS[..])
+    .expect("queue sibling trailers");
   assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
   for id in rejected_ids {
     c.handle_stream_reset(id, H3Error::RequestRejected.code());
@@ -12739,10 +12675,7 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
       id.get()
     );
   }
-  assert_eq!(
-    c.send_data_on(overflow, bytes::Bytes::from_static(b"late")),
-    Err(Error::Closed)
-  );
+  assert_eq!(c.start_data(overflow, 4, false), Err(Error::Closed));
   assert_eq!(c.finish(overflow), Err(Error::Closed));
   assert_eq!(
     c.open_request(overflow, &GET_REQUEST[..]),
@@ -12772,7 +12705,7 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     1,
     "draining frees every parked slot, leaving only surviving s0"
   );
-  assert!(sibling_seen, "surviving sibling s0 DATA must transmit");
+  assert!(sibling_seen, "surviving sibling s0 must transmit");
   for id in rejected_ids {
     assert!(c.stream_is_gone(id), "stream {} retired", id.get());
   }
@@ -12799,20 +12732,19 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     "explicitly completed held FIN must not schedule RESET_STREAM"
   );
 
-  // Completed DATA at ring front followed by an unpolled FIN STILL cancels the upload.
+  // Completed trailers at ring front followed by an unpolled FIN STILL cancel the upload.
   let mut c = general_client_after_peer_settings();
   c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
   assert_eq!(drain_transmits(&mut c), 1);
-  c.send_data_on(s4, bytes::Bytes::from_static(b"body"))
-    .expect("queue body");
+  c.send_trailers(s4, &TRAILERS[..]).expect("queue trailers");
   c.finish(s4).expect("queue fin");
-  let data_len = {
-    let t = c.poll_transmit().expect("DATA offered");
+  let len = {
+    let t = c.poll_transmit().expect("trailers offered");
     assert_eq!(t.kind(), StreamKind::Existing(s4));
     assert!(!t.fin());
     t.len()
   };
-  c.consume_transmit(data_len);
+  c.consume_transmit(len);
   c.handle_stream_reset(s4, H3Error::RequestRejected.code());
   assert!(c.stream_is_gone(s4));
   assert_eq!(
@@ -12937,8 +12869,8 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   let s0 = StreamId::new(0);
   let s4 = StreamId::new(4);
 
-  // Case A: client stops upload with `H3_NO_ERROR` (0x0100) while response DATA is
-  // partially written and FIN is queued -> preserve remaining DATA and FIN (no reset).
+  // Case A: client stops upload with `H3_NO_ERROR` (0x0100) while the response's trailers
+  // are partially written and FIN is queued -> preserve the rest and FIN (no reset).
   let mut s = general_server_handshaking_with_peer_settings();
   s.provide_stream(StreamRole::Request, s0);
   {
@@ -12947,15 +12879,14 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   }
   s.send_response(s0, &RESPONSE[..], true)
     .expect("send response");
-  s.send_data_on(s0, bytes::Bytes::from_static(b"early-response"))
-    .expect("queue data");
+  s.send_trailers(s0, &TRAILERS[..]).expect("queue trailers");
   s.finish(s0).expect("queue fin");
   assert_eq!(
     s.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::Existing(s0))
   );
-  let data_len = {
-    let t = s.poll_transmit().expect("DATA");
+  let len = {
+    let t = s.poll_transmit().expect("trailers");
     assert_eq!(t.kind(), StreamKind::Existing(s0));
     assert!(!t.fin());
     t.len()
@@ -12967,9 +12898,9 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     "Closed response retires on H3_NO_ERROR"
   );
   {
-    let t = s.poll_transmit().expect("remaining response DATA");
+    let t = s.poll_transmit().expect("the rest of the trailers");
     assert_eq!(t.kind(), StreamKind::Existing(s0));
-    assert_eq!(t.len(), data_len - 2);
+    assert_eq!(t.len(), len - 2);
     assert!(!t.fin());
   }
   {
@@ -12996,12 +12927,14 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     "entry retained while response half is open"
   );
   let _ = s.handle_stream_fin(s0);
-  s.send_data_on(s0, bytes::Bytes::from_static(b"tail"))
+  s.start_data(s0, 4, false)
     .expect("response body still allowed");
+  s.send_trailers(s0, &TRAILERS[..])
+    .expect("and its trailers");
   s.finish(s0).expect("finish allowed and retires stream");
   assert!(s.stream_is_gone(s0));
   {
-    let t = s.poll_transmit().expect("tail DATA");
+    let t = s.poll_transmit().expect("trailers");
     assert_eq!(t.kind(), StreamKind::Existing(s0));
     assert!(!t.fin());
   }
@@ -13012,8 +12945,8 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   }
   assert!(s.poll_transmit().is_none());
 
-  // Case C: client aborts with `H3_REQUEST_CANCELLED` while response DATA is partially
-  // written and FIN is queued -> purge remaining DATA+FIN and emit response-side
+  // Case C: client aborts with `H3_REQUEST_CANCELLED` while the response's trailers are
+  // partially written and FIN is queued -> purge what remains and emit response-side
   // `RESET_STREAM(H3_REQUEST_CANCELLED)` without blocking sibling stream `s0`.
   let mut s = general_server_handshaking_with_peer_settings();
   for id in [s0, s4] {
@@ -13026,13 +12959,13 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
       .expect("send response");
   }
   assert_eq!(drain_transmits(&mut s), 2);
-  s.send_data_on(s4, bytes::Bytes::from_static(b"aborted-response"))
-    .expect("queue s4 data");
+  s.send_trailers(s4, &TRAILERS[..])
+    .expect("queue s4 trailers");
   s.finish(s4).expect("queue s4 fin");
-  s.send_data_on(s0, bytes::Bytes::from_static(b"sibling-response"))
-    .expect("queue s0 data");
+  s.send_trailers(s0, &TRAILERS[..])
+    .expect("queue s0 trailers");
   {
-    let t = s.poll_transmit().expect("s4 DATA");
+    let t = s.poll_transmit().expect("s4 trailers");
     assert_eq!(t.kind(), StreamKind::Existing(s4));
   }
   s.consume_transmit(2);
@@ -13073,10 +13006,10 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
       .expect("send response");
     assert_eq!(drain_transmits(&mut s), 1);
   }
-  s.send_data_on(aborted[5], bytes::Bytes::from_static(b"aborted-tail"))
-    .expect("queue aborted tail");
-  s.send_data_on(s0, bytes::Bytes::from_static(b"sibling-ok"))
-    .expect("queue sibling");
+  s.send_trailers(aborted[5], &TRAILERS[..])
+    .expect("queue aborted trailers");
+  s.send_trailers(s0, &TRAILERS[..])
+    .expect("queue sibling trailers");
   for id in aborted {
     s.handle_stream_reset(id, H3Error::RequestCancelled.code());
     assert!(
@@ -13106,8 +13039,8 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   // Case E: reserved/GREASE, unknown, server-only (including unsolicited
   // `H3_REQUEST_REJECTED`, `H3_REQUEST_INCOMPLETE`, `H3_VERSION_FALLBACK`), CONNECT-only
   // (`H3_CONNECT_ERROR`), and connection-only framing/control/QPACK reset codes are all
-  // equivalent to `H3_NO_ERROR` per RFC 9114 §§4.1.1, 8–8.1 and must preserve queued
-  // response DATA and FIN identically to literal 0x0100.
+  // equivalent to `H3_NO_ERROR` per RFC 9114 §§4.1.1, 8–8.1 and must preserve what the
+  // response has queued identically to literal 0x0100.
   for code in [
     0x21u64,
     0x40,
@@ -13129,15 +13062,14 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     }
     s.send_response(s0, &RESPONSE[..], true)
       .expect("send response");
-    s.send_data_on(s0, bytes::Bytes::from_static(b"early-response"))
-      .expect("queue data");
+    s.send_trailers(s0, &TRAILERS[..]).expect("queue trailers");
     s.finish(s0).expect("queue fin");
     assert_eq!(
       s.poll_transmit().map(|t| t.kind()),
       Some(StreamKind::Existing(s0))
     );
-    let data_len = {
-      let t = s.poll_transmit().expect("DATA");
+    let len = {
+      let t = s.poll_transmit().expect("trailers");
       assert_eq!(t.kind(), StreamKind::Existing(s0));
       assert!(!t.fin());
       t.len()
@@ -13146,9 +13078,9 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     s.handle_stream_reset(s0, code);
     assert!(s.stream_is_gone(s0));
     {
-      let t = s.poll_transmit().expect("remaining response DATA");
+      let t = s.poll_transmit().expect("the rest of the trailers");
       assert_eq!(t.kind(), StreamKind::Existing(s0));
-      assert_eq!(t.len(), data_len - 2);
+      assert_eq!(t.len(), len - 2);
       assert!(!t.fin());
     }
     {
@@ -13287,9 +13219,9 @@ fn open_with_returns_would_block_while_goaway_withdrawal_is_deferred() {
 }
 
 #[test]
-fn required_resets_and_peer_cancels_do_not_starve_goaway_or_sibling_data() {
+fn required_resets_and_peer_cancels_do_not_starve_goaway_or_a_sibling() {
   // Sustained peer cancellations and inline required resets (plus a queued best-effort
-  // GOAWAY rejection) must yield a turn to ready GOAWAY and sibling response DATA after
+  // GOAWAY rejection) must yield a turn to ready GOAWAY and a sibling's response after
   // `RESET_SIGNAL_BURST` signals, without letting best-effort rejections steal the
   // yielded turn or breaking FIFO / 1:1 alternation.
   let (mut s, control, accepted) = server_ready_for_response_data();
@@ -13313,8 +13245,8 @@ fn required_resets_and_peer_cancels_do_not_starve_goaway_or_sibling_data() {
       .expect("final response");
     assert_eq!(drain_transmits(&mut s), 1);
   }
-  s.send_data_on(accepted, bytes::Bytes::from_static(b"must progress"))
-    .expect("queue sibling DATA");
+  s.send_trailers(accepted, &TRAILERS[..])
+    .expect("queue the sibling's trailers");
   assert_eq!(s.goaway(), Ok(Some(28)));
   let late = StreamId::new(28);
   s.provide_stream(StreamRole::Request, late);
@@ -13372,7 +13304,7 @@ fn required_resets_and_peer_cancels_do_not_starve_goaway_or_sibling_data() {
       ),
       (6, StreamKind::Existing(accepted)),
     ],
-    "GOAWAY must emit at step 3 and sibling DATA at step 6 despite ongoing required resets"
+    "GOAWAY must emit at step 3 and the sibling at step 6 despite ongoing required resets"
   );
   let mut tail = Vec::new();
   while let Some(t) = s.poll_transmit() {
@@ -13545,8 +13477,7 @@ fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
     c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
     assert_eq!(drain_transmits(&mut c), 2);
     c.finish(s4).expect("finish s4");
-    c.send_data_on(s0, bytes::Bytes::from_static(b"sibling"))
-      .expect("queue s0");
+    c.send_trailers(s0, &TRAILERS[..]).expect("queue s0");
     {
       let t = c.poll_transmit().expect("FIN offered");
       assert_eq!(t.kind(), StreamKind::Existing(s4));
@@ -13573,11 +13504,10 @@ fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
   c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
   assert_eq!(drain_transmits(&mut c), 2);
-  c.send_data_on(s0, bytes::Bytes::from_static(b"sibling"))
-    .expect("queue s0");
+  c.send_trailers(s0, &TRAILERS[..]).expect("queue s0");
   c.finish(s4).expect("queue s4 FIN behind s0");
   {
-    let t = c.poll_transmit().expect("s0 DATA offered");
+    let t = c.poll_transmit().expect("s0 offered");
     assert_eq!(t.kind(), StreamKind::Existing(s0));
   }
   c.handle_stream_reset(s4, H3Error::RequestRejected.code());
@@ -13947,7 +13877,7 @@ fn send_response_on_a_peer_reset_or_spent_stream_is_closed() {
   // sends our own RESET_STREAM, and after that it is gone: the id is spent. In neither
   // state can the stream take a response, so `send_response` is `Closed`, not the
   // `WouldBlock` that tells a driver to pump and retry, which it would do forever.
-  // `send_data_on` and `finish` agree in both states.
+  // `start_data` and `finish` agree in both states.
   let id = StreamId::new(0);
   let get = request_headers_frame(&GET_REQUEST[..]);
   let mut scratch = [0u8; 512];
@@ -13968,11 +13898,7 @@ fn send_response_on_a_peer_reset_or_spent_stream_is_closed() {
     Err(Error::Closed),
     "parked"
   );
-  assert_eq!(
-    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
-    Err(Error::Closed),
-    "parked"
-  );
+  assert_eq!(s.start_data(id, 4, false), Err(Error::Closed), "parked");
   assert_eq!(s.finish(id), Err(Error::Closed), "parked");
   assert_eq!(
     s.poll_transmit().map(|t| t.kind()),
@@ -13987,11 +13913,7 @@ fn send_response_on_a_peer_reset_or_spent_stream_is_closed() {
     Err(Error::Closed),
     "spent"
   );
-  assert_eq!(
-    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
-    Err(Error::Closed),
-    "spent"
-  );
+  assert_eq!(s.start_data(id, 4, false), Err(Error::Closed), "spent");
   assert_eq!(s.finish(id), Err(Error::Closed), "spent");
   assert!(s.poll_transmit().is_none());
   assert_eq!(s.poll_event(), None);
@@ -14063,12 +13985,11 @@ fn general_server_unobserved_idle_h3_no_error_and_client_h3_no_error_both_cancel
   assert!(!s.is_failed());
 
   // Boundary 2: a General CLIENT is excluded from server-only H3_NO_ERROR preservation —
-  // receiving H3_NO_ERROR purges queued upload DATA and cancels the unfinished send half.
+  // receiving H3_NO_ERROR purges what the upload has queued and cancels its send half.
   let mut c = general_client_after_peer_settings();
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
   assert_eq!(drain_transmits(&mut c), 1);
-  c.send_data_on(s0, bytes::Bytes::from_static(b"upload"))
-    .expect("queue upload");
+  c.send_trailers(s0, &TRAILERS[..]).expect("queue trailers");
   c.handle_stream_reset(s0, 0x0100);
   assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
@@ -16734,9 +16655,7 @@ fn h3_connect_ip_capsule_fallback_over_data_stream() {
   let c3 = encode_datagram_capsule(&p_ip[..n_ip], &mut tmp).unwrap();
   stream_payload.extend_from_slice(&tmp[..c3]);
 
-  h.server
-    .send_data_on(s0, crate::backend::copy_from_slice(&stream_payload))
-    .unwrap();
+  h.server.send_data_on(s0, &stream_payload).unwrap();
   h.pump();
 
   // Client decodes capsules from the received DATA bytes chunk-by-chunk (1 byte at a time).
@@ -16983,21 +16902,24 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
   server
     .send_response(push_sid, PUSH_RESPONSE_200, true)
     .unwrap();
-  server
-    .send_data_on(push_sid, crate::backend::copy_from_slice(b"console.log(1)"))
-    .unwrap();
+  let mut push_wire = Vec::new();
+  while let Some(tx) = server.poll_transmit() {
+    assert_eq!(tx.kind(), StreamKind::Existing(push_sid));
+    push_wire.extend_from_slice(tx.bytes());
+  }
+  let body = b"console.log(1)";
+  let start = server.start_data(push_sid, body.len(), false).unwrap();
+  push_wire.extend_from_slice(start.header());
+  push_wire.extend_from_slice(body);
   server.send_trailers(push_sid, PUSH_TRAILERS).unwrap();
   server.finish(push_sid).unwrap();
   // Push binding stays alive until queued FIN is actually consumed/flushed to QUIC.
   assert_eq!(server.push_id_of(push_sid), Some(0));
 
-  let mut push_wire = Vec::new();
   let mut saw_fin = false;
   while let Some(tx) = server.poll_transmit() {
     assert_eq!(tx.kind(), StreamKind::Existing(push_sid));
-    for seg in tx.segments() {
-      push_wire.extend_from_slice(seg);
-    }
+    push_wire.extend_from_slice(tx.bytes());
     if tx.fin() {
       saw_fin = true;
     }
@@ -17046,7 +16968,7 @@ fn server_push_end_to_end_promise_and_stream_with_trailers_and_chunking() {
 
   // Client cannot send on inbound push stream.
   assert_eq!(
-    client.send_data_on(push_sid, crate::backend::copy_from_slice(b"nope")),
+    client.start_data(push_sid, 4, false),
     Err(Error::Protocol(H3Error::FrameUnexpected))
   );
 
@@ -17101,15 +17023,11 @@ fn server_push_cancel_both_directions_emits_correct_quic_abort_frames() {
     .unwrap();
   let mut open_wire = Vec::new();
   while let Some(tx) = server.poll_transmit() {
-    for seg in tx.segments() {
-      open_wire.extend_from_slice(seg);
-    }
+    open_wire.extend_from_slice(tx.bytes());
   }
-  // Queue another DATA chunk + FIN on server that must be purged upon CANCEL_PUSH
+  // Queue trailers + FIN on server that must be purged upon CANCEL_PUSH
   // even after finish() was called (an unsent FIN stays cancellable).
-  server
-    .send_data_on(push_sid, crate::backend::copy_from_slice(b"discard-me"))
-    .unwrap();
+  server.send_trailers(push_sid, PUSH_TRAILERS).unwrap();
   server.finish(push_sid).unwrap();
 
   // Client receives push stream preamble + 200 HEADERS before PUSH_PROMISE.
@@ -17663,9 +17581,7 @@ fn server_push_orphan_withdrawal_post_goaway_dup_fin_before_promise_and_event_co
   s2.finish(push_sid).unwrap();
   let mut push_wire = Vec::new();
   while let Some(tx) = s2.poll_transmit() {
-    for seg in tx.segments() {
-      push_wire.extend_from_slice(seg);
-    }
+    push_wire.extend_from_slice(tx.bytes());
   }
   // Deliver push stream + FIN to client BEFORE poll_event() AND BEFORE PUSH_PROMISE(0).
   {
@@ -17959,10 +17875,7 @@ fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
       while let Some(tx) = client.poll_transmit() {
         moved = true;
         if let StreamKind::Existing(sid) = tx.kind() {
-          let mut buf = Vec::new();
-          for seg in tx.segments() {
-            buf.extend_from_slice(seg);
-          }
+          let buf = tx.bytes().to_vec();
           if !buf.is_empty() {
             let mut frames = server.handle_stream(sid, &buf, sc).unwrap();
             while let Some(frame) = frames.next().unwrap() {
@@ -17977,10 +17890,7 @@ fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
       while let Some(tx) = server.poll_transmit() {
         moved = true;
         if let StreamKind::Existing(sid) = tx.kind() {
-          let mut buf = Vec::new();
-          for seg in tx.segments() {
-            buf.extend_from_slice(seg);
-          }
+          let buf = tx.bytes().to_vec();
           if !buf.is_empty() {
             let mut frames = client.handle_stream(sid, &buf, sc).unwrap();
             while let Some(frame) = frames.next().unwrap() {
@@ -18030,10 +17940,7 @@ fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
   let mut req0_len = 0usize;
   while let Some(tx) = client.poll_transmit() {
     if let StreamKind::Existing(sid) = tx.kind() {
-      let mut buf = Vec::new();
-      for seg in tx.segments() {
-        buf.extend_from_slice(seg);
-      }
+      let buf = tx.bytes().to_vec();
       if sid == c_enc && req0_len == 0 {
         saw_enc_first = true;
       }
@@ -18078,10 +17985,7 @@ fn qpack_dynamic_connection_end_to_end_insert_reuse_and_acks() {
   let mut req4_len = 0usize;
   while let Some(tx) = client.poll_transmit() {
     if let StreamKind::Existing(sid) = tx.kind() {
-      let mut buf = Vec::new();
-      for seg in tx.segments() {
-        buf.extend_from_slice(seg);
-      }
+      let buf = tx.bytes().to_vec();
       if sid == s4 {
         req4_len = buf.len();
       }
@@ -18157,24 +18061,22 @@ fn qpack_dynamic_blocked_stream_unblocks_replays_data_fin_and_enforces_limit() {
     ("x-reorder-header", "value-reordered"),
   ];
   client.open_request(s0, req).unwrap();
-  client
-    .send_data_on(s0, crate::backend::copy_from_slice(b"body-bytes"))
-    .unwrap();
-  client.finish(s0).unwrap();
 
   let mut held_enc = Vec::new();
   let mut s0_wire = Vec::new();
   while let Some(tx) = client.poll_transmit() {
     if let StreamKind::Existing(sid) = tx.kind() {
-      for seg in tx.segments() {
-        if sid == c_enc {
-          held_enc.extend_from_slice(seg);
-        } else if sid == s0 {
-          s0_wire.extend_from_slice(seg);
-        }
+      if sid == c_enc {
+        held_enc.extend_from_slice(tx.bytes());
+      } else if sid == s0 {
+        s0_wire.extend_from_slice(tx.bytes());
       }
     }
   }
+  let body = b"body-bytes";
+  let start = client.start_data(s0, body.len(), true).unwrap();
+  s0_wire.extend_from_slice(start.header());
+  s0_wire.extend_from_slice(body);
   assert!(!held_enc.is_empty());
   assert!(!s0_wire.is_empty());
 
@@ -18371,10 +18273,7 @@ fn qpack_dynamic_goaway_promise_rollback_and_fair_stall_scheduling() {
   client.open_request(s0, &GET_REQUEST[..]).unwrap();
   while let Some(tx) = client.poll_transmit() {
     if let StreamKind::Existing(sid) = tx.kind() {
-      let mut b = Vec::new();
-      for seg in tx.segments() {
-        b.extend_from_slice(seg);
-      }
+      let b = tx.bytes().to_vec();
       let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
       while let Some(frame) = f.next().unwrap() {
         if let Frame::Request(mut hs) = frame {
@@ -18416,10 +18315,7 @@ fn qpack_dynamic_goaway_promise_rollback_and_fair_stall_scheduling() {
   let mut saw_promise = false;
   while let Some(tx) = server.poll_transmit() {
     if let StreamKind::Existing(sid) = tx.kind() {
-      let mut b = Vec::new();
-      for seg in tx.segments() {
-        b.extend_from_slice(seg);
-      }
+      let b = tx.bytes().to_vec();
       let mut f = client.handle_stream(sid, &b, &mut sc).unwrap();
       while let Some(frame) = f.next().unwrap() {
         match frame {
@@ -18469,10 +18365,7 @@ fn qpack_dynamic_goaway_promise_rollback_and_fair_stall_scheduling() {
   client.open_request(s4, dyn_req).unwrap();
   while let Some(tx) = client.poll_transmit() {
     if let StreamKind::Existing(sid) = tx.kind() {
-      let mut b = Vec::new();
-      for seg in tx.segments() {
-        b.extend_from_slice(seg);
-      }
+      let b = tx.bytes().to_vec();
       let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
       while let Some(frame) = f.next().unwrap() {
         if let Frame::Request(mut hs) = frame {
@@ -19209,13 +19102,11 @@ fn qpack_dynamic_purge_completion_deferred_fin_push_leak_and_fairness() {
       assert!(matches!(f.next().unwrap(), Some(Frame::Request(_))));
       assert!(f.next().unwrap().is_none());
     }
-    // Queue response HEADERS + DATA on s0 in TxRing; drain QpackEncOut first so
+    // Queue response HEADERS + trailers on s0 in TxRing; drain QpackEncOut first so
     // only TxRing (s0) competes with continuous QpackDecOut (stream 11) feedback!
     let resp: &[(&str, &str)] = &[(":status", "200")];
     svr.send_response(s0, resp, true).unwrap();
-    svr
-      .send_data_on(s0, crate::backend::copy_from_slice(b"app-payload"))
-      .unwrap();
+    svr.send_trailers(s0, &TRAILERS[..]).unwrap();
     // Set decoder capacity on peer encoder stream (stream 6).
     let mut init_cap = Vec::new();
     qpack::push_set_capacity(&mut init_cap, 4096).unwrap();
@@ -21270,8 +21161,7 @@ fn content_length_exceptions_head_204_304_and_accepted_connect() {
       )
       .unwrap();
     assert_eq!(
-      h.server
-        .send_data_on(s0, crate::backend::copy_from_slice(b"x")),
+      h.server.send_data_on(s0, b"x"),
       Err(Error::Protocol(H3Error::MessageError))
     );
     h.server.send_trailers(s0, &[("x-tr", "ok")][..]).unwrap();
@@ -21324,8 +21214,7 @@ fn content_length_exceptions_head_204_304_and_accepted_connect() {
         .unwrap();
     }
     assert_eq!(
-      h.server
-        .send_data_on(s0, crate::backend::copy_from_slice(b"a")),
+      h.server.send_data_on(s0, b"a"),
       Err(Error::Protocol(H3Error::MessageError))
     );
     assert_eq!(
@@ -21384,9 +21273,7 @@ fn content_length_exceptions_head_204_304_and_accepted_connect() {
     h.server
       .send_response(s0, &[(":status", "200")][..], true)
       .unwrap();
-    h.server
-      .send_data_on(s0, crate::backend::copy_from_slice(b"tunnel-payload-bytes"))
-      .unwrap();
+    h.server.send_data_on(s0, b"tunnel-payload-bytes").unwrap();
     h.pump();
     assert!(!h.client.is_failed());
     assert!(!h.server.is_failed());
@@ -21522,12 +21409,10 @@ fn drop_path_and_qpack_blocked_stream_enforce_content_length() {
     let mut hdr_wire = Vec::new();
     while let Some(tx) = client.poll_transmit() {
       if let StreamKind::Existing(id) = tx.kind() {
-        for seg in tx.segments() {
-          if id == c_enc {
-            held_enc.extend_from_slice(seg);
-          } else if id == sid {
-            hdr_wire.extend_from_slice(seg);
-          }
+        if id == c_enc {
+          held_enc.extend_from_slice(tx.bytes());
+        } else if id == sid {
+          hdr_wire.extend_from_slice(tx.bytes());
         }
       }
     }
@@ -21653,12 +21538,9 @@ fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses(
       ][..],
     )
     .unwrap();
-  h.client
-    .send_data_on(s0, crate::backend::copy_from_slice(b"abc"))
-    .unwrap();
+  h.client.send_data_on(s0, b"abc").unwrap();
   assert_eq!(
-    h.client
-      .send_data_on(s0, crate::backend::copy_from_slice(b"def")),
+    h.client.send_data_on(s0, b"def"),
     Err(Error::Protocol(H3Error::MessageError))
   );
   assert_eq!(
@@ -21670,9 +21552,7 @@ fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses(
     Err(Error::Protocol(H3Error::MessageError))
   );
   // Sending exact remaining 2 bytes succeeds, outbound CL in trailers refused, clean trailers + finish succeed.
-  h.client
-    .send_data_on(s0, crate::backend::copy_from_slice(b"de"))
-    .unwrap();
+  h.client.send_data_on(s0, b"de").unwrap();
   assert_eq!(
     h.client.send_trailers(s0, &[("content-length", "5")][..]),
     Err(Error::Protocol(H3Error::MessageError))
@@ -21710,13 +21590,10 @@ fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses(
     Err(Error::Protocol(H3Error::MessageError))
   );
   assert_eq!(
-    h.server
-      .send_data_on(s0, crate::backend::copy_from_slice(b"12345")),
+    h.server.send_data_on(s0, b"12345"),
     Err(Error::Protocol(H3Error::MessageError))
   );
-  h.server
-    .send_data_on(s0, crate::backend::copy_from_slice(b"1234"))
-    .unwrap();
+  h.server.send_data_on(s0, b"1234").unwrap();
   h.server.finish(s0).unwrap();
   h.pump();
   assert!(!h.client.is_failed());
@@ -21762,17 +21639,14 @@ fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses(
     .send_response(p0, &[(":status", "200"), ("content-length", "4")][..], true)
     .unwrap();
   assert_eq!(
-    h.server
-      .send_data_on(p0, crate::backend::copy_from_slice(b"12345")),
+    h.server.send_data_on(p0, b"12345"),
     Err(Error::Protocol(H3Error::MessageError))
   );
   assert_eq!(
     h.server.finish(p0),
     Err(Error::Protocol(H3Error::MessageError))
   );
-  h.server
-    .send_data_on(p0, crate::backend::copy_from_slice(b"1234"))
-    .unwrap();
+  h.server.send_data_on(p0, b"1234").unwrap();
   h.server.finish(p0).unwrap();
 
   let p1 = StreamId::new(19);
@@ -21785,8 +21659,7 @@ fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses(
     )
     .unwrap();
   assert_eq!(
-    h.server
-      .send_data_on(p1, crate::backend::copy_from_slice(b"x")),
+    h.server.send_data_on(p1, b"x"),
     Err(Error::Protocol(H3Error::MessageError))
   );
   h.server.finish(p1).unwrap();
@@ -21796,10 +21669,7 @@ fn outbound_content_length_refusals_for_requests_responses_and_pushed_responses(
   while let Some(tx) = h.server.poll_transmit() {
     if let StreamKind::Existing(sid) = tx.kind() {
       let fin = tx.fin();
-      let mut flat = Vec::with_capacity(tx.len());
-      for seg in tx.segments() {
-        flat.extend_from_slice(seg);
-      }
+      let flat = tx.bytes().to_vec();
       {
         let mut f = h.client.handle_stream(sid, &flat, &mut sc).unwrap();
         while f.next().unwrap().is_some() {}
@@ -22104,10 +21974,7 @@ mod qpack_loop_properties {
 
       while let Some(tx) = client.poll_transmit() {
         if let StreamKind::Existing(sid) = tx.kind() {
-          let mut flat = Vec::with_capacity(tx.len());
-          for seg in tx.segments() {
-            flat.extend_from_slice(seg);
-          }
+          let flat = tx.bytes().to_vec();
           let mut f = server
             .handle_stream(sid, &flat, &mut sc)
             .expect("client setup stream");
@@ -22116,10 +21983,7 @@ mod qpack_loop_properties {
       }
       while let Some(tx) = server.poll_transmit() {
         if let StreamKind::Existing(sid) = tx.kind() {
-          let mut flat = Vec::with_capacity(tx.len());
-          for seg in tx.segments() {
-            flat.extend_from_slice(seg);
-          }
+          let flat = tx.bytes().to_vec();
           let mut f = client
             .handle_stream(sid, &flat, &mut sc)
             .expect("server setup stream");
@@ -22224,10 +22088,7 @@ mod qpack_loop_properties {
       };
       let kind = tx.kind();
       let fin = tx.fin();
-      let mut flat = Vec::with_capacity(tx.len());
-      for seg in tx.segments() {
-        flat.extend_from_slice(seg);
-      }
+      let flat = tx.bytes().to_vec();
       match kind {
         StreamKind::Existing(sid) => {
           let (take, explicit_consume) = match partial {
@@ -22281,10 +22142,7 @@ mod qpack_loop_properties {
         return false;
       };
       let kind = tx.kind();
-      let mut flat = Vec::with_capacity(tx.len());
-      for seg in tx.segments() {
-        flat.extend_from_slice(seg);
-      }
+      let flat = tx.bytes().to_vec();
       match kind {
         StreamKind::Existing(sid) => {
           let (take, explicit_consume) = match partial {
@@ -22345,9 +22203,12 @@ mod qpack_loop_properties {
             let sid_u64 = *self.client_open_send.iter().nth(idx).unwrap();
             let sid = StreamId::new(sid_u64);
             if (b & 1) == 0 {
-              let _ = self
-                .client
-                .send_data_on(sid, crate::backend::copy_from_slice(b"body"));
+              // It waits while octets of the stream are in the ring.
+              if let Ok(start) = self.client.start_data(sid, 4, false) {
+                let wire = self.net_c_req.entry(sid_u64).or_default();
+                wire.extend(start.header());
+                wire.extend(b"body");
+              }
             } else {
               let trl = build_trailer_headers(b);
               let hf = as_header_fields(&trl);

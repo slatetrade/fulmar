@@ -307,7 +307,6 @@ fn no_call_waits_in_silence() {
       "open_request_into, extended",
       c.open_request_into(at(2), extended, &mut out),
     ),
-    ("send_data_on", c.send_data_on(at(0), b"x".to_vec())),
     ("send_trailers", c.send_trailers(at(0), &TRAILERS[..])),
     ("finish", c.finish(at(0))),
     ("start_data", c.start_data(at(1), 1, false).map(|_| ())),
@@ -355,7 +354,6 @@ fn no_call_waits_in_silence() {
       s.send_push_promise(at(0), 0, PUSH_PROMISE_GET),
     ),
     ("open_push_stream", s.open_push_stream(StreamId::new(15), 0)),
-    ("send_data_on", s.send_data_on(at(0), b"x".to_vec())),
     ("send_trailers", s.send_trailers(at(0), &TRAILERS[..])),
     ("finish", s.finish(at(0))),
     ("start_data", s.start_data(at(1), 1, false).map(|_| ())),
@@ -374,7 +372,8 @@ fn no_call_waits_in_silence() {
   let _ = s.provide_stream(StreamRole::Request, REQUEST);
   deliver_connect_request(&mut s, REQUEST);
   assert_eq!(s.accept_with(ok), Ok(()));
-  assert_eq!(s.send_data(b"x"), Ok(()));
+  drain_transmits(&mut s);
+  assert!(s.start_data(1).is_ok());
 }
 
 /// The payload of the SETTINGS that a server sends.

@@ -414,7 +414,7 @@ impl SendState {
 /// rule: a DATA body, a trailing HEADERS section, or the terminating FIN.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SendOp {
-  /// A DATA-frame body chunk ([`send_data_on`](Connection::send_data_on)).
+  /// A DATA-frame body chunk ([`start_data`](Connection::start_data)).
   Body,
   /// A trailing HEADERS section ([`send_trailers`](Connection::send_trailers)).
   Trailers,
@@ -837,7 +837,7 @@ struct RequestFrameFlags {
 /// the FIRST yielded frame and stops (or none at all) would otherwise leave any
 /// forbidden frame later in the SAME `handle_stream` input (a second HEADERS,
 /// PUSH_PROMISE, DATA before HEADERS, …) unvalidated, so the connection would stay
-/// non-terminal and `send_data` / `accept_with` would keep working. To keep the
+/// non-terminal and `start_data` / `accept_with` would keep working. To keep the
 /// fatal-path invariant true for ALL supplied bytes — not just fully-drained
 /// iterators — `Drop` drives the request FSM over any remaining unconsumed input
 /// purely to detect such an error, discarding the items, and routes the first error
@@ -1070,7 +1070,7 @@ impl<Ro: Role> Frames<'_, Ro> {
       // A lazily-surfaced request-FSM error (a second HEADERS, DATA before HEADERS,
       // malformed QPACK, PUSH_PROMISE → IdError, malformed framing, …) is routed by
       // SCOPE via `fail_or_reset` BEFORE returning it: connection-fatal on the CONNECT
-      // tunnel (phase → `Failed`, one `ConnError`, so a later `send_data` reports
+      // tunnel (phase → `Failed`, one `ConnError`, so a later `start_data` reports
       // `Closed`), or a stream-scoped reset on a general request stream (RFC 9114
       // §4.1.2 — the connection stays live; only this stream is aborted). Still returns
       // the `Err` so the driver learns the code.
@@ -3554,7 +3554,7 @@ enum LastTransmit {
 /// | [`start`](Self::start) | enqueue setup → `Handshaking` (ring full → `WouldBlock`) | no-op `Ok` | no-op `Ok` | `Err(Closed)` |
 /// | [`open_with`](Self::open_with) (client) | `Err(Closed)` | `request_sent` ⇒ no-op `Ok`; a GOAWAY received or sent → `GoingAway`; no peer SETTINGS → `WouldBlock`; not opted in → `ExtendedConnectUnsupported`; else send (field-size) | `request_sent` ⇒ no-op `Ok` | `Err(Closed)` |
 /// | [`accept_with`](Self::accept_with) (server) | `Err(Closed)` | no `request_received` → `WouldBlock`; else send + establish (field-size) | no-op `Ok` (response already sent) | `Err(Closed)` |
-/// | [`send_data`](Self::send_data) | `Err(Closed)` | `Err(Closed)` | send (no request stream → `Closed`; oversize → `FrameError`; full ring → `WouldBlock`) | `Err(Closed)` |
+/// | [`start_data`](Self::start_data) | `Err(Closed)` | `Err(Closed)` | the header of a DATA frame (no request stream → `Closed`; something of it in the ring → `WouldBlock`) | `Err(Closed)` |
 /// | [`close`](Self::close) | → `Closing` (+ deferred FIN) | → `Closing` (+ FIN) | → `Closing` (+ FIN) | no-op |
 /// | [`handle_stream_reset`](Self::handle_stream_reset) | → `Closing` + `Reset` (request id only; no FIN) | → `Closing` + `Reset` | → `Closing` + `Reset` | no-op |
 /// | [`goaway`](Self::goaway) | `Err(Closed)` | send GOAWAY (waits for our control stream and its leading SETTINGS; none once a server's request IDs are spent); no phase change | as `Handshaking` | `Closing`: as `Handshaking` once setup was queued, else `Err(Closed)`; `Failed`: `Err(Closed)` |
@@ -3707,7 +3707,7 @@ pub struct Connection<Ro: Role, Mo: Mode = Tunnel> {
   /// The CONNECT-tunnel stream slot's id, set ONLY on a [`Tunnel`] connection (the
   /// tunnel path: [`open_with`](Self::open_with) → [`provide_stream`](Self::provide_stream),
   /// [`accept_with`](Self::accept_with)). It is the tunnel-specialization pointer so
-  /// [`send_data`](Self::send_data) / [`close`](Self::close) / `accept_with` find their
+  /// [`start_data`](Self::start_data) / [`close`](Self::close) / `accept_with` find their
   /// one stream, and gates the connection-scoped establish. A [`General`] connection
   /// leaves this `None` (the general API is id-explicit — no tunnel pointer).
   tunnel_id: Option<StreamId>,
@@ -5308,7 +5308,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   ///   stream.
   /// - **The stream of a [`Tunnel`] connection:** the same. No [`Event::Reset`] comes and
   ///   the connection stays; [`accept_with`](Connection::accept_with) and
-  ///   [`send_data`](Connection::send_data) are [`Error::Closed`] from then on, and a
+  ///   [`start_data`](Connection::start_data) are [`Error::Closed`] from then on, and a
   ///   [`close`](Connection::close) sends no FIN.
   /// - **A push stream that this server sends** ends as
   ///   [`reset_stream`](Self::reset_stream) ends it, without the `RESET_STREAM`.
@@ -6407,7 +6407,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   ///   connection-fatal inbound error ALSO drives the connection's centralized
   ///   fail transition before it is returned — the eager non-request and no-FSM
   ///   errors here, and the lazy request-FSM errors inside [`Frames::next`] — so
-  ///   the connection becomes terminal (a subsequent [`send_data`](Self::send_data) /
+  ///   the connection becomes terminal (a subsequent [`start_data`](Self::start_data) /
   ///   [`open_with`](Connection::open_with) / [`accept_with`](Connection::accept_with)
   ///   reports [`Error::Closed`]) and exactly one [`Event::ConnError`] is enqueued.
   ///   The driver still learns the error code from the returned `Err`.
@@ -6590,135 +6590,30 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   }
 }
 
-impl<Ro: Role> Connection<Ro, Tunnel> {
-  /// Sends a chunk of tunnel payload as an HTTP/3 DATA frame on the CONNECT tunnel's
-  /// request stream — the [`Tunnel`]-marker analogue of the general
-  /// [`send_data_on`](Connection::send_data_on): it shares the same per-id DATA enqueue
-  /// (`enqueue_data_on`), so the DATA frame travels the exact same per-id path as a
-  /// general request/response body. The difference is only the signature and the implicit
-  /// id: it keeps the tunnel's `send_data(&[u8])` arity (copying the borrowed slice into a
-  /// [`DataBuf`](crate::backend::DataBuf), since the caller hands no owned buffer) and
-  /// targets the single tunnel-slot pointer (`tunnel_id`) instead of an explicit id.
-  ///
-  /// As a [`Tunnel`] method, a framing/transport error here is CONNECTION-fatal (one
-  /// tunnel = one connection), where a general stream resets per-stream.
-  ///
-  /// Returns:
-  /// - [`Err`]`(`[`Error::Closed`]`)` before the tunnel is established, after
-  ///   it has been closed, or once the peer asked us to stop sending
-  ///   ([`handle_stop_sending`](Self::handle_stop_sending));
-  /// - [`Err`]`(`[`Error::WouldBlock`]`)` when the transmit queue is full — drain
-  ///   it with [`poll_transmit`](Self::poll_transmit) and retry.
-  pub fn send_data(&mut self, payload: &[u8]) -> Result<(), Error> {
-    // The tunnel precondition: DATA flows only while the tunnel is `Open`. This one
-    // phase check covers every non-open state — `Created` / `Handshaking` (not yet
-    // open) and `Closing` / `Failed` (no longer open) all report `Closed`. It also
-    // pins setup-before-traffic: the control stream's SETTINGS reach the wire (in
-    // `Handshaking`) before any DATA frame (RFC 8441 / RFC 9114 ordering). This is
-    // the TUNNEL gate; the general `send_data_on` enqueue is shared underneath.
-    if !self.phase.is_open() {
-      return Err(Error::Closed);
-    }
-    let id = self.tunnel_id.ok_or(Error::Closed)?;
-    if self.tunnel_send_over(id) {
-      return Err(Error::Closed);
-    }
-    // The tunnel keeps its `send_data(&[u8])` arity over the shared DATA enqueue, which
-    // takes an owned `DataBuf`, so the borrowed slice is copied into one here (the caller
-    // did not hand us a buffer to hold zero-copy).
-    self.enqueue_data_on(id, crate::backend::copy_from_slice(payload))
-  }
-
-  /// Closes the tunnel: moves to phase `Closing` (from any non-terminal phase) and
-  /// enqueues an empty FIN transmit on the request stream.
-  ///
-  /// Unlike the other tunnel methods this has no general per-id counterpart in
-  /// Phase 0: it is connection-level (the tunnel-slot pointer `tunnel_id` IS the
-  /// connection's one stream), so it half-closes the connection rather than a single
-  /// general stream. A per-id graceful half-close for general streams is future work.
-  ///
-  /// If the transmit ring is momentarily full (or the request stream has not been
-  /// opened yet), the FIN cannot be enqueued now; it is marked pending and
-  /// [`poll_transmit`](Self::poll_transmit) retries it once the ring drains, so a
-  /// close under backpressure is never silently dropped. The FIN is emitted
-  /// exactly once: a second `close` while one is already pending is a no-op, and
-  /// once enqueued `close_pending` is cleared. A `close` on an already-terminal
-  /// connection (`Closing`/`Failed`) is a no-op.
-  pub fn close(&mut self) {
-    // Enter `Closing` (a no-op if already terminal), and on the FIRST transition
-    // arm the deferred FIN — the local half-close sends an empty FIN on the request
-    // stream (deferred via `close_pending` if the ring is full / the stream is not
-    // yet bound). Arming only on a real transition keeps the FIN exactly-once.
-    if self.begin_close() {
-      self.close_pending = true;
-      self.try_send_fin();
-    }
-  }
-}
-
 impl<Ro: Role> Connection<Ro, General> {
-  /// Sends a chunk of DATA-frame payload (request/response body, or tunnel bytes) on
-  /// the request stream `id` — the GENERAL per-stream DATA entry point.
-  ///
-  /// `body` is anything that converts into the refcounted
-  /// [`DataBuf`](crate::backend::DataBuf) (e.g. `bytes::Bytes` /
-  /// `portable_atomic_util::Arc<[u8]>`); it is held **zero-copy**
-  /// as the DATA frame's body segment (a cheap clone, not a memcpy into the ring),
-  /// so only the small frame header is bounded by the per-slot capacity — a large
-  /// body no longer has to fit one transmit slot. The driver writes the resulting
-  /// two-segment [`Transmit`] (header + body) with a vectored `writev`.
-  ///
-  /// Distinct in name from the tunnel [`send_data`](Self::send_data) because Rust
-  /// cannot overload by arity and the tunnel keeps its `send_data(&[u8])` (a thin
-  /// wrapper over this). `id` must name a known request stream; the connection must
-  /// be non-terminal and past setup.
-  ///
-  /// Returns:
-  /// - [`Err`]`(`[`Error::Closed`]`)` when the connection is closing/failed, setup
-  ///   has not run, or `id` is not a known request stream;
-  /// - [`Err`]`(`[`Error::WouldBlock`]`)` when the transmit ring is momentarily full
-  ///   — drain it with [`poll_transmit`](Self::poll_transmit) and retry;
-  /// - [`Err`]`(`[`Error::Protocol`]`(`[`H3Error::FrameError`]`))` when the DATA
-  ///   frame header does not fit a transmit slot (only the header is so bounded).
-  pub fn send_data_on<B>(&mut self, id: StreamId, body: B) -> Result<(), Error>
-  where
-    B: Into<crate::backend::DataBuf>,
-  {
-    self.guard_send_on(id, SendOp::Body)?;
-    let body = body.into();
-    let body_len = u64::try_from(core::ops::Deref::deref(&body).len())
-      .map_err(|_| Error::Protocol(H3Error::MessageError))?;
-    let next_body = self
-      .streams
-      .get(id)
-      .ok_or(Error::Closed)?
-      .send_body
-      .check_data(body_len)
-      .map_err(Error::Protocol)?;
-    self.enqueue_data_on(id, body)?;
-    if let Some(entry) = self.streams.get_mut(id) {
-      entry.send_body = next_body;
-    }
-    Ok(())
-  }
-
   /// Sends a trailing HEADERS section (trailers) on the request stream `id`, in
   /// either direction (request trailers from a client, response trailers from a
   /// server). EXACTLY ONE trailing section is allowed, after the body: on a successful
   /// enqueue the stream's `SendState` moves to `SendState::TrailersSent`, so a
-  /// following [`send_data_on`](Self::send_data_on) (DATA after trailers) or a second
+  /// following [`start_data`](Self::start_data) (DATA after trailers) or a second
   /// `send_trailers` (two trailing sections) is rejected with
   /// [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)` — only [`finish`](Self::finish)
   /// (the FIN) may follow (RFC 9114 §4.1). The driver owns trailer validity; the core
   /// stays semantics-agnostic (the full validator is a later task).
   ///
-  /// Returns the same `Err` set as [`send_data_on`](Self::send_data_on), plus
-  /// [`Error::FieldSectionTooLarge`] when the trailers' decoded field-section size
-  /// exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), and
-  /// [`Error::Protocol`]`(`[`H3Error::MessageError`]`)` when the trailing section is
-  /// malformed — a pseudo-header (none are allowed in trailers) or a forbidden
-  /// connection-specific / uppercase field (RFC 9114 §4.1 / §4.2), validated in the
-  /// single encode pass under `MessageKind::Trailers`. Nothing is committed on rejection.
+  /// Returns:
+  /// - [`Error::Closed`] when the connection is closing/failed, setup has not run, or `id`
+  ///   is not a known request stream;
+  /// - [`Error::WouldBlock`] when the transmit ring is momentarily full: drain it with
+  ///   [`poll_transmit`](Self::poll_transmit) and retry;
+  /// - [`Error::FieldSectionTooLarge`] when the trailers' decoded field-section size
+  ///   exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2);
+  /// - [`Error::Protocol`]`(`[`H3Error::MessageError`]`)` when the body is short of its
+  ///   `Content-Length`, or the trailing section is malformed — a pseudo-header (none are
+  ///   allowed in trailers) or a forbidden connection-specific / uppercase field (RFC 9114
+  ///   §4.1 / §4.2), validated in the single encode pass under `MessageKind::Trailers`.
+  ///
+  /// Nothing is committed on rejection.
   pub fn send_trailers<H: Headers + ?Sized>(
     &mut self,
     id: StreamId,
@@ -6781,8 +6676,11 @@ impl<Ro: Role> Connection<Ro, General> {
   /// server). Unlike the connection-level [`close`](Self::close) it does NOT change
   /// the connection phase; it is a per-stream send-half close.
   ///
-  /// Returns the same `Err` set as [`send_data_on`](Self::send_data_on) (a full ring
-  /// is [`Error::WouldBlock`] — retry after [`poll_transmit`](Self::poll_transmit)).
+  /// Returns [`Error::Closed`] and [`Error::WouldBlock`] as
+  /// [`send_trailers`](Self::send_trailers) does (a full ring: retry after
+  /// [`poll_transmit`](Self::poll_transmit)), and
+  /// [`Error::Protocol`]`(`[`H3Error::MessageError`]`)` when the body is short of its
+  /// `Content-Length`.
   ///
   /// Closes the stream's LOCAL send half exactly once: on a successful enqueue the entry's
   /// `SendState` moves to `SendState::Closed`, after which every further local send on
@@ -6838,12 +6736,12 @@ impl<Ro: Role> Connection<Ro, General> {
   ///
   /// Returns, when several apply, the first in this order, and an error changes nothing:
   ///
-  /// 1. [`Error::Closed`], as [`send_data_on`](Self::send_data_on).
+  /// 1. [`Error::Closed`]: the connection is closing or has failed, setup has not run, or
+  ///    `id` is not a known request stream.
   /// 2. [`Error::WouldBlock`]: something of this stream still waits for
   ///    [`poll_transmit`](Self::poll_transmit), and has to go out before.
-  /// 3. [`Error::Protocol`], as [`send_data_on`](Self::send_data_on) and, with
-  ///    `end_stream`, [`finish`](Self::finish) after these octets: the message has no body
-  ///    now, or not of this length.
+  /// 3. [`Error::Protocol`]: the message has no body now, or not of this length. With
+  ///    `end_stream` also as [`finish`](Self::finish) after these octets.
   pub fn start_data(
     &mut self,
     id: StreamId,
@@ -6973,6 +6871,67 @@ impl<Ro: Role> Connection<Ro, General> {
   }
 }
 
+impl<Ro: Role> Connection<Ro, Tunnel> {
+  /// Begins a DATA frame of `len` octets on the tunnel's stream, whose payload the caller
+  /// sends itself: nothing is queued for [`poll_transmit`](Self::poll_transmit).
+  ///
+  /// The answer has the frame's header. The caller owes the stream the header and then
+  /// [`len`](DataStart::len) octets, with nothing in between. Without payload there is no
+  /// frame, and `len` 0 changes nothing. [`close`](Self::close) ends the tunnel.
+  ///
+  /// Returns, when both apply, the first:
+  ///
+  /// 1. [`Error::Closed`] before the tunnel is established, after it has been closed, or
+  ///    once the peer asked us to stop sending
+  ///    ([`handle_stop_sending`](Self::handle_stop_sending)).
+  /// 2. [`Error::WouldBlock`]: something of this stream still waits for
+  ///    [`poll_transmit`](Self::poll_transmit), and has to go out before.
+  pub fn start_data(&mut self, len: usize) -> Result<DataStart, Error> {
+    // The tunnel precondition: DATA flows only while the tunnel is `Open`. This one
+    // phase check covers every non-open state — `Created` / `Handshaking` (not yet
+    // open) and `Closing` / `Failed` (no longer open) all report `Closed`. It also
+    // pins setup-before-traffic: the control stream's SETTINGS reach the wire (in
+    // `Handshaking`) before any DATA frame (RFC 8441 / RFC 9114 ordering).
+    if !self.phase.is_open() {
+      return Err(Error::Closed);
+    }
+    let id = self.tunnel_id.ok_or(Error::Closed)?;
+    if self.tunnel_send_over(id) {
+      return Err(Error::Closed);
+    }
+    if self.tx.holds(id) {
+      return Err(Error::WouldBlock);
+    }
+    DataStart::new(len, false)
+  }
+
+  /// Closes the tunnel: moves to phase `Closing` (from any non-terminal phase) and
+  /// enqueues an empty FIN transmit on the request stream.
+  ///
+  /// Unlike the other tunnel methods this has no general per-id counterpart in
+  /// Phase 0: it is connection-level (the tunnel-slot pointer `tunnel_id` IS the
+  /// connection's one stream), so it half-closes the connection rather than a single
+  /// general stream. A per-id graceful half-close for general streams is future work.
+  ///
+  /// If the transmit ring is momentarily full (or the request stream has not been
+  /// opened yet), the FIN cannot be enqueued now; it is marked pending and
+  /// [`poll_transmit`](Self::poll_transmit) retries it once the ring drains, so a
+  /// close under backpressure is never silently dropped. The FIN is emitted
+  /// exactly once: a second `close` while one is already pending is a no-op, and
+  /// once enqueued `close_pending` is cleared. A `close` on an already-terminal
+  /// connection (`Closing`/`Failed`) is a no-op.
+  pub fn close(&mut self) {
+    // Enter `Closing` (a no-op if already terminal), and on the FIRST transition
+    // arm the deferred FIN — the local half-close sends an empty FIN on the request
+    // stream (deferred via `close_pending` if the ring is full / the stream is not
+    // yet bound). Arming only on a real transition keeps the FIN exactly-once.
+    if self.begin_close() {
+      self.close_pending = true;
+      self.try_send_fin();
+    }
+  }
+}
+
 impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// Clears zero-progress stall markers across all transmit channels after any
   /// channel makes positive forward progress.
@@ -6993,9 +6952,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   }
 
   /// Reports that the driver wrote `n` bytes of the transmit last returned by
-  /// [`poll_transmit`](Self::poll_transmit) — a partial QUIC `writev`. The next
-  /// `poll_transmit` re-yields that transmit's remaining segments (re-sliced past
-  /// the `n` already-written bytes); the transmit is only dropped once every byte
+  /// [`poll_transmit`](Self::poll_transmit) — a partial QUIC write. The next
+  /// `poll_transmit` re-yields that transmit without the `n` bytes that are written
+  /// already; the transmit is only dropped once every byte
   /// is written. A `poll_transmit` with no intervening `consume_transmit`
   /// acknowledges the previous transmit as fully written (the "driver re-polls"
   /// model). Calling this with no transmit in flight is a no-op.
@@ -7100,8 +7059,8 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   }
 
   /// Shared precondition for the general per-stream send paths
-  /// ([`send_data_on`](Self::send_data_on) / [`send_trailers`](Self::send_trailers) /
-  /// [`finish`](Self::finish)): the connection must be non-terminal and past setup, `id`
+  /// ([`send_trailers`](Self::send_trailers) / [`finish`](Self::finish)): the connection
+  /// must be non-terminal and past setup, `id`
   /// must name a known request stream, and the stream's [`SendState`] must permit `op`.
   /// A terminal/`Created` connection or an unknown `id` is [`Error::Closed`].
   ///
@@ -7145,23 +7104,6 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       Some(entry) if !entry.is_cancel_pending() => Ok(entry),
       _ => Err(Error::Closed),
     }
-  }
-
-  /// Enqueues a DATA frame for `body` on the request stream `id`, the shared body of the
-  /// tunnel [`send_data`](Self::send_data) and the general
-  /// [`send_data_on`](Self::send_data_on). Holds `body` zero-copy as the DATA frame's body
-  /// segment (a refcounted clone, not a memcpy into the ring), so only the small frame
-  /// header is bounded by the per-slot capacity. The caller has already run its own
-  /// precondition (the tunnel `is_open` gate, or the general [`guard_send_on`](Self::guard_send_on)).
-  fn enqueue_data_on(&mut self, id: StreamId, body: crate::backend::DataBuf) -> Result<(), Error> {
-    use core::ops::Deref;
-    let body_len = body.deref().len();
-    self
-      .tx
-      .enqueue_data(StreamKind::Existing(id), false, body, |out| {
-        write_data_header(out, body_len)
-      })
-      .map_err(map_tx)
   }
 
   /// Writes a HEADERS frame of `id` with the field section `headers`, of at most `limit`
@@ -8834,7 +8776,7 @@ impl Connection<Client, General> {
   /// and no queued HEADERS for the proposed request, and the retry starts fresh. (The
   /// call may still have reconciled an unrelated deferred reset first, freeing that
   /// other stream's slot.) An entry therefore never lingers without its leading HEADERS
-  /// queued, so a later [`send_data_on`](Connection::send_data_on) /
+  /// queued, so a later [`start_data`](Connection::start_data) /
   /// [`send_trailers`](Connection::send_trailers) / [`finish`](Connection::finish)
   /// cannot put a body on the wire ahead of the HEADERS.
   ///
@@ -9188,8 +9130,7 @@ impl Connection<Server, Tunnel> {
     // `accept_with` runs only on a `Tunnel` connection, so the tunnel-vs-general identity
     // is already settled by the `Mo` marker — there is no per-entry flag to flip. The
     // CONNECT 2xx IS this stream's FINAL response: move the send half to `FinalSent` so
-    // tunnel DATA / FIN may now flow (`send_data` / `finish`). Without this the tunnel's
-    // own body would be rejected as premature by `guard_send_on`.
+    // tunnel DATA / FIN may now flow (`start_data` / `close`).
     if let Some(entry) = self.streams.get_mut(id) {
       entry.send = SendState::FinalSent;
       entry.send_body = BodyPhase::Tunnel;
@@ -9304,7 +9245,7 @@ impl Connection<Server, General> {
   /// - [`Error::Closed`] — the connection is closing/failed, or setup has not run; or
   ///   `id` can never take a response, because the peer reset the stream or `id` is
   ///   spent (reset, retired, rejected or never provided).
-  ///   [`send_data_on`](Connection::send_data_on) and [`finish`](Connection::finish)
+  ///   [`start_data`](Connection::start_data) and [`finish`](Connection::finish)
   ///   report the same.
   /// - [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)` — an out-of-sequence
   ///   response: a second response after the final one, or any response after
@@ -9419,7 +9360,7 @@ impl Connection<Server, General> {
         entry.datagrams = entry.datagrams.reject();
       }
       // The FINAL response leading section is now SENT: move the send half to `FinalSent`
-      // so response body / trailers / FIN may follow (`send_data_on` / `send_trailers` /
+      // so response body / trailers / FIN may follow (`start_data` / `send_trailers` /
       // `finish`). An interim response leaves it `Idle` — a body before the FINAL response
       // would be premature DATA (RFC 9114 §4.1).
       entry.send = SendState::FinalSent;
@@ -9438,7 +9379,7 @@ impl Connection<Server, General> {
   /// so it is [`Error::Closed`]: the driver responds only to a request it observed, and
   /// an observed request had an entry, so this id can never take a response. A parked
   /// peer-reset cancellation (`CancelPending`) can never take one either, so it is
-  /// [`Error::Closed`] too, as it is for [`send_data_on`](Self::send_data_on) and
+  /// [`Error::Closed`] too, as it is for [`start_data`](Self::start_data) and
   /// [`finish`](Self::finish). [`Error::WouldBlock`] tells the caller to pump inbound
   /// bytes and retry, so it is kept for a registered request not yet observed.
   ///
@@ -9609,7 +9550,7 @@ impl Connection<Server, General> {
   /// Opens a server-initiated unidirectional push stream `stream_id`
   /// (`(stream_id & 0x03) == 3`, RFC 9000 §2.1 / RFC 9114 §6.2.2) for `push_id`,
   /// enqueueing the `[0x01][push_id varint]` preamble on `stream_id` and
-  /// registering it so `send_response`, `send_data_on`, `send_trailers`, and
+  /// registering it so `send_response`, `start_data`, `send_trailers`, and
   /// `finish` can deliver the pushed response on `stream_id`.
   ///
   /// Transactional: rejects invalid stream IDs, out-of-range or duplicate push
@@ -10313,8 +10254,7 @@ fn write_headers_frame<H: Headers + ?Sized>(
 }
 
 /// Writes ONLY a DATA frame header (type + length varints) for a body of
-/// `body_len` bytes: the body segment is the held
-/// [`DataBuf`](crate::backend::DataBuf) and so is never copied into the ring.
+/// `body_len` bytes, which stays with the caller.
 fn write_data_header(out: &mut [u8], body_len: usize) -> Result<usize, Error> {
   write_frame_header(out, 0, FrameType::Data, body_len)
 }

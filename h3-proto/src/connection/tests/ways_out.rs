@@ -52,7 +52,7 @@ fn flush<Ro: Role>(c: &mut Connection<Ro, General>, wire: &mut Wire) {
       panic!("no stream is opened or given up here");
     };
     let (octets, end) = wire.entry(id.get()).or_default();
-    octets.extend_from_slice(&transmit_all_bytes(&t));
+    octets.extend_from_slice(t.bytes());
     *end |= t.fin();
   }
 }
@@ -144,14 +144,14 @@ impl<Ro: Role> Side<Ro> {
     let c = &mut self.connection;
     match (self.way, step) {
       (_, Step::Head { .. }) => panic!("the caller does this"),
-      (Way::Ring, Step::Data(n)) => c.send_data_on(id, bytes::Bytes::from(body(*n))),
       (Way::Ring, Step::Trailers { good }) => c.send_trailers(id, trailers(*good)),
       (Way::Ring, Step::End) => c.finish(id),
       (Way::Driver, Step::Trailers { good }) => {
         let (octets, _) = self.wire.entry(id.get()).or_default();
         c.send_trailers_into(id, trailers(*good), octets)
       }
-      (Way::Driver, Step::Data(_) | Step::End) => {
+      // The payload of a body has this way alone.
+      (_, Step::Data(_)) | (Way::Driver, Step::End) => {
         let (len, end) = match step {
           Step::Data(n) => (*n, false),
           _ => (0, true),

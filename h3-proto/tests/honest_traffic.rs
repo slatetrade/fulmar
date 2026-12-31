@@ -236,10 +236,7 @@ fn write_one<Ro: Role>(conn: &mut Conn<Ro>, side: usize, whole: bool, ctx: &mut 
   };
   let kind = tx.kind();
   let fin = tx.fin();
-  let mut flat = Vec::with_capacity(tx.len());
-  for seg in tx.segments() {
-    flat.extend_from_slice(seg);
-  }
+  let flat = tx.bytes().to_vec();
   match kind {
     StreamKind::Existing(id) => {
       let len = flat.len();
@@ -748,11 +745,18 @@ impl Sim {
       let sid = StreamId::new(id);
       let res = match &self.todo[side][i] {
         Act::Data(_, d) => {
-          if side == CLIENT {
-            self.client.send_data_on(sid, d.clone())
+          let start = if side == CLIENT {
+            self.client.start_data(sid, d.len(), false)
           } else {
-            self.server.send_data_on(sid, d.clone())
-          }
+            self.server.start_data(sid, d.len(), false)
+          };
+          start.map(|start| {
+            let h = self.ctx.wire.half(side, id);
+            if !h.stopped && h.reset.is_none() {
+              h.buf.extend(start.header());
+              h.buf.extend(d);
+            }
+          })
         }
         Act::Trailers(_, t) => {
           let t = as_pairs(t);

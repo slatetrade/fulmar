@@ -1,6 +1,6 @@
 //! Fuzz: arbitrary bytes on every stream path of the Connection state machine
 //! must never panic, and terminal state must be terminal. Also drives the
-//! general request/response API (`open_request` / `send_data_on` / `send_response`)
+//! general request/response API (`open_request` / `start_data` / `send_response`)
 //! with arbitrary-derived headers so the encode + guard paths are fuzzed too.
 #![no_main]
 
@@ -37,7 +37,7 @@ fuzz_target!(|data: &[u8]| {
   // well-formed; the lossy conversion guarantees a valid `&str` from any bytes.
   let value = String::from_utf8_lossy(data);
 
-  // ── 2) Client general request path: open_request + send_data_on. ─────────────
+  // ── 2) Client general request path: open_request + start_data. ───────────────
   let mut client = Connection::<Client, General>::new(Limits::new());
   let _ = client.start();
   // Opt the peer in so open_request reaches the encode path (id 3 = the server's
@@ -54,10 +54,10 @@ fuzz_target!(|data: &[u8]| {
   ];
   let id = StreamId::new(4);
   let _ = client.open_request(id, req_headers);
-  // `send_data_on` takes `Into<DataBuf>` (a refcounted owned buffer), so hand it an
-  // owned copy of the fuzz data rather than the borrowed slice.
-  let _ = client.send_data_on(id, data.to_vec());
+  // A body waits for its head, and there is none without one.
+  assert!(client.start_data(id, data.len(), false).is_err());
   while client.poll_transmit().is_some() {}
+  let _ = client.start_data(id, data.len(), true);
   while client.poll_event().is_some() {}
 
   // ── 3) Server general response path: provide_stream + send_response. ─────────
@@ -406,7 +406,7 @@ fn halves<Ro: h3_proto::Role>(
     2 => conn.handle_stop_sending(id),
     3 => conn.stop_receiving(id, code),
     4 => {
-      let _ = conn.send_data_on(id, bytes.to_vec());
+      let _ = conn.start_data(id, bytes.len(), false);
       let _ = conn.finish(id);
     }
     5 => {

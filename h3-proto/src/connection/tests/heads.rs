@@ -153,7 +153,7 @@ pub(super) fn read<Ro: Role, Mo: Mode>(
 pub(super) fn sent<Ro: Role, Mo: Mode>(c: &mut Connection<Ro, Mo>) -> Vec<(StreamKind, Vec<u8>)> {
   let mut out = Vec::new();
   while let Some(t) = c.poll_transmit() {
-    out.push((t.kind(), transmit_all_bytes(&t)));
+    out.push((t.kind(), t.bytes().to_vec()));
   }
   out
 }

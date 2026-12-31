@@ -151,10 +151,7 @@ impl FuzzLoop {
 
     while let Some(tx) = client.poll_transmit() {
       if let StreamKind::Existing(sid) = tx.kind() {
-        let mut flat = Vec::with_capacity(tx.len());
-        for seg in tx.segments() {
-          flat.extend_from_slice(seg);
-        }
+        let flat = tx.bytes().to_vec();
         let mut f = server
           .handle_stream(sid, &flat, &mut sc)
           .expect("client setup stream");
@@ -163,10 +160,7 @@ impl FuzzLoop {
     }
     while let Some(tx) = server.poll_transmit() {
       if let StreamKind::Existing(sid) = tx.kind() {
-        let mut flat = Vec::with_capacity(tx.len());
-        for seg in tx.segments() {
-          flat.extend_from_slice(seg);
-        }
+        let flat = tx.bytes().to_vec();
         let mut f = client
           .handle_stream(sid, &flat, &mut sc)
           .expect("server setup stream");
@@ -267,10 +261,7 @@ impl FuzzLoop {
     };
     let kind = tx.kind();
     let fin = tx.fin();
-    let mut flat = Vec::with_capacity(tx.len());
-    for seg in tx.segments() {
-      flat.extend_from_slice(seg);
-    }
+    let flat = tx.bytes().to_vec();
     match kind {
       StreamKind::Existing(sid) => {
         let (take, explicit_consume) = match partial {
@@ -323,10 +314,7 @@ impl FuzzLoop {
       return false;
     };
     let kind = tx.kind();
-    let mut flat = Vec::with_capacity(tx.len());
-    for seg in tx.segments() {
-      flat.extend_from_slice(seg);
-    }
+    let flat = tx.bytes().to_vec();
     match kind {
       StreamKind::Existing(sid) => {
         let (take, explicit_consume) = match partial {

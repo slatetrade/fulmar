@@ -11,37 +11,8 @@ fn transmit_accessors() {
   assert_eq!(t.kind(), StreamKind::OpenRequest);
   assert_eq!(t.bytes(), b"hi");
   assert!(t.fin());
-  // A `new` transmit is single-segment: one slice, `bytes()` == segment 0.
-  assert_eq!(t.segments(), &[b"hi".as_slice()]);
   assert_eq!(t.len(), 2);
   assert!(!t.is_empty());
-}
-
-#[test]
-fn vectored_transmit_segments_and_len() {
-  let header = b"\x00\x05";
-  let body = b"hello";
-  let t = Transmit::with_segments(
-    StreamKind::Existing(StreamId::new(2)),
-    [header.as_slice(), body.as_slice()],
-    2,
-    false,
-  );
-  let segs = t.segments();
-  assert_eq!(segs.len(), 2);
-  assert_eq!(segs[0], header);
-  assert_eq!(segs[1], body);
-  // `bytes()` stays the single-segment view (segment 0 = the frame header).
-  assert_eq!(t.bytes(), header);
-  assert_eq!(t.len(), header.len() + body.len());
-  assert!(!t.is_empty());
-}
-
-#[test]
-fn vectored_transmit_seg_count_is_clamped() {
-  // An out-of-range `seg_count` cannot widen the exposed slice past the array.
-  let t = Transmit::with_segments(StreamKind::OpenRequest, [b"a", b"b"], 9, false);
-  assert_eq!(t.segments().len(), 2);
 }
 
 #[test]
@@ -209,49 +180,28 @@ fn shows<T: core::fmt::Debug + ?Sized>(value: &T, marker: &str) -> bool {
     .any(|shown| shown.as_str().contains(marker) || shown.squeezed().as_str().contains(list))
 }
 
-// A transmit is the encoded frames the driver must write: a HEADERS block holds
-// the literal field values of the message, and a DATA frame holds its payload.
-// A driver logs a transmit with `{:?}` without meaning to leak either, so
-// `Debug` shows the stream kind, the total length, the segment count and the
-// FIN flag, and never a segment: not as text and not as the decimal list a
+// A transmit is the encoded frames the driver must write, and a HEADERS block holds
+// the literal field values of the message. A driver logs a transmit with `{:?}`
+// without meaning to leak them, so `Debug` shows the stream kind, the length and the
+// FIN flag, and never the octets: not as text and not as the decimal list a
 // derived `Debug` of a byte slice prints, compact or pretty.
 #[test]
 fn transmit_debug_prints_lengths_and_no_frame_bytes() {
   const HEADERS_FRAME: &[u8] = b"\x01\x0eHEADERS-MARKER";
-  const DATA_HEADER: &[u8] = b"\x00\x0b";
-  const DATA_BODY: &[u8] = b"BODY-MARKER";
 
   let headers = Transmit::new(StreamKind::OpenRequest, HEADERS_FRAME, true);
-  let data = Transmit::with_segments(
-    StreamKind::Existing(StreamId::new(2)),
-    [DATA_HEADER, DATA_BODY],
-    2,
-    false,
-  );
 
-  // The control: each marker is in the bytes the transmit holds, and a derived
+  // The control: the marker is in the bytes the transmit holds, and a derived
   // `Debug` of those bytes shows it, so the check below can fail.
   assert!(headers.bytes().ends_with(b"HEADERS-MARKER"));
-  assert_eq!(data.segments().get(1), Some(&DATA_BODY));
   assert!(shows(headers.bytes(), "HEADERS-MARKER"));
-  assert!(shows(data.segments(), "BODY-MARKER"));
 
-  for (transmit, marker) in [(headers, "HEADERS-MARKER"), (data, "BODY-MARKER")] {
-    assert!(!shows(&transmit, marker), "{transmit:?}");
-  }
+  assert!(!shows(&headers, "HEADERS-MARKER"), "{headers:?}");
   assert_eq!(
     Rendered::new(format_args!("{headers:?}")).as_str(),
     Rendered::new(format_args!(
-      "Transmit {{ kind: OpenRequest, len: {}, seg_count: 1, fin: true, .. }}",
+      "Transmit {{ kind: OpenRequest, len: {}, fin: true, .. }}",
       HEADERS_FRAME.len()
-    ))
-    .as_str()
-  );
-  assert_eq!(
-    Rendered::new(format_args!("{data:?}")).as_str(),
-    Rendered::new(format_args!(
-      "Transmit {{ kind: Existing(StreamId(2)), len: {}, seg_count: 2, fin: false, .. }}",
-      DATA_HEADER.len() + DATA_BODY.len()
     ))
     .as_str()
   );
@@ -268,7 +218,7 @@ fn transmit_debug_prints_lengths_and_no_frame_bytes() {
   );
   assert_eq!(
     Rendered::new(format_args!("{reset:?}")).as_str(),
-    "Transmit { kind: ResetStream { id: StreamId(4), code: 270 }, len: 0, seg_count: 1, fin: false, .. }"
+    "Transmit { kind: ResetStream { id: StreamId(4), code: 270 }, len: 0, fin: false, .. }"
   );
 }
 

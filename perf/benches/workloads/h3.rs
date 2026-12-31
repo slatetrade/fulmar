@@ -10,7 +10,7 @@
 //!   each other's SETTINGS: a GET without a body, a 200, and a body of 400 octets. Both ends are
 //!   in the region, and what they read is what they made. The heads go into the driver's buffer
 //!   (`open_request_into`, `send_response_into`) and the body through `start_data`.
-//! - `h3_exchange_ring` is the same with everything through `poll_transmit`.
+//! - `h3_exchange_ring` is the same with the heads and the ends through `poll_transmit`.
 //! - `h3_head_waits` gives a server one read that holds a head whose field section refers to an
 //!   entry of the dynamic table that has not come, and `n` octets of a body behind it, and then
 //!   gives the stream up. No octet of the body may be copied, so the peak of the row does not
@@ -71,12 +71,6 @@ static BODY: [u8; SMALL_BODY] = [b'b'; SMALL_BODY];
 /// The answer of a call that a core does not have.
 struct Absent;
 
-impl Absent {
-  fn header(&self) -> &[u8] {
-    &[]
-  }
-}
-
 /// The calls that a core may not have. One that the connection has itself comes before these.
 trait Missing {
   fn configure_qpack(&mut self, _: usize, _: u64, _: usize) -> Absent {
@@ -94,10 +88,6 @@ trait Missing {
     _: bool,
     _: &mut Vec<u8>,
   ) -> Absent {
-    Absent
-  }
-
-  fn start_data(&mut self, _: StreamId, _: usize, _: bool) -> Absent {
     Absent
   }
 
@@ -439,9 +429,9 @@ pub(super) fn streams(n: usize, region: &mut Region<'_>) {
 /// Which way the octets take to the wire.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
-  /// Heads into the driver's buffer, bodies with `start_data`: what a core has of it.
+  /// Heads into the driver's buffer, if the core has that, and the end with the body.
   Driver,
-  /// All of it through `poll_transmit`.
+  /// Heads and the end through `poll_transmit`.
   Ring,
 }
 
@@ -455,11 +445,8 @@ struct Buffers {
 /// Writes all that `conn` has to send behind `wire`: there is one stream at a time.
 fn flush<Ro: Role>(conn: &mut Connection<Ro, General>, wire: &mut Vec<u8>) {
   while let Some(transmit) = conn.poll_transmit() {
-    let mut len = 0;
-    for segment in transmit.segments() {
-      wire.extend_from_slice(segment);
-      len += segment.len();
-    }
+    wire.extend_from_slice(transmit.bytes());
+    let len = transmit.len();
     conn.consume_transmit(len);
   }
 }
@@ -479,7 +466,11 @@ fn exchange_once(
   if !driver || client.open_request_into(id, &GET[..], up).there().is_none() {
     client.open_request(id, &GET[..]).expect("perf: a request");
   }
-  if !driver || client.start_data(id, 0, true).there().is_none() {
+  if driver {
+    client
+      .start_data(id, 0, true)
+      .expect("perf: the end of a request");
+  } else {
     client.finish(id).expect("perf: the end of a request");
   }
   flush(client, up);
@@ -507,19 +498,14 @@ fn exchange_once(
     server
       .send_response(id, &OK[..], true)
       .expect("perf: an answer");
+    flush(server, down);
   }
-  let start = if driver {
-    server.start_data(id, SMALL_BODY, true).there()
-  } else {
-    None
-  };
-  if let Some(start) = start {
-    down.extend_from_slice(start.header());
-    down.extend_from_slice(&BODY);
-  } else {
-    server
-      .send_data_on(id, &BODY[..])
-      .expect("perf: a body goes out");
+  let start = server
+    .start_data(id, SMALL_BODY, driver)
+    .expect("perf: a body goes out");
+  down.extend_from_slice(start.header());
+  down.extend_from_slice(&BODY);
+  if !driver {
     server.finish(id).expect("perf: the end of an answer");
   }
   flush(server, down);
