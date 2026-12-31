@@ -212,8 +212,19 @@ impl Request {
   /// Lets the request go out in the early data of a TLS handshake, which an attacker can replay.
   /// Off by default.
   ///
-  /// It has an effect over HTTP/3 only, for a safe method without a body. Any other request waits
-  /// for the handshake, and that is never an error.
+  /// `with_early_data(true)` says: **this request may reach the server more than once.** Only such a
+  /// request goes early, only if its method is safe and it has no body, and only once. If its first
+  /// copy brings no answer it is sent a second time, over a handshake that has ended, and never a
+  /// third time. [`with_retry(false)`](Self::with_retry) turns that off, and so does a request that
+  /// is marked as [not idempotent](Self::with_idempotent).
+  ///
+  /// It has an effect over HTTP/3 only, and only if the client's options allow early data. Any other
+  /// request waits for the handshake, and that is never an error.
+  ///
+  /// The second copy is the work of `fulmar-http`. Over a connection of `fulmar-h3` alone nobody
+  /// sends it, and a 425 (Too Early) is yours to repeat.
+  ///
+  /// An answer to the first copy says nothing about TLS in its [`info`](Response::info).
   #[must_use]
   pub fn with_early_data(mut self, yes: bool) -> Self {
     self.options.early_data = yes;

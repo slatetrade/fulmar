@@ -3,21 +3,36 @@
 use super::h2_sim::{SimConnector, boxed_with_version, make_client_with, spawn_h2_echo_server};
 use crate::{
   ClientOptions, DialOptions, Error, ErrorKind, Origin, Phase, PoolLimits, Request, RetryClass,
-  StatusCode, Timeouts, Version,
+  StatusCode, Timeouts, TlsClient, TlsServer, Version,
   client::Client,
   http1::{Connector, Http},
   http3::{Http3, QuicDialer},
   race::{Dial, Other, QuicDial, Race, Won, counts},
+  wire::Wire as _,
 };
 use agnostic_lite::tokio::TokioRuntime;
 use fulmar_h2::H2;
-use fulmar_h3::ClientConnection;
+use fulmar_h3::{ClientConnection, EarlyData, ServerEndpoint, tokio::TokioUdp};
 use fulmar_net::{Dialer, Forward, NetStream, Protocol as _};
+#[cfg(feature = "tls-aws-lc-rs")]
+use fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
+#[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+use fulmar_tls::rustls_ring::DEFAULT_PROVIDER;
+use fulmar_tls::{
+  SystemClock,
+  rustls::{
+    ClientConfig, RootCertStore, ServerConfig,
+    crypto::Identity,
+    pki_types::{CertificateDer, PrivateKeyDer},
+  },
+};
 use futures_util::future::join_all;
 use http_sim::{Plan, link};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use std::{
   cell::Cell,
   future::{Future, pending},
+  net::{Ipv4Addr, UdpSocket},
   pin::{Pin, pin},
   rc::Rc,
   sync::{
@@ -29,7 +44,7 @@ use std::{
 };
 use tokio::{
   runtime::{Builder, Runtime},
-  time::{Instant, Sleep, sleep, sleep_until, timeout},
+  time::{Instant, Sleep, advance, pause, sleep, sleep_until, timeout},
 };
 
 /// The moments at which something happens, in milliseconds.
@@ -474,7 +489,7 @@ async fn one_attempt() {
   let two = Origin::parse("https://two.example").unwrap();
   let unknown = Origin::parse("https://one.example:8443").unwrap();
   let at = || vec![one.clone(), two.clone()];
-  let h3 = Http3::over(StuckDialer::new(End::Never), at(), None);
+  let h3 = Http3::over::<TokioRuntime>(StuckDialer::new(End::Never), at(), None);
 
   let first = h3.dial(&one).unwrap();
   assert!(h3.dial(&one).is_none(), "one is under way");
@@ -500,7 +515,7 @@ async fn one_attempt() {
 
   // One that has failed ends its entry when the race drops it, and TCP goes on.
   let fails = StuckDialer::new(End::Fails(0, ErrorKind::Tls));
-  let h3 = Arc::new(Http3::over(fails, at(), None));
+  let h3 = Arc::new(Http3::over::<TokioRuntime>(fails, at(), None));
   let (quic, _) = h3.dial(&one).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
@@ -523,7 +538,7 @@ async fn one_start() {
   let one = Origin::parse("https://one.example").unwrap();
   let two = Origin::parse("https://two.example").unwrap();
   let quic = StuckDialer::new(End::Never);
-  let h3 = Http3::over(quic.clone(), vec![one.clone(), two.clone()], None);
+  let h3 = Http3::over::<TokioRuntime>(quic.clone(), vec![one.clone(), two.clone()], None);
   let h3 = Arc::new(h3);
 
   // The first one is never polled.
@@ -586,7 +601,7 @@ fn client_over(
   quic: &Arc<StuckDialer>,
 ) -> (SimClient, Arc<Http3>) {
   let origins = vec![Origin::parse(URL).unwrap()];
-  let h3 = Http3::over(quic.clone(), origins, options.timeouts().connect());
+  let h3 = Http3::over::<TokioRuntime>(quic.clone(), origins, options.timeouts().connect());
   let h3 = Arc::new(h3);
   let (client, _) = make_client_with(connector, options, |http| http.with_h3(Some(h3.clone())));
   (client, h3)
@@ -793,7 +808,7 @@ async fn who_may_race() {
             split.h2_prior_knowledge,
           );
           let quic = StuckDialer::new(End::Never);
-          let h3 = Http3::over(quic.clone(), vec![named.clone()], None);
+          let h3 = Http3::over::<TokioRuntime>(quic.clone(), vec![named.clone()], None);
           let http = http.with_h3(Some(Arc::new(h3)));
 
           let mut connect = http.connect(to, at_most);
@@ -809,4 +824,112 @@ async fn who_may_race() {
       }
     }
   }
+}
+
+/// The origin of a server over HTTP/3 that says nothing any more, and what a client has for it:
+/// three tickets that allow early data. The port stays as long as the socket.
+async fn an_origin_with_tickets() -> (Origin, Arc<Http3>, UdpSocket) {
+  let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+  let mut roots = RootCertStore::empty();
+  roots.add(issuer.der().clone()).unwrap();
+  let params = CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+  let key = KeyPair::generate().unwrap();
+  let certificate: CertificateDer<'static> = params.signed_by(&key, &issuer).unwrap().into();
+  let identity = Arc::new(Identity::from_cert_chain(vec![certificate]).unwrap());
+  let mut server =
+    ServerConfig::builder_with_details(Arc::new(DEFAULT_PROVIDER), Arc::new(SystemClock))
+      .with_no_client_auth()
+      .with_single_cert(identity, PrivateKeyDer::from(key))
+      .unwrap();
+  server.send_tls13_tickets.default = 3;
+  let client =
+    ClientConfig::builder_with_details(Arc::new(DEFAULT_PROVIDER), Arc::new(SystemClock))
+      .with_root_certificates(roots)
+      .with_no_client_auth()
+      .unwrap();
+
+  let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let port = socket.try_clone().unwrap();
+  let origin = Origin::parse(&format!("https://{}", socket.local_addr().unwrap())).unwrap();
+  let tls = TlsServer::from_config(server, &[Version::Http11]).unwrap();
+  let options = fulmar_h3::ServerOptions::new(Arc::clone(tls.quic_config()))
+    .with_early_data(EarlyData::SafeOnly);
+  let (endpoint, drivers) = ServerEndpoint::new::<TokioUdp>(vec![socket], options).unwrap();
+  let drivers: Vec<_> = drivers.into_iter().map(tokio::spawn).collect();
+
+  let dial = DialOptions::new().with_tls(TlsClient::from_config(Arc::new(client)));
+  let options = fulmar_h3::ClientOptions::default().with_early_data(true);
+  let h3 = Http3::new::<TokioNet>(vec![origin.clone()], &dial, options).unwrap();
+  let h3 = h3.unwrap();
+  let (attempt, _) = h3.dial(&origin).unwrap();
+  let connection = attempt.await.unwrap();
+  // The tickets come right behind the handshake, before an answer to this.
+  let request = Request::get(&format!("{origin}/")).unwrap();
+  let answer = timeout(ms(200), connection.send_request(request)).await;
+  assert!(answer.is_err(), "nobody answers");
+  for driver in drivers {
+    driver.abort();
+  }
+  drop((endpoint, connection));
+  (origin, h3, port)
+}
+
+/// An attempt takes marked requests along for 100 ms from when it can, and no longer than it is
+/// there. Not past a proxy, not over http, and not where HTTP/3 has failed.
+#[tokio::test]
+async fn early_for_a_moment() {
+  let (origin, h3, _port) = an_origin_with_tickets().await;
+  let http = |is_proxied| {
+    let split = ClientOptions::new().validate_and_split().unwrap();
+    let dialer = Dialer::<TokioNet>::new(DialOptions::new()).unwrap();
+    let http = Http::with_connector(
+      StuckTcp { is_proxied },
+      H2::new(dialer, split.h2).unwrap(),
+      split.limits,
+      split.timeouts,
+      split.config.versions,
+      split.h2_prior_knowledge,
+    );
+    http.with_h3(Some(Arc::clone(&h3)))
+  };
+  let (direct, proxied) = (http(false), http(true));
+  let takes = |to: &Origin| direct.early(to).is_some();
+
+  let begin = || {
+    let (mut attempt, _) = h3.dial(&origin).unwrap();
+    assert!(!takes(&origin), "nobody has moved the attempt");
+    assert!(poll_once(attempt.as_mut()).is_pending());
+    assert!(takes(&origin));
+    attempt
+  };
+
+  pause();
+  assert!(!takes(&origin), "nobody dials");
+  let attempt = begin();
+  let others = [
+    origin.to_string().replace("https", "http"),
+    "https://two.example".to_owned(),
+  ];
+  for other in others {
+    assert!(!takes(&Origin::parse(&other).unwrap()), "{other}");
+  }
+  assert!(proxied.early(&origin).is_none(), "a proxy");
+  drop(attempt);
+  assert!(!takes(&origin), "it goes with its attempt");
+
+  let mut attempt = begin();
+  advance(ms(60)).await;
+  // A later poll makes it no younger.
+  assert!(poll_once(attempt.as_mut()).is_pending());
+  advance(ms(40)).await;
+  assert!(takes(&origin), "it is 100 ms old");
+  advance(ms(1)).await;
+  assert!(!takes(&origin), "it is 101 ms old");
+  drop(attempt);
+
+  let _attempt = begin();
+  h3.failed(&origin);
+  assert!(!takes(&origin), "HTTP/3 has failed there meanwhile");
 }

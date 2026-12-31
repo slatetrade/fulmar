@@ -69,11 +69,13 @@ fn code(code: TransportErrorCode) -> u64 {
   code.into()
 }
 
-/// The two configurations as this module takes them.
+/// The two configurations as this module takes them, with early data if they have it.
 fn tls(configs: &Configs) -> (Arc<ClientTls>, Arc<ServerTls>) {
+  let (client, server) = (configs.client.clone(), configs.server.clone());
+  let (sends, takes) = (client.enable_early_data, server.max_early_data_size != 0);
   (
-    ClientTls::new(Arc::new(configs.client.clone())).unwrap(),
-    ServerTls::new(Arc::new(configs.server.clone())).unwrap(),
+    ClientTls::new(Arc::new(client), sends).unwrap(),
+    ServerTls::new(Arc::new(server), takes).unwrap(),
   )
 }
 
@@ -998,6 +1000,31 @@ fn contract_s4(provider: &CryptoProvider) {
   let params = session.transport_parameters().unwrap().unwrap();
   assert_eq!(params, parameters(PARAMETERS));
 
+  // But for `grease_quic_bit`, which counts when the server itself has said it.
+  const GREASE: &[u8] = &[0x6a, 0xb2, 0x00];
+  let configs = Configs::with_early_data(provider);
+  let said = [PARAMETERS, GREASE].concat();
+  let mut client = client_of(&configs);
+  shake(&mut client, &mut server_with(&configs, &said)).unwrap();
+  let params = client.session.transport_parameters().unwrap().unwrap();
+  assert_eq!(params, parameters(&said));
+  assert_ne!(params, parameters(PARAMETERS));
+  let params = client_of(&configs).session.transport_parameters();
+  assert_eq!(params.unwrap().unwrap(), parameters(PARAMETERS));
+
+  // First, last, alone and twice, and one that has a value and so cannot be read.
+  let bad = &[0x6a, 0xb2, 0x01, 0x00][..];
+  for (parts, kept) in [
+    (&[GREASE, PARAMETERS][..], PARAMETERS),
+    (&[PARAMETERS, GREASE], PARAMETERS),
+    (&[GREASE, GREASE], &[]),
+    (&[], &[]),
+    (&[bad], bad),
+    (&[GREASE, &PARAMETERS[..4]], &PARAMETERS[..4]),
+  ] {
+    assert_eq!(without_greasing(&parts.concat()), kept, "{parts:x?}");
+  }
+
   // A ticket from a server whose parameters cannot be read gives no early data.
   let configs = Configs::with_early_data(provider);
   let mut server = server_with(&configs, &[0x04, 0x04, 0x80]);
@@ -1229,15 +1256,16 @@ fn a_server_that_rustls_refuses(provider: &CryptoProvider) {
   let refusal = |change: &dyn Fn(&mut Configs)| {
     let mut configs = Configs::new(provider);
     change(&mut configs);
-    let client = ClientTls::new(Arc::new(configs.client)).err();
-    let server = ServerTls::new(Arc::new(configs.server)).err();
+    let client = ClientTls::new(Arc::new(configs.client), false).err();
+    let server = ServerTls::new(Arc::new(configs.server), true).err();
     (client, server)
   };
   let misuse = |why: ApiMisuse| Some(rustls::Error::from(why));
   assert_eq!(refusal(&|_| ()), (None, None));
+  // rustls takes no such number for QUIC. It is not the configuration that decides about it.
   assert_eq!(
     refusal(&|configs| configs.server.max_early_data_size = 1_000),
-    (None, misuse(ApiMisuse::QuicRestrictsMaxEarlyDataSize))
+    (None, None)
   );
   // Without the suite for Initial packets, and without TLS 1.3.
   let mut poor = provider.clone();

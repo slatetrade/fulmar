@@ -51,7 +51,7 @@ use std::{
 type TokioRuntime = agnostic_lite::tokio::TokioRuntime;
 
 const PAUSED_LIMIT: Duration = Duration::from_secs(3600);
-const ONE_WAY: Duration = Duration::from_millis(10);
+pub(super) const ONE_WAY: Duration = Duration::from_millis(10);
 
 fn sim_addr(last: u8, port: u16) -> SocketAddr {
   SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), port))
@@ -73,7 +73,7 @@ fn sim_send_raw(world: &Arc<Mutex<SimWorld>>, from: SocketAddr, to: SocketAddr, 
   }
 }
 
-async fn bounded<F: Future>(fut: F) -> F::Output {
+pub(super) async fn bounded<F: Future>(fut: F) -> F::Output {
   ::tokio::time::timeout(PAUSED_LIMIT, fut)
     .await
     .expect("test future hung past 1-hour paused timeout")
@@ -204,17 +204,17 @@ fn block_on_std<F: Future>(fut: F) -> F::Output {
   }
 }
 
-struct SimServerHarness {
-  certs: TestCerts,
-  world: Arc<Mutex<SimWorld>>,
-  server_addr: SocketAddr,
+pub(super) struct SimServerHarness {
+  pub(super) certs: TestCerts,
+  pub(super) world: Arc<Mutex<SimWorld>>,
+  pub(super) server_addr: SocketAddr,
   pump_stop: Arc<AtomicBool>,
   pump_task: ::tokio::task::JoinHandle<()>,
   next_client_port: u16,
 }
 
 impl SimServerHarness {
-  fn start(
+  pub(super) fn start(
     seed: u64,
     server_opts: impl FnOnce(&TestCerts) -> ServerOptions,
   ) -> (Self, ServerEndpoint, Driver<SimUdp>) {
@@ -244,7 +244,7 @@ impl SimServerHarness {
     )
   }
 
-  fn next_client_addr(&mut self) -> SocketAddr {
+  pub(super) fn next_client_addr(&mut self) -> SocketAddr {
     let port = self.next_client_port;
     self.next_client_port = self.next_client_port.wrapping_add(1).max(10_000);
     let octet = 10u8.saturating_add(((port / 1000) % 200) as u8);
@@ -273,7 +273,7 @@ impl SimServerHarness {
     (conn, ::tokio::spawn(drv))
   }
 
-  fn stop_pump(&self) {
+  pub(super) fn stop_pump(&self) {
     self.pump_stop.store(true, Ordering::Release);
     self.pump_task.abort();
   }

@@ -57,13 +57,17 @@ unified [`ServerConnection`] / [`serve`] server API over every enabled HTTP vers
   over the one that is ready first. An origin where HTTP/3 has failed, or whose server says
   `H3_VERSION_FALLBACK`, is spoken to over TCP from then on, but a closed UDP port is asked again by
   each dial. Nothing goes over UDP to an origin behind a proxy. HTTP/3-only tuning lives under the
-  `h3` module (`ClientOptions`, `Limits`).
+  `h3` module (`ClientOptions`, `Limits`). With its `ClientOptions::with_early_data(true)` a request
+  that is marked with `Request::with_early_data(true)` goes out before the handshake is over, if a
+  ticket of the server allows it. **The mark says that the request may reach the server more than
+  once:** if the first copy brings no answer the client sends one more, behind the handshake.
 - **HTTP/3 server beside HTTP/2 and HTTP/1.1 (`h3` + TLS features, opt-in):** serves all three
   versions through the same `ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, and
   `Upgraded` types via `serve_with_http3` (or `ServerConnection::from(fulmar_h3::ServerConnection)`
   when accepting directly), sharing one handler, one `stop`, one connection count, and one `drain`,
   with `ServerOptions::with_alt_svc` advertising `alt-svc: h3=":<port>"; ma=<seconds>` on HTTP/1.1
-  and HTTP/2 answers. Without the `h3` feature, neither `fulmar-h3` nor `quinn-proto` enters the
+  and HTTP/2 answers. `Exchange::is_early` says that a request came in early data, which only an
+  endpoint that allows it gives out. Without the `h3` feature, neither `fulmar-h3` nor `quinn-proto` enters the
   dependency graph.
 - **Runtime-agnostic:** works on `tokio` (default) and `smol`, with TLS over `aws-lc-rs` (`tls` /
   `tls-aws-lc-rs`) or `ring` (`tls-ring`), and optional `platform-roots`.

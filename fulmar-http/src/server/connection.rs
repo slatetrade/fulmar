@@ -284,7 +284,7 @@ impl<N: Net> ServerConnection<N> {
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       ServerConnInner::H3(conn) => {
         let next = conn.next_request().await?;
-        Ok(next.map(|exchange| Exchange::from_h3(exchange, Arc::clone(&self.info))))
+        Ok(next.map(|exchange| Exchange::from_h3(exchange, &mut self.info)))
       }
     }
   }
@@ -332,6 +332,9 @@ impl<N: Net> ServerConnection<N> {
   }
 
   /// Connection metadata for the underlying transport (peer/local addresses, ALPN, and TLS info).
+  ///
+  /// Nothing about TLS if the connection came with [an early request](Exchange::is_early), until it
+  /// has brought one that is not.
   pub fn info(&self) -> &Arc<ConnectInfo> {
     &self.info
   }
@@ -349,7 +352,7 @@ impl<N: Net> ServerConnection<N> {
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       ServerConnInner::H3(conn) => conn
         .poll_next_request(cx)
-        .map_ok(|opt| opt.map(|exchange| Exchange::from_h3(exchange, Arc::clone(&self.info)))),
+        .map_ok(|opt| opt.map(|exchange| Exchange::from_h3(exchange, &mut self.info))),
       ServerConnInner::Http11(_) => Poll::Ready(Ok(None)),
     }
   }
@@ -441,7 +444,12 @@ impl<N: Net> Exchange<N> {
   }
 
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  fn from_h3(exchange: fulmar_h3::Exchange, info: Arc<ConnectInfo>) -> Self {
+  fn from_h3(exchange: fulmar_h3::Exchange, info: &mut Arc<ConnectInfo>) -> Self {
+    // Who the client of a connection is that came with an early request, is said with a later one.
+    if info.tls().is_none() && exchange.info().tls().is_some() {
+      *info = Arc::new(exchange.info().clone());
+    }
+    let info = Arc::clone(info);
     Self {
       inner: ExchangeInner::H3 { exchange, info },
       alt_svc: AltSvc::none(),
@@ -479,6 +487,21 @@ impl<N: Net> Exchange<N> {
       ExchangeInner::H2 { exchange, .. } => exchange.info(),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       ExchangeInner::H3 { exchange, .. } => exchange.info(),
+    }
+  }
+
+  /// Whether the request came before the handshake was over. **Then anybody may have recorded it and
+  /// sent it again.** Whoever cannot bear that answers 425 (Too Early), and the client sends the
+  /// request once more behind the handshake.
+  ///
+  /// `false` over HTTP/1.1 and HTTP/2, and over HTTP/3 unless the server takes early data.
+  pub const fn is_early(&self) -> bool {
+    match &self.inner {
+      ExchangeInner::Http11(_) => false,
+      #[cfg(feature = "h2")]
+      ExchangeInner::H2 { .. } => false,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ExchangeInner::H3 { exchange, .. } => exchange.is_early(),
     }
   }
 

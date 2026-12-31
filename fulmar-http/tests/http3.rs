@@ -12,7 +12,7 @@
 ))]
 
 use fulmar_h3::{
-  ServerOptions as QuicOptions,
+  EarlyData, ServerOptions as QuicOptions,
   engine::{
     BodyRead, Code, ConnId, Engine, Event, RecvMeta, Server, ServerConfig as QuicConfig, ShardId,
     StreamKey,
@@ -20,9 +20,9 @@ use fulmar_h3::{
 };
 use fulmar_http::{
   AcceptorOptions, BodyLength, Bytes, ClientOptions, DialOptions, ErrorKind, Exchange, Limits,
-  Origin, Phase, PoolLimits, PoolStats, ProxyOptions, Request, Response, ResponseHead, RetryClass,
-  SendError, ServeOptions, ServerOptions, StatusCode, Timeouts, TlsClient, TlsServer, Version, h3,
-  serve, tokio::ClientHandle,
+  Origin, Phase, PoolLimits, PoolStats, ProxyOptions, Request, Resolve, Response, ResponseHead,
+  RetryClass, SendError, ServeOptions, ServerOptions, StatusCode, Timeouts, TlsClient, TlsServer,
+  Version, h3, serve, tokio::ClientHandle,
 };
 #[cfg(feature = "tls-aws-lc-rs")]
 use fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
@@ -41,8 +41,8 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair}
 use std::{
   collections::{BTreeMap, HashMap, VecDeque},
   future::{Future, poll_fn},
-  io::Write as _,
-  net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+  io::{self, Write as _},
+  net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
   pin::{Pin, pin},
   sync::{
     Arc, Mutex,
@@ -55,9 +55,10 @@ use std::{
 };
 use tokio::{
   io::{AsyncReadExt as _, AsyncWriteExt as _},
+  join,
   sync::{Notify, Semaphore, oneshot},
-  task::{JoinHandle, JoinSet},
-  time::sleep,
+  task::{JoinHandle, JoinSet, yield_now},
+  time::{sleep, timeout},
 };
 
 type TokioNet = agnostic_net::tokio::Net;
@@ -143,6 +144,8 @@ struct Entry {
   from: u16,
   /// The server goes on to say that it has done nothing with it, and that is so.
   refused: bool,
+  /// It came before the handshake of its connection was over.
+  is_early: bool,
 }
 
 /// What the servers of a world have seen.
@@ -227,6 +230,8 @@ struct Path {
   arrived: AtomicUsize,
   /// How many more may pass, both ways together. The rest is lost.
   budget: AtomicUsize,
+  /// Datagrams with so many octets are lost on the way there, and on the way back.
+  too_large: [AtomicUsize; 2],
 }
 
 impl Path {
@@ -236,6 +241,7 @@ impl Path {
       clients: Mutex::new(HashMap::new()),
       arrived: AtomicUsize::new(0),
       budget: AtomicUsize::new(usize::MAX),
+      too_large: [AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX)],
     })
   }
 
@@ -246,6 +252,12 @@ impl Path {
   /// From now on only so many datagrams pass.
   fn set_budget(&self, datagrams: usize) {
     self.budget.store(datagrams, Ordering::Release);
+  }
+
+  /// From now on datagrams with so many octets are lost on the way there, and on the way back.
+  fn set_too_large(&self, there: usize, back: usize) {
+    self.too_large[0].store(there, Ordering::Release);
+    self.too_large[1].store(back, Ordering::Release);
   }
 
   fn arrived(&self) -> usize {
@@ -292,7 +304,11 @@ impl Path {
     }
   }
 
-  /// Whether one more datagram passes. The thread of the server alone asks.
+  /// Whether one more datagram passes, to a client. The thread of the server alone asks.
+  fn passes_back(&self, octets: usize) -> bool {
+    octets < self.too_large[1].load(Ordering::Acquire) && self.passes()
+  }
+
   fn passes(&self) -> bool {
     let passes = self.budget.load(Ordering::Acquire) > 0;
     if passes {
@@ -301,14 +317,14 @@ impl Path {
     passes
   }
 
-  fn passes_from(&self, from: SocketAddr) -> bool {
+  fn passes_from(&self, from: SocketAddr, octets: usize) -> bool {
     let is_mute = self
       .clients
       .lock()
       .unwrap()
       .get(&from)
       .is_some_and(|client| client.is_mute);
-    !is_mute && self.passes()
+    !is_mute && octets < self.too_large[0].load(Ordering::Acquire) && self.passes()
   }
 }
 
@@ -396,6 +412,7 @@ struct Open {
   expects_continue: bool,
   /// An interim answer has been sent.
   has_begun: bool,
+  is_early: bool,
 }
 
 struct QuicPeer {
@@ -494,6 +511,7 @@ impl QuicPeer {
             is_whole: false,
             expects_continue: asked.expects_continue,
             has_begun: false,
+            is_early: request.is_early(),
           };
           self.open.insert(key, open);
           self.read(key);
@@ -527,6 +545,7 @@ impl QuicPeer {
               over: Version::H3,
               from: open.from,
               refused: matches!(open.steps, [Step::Reset(REJECTED), ..]) && !open.has_begun,
+              is_early: open.is_early,
             });
           }
           return;
@@ -632,7 +651,7 @@ impl QuicPeer {
   fn transmit(&mut self) {
     let mut datagram = Vec::new();
     while let Some(transmit) = self.engine.poll_transmit(Instant::now(), 1, &mut datagram) {
-      if self.path.passes() {
+      if self.path.passes_back(datagram.len()) {
         let _ = self.socket.send_to(&datagram, transmit.destination());
       }
     }
@@ -650,7 +669,7 @@ impl QuicPeer {
       };
       if !self.path.is_open_for(from) {
         self.held.push_back((from, datagram));
-      } else if self.path.passes_from(from) {
+      } else if self.path.passes_from(from, datagram.len()) {
         self
           .engine
           .handle_datagrams(Instant::now(), &RecvMeta::new(from), &datagram);
@@ -681,6 +700,7 @@ impl Tcp {
         async move {
           let over = exchange.info().version().unwrap_or(Version::Http11);
           let from = exchange.info().peer().unwrap().port();
+          let is_early = exchange.is_early();
           let (request, responder) = exchange.into_parts();
           let number = number_in(request.head().path());
           if request.into_body().collect(1 << 20).await.is_err() {
@@ -691,6 +711,7 @@ impl Tcp {
             over,
             from,
             refused: false,
+            is_early,
           });
           if dies && number != WARM {
             // Everything of this server ends here, with this handler.
@@ -765,7 +786,8 @@ impl Trust {
     let mut roots = RootCertStore::empty();
     roots.add(issuer.der().clone()).unwrap();
 
-    let params = CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+    let names = ["127.0.0.1".to_owned(), "localhost".to_owned()];
+    let params = CertificateParams::new(names).unwrap();
     let key = KeyPair::generate().unwrap();
     let certificate: CertificateDer<'static> = params.signed_by(&key, &issuer).unwrap().into();
     Self {
@@ -784,8 +806,9 @@ impl Trust {
     TlsClient::from_config(Arc::new(config))
   }
 
-  fn server(&self, versions: &[Version]) -> TlsServer {
-    let config =
+  /// `tickets`: how many each connection brings.
+  fn server(&self, versions: &[Version], tickets: usize) -> TlsServer {
+    let mut config =
       ServerConfig::builder_with_details(Arc::new(DEFAULT_PROVIDER), Arc::new(SystemClock))
         .with_no_client_auth()
         .with_single_cert(
@@ -793,6 +816,7 @@ impl Trust {
           PrivateKeyDer::Pkcs8(self.key.clone().into()),
         )
         .unwrap();
+    config.send_tls13_tickets.default = tickets;
     TlsServer::from_config(config, versions).unwrap()
   }
 }
@@ -833,6 +857,11 @@ struct Setup {
   /// How many requests may be open at once over HTTP/3.
   streams: u32,
   script: Script,
+  /// What the server over HTTP/3 does with early data, and how many tickets each connection brings.
+  early: EarlyData,
+  tickets: usize,
+  /// `localhost` has two addresses: that of a [`Detour`], and that of the servers.
+  host: &'static str,
 }
 
 impl Default for Setup {
@@ -845,6 +874,9 @@ impl Default for Setup {
       closes: false,
       streams: 100,
       script: Arc::new(|_| ANSWER),
+      early: EarlyData::Refuse,
+      tickets: 2,
+      host: "127.0.0.1",
     }
   }
 }
@@ -887,8 +919,8 @@ impl World {
 
     let tls = match setup.tcp {
       OverTcp::Plain => None,
-      OverTcp::Untrusted => Some(others.server(setup.versions)),
-      _ => Some(trust.server(setup.versions)),
+      OverTcp::Untrusted => Some(others.server(setup.versions, setup.tickets)),
+      _ => Some(trust.server(setup.versions, setup.tickets)),
     };
     let (tcp, silent) = match (tcp, setup.tcp) {
       (Some(listener), OverTcp::Silent) => (None, Some(listener)),
@@ -919,7 +951,8 @@ impl World {
   }
 
   fn serve_quic(&mut self, socket: UdpSocket, trust: Option<&Trust>) {
-    let tls = trust.unwrap_or(&self.trust).server(&[Version::Http11]);
+    let trust = trust.unwrap_or(&self.trust);
+    let tls = trust.server(&[Version::Http11], self.setup.tickets);
     // Small heads, so that a test can send one that is too large.
     let common = Limits::server()
       .with_max_head_bytes(2_000)
@@ -927,7 +960,9 @@ impl World {
     let limits = fulmar_h3::Limits::server()
       .with_common(common)
       .with_max_request_streams(self.setup.streams);
-    let options = QuicOptions::new(Arc::clone(tls.quic_config())).with_limits(limits);
+    let options = QuicOptions::new(Arc::clone(tls.quic_config()))
+      .with_limits(limits)
+      .with_early_data(self.setup.early);
     self.quic = Some(Quic::start(
       socket,
       QuicConfig::new(options).unwrap(),
@@ -942,14 +977,15 @@ impl World {
   }
 
   fn origin(&self) -> Origin {
-    Origin::parse(&format!("https://127.0.0.1:{}", self.port)).unwrap()
+    Origin::parse(&format!("https://{}:{}", self.setup.host, self.port)).unwrap()
   }
 
   /// A client that knows of no HTTP/3.
   fn tcp_options(&self) -> ClientOptions {
-    let options = ClientOptions::new()
-      .with_dial(DialOptions::new().with_tls(self.trust.client()))
-      .with_timeouts(clocks());
+    let dial = DialOptions::new()
+      .with_tls(self.trust.client())
+      .with_resolver(Arc::new(TwoAddresses));
+    let options = ClientOptions::new().with_dial(dial).with_timeouts(clocks());
     #[cfg(feature = "decompress")]
     let options = options.with_decompress(false);
     options
@@ -968,7 +1004,7 @@ impl World {
   }
 
   fn url(&self, number: u64) -> String {
-    format!("https://127.0.0.1:{}/{number}", self.port)
+    format!("https://{}:{}/{number}", self.setup.host, self.port)
   }
 
   fn get(&self, number: u64) -> Request {
@@ -2496,4 +2532,442 @@ async fn no_post_twice() {
     cases.len(),
     datagrams + 5,
   );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Early data
+// ---------------------------------------------------------------------------------------------
+
+/// The first address of a name is that of a [`Detour`], if there is one, and the second one that of
+/// the servers. Nobody asks for the address of an address.
+struct TwoAddresses;
+
+impl Resolve for TwoAddresses {
+  fn resolve(
+    &self,
+    _host: &str,
+    port: u16,
+  ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
+    let both = vec![
+      SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+      SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+    ];
+    Box::pin(std::future::ready(Ok(both)))
+  }
+}
+
+/// Another way to the server over HTTP/3, from the same port of another address. It passes on so
+/// many datagrams, both ways together, and loses the rest.
+struct Detour {
+  stop: Arc<AtomicBool>,
+  thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Detour {
+  /// `None` if that address is not to be had.
+  fn start(port: u16, mut datagrams: usize) -> Option<Self> {
+    let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).ok()?;
+    socket.set_read_timeout(Some(ms(1))).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let is_over = Arc::clone(&stop);
+    let thread = thread::spawn(move || {
+      let mut passes = move || {
+        let passes = datagrams > 0;
+        datagrams = datagrams.saturating_sub(1);
+        passes
+      };
+      let mut clients: Vec<(SocketAddr, UdpSocket)> = Vec::new();
+      let mut datagram = [0; 2_048];
+      while !is_over.load(Ordering::Acquire) {
+        if let Ok((length, from)) = socket.recv_from(&mut datagram) {
+          if !clients.iter().any(|(client, _)| *client == from) {
+            let on = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            on.connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            on.set_nonblocking(true).unwrap();
+            clients.push((from, on));
+          }
+          for (_, on) in clients.iter().filter(|(client, _)| *client == from) {
+            if passes() {
+              let _ = on.send(&datagram[..length]);
+            }
+          }
+        }
+        for (client, on) in &clients {
+          while let Ok(length) = on.recv(&mut datagram) {
+            if passes() {
+              let _ = socket.send_to(&datagram[..length], client);
+            }
+          }
+        }
+      }
+    });
+    Some(Self {
+      stop,
+      thread: Some(thread),
+    })
+  }
+}
+
+impl Drop for Detour {
+  fn drop(&mut self) {
+    self.stop.store(true, Ordering::Release);
+    if let Some(thread) = self.thread.take() {
+      let ended = thread.join();
+      assert!(ended.is_ok() || thread::panicking(), "the detour panicked");
+    }
+  }
+}
+
+impl World {
+  /// A client that uses early data. It has tickets of the server over HTTP/3, and no connection.
+  async fn early_client(&self, options: ClientOptions) -> ClientHandle {
+    let h3 = h3::ClientOptions::default().with_early_data(true);
+    let client = ClientHandle::new(options.with_h3(h3)).unwrap();
+    self.warm(&client).await;
+    eventually("nothing is open", || {
+      if client.stats().shared() > 0 {
+        self.quic().order(Order::Close(Code::NO_ERROR));
+      }
+      client.stats() == PoolStats::default()
+    })
+    .await;
+    client
+  }
+
+  /// A request that may arrive twice.
+  fn marked(&self, number: u64) -> Request {
+    self.get(number).with_early_data(true)
+  }
+}
+
+/// What there is beside a request that goes early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+  /// A second ticket, for the next dial.
+  Nothing,
+  /// Not even that.
+  OneTicket,
+  /// The origin has two addresses. The way to the first one dies, and the other one is good.
+  TwoAddresses,
+  /// It is somebody else who dials, and gives up.
+  AnotherDial,
+}
+
+/// The way to the server dies at one datagram of a dial that takes a request along. Gives how many
+/// copies of that the servers have had, and how many of them were early. `None`: this machine
+/// cannot do that.
+async fn dead_from(datagram: usize, tcp: OverTcp, beside: Beside) -> Option<(usize, usize)> {
+  let has_two = beside == Beside::TwoAddresses;
+  let world = World::new(Setup {
+    tcp,
+    early: EarlyData::SafeOnly,
+    tickets: if beside == Beside::OneTicket { 1 } else { 2 },
+    host: if has_two { "localhost" } else { "127.0.0.1" },
+    ..Setup::default()
+  });
+  let patience = Some(ms(600));
+  let limits = clocks()
+    .with_connect(patience)
+    .with_tls(patience)
+    .with_response_head(patience)
+    .with_body(patience)
+    .with_idle(Some(ms(1_000)))
+    .with_pool_wait(Some(ms(1_500)));
+  let options = world.options().with_timeouts(limits);
+  let client = world
+    .early_client(options.with_total_timeout(ms(5_000)))
+    .await;
+  let _detour = if has_two {
+    Some(Detour::start(world.port, datagram)?)
+  } else {
+    world.path.set_budget(datagram);
+    None
+  };
+
+  let other = (beside == Beside::AnotherDial).then(|| {
+    let number = world.number();
+    begin(&client, world.order(number, Mark::Order))
+  });
+  if other.is_some() {
+    // By then it has begun to dial.
+    sleep(ms(2)).await;
+  }
+  let (number, order) = (world.number(), world.number());
+  let sends = async { hear(number, client.send_request(world.marked(number)).await).await };
+  // Its caller says the same of an order. That waits for a handshake, whatever happens.
+  let orders = async {
+    let request = world.order(order, Mark::Order).with_early_data(true);
+    hear(order, client.send_request(request).await).await
+  };
+  let gives_up = async {
+    if let Some(other) = other {
+      sleep(ms(5)).await;
+      other.abort();
+    }
+  };
+  let (heard, heard_order, ()) = join!(sends, orders, gives_up);
+
+  // Whatever is still on its way arrives.
+  drop(client);
+  sleep(ms(100)).await;
+  let label = format!("dead from {datagram}, TCP {tcp:?}, {beside:?}: {heard:?}");
+  let copies = world.book.entries(number);
+  let early = copies.iter().filter(|copy| copy.is_early).count();
+  assert!(copies.len() <= 2, "{label}: {copies:?}");
+  assert!(early <= 1, "{label}: {copies:?}");
+  match heard {
+    Heard::Answer(..) => assert!(!copies.is_empty(), "{label}"),
+    Heard::Failed(_, RetryClass::Unprocessed, _) => assert!(copies.is_empty(), "{label}"),
+    Heard::Cut | Heard::Failed(..) => {}
+  }
+  let orders = world.book.entries(order);
+  assert!(orders.len() <= 1, "{label}, {heard_order:?}: {orders:?}");
+  assert!(orders.iter().all(|copy| !copy.is_early), "{label}");
+  Some((copies.len(), early))
+}
+
+/// However a dial dies that has taken a request along: the servers have that twice at most, and
+/// once at most in early data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_most_twice() {
+  // How many datagrams such a dial has, both ways, when nothing goes wrong.
+  let world = World::new(Setup {
+    tcp: OverTcp::Silent,
+    early: EarlyData::SafeOnly,
+    ..Setup::default()
+  });
+  let client = world.early_client(world.options()).await;
+  let budget = usize::MAX / 2;
+  world.path.set_budget(budget);
+  let number = world.number();
+  let heard = hear(number, client.send_request(world.marked(number)).await).await;
+  assert_eq!(heard, answer(200, Version::H3));
+  let datagrams = budget - world.path.budget.load(Ordering::Acquire);
+  drop((client, world));
+
+  let at_once = Arc::new(Semaphore::new(24));
+  let mut runs = JoinSet::new();
+  let mut cases = 0;
+  for datagram in 0..=datagrams + 4 {
+    for tcp in [OverTcp::Answers, OverTcp::Absent] {
+      for beside in [
+        Beside::Nothing,
+        Beside::OneTicket,
+        Beside::TwoAddresses,
+        Beside::AnotherDial,
+      ] {
+        cases += 1;
+        let at_once = Arc::clone(&at_once);
+        runs.spawn(async move {
+          let _turn = at_once.acquire().await.unwrap();
+          dead_from(datagram, tcp, beside).await
+        });
+      }
+    }
+  }
+  let (mut ran, mut twice, mut were_early) = (0, 0, 0);
+  while let Some(run) = runs.join_next().await {
+    if let Some((copies, early)) = run.unwrap() {
+      ran += 1;
+      twice += usize::from(copies == 2);
+      were_early += early;
+    }
+  }
+  assert!(twice > 0, "no request has had a second copy");
+  assert!(were_early > 0, "no request has gone early");
+  // Past the harness, so that it stands in the log of a run that is green too.
+  let mut log = io::stderr();
+  let _ = writeln!(
+    log,
+    "at_most_twice: {ran} of {cases} cases, dead from each of {} datagrams, {were_early} early \
+     copies, {twice} requests came twice",
+    datagrams + 5,
+  );
+}
+
+/// There is a ticket, and nothing arrives over UDP.
+#[tokio::test]
+async fn no_udp() {
+  let world = World::new(Setup {
+    early: EarlyData::SafeOnly,
+    ..Setup::default()
+  });
+  let client = world.early_client(world.options()).await;
+  world.path.set_budget(0);
+  let (number, arrived) = (world.number(), world.path.arrived());
+  let since = Instant::now();
+  let heard = hear(number, client.send_request(world.marked(number)).await).await;
+  let took = since.elapsed();
+  assert_eq!(heard, answer(200, Version::H2));
+  assert!(took < Duration::from_secs(1), "{took:?}");
+  assert!(world.path.arrived() > arrived, "HTTP/3 was not tried");
+  assert_eq!(world.book.versions(number), [Version::H2]);
+}
+
+/// Large packets are lost, and small ones arrive, so the handshake never ends. A request that goes
+/// early has its answer when one has it that does not.
+#[tokio::test]
+async fn a_path_that_loses_large_packets() {
+  // On both ways, and on the way back alone. There the server has the first copy, and the race
+  // hears small packets of it, with the mark and without. So HTTP/3 has its other 100 ms.
+  for (there, copies) in [
+    (1_000, &[Version::H2][..]),
+    (usize::MAX, &[Version::H3, Version::H2]),
+  ] {
+    let world = World::new(Setup {
+      early: EarlyData::SafeOnly,
+      ..Setup::default()
+    });
+    let early = world.early_client(world.options()).await;
+    let plain = world.early_client(world.options()).await;
+    world.path.set_too_large(there, 1_000);
+    let (first, second) = (world.number(), world.number());
+    let since = Instant::now();
+    let sends = async |client: &ClientHandle, number: u64, request: Request| {
+      let heard = hear(number, client.send_request(request).await).await;
+      (heard, since.elapsed())
+    };
+    let ((heard, took), (heard_plain, took_plain)) = join!(
+      sends(&early, first, world.marked(first)),
+      sends(&plain, second, world.get(second)),
+    );
+    assert_eq!(heard, answer(200, Version::H2), "{there}");
+    assert_eq!(heard_plain, answer(200, Version::H2), "{there}");
+    assert!(took < took_plain + ms(100), "{took:?}, {took_plain:?}");
+    assert_eq!(world.book.versions(first), copies, "{there}");
+    assert_eq!(world.book.versions(second), [Version::H2], "{there}");
+  }
+}
+
+/// A request rides on the attempt of another one whose future nobody polls any more. Its own clocks
+/// end it no later than one that has not gone early.
+#[tokio::test]
+async fn a_dial_that_nobody_polls() {
+  // Nobody is ready over TCP either.
+  let world = World::new(Setup {
+    tcp: OverTcp::Silent,
+    early: EarlyData::SafeOnly,
+    ..Setup::default()
+  });
+  let one_place = PoolLimits::default().with_max_connections_per_origin(1);
+  let waits = clocks().with_pool_wait(Some(ms(300)));
+  let total = || world.options().with_total_timeout(ms(300));
+  // With one place it waits for the other dial, and does not dial itself.
+  let pool_wait = || world.options().with_timeouts(waits).with_pool(one_place);
+  let options: [(Phase, &dyn Fn() -> ClientOptions); 2] =
+    [(Phase::Total, &total), (Phase::PoolWait, &pool_wait)];
+  for (phase, options) in options {
+    let mut took = Vec::new();
+    for (is_early, class) in [
+      (true, RetryClass::Unknown),
+      (false, RetryClass::Unprocessed),
+    ] {
+      let client = world.early_client(options()).await;
+      let other = world.number();
+      let mut order = pin!(client.send_request(world.order(other, Mark::Order)));
+      assert!(poll_once(order.as_mut(), Waker::noop()).is_pending());
+
+      let number = world.number();
+      let request = world.get(number).with_early_data(is_early);
+      let label = format!("{phase:?}, early: {is_early}");
+      let since = Instant::now();
+      let sends = timeout(Duration::from_secs(10), client.send_request(request));
+      let sent = sends.await.unwrap_or_else(|_| panic!("{label}: it waits"));
+      took.push(since.elapsed());
+      let heard = hear(number, sent).await;
+      let expected = failed(ErrorKind::Timeout(phase), class, None);
+      assert_eq!(heard, expected, "{label}");
+      assert_eq!(world.book.versions(number), [], "{label}");
+    }
+    assert!(took[0] >= ms(300), "{phase:?}: {took:?}");
+    assert!(took[0] < took[1] + ms(100), "{phase:?}: {took:?}");
+  }
+}
+
+/// A request that dials waits for nobody who rides on its attempt.
+#[tokio::test]
+async fn nobody_waits() {
+  let mut took = Vec::new();
+  for is_ridden in [false, true] {
+    let world = World::new(Setup {
+      early: EarlyData::SafeOnly,
+      ..Setup::default()
+    });
+    let client = world.early_client(world.options()).await;
+    world.path.set_gate(Gate::Shut);
+    let number = world.number();
+    let since = Instant::now();
+    let order = begin(&client, world.order(number, Mark::Order));
+    yield_now().await;
+    let riders: Vec<_> = (0..if is_ridden { 5 } else { 0 })
+      .map(|_| world.number())
+      .map(|number| (number, begin(&client, world.marked(number))))
+      .collect();
+    let heard = hear(number, order.await.unwrap()).await;
+    took.push(since.elapsed());
+    assert_eq!(heard, answer(200, Version::H2));
+    // Each of them has its answer over the same connection.
+    for (number, rider) in riders {
+      let heard = hear(number, rider.await.unwrap()).await;
+      assert_eq!(heard, answer(200, Version::H2));
+      assert!(since.elapsed() < took[0] + ms(500));
+    }
+  }
+  assert!(took[1] < took[0] + ms(100), "{took:?}");
+}
+
+/// The server answers 425 (Too Early). The second copy goes behind the handshake, over the same
+/// connection, and what comes then is the answer.
+#[tokio::test]
+async fn a_425() {
+  const TOO_EARLY: Steps = &[Step::Answer(425)];
+  for (always, status) in [(false, 200), (true, 425)] {
+    let world = World::new(Setup {
+      tcp: OverTcp::Silent,
+      early: EarlyData::SafeOnly,
+      script: if always {
+        Arc::new(|_| TOO_EARLY)
+      } else {
+        first_copy(TOO_EARLY)
+      },
+      ..Setup::default()
+    });
+    let client = world.early_client(world.options()).await;
+    let number = world.number();
+    let heard = hear(number, client.send_request(world.marked(number)).await).await;
+    assert_eq!(heard, answer(status, Version::H3));
+    let copies = world.book.entries(number);
+    let early: Vec<bool> = copies.iter().map(|copy| copy.is_early).collect();
+    assert_eq!(early, [true, false]);
+    assert_eq!(copies[0].from, copies[1].from, "it is the same connection");
+
+    // Without an early copy a 425 is an answer like any other.
+    let number = world.number();
+    let heard = hear(number, client.send_request(world.marked(number)).await).await;
+    assert_eq!(heard, answer(425, Version::H3));
+    assert_eq!(world.book.versions(number).len(), 1);
+  }
+}
+
+/// The server has begun anew and knows no ticket. It refuses early data, and the request goes
+/// behind the handshake.
+#[tokio::test]
+async fn a_server_that_knows_no_ticket() {
+  let mut world = World::new(Setup {
+    tcp: OverTcp::Silent,
+    early: EarlyData::SafeOnly,
+    ..Setup::default()
+  });
+  let client = world.early_client(world.options()).await;
+  world.quic = None;
+  let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, world.port)).unwrap();
+  world.serve_quic(socket, None);
+  for _ in 0..2 {
+    let number = world.number();
+    let heard = hear(number, client.send_request(world.marked(number)).await).await;
+    assert_eq!(heard, answer(200, Version::H3));
+    let copies = world.book.entries(number);
+    assert_eq!(copies.len(), 1);
+    assert!(!copies[0].is_early);
+  }
 }

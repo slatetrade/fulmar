@@ -152,6 +152,7 @@ pub struct RequestSettings {
   body_limit: Option<Option<Duration>>,
   write_limit: Option<Option<Duration>>,
   max_body: Option<Option<u64>>,
+  early_data: bool,
 }
 
 impl Default for RequestSettings {
@@ -173,6 +174,7 @@ impl RequestSettings {
       body_limit: None,
       write_limit: None,
       max_body: None,
+      early_data: false,
     }
   }
 
@@ -230,6 +232,14 @@ impl RequestSettings {
     self
   }
 
+  /// Lets the request go out in early data, which can be recorded and sent again. It does so only if
+  /// its method is safe and nothing follows its head, and waits for the handshake otherwise.
+  #[must_use]
+  pub const fn with_early_data(mut self, yes: bool) -> Self {
+    self.early_data = yes;
+    self
+  }
+
   /// Returns the scheduling [`Lane`].
   pub const fn lane(&self) -> Lane {
     self.lane
@@ -269,6 +279,11 @@ impl RequestSettings {
   pub const fn max_body(&self) -> Option<Option<u64>> {
     self.max_body
   }
+
+  /// Returns whether the request may go out in early data.
+  pub const fn early_data(&self) -> bool {
+    self.early_data
+  }
 }
 
 impl From<&RequestOptions> for RequestSettings {
@@ -283,6 +298,9 @@ impl From<&RequestOptions> for RequestSettings {
       body_limit: options.limit_for(Wait::Body),
       write_limit: options.limit_for(Wait::Write),
       max_body: options.max_body(),
+      // Early data can be recorded and sent again by anybody. So a request that must not arrive
+      // twice has no mark here.
+      early_data: options.early_data() && options.retries() && options.is_idempotent(),
     }
   }
 }
@@ -350,6 +368,7 @@ pub struct InboundRequest {
   head: RequestHead,
   expects_continue: bool,
   is_end: bool,
+  is_early: bool,
 }
 
 impl InboundRequest {
@@ -358,7 +377,13 @@ impl InboundRequest {
       head,
       expects_continue,
       is_end,
+      is_early: false,
     }
+  }
+
+  pub(crate) const fn with_early(mut self, yes: bool) -> Self {
+    self.is_early = yes;
+    self
   }
 
   /// Borrows the decoded [`RequestHead`].
@@ -379,6 +404,12 @@ impl InboundRequest {
   /// Whether the request stream has already ended with no body following.
   pub const fn is_end(&self) -> bool {
     self.is_end
+  }
+
+  /// Whether the request was given out before the handshake was over. **Then anybody may have
+  /// recorded it and sent it again,** and the application may answer 425 (Too Early).
+  pub const fn is_early(&self) -> bool {
+    self.is_early
   }
 }
 

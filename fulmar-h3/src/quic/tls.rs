@@ -36,6 +36,7 @@ use quinn_proto::{
   transport_parameters::TransportParameters,
 };
 use std::{
+  borrow::Cow,
   collections::VecDeque,
   sync::{Arc, Mutex, PoisonError},
 };
@@ -90,10 +91,19 @@ pub(crate) struct ClientTls {
 }
 
 impl ClientTls {
+  /// `early`: whether a connect may send early data, if it has a ticket that allows it. rustls
+  /// gives each ticket out once.
+  ///
   /// # Errors
   ///
   /// rustls's, when `config` cannot be used for QUIC.
-  pub(crate) fn new(config: Arc<ClientConfig>) -> Result<Arc<Self>, rustls::Error> {
+  pub(crate) fn new(
+    mut config: Arc<ClientConfig>,
+    early: bool,
+  ) -> Result<Arc<Self>, rustls::Error> {
+    if config.enable_early_data != early {
+      Arc::make_mut(&mut config).enable_early_data = early;
+    }
     let initial = Initial::new(config.check_quic()?);
     Ok(Arc::new(Self { config, initial }))
   }
@@ -203,10 +213,26 @@ pub(crate) struct ServerTls {
 }
 
 impl ServerTls {
+  /// `early`: whether early data is taken. **Each ticket allows it once:** without a ticketer
+  /// rustls remembers the tickets in its session storage, and takes one out before it looks at
+  /// what comes with it. So a first flight that comes again finds none.
+  ///
   /// # Errors
   ///
   /// rustls's, when `config` cannot be used for QUIC.
-  pub(crate) fn new(config: Arc<ServerConfig>) -> Result<Arc<Self>, rustls::Error> {
+  pub(crate) fn new(
+    mut config: Arc<ServerConfig>,
+    early: bool,
+  ) -> Result<Arc<Self>, rustls::Error> {
+    // For QUIC there is no other number than these two (RFC 9001 section 4.6.1).
+    let size = if early { u32::MAX } else { 0 };
+    if config.max_early_data_size != size || (early && config.ticketer.is_some()) {
+      let config = Arc::make_mut(&mut config);
+      config.max_early_data_size = size;
+      if early {
+        config.ticketer = None;
+      }
+    }
     let initial = Initial::new(config.check_quic()?);
     Ok(Arc::new(Self { config, initial }))
   }
@@ -705,11 +731,16 @@ impl crypto::Session for Session {
     if let Some(code) = self.failed {
       return Err(code.into());
     }
-    let Some(mut bytes) = self.conn.as_ref().and_then(Conn::peer_parameters) else {
+    let Some(bytes) = self.conn.as_ref().and_then(Conn::peer_parameters) else {
       return Ok(None);
     };
+    let bytes = if self.side.is_client() && self.is_handshaking() {
+      Cow::Owned(without_greasing(bytes))
+    } else {
+      Cow::Borrowed(bytes)
+    };
     // The side is that of the reader: a server refuses what only a server may send.
-    match TransportParameters::read(self.side, &mut bytes) {
+    match TransportParameters::read(self.side, &mut &*bytes) {
       Ok(params) => Ok(Some(params)),
       Err(error) => {
         fulmar_trace::debug!(error = %error, "bad transport parameters");
@@ -975,6 +1006,27 @@ fn idle_timeout(mut parameters: &[u8]) -> Option<Duration> {
     parameters = rest;
   }
   None
+}
+
+/// What a client remembers of a server's `parameters`, without `grease_quic_bit`.
+///
+/// Before the server's own have come a client may clear the QUIC bit only if it has a token of that
+/// server (RFC 9287 section 3.1). quinn-proto 0.11.19 clears it in half of its first packets as
+/// soon as it finds the parameter here, and a server that keeps to the RFC drops those.
+fn without_greasing(mut parameters: &[u8]) -> Vec<u8> {
+  const GREASE_QUIC_BIT: u64 = 0x2ab2;
+
+  let mut kept = Vec::with_capacity(parameters.len());
+  while let Some((id, value, rest)) = parameter(parameters) {
+    if id != GREASE_QUIC_BIT || !value.is_empty() {
+      let len = parameters.len().saturating_sub(rest.len());
+      kept.extend_from_slice(parameters.get(..len).unwrap_or_default());
+    }
+    parameters = rest;
+  }
+  // Nothing, or what quinn-proto cannot read either.
+  kept.extend_from_slice(parameters);
+  kept
 }
 
 /// The identifier of the first of `parameters`, its value, and what comes behind it.

@@ -18,10 +18,10 @@ use crate::{
       response_priority_override, validate_request_head,
     },
     stream::{
-      COALESCE_LIMIT, CRITICAL_LIMIT, EV_BODY_LATE, EV_FAILED, EV_HEAD, EV_READABLE, EV_SENT,
-      EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS, Piece, RxState,
-      SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream, TUNNEL_END_TIMEOUT,
-      TxState, WRITE_PROGRESS_THRESHOLD,
+      COALESCE_LIMIT, CRITICAL_LIMIT, Core, CriticalOut, EV_BODY_LATE, EV_FAILED, EV_HEAD,
+      EV_READABLE, EV_SENT, EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS,
+      Piece, RxState, SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream,
+      TUNNEL_END_TIMEOUT, TxState, WRITE_PROGRESS_THRESHOLD,
     },
     types::{
       BodyRead, BodyRule, Code, Event, InboundRequest, InboundResponse, InvalidHead, OpenRefused,
@@ -334,6 +334,48 @@ impl<Ro: Role> Conn<Ro> {
       self.clk_connect = None;
       sc.events.push_back(Event::Connected(self.id));
     }
+  }
+
+  /// On a client: its handshake goes on, and what is allowed to goes out in early data.
+  pub(crate) fn is_early(&self) -> bool {
+    Ro::IS_CLIENT && self.core_started && !self.setup && self.stage == Stage::Handshake
+  }
+
+  /// RFC 8470 section 4: clients "MUST NOT send unsafe methods (or methods whose safety is not
+  /// known) in early data".
+  fn may_go_early(&self, slot: u32) -> bool {
+    self.streams.get(slot).is_some_and(|s| {
+      s.req_settings.early_data()
+        && s.req_end
+        && s.head.as_ref().is_some_and(|head| head.method().is_safe())
+    })
+  }
+
+  /// The server has refused early data. QUIC has forgotten every stream of ours, and their numbers
+  /// begin again.
+  ///
+  /// Whether somebody has acted on what was in them is open (RFC 8470 section 4), so each of those
+  /// requests fails, and its caller decides.
+  pub(crate) fn early_refused(&mut self, core: Core, sc: &mut Scratch<'_>) {
+    self.ids.clear();
+    for slot in self.streams.all_indices() {
+      // The number goes first: the next request gets it, and an old stream that is released later
+      // must not take it out of the table.
+      if self.streams.forget_id(slot) {
+        let end = End::Attempt(ErrorKind::Connect);
+        self.cancel_with_end(slot, Code::REQUEST_CANCELLED, end, sc);
+      }
+    }
+    self.core = core;
+    self.core_started = false;
+    self.critical = [
+      StreamRole::ControlOut,
+      StreamRole::QpackEncOut,
+      StreamRole::QpackDecOut,
+    ]
+    .map(CriticalOut::new);
+    self.critical_open_count = 0;
+    self.clk_critical = None;
   }
 
   /// Records the first [`End`] that closed this connection to new requests.
@@ -1377,21 +1419,49 @@ impl<Ro: Role> Conn<Ro> {
     }
   }
 
-  /// Returns whether this connection has at least one deliverable stream event waiting.
-  pub(crate) fn has_told_events(&self) -> bool {
-    !self.told.is_empty()
+  /// Whether an event of this stream may go out. **Every event of a stream passes here.**
+  ///
+  /// Before the handshake is over a server gives out one thing: a request that is whole, whose
+  /// method is safe and that has no body. All else may have been recorded and sent again, and waits
+  /// (RFC 8470 section 3). What waits stays in `told`, and goes out by itself when its end comes or
+  /// when the handshake is over.
+  fn may_tell(&self, slot: u32) -> bool {
+    // Not the stage alone: a connection that is shut down in its handshake is no longer in
+    // `Handshake`, and what waits there must not go out either.
+    if Ro::IS_CLIENT || (self.setup && self.stage != Stage::Handshake) {
+      return true;
+    }
+    self.streams.get(slot).is_none_or(|s| {
+      s.handed
+        || (self.takes_early
+          && s.rx == RxState::End
+          && s.kept.is_empty()
+          && s.body_received == 0
+          && s.trailers.is_none()
+          && s
+            .inbound_req
+            .as_ref()
+            .is_some_and(|req| req.head().method().is_safe()))
+    })
   }
 
-  /// Pops the next stream [`Event`] from this connection in enum order (`Head` .. `Failed`).
+  /// Returns whether this connection has at least one deliverable stream event waiting.
+  pub(crate) fn has_told_events(&self) -> bool {
+    self.told.iter().any(|slot| self.may_tell(*slot))
+  }
+
+  /// Pops the next stream [`Event`] from this connection in enum order (`Head` .. `Failed`), of the
+  /// first stream that has one which may go out.
   pub(crate) fn pop_stream_event(&mut self) -> Option<Event> {
-    while let Some(&slot) = self.told.front() {
+    while let Some(at) = self.told.iter().position(|slot| self.may_tell(*slot)) {
+      let slot = self.told.get(at).copied()?;
       let Some(s) = self.streams.get_mut(slot) else {
-        let _ = self.told.pop_front();
+        let _ = self.told.remove(at);
         continue;
       };
       if s.released || s.events == 0 {
         s.on_told = false;
-        let _ = self.told.pop_front();
+        let _ = self.told.remove(at);
         continue;
       }
       let mut mask = if !Ro::IS_CLIENT && !s.handed {
@@ -1404,7 +1474,7 @@ impl<Ro: Role> Conn<Ro> {
       }
       if mask == 0 {
         s.on_told = false;
-        let _ = self.told.pop_front();
+        let _ = self.told.remove(at);
         continue;
       }
       let key = StreamKey {
@@ -1430,7 +1500,7 @@ impl<Ro: Role> Conn<Ro> {
       s.events &= !bit;
       if s.events == 0 {
         s.on_told = false;
-        let _ = self.told.pop_front();
+        let _ = self.told.remove(at);
       }
       return Some(ev);
     }
@@ -3792,7 +3862,8 @@ impl<Ro: Role> Conn<Ro> {
 
   /// Pre-opens up to 128 bidirectional QUIC stream IDs on a client.
   pub(crate) fn refill_ids(&mut self) -> bool {
-    if !Ro::IS_CLIENT || !self.was_connected || self.stage != Stage::Open {
+    let is_open = self.was_connected && self.stage == Stage::Open;
+    if !Ro::IS_CLIENT || !(is_open || self.is_early()) {
       return false;
     }
     let mut moved = false;
@@ -3879,7 +3950,7 @@ impl<Ro: Role> Conn<Ro> {
         continue;
       }
 
-      if self.stage != Stage::Open {
+      if self.stage != Stage::Open && !(self.is_early() && self.may_go_early(slot)) {
         continue;
       }
 

@@ -24,7 +24,7 @@ pub use types::{
 };
 
 use crate::{
-  Admit, Attempt, Limits,
+  Admit, Attempt, EarlyData, Limits,
   engine::{
     config::scratch_bytes,
     facts::End,
@@ -34,9 +34,9 @@ use crate::{
     stream::{Core, CriticalOut, EV_HEAD, GoAwayStep, RxState, SchedLists, StreamSlab, WaitQueue},
   },
   quic::{
-    ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint,
+    ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Early, Endpoint,
     EndpointConfig, EndpointEvent, Incoming, QuicBuffer, QuicBytes, QuicClientConfig, QuicEvent,
-    QuicTransmit, RandomConnectionIdGenerator, StreamId, VarInt,
+    QuicTransmit, RandomConnectionIdGenerator, StreamId, VarInt, early,
     tls::{ClientAttempt, ServerAttempt},
   },
 };
@@ -163,6 +163,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) in_handshakes: bool,
   pub(crate) setup: bool,
   pub(crate) was_connected: bool,
+  /// Server: whether a request may be given out before the handshake is over.
+  pub(crate) takes_early: bool,
   #[cfg(feature = "net")]
   accepted_by_driver: bool,
   pub(crate) lost: Option<(Error, End)>,
@@ -277,6 +279,13 @@ impl RoleState {
     match self {
       Self::Client { config, .. } => config.isolate_panics,
       Self::Server { config, .. } => config.isolate_panics,
+    }
+  }
+
+  fn takes_early(&self) -> bool {
+    match self {
+      Self::Client { .. } => false,
+      Self::Server { config, .. } => config.early_data == EarlyData::SafeOnly,
     }
   }
 
@@ -422,7 +431,10 @@ impl Engine<Client> {
       ep_cfg.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(8)));
     }
 
-    let endpoint = Endpoint::new(Arc::new(ep_cfg), None, !may_fragment, None);
+    let may_probe = !may_fragment;
+    #[cfg(feature = "__interop")]
+    let may_probe = may_probe && !config.no_mtu_probes;
+    let endpoint = Endpoint::new(Arc::new(ep_cfg), None, may_probe, None);
     Ok(Self {
       endpoint,
       conns: Vec::new(),
@@ -619,6 +631,12 @@ impl Engine<Client> {
   pub fn is_open(&self, conn: ConnId) -> bool {
     // A connection takes requests while its stage is Open and its path is not in doubt.
     self.get(conn).is_some_and(|c| c.is_open())
+  }
+
+  /// Returns `true` while the handshake of `conn` goes on and requests that are
+  /// [marked for it](RequestSettings::with_early_data) go out in early data.
+  pub fn takes_early(&self, conn: ConnId) -> bool {
+    self.get(conn).is_some_and(Conn::is_early)
   }
 
   /// Reports that the client UDP socket was read empty (`WouldBlock` / `Poll::Pending`).
@@ -988,9 +1006,12 @@ impl Engine<Server> {
       let is_end = s.rx == RxState::End && s.kept.is_empty();
       (req.into_head(), expects_continue, is_end)
     };
+    // Asked now, and not when the head came: whoever has recorded a first flight cannot end its
+    // handshake.
+    let is_early = !conn.setup;
     conn.look(key.index, now, timeouts);
     self.rearm(key.conn);
-    Some(InboundRequest::new(head, expects_continue, is_end))
+    Some(InboundRequest::new(head, expects_continue, is_end).with_early(is_early))
   }
 
   /// Sends a `1xx` interim response head on `key` (at most `max_interim` times).
@@ -1411,7 +1432,6 @@ impl<Ro: Role> Engine<Ro> {
           continue;
         }
         if let Some(conn) = conn_mut(&mut self.conns, id)
-          && (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
           && conn.has_told_events()
           && !conn.on_told_conn
         {
@@ -1966,7 +1986,6 @@ impl<Ro: Role> Engine<Ro> {
         } else {
           self.sync_conn_counts(id);
           if let Some(conn) = conn_mut(&mut self.conns, id)
-            && (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
             && conn.has_told_events()
             && !conn.on_told_conn
           {
@@ -2262,6 +2281,7 @@ impl<Ro: Role> Engine<Ro> {
       .connect()
       .and_then(|d| self.now.checked_add(d));
     let core = self.state.new_core();
+    let has_early_keys = early(&quic) == Early::Open;
     let conn = Box::new(Conn {
       id,
       quic,
@@ -2272,6 +2292,7 @@ impl<Ro: Role> Engine<Ro> {
       in_handshakes: true,
       setup: false,
       was_connected: false,
+      takes_early: self.state.takes_early(),
       #[cfg(feature = "net")]
       accepted_by_driver: false,
       lost: None,
@@ -2342,8 +2363,10 @@ impl<Ro: Role> Engine<Ro> {
     }
     self.handshakes = self.handshakes.saturating_add(1);
 
-    // K0: a server starts its HTTP/3 core immediately so SETTINGS leave with its first flight.
-    if !Ro::IS_CLIENT {
+    // K0: a server starts its HTTP/3 core immediately so SETTINGS leave with its first flight. So
+    // does a client that can send early data. The server's SETTINGS count with their default values
+    // until they come (RFC 9114 section 7.2.4.2).
+    if !Ro::IS_CLIENT || has_early_keys {
       let _ = self.with_conn_wall(id, "start", false, |conn, sc| {
         conn.start_core(sc);
       });
@@ -2426,6 +2449,7 @@ impl<Ro: Role> Engine<Ro> {
           faults: self.faults,
         };
         let handshakes = &mut self.handshakes;
+        let state = &self.state;
         wall(isolate, || {
           let mut did = false;
           loop {
@@ -2435,7 +2459,7 @@ impl<Ro: Role> Engine<Ro> {
               break;
             };
             did = true;
-            on_event_inner(conn, event, handshakes, &mut sc);
+            on_event_inner(conn, event, state, handshakes, &mut sc);
           }
           did
         })
@@ -2535,6 +2559,7 @@ impl<Ro: Role> Engine<Ro> {
             faults: self.faults,
           };
           let handshakes = &mut self.handshakes;
+          let state = &self.state;
           wall(isolate, || {
             loop {
               #[cfg(test)]
@@ -2542,7 +2567,7 @@ impl<Ro: Role> Engine<Ro> {
               let Some(event) = conn.quic.poll() else {
                 break;
               };
-              on_event_inner(conn, event, handshakes, &mut sc);
+              on_event_inner(conn, event, state, handshakes, &mut sc);
             }
           })
         };
@@ -2648,10 +2673,7 @@ impl<Ro: Role> Engine<Ro> {
         self.handshakes = self.handshakes.saturating_sub(1);
         self.stats.handshakes_failed = self.stats.handshakes_failed.saturating_add(1);
       }
-      if (Ro::IS_CLIENT || conn.stage != Stage::Handshake)
-        && conn.has_told_events()
-        && !conn.on_told_conn
-      {
+      if conn.has_told_events() && !conn.on_told_conn {
         conn.on_told_conn = true;
         self.told_conns.push_back(id);
       }
@@ -2916,6 +2938,7 @@ impl<Ro: Role> Engine<Ro> {
 fn on_event_inner<Ro: Role>(
   conn: &mut Conn<Ro>,
   event: QuicEvent,
+  state: &RoleState,
   handshakes: &mut usize,
   sc: &mut Scratch<'_>,
 ) {
@@ -2939,10 +2962,13 @@ fn on_event_inner<Ro: Role>(
         if conn.last_heard_at.is_none() {
           conn.last_heard_at = Some(sc.now);
         }
+        if early(&conn.quic) == Early::Refused {
+          conn.early_refused(state.new_core(), sc);
+        }
+        // It has started already if early data was taken.
         conn.start_core(sc);
-      } else {
-        conn.open_critical(sc);
       }
+      conn.open_critical(sc);
     }
     QuicEvent::ConnectionLost { reason } => {
       if conn.in_handshakes {

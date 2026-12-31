@@ -14,9 +14,9 @@ mod shared {
     ClientConnection as H2ClientConnection, Options as H2Options, Switch as H2Switch,
   };
   use fulmar_h3::{
-    ClientConnection as H3ClientConnection, ClientOptions as H3ClientOptions, Connecting, H3,
-    Limits as H3Limits, ServerEndpoint, ServerOptions as H3ServerOptions, Switch as H3Switch, Udp,
-    engine::ClientConfig as H3ClientConfig,
+    ClientConnection as H3ClientConnection, ClientOptions as H3ClientOptions, Connecting,
+    EarlyData, H3, Limits as H3Limits, ServerEndpoint, ServerOptions as H3ServerOptions,
+    Switch as H3Switch, Udp, engine::ClientConfig as H3ClientConfig,
   };
   use fulmar_http::{
     AcceptorOptions, BodyLength, Bytes, ClientHandle, ClientOptions, ConnectInfo, DialOptions,
@@ -33,11 +33,14 @@ mod shared {
       pki_types::{CertificateDer, PrivateKeyDer},
     },
   };
-  use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
+  use futures_util::{
+    future::join,
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+  };
   use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
   use std::{
     collections::HashSet,
-    future::Future,
+    future::{Future, poll_fn},
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     pin::Pin,
     sync::{
@@ -2273,6 +2276,123 @@ mod shared {
     assert_eq!(*open_result.lock().unwrap(), Some(0));
     h3_drv_done.wait().await;
   }
+
+  /// A handler hears which request came in early data: the marked one of a client that has a
+  /// ticket. Nothing is known of its TLS session yet, but a tunnel that is opened later over the
+  /// same connection knows it.
+  pub async fn run_early_requests_say_so<R: TestRt>() {
+    let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
+    let options = H3ServerOptions::new(Arc::clone(&tls.quic_server));
+    let (mut endpoint, addr, done) = spawn_h3_endpoint::<R>(
+      options
+        .with_early_data(EarlyData::SafeOnly)
+        .with_extended_connect(true),
+    );
+    let handle = endpoint.handle();
+    let had = Arc::new(Mutex::new(Vec::new()));
+    let book = Arc::clone(&had);
+    R::spawn_detached(Box::pin(async move {
+      while let Some(conn) = endpoint.accept().await {
+        let mut conn = ServerConnection::<R::Net>::from(conn);
+        while let Ok(Some(exchange)) = conn.next_request().await {
+          let is_early = exchange.is_early();
+          let is_known = exchange.info().tls().is_some();
+          let (request, responder) = exchange.into_parts();
+          let answer = Response::new(StatusCode::OK);
+          if request.head().protocol().is_none() {
+            book.lock().unwrap().push((is_early, is_known));
+            let _ = responder.respond(answer).await;
+            continue;
+          }
+          let upgrade = responder.upgrade(answer.map_body(|_| ())).await;
+          let mut tunnel: Upgraded<R::Net> = upgrade.unwrap();
+          let is_known = tunnel.info().tls().is_some();
+          tunnel.write_all(&[u8::from(is_known)]).await.unwrap();
+          tunnel.flush().await.unwrap();
+          // Until the client goes.
+          let _ = tunnel.read(&mut [0; 8]).await;
+        }
+      }
+    }));
+
+    let origin = Origin::parse(&format!("https://127.0.0.1:{}", addr.port())).unwrap();
+    // One after the other. All of them have the tickets that the first one has brought.
+    let ask = async || {
+      let client = ClientHandle::<R::Net>::new(
+        ClientOptions::new()
+          .with_dial(DialOptions::new().with_tls(tls.client.clone()))
+          .with_http3_at([origin.clone()])
+          .with_h3(H3ClientOptions::default().with_early_data(true)),
+      )
+      .unwrap();
+      let request = Request::get(&format!("{origin}/")).unwrap();
+      let answer = client.send_request(request.with_early_data(true)).await;
+      assert_eq!(answer.unwrap().status(), StatusCode::OK);
+      had.lock().unwrap().last().copied().unwrap()
+    };
+    assert_eq!(ask().await, (false, true), "there is no ticket yet");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ask().await != (true, false) {
+      assert!(Instant::now() < deadline, "no request was early");
+    }
+
+    let get = || Request::get(&format!("{origin}/")).unwrap();
+    let options = H3ClientOptions::new(Arc::clone(&tls.quic_client)).with_early_data(true);
+    let config = H3ClientConfig::new(options).unwrap();
+    let conn = loop {
+      assert!(Instant::now() < deadline, "no connection was early");
+      let mut attempt = Connecting::<R::Udp>::new(addr, "localhost", Arc::clone(&config));
+      // Its first poll sends the first packet, and on a busy machine it brings the whole handshake.
+      let first = poll_fn(|cx| Poll::Ready(Pin::new(&mut attempt).poll(cx))).await;
+      let early = attempt.early();
+      let dials = async {
+        let (conn, driver) = match first {
+          Poll::Ready(ended) => ended.unwrap(),
+          Poll::Pending => attempt.await.unwrap(),
+        };
+        R::spawn_detached(Box::pin(async move {
+          let _ = driver.await;
+        }));
+        conn
+      };
+      let asks = async {
+        let early = early.as_ref()?;
+        Some(early.send_request(get().with_early_data(true)).await)
+      };
+      let (conn, answer) = join(dials, asks).await;
+      let answer = match answer {
+        Some(answer) => answer,
+        // Its answer comes behind the tickets.
+        None => conn.send_request(get()).await,
+      };
+      assert_eq!(answer.unwrap().status(), StatusCode::OK);
+      if had.lock().unwrap().last() == Some(&(true, false)) {
+        break conn;
+      }
+    };
+    let opens = conn.open_tunnel(get().with_upgrade("echo").unwrap());
+    let H3Switch::Switched(_, mut tunnel) = opens.await.unwrap() else {
+      panic!("there is no tunnel");
+    };
+    let mut is_known = [0];
+    tunnel.read_exact(&mut is_known).await.unwrap();
+    assert_eq!(is_known, [1], "a tunnel knows its client");
+    drop((tunnel, conn));
+    handle.shutdown(Some(Duration::from_secs(5))).await;
+    done.wait().await;
+  }
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn early_requests_say_so_tokio() {
+  shared::run_early_requests_say_so::<shared::TokioRt>().await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn early_requests_say_so_smol() {
+  smol::block_on(shared::run_early_requests_say_so::<shared::SmolRt>());
 }
 
 #[cfg(feature = "tokio")]

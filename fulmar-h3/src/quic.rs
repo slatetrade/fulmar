@@ -20,6 +20,27 @@ pub(crate) use quinn_proto::{
 #[cfg(test)]
 pub(crate) use test_override::OverrideMaxBidiStreamsServerTls;
 
+/// What there is to do about early data on a client's connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Early {
+  /// Nothing: it is off, there was no ticket that allows it, or the server has taken it.
+  None,
+  /// There are keys, and the handshake goes on.
+  Open,
+  /// The server has not taken it. Every stream of ours is gone, and their numbers begin again.
+  /// Asked when QUIC says `Connected`: of a connection that has closed before that, it is said too.
+  Refused,
+}
+
+/// The only place that asks. Whatever takes quinn-proto's place answers this question too.
+pub(crate) fn early(conn: &Connection) -> Early {
+  match (conn.has_0rtt(), conn.is_handshaking(), conn.accepted_0rtt()) {
+    (true, true, _) => Early::Open,
+    (true, false, false) => Early::Refused,
+    _ => Early::None,
+  }
+}
+
 /// Wraps a [`fulmar_proto::Bytes`] chunk into a [`QuicBytes`] without copying payload octets.
 #[inline]
 pub(crate) fn bytes_to_quic(chunk: fulmar_proto::Bytes) -> QuicBytes {

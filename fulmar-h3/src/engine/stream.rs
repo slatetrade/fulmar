@@ -1155,6 +1155,15 @@ impl StreamSlab {
     self.by_id.insert(u64::from(id), slot_index);
   }
 
+  /// Takes the number of a stream away, and says whether it had one. Another stream can get it then.
+  pub(crate) fn forget_id(&mut self, slot_index: u32) -> bool {
+    let Some(id) = self.get_mut(slot_index).and_then(|s| s.id.take()) else {
+      return false;
+    };
+    self.by_id.remove(&u64::from(id));
+    true
+  }
+
   pub(crate) fn slot_of_id(&self, id: u64) -> Option<u32> {
     self.by_id.get(&id).copied()
   }

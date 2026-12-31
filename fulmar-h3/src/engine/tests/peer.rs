@@ -255,7 +255,8 @@ impl BarePeer {
     transport: TransportConfig,
     remote: SocketAddr,
   ) {
-    let tls = ClientTls::new(Arc::new(certs.client.clone())).unwrap();
+    let early = certs.client.enable_early_data;
+    let tls = ClientTls::new(Arc::new(certs.client.clone()), early).unwrap();
     let mut qcfg = QuicClientConfig::new(tls.attempt());
     qcfg.transport_config(Arc::new(transport));
     let (handle, conn) = self
@@ -277,7 +278,7 @@ impl BarePeer {
   ) -> Self {
     let ep_cfg = EndpointConfig::default();
     let mut endpoint = Endpoint::new(Arc::new(ep_cfg), None, true, None);
-    let tls = ClientTls::new(client_tls).unwrap();
+    let tls = ClientTls::new(client_tls, false).unwrap();
     let mut qcfg = QuicClientConfig::new(tls.attempt());
     qcfg.transport_config(Arc::new(transport));
     let (handle, conn) = endpoint
@@ -314,7 +315,8 @@ impl BarePeer {
     local: SocketAddr,
     transport: TransportConfig,
   ) -> Self {
-    let tls = ServerTls::new(server_tls).unwrap();
+    let early = server_tls.max_early_data_size != 0;
+    let tls = ServerTls::new(server_tls, early).unwrap();
     let mut scfg = QuicServerConfig::with_crypto(tls);
     scfg.transport_config(Arc::new(transport));
     Self::from_server_config(local, scfg)
@@ -329,7 +331,7 @@ impl BarePeer {
     transport: TransportConfig,
     advertised_bidi: u64,
   ) -> Self {
-    let tls = ServerTls::new(Arc::new(certs.server.clone())).unwrap();
+    let tls = ServerTls::new(Arc::new(certs.server.clone()), false).unwrap();
     let wrapped = crate::quic::OverrideMaxBidiStreamsServerTls::new(tls, advertised_bidi);
     let mut scfg = QuicServerConfig::with_crypto(wrapped);
     scfg.transport_config(Arc::new(transport));

@@ -36,6 +36,19 @@ on both `tokio` and `smol`.
   `DEBUG` it has the text of a TLS error, which can quote names from the peer's certificate. It
   does not turn on the trace of rustls, which prints whole session tickets.
 
+## Early data
+
+It is off by default, on both sides. A client with `ClientOptions::with_early_data(true)` sends a
+request before the handshake is over if the request is marked with `Request::with_early_data(true)`
+and a ticket of the server allows it. A server with
+`ServerOptions::with_early_data(EarlyData::SafeOnly)` gives such tickets out, each for one use.
+
+**Anybody on the path can record early data and send it again.** So the mark says that a request may
+reach the server more than once, and it counts only if the method is safe and there is no body. The
+server gives out no other request before the handshake is over, whatever a client sends.
+`Exchange::is_early` says that a request came early. An application that cannot bear it twice
+answers 425 (Too Early).
+
 ## License
 
 Dual-licensed under [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE).

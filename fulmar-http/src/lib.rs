@@ -44,6 +44,7 @@ pub mod h3 {
 mod client;
 #[cfg(feature = "decompress")]
 mod decode;
+mod early;
 mod http1;
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 mod http3;

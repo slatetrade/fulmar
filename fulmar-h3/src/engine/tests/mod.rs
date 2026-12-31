@@ -1,5 +1,6 @@
 //! Unit and property tests for [`crate::engine`].
 
+mod early;
 mod h3_behavior;
 mod h3_clocks;
 mod h3_conformance;

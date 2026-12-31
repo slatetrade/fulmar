@@ -623,7 +623,8 @@ impl<S: Sharing> Hub<Client, S> {
       free: AtomicUsize::new(0),
       queued: AtomicUsize::new(0),
       change: Lock::new(Told::new()),
-      handles: AtomicU32::new(0),
+      // That of the attempt. It goes to whoever gets the connection.
+      handles: AtomicU32::new(1),
       clock,
       config,
       extra: (),
@@ -1887,6 +1888,15 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
     }
   }
 
+  /// What a handle can say while the handshake goes on and marked requests go out: nothing about
+  /// TLS. `None` if they do not.
+  pub(crate) fn early_info(&self, local: SocketAddr, peer: SocketAddr) -> Option<Arc<ConnectInfo>> {
+    self
+      .engine
+      .takes_early(self.conn)
+      .then(|| self.build_connect_info(self.conn, local, peer, false))
+  }
+
   fn build_connect_info(
     &self,
     id: ConnId,
@@ -3041,6 +3051,47 @@ impl<U: Udp, S: Sharing> RoleOwnerOps<Client, S> for Owner<Client, U, S> {
   }
 }
 
+impl<U: Udp, S: Sharing> Owner<Server, U, S>
+where
+  Received<Server, S>: Send,
+{
+  /// Gives a connection to whoever accepts, once: when its handshake is over, or with its first
+  /// request if that comes before. Then who the client is, is said with its later requests.
+  fn hand_out(&mut self, id: ConnId) {
+    let Some(state) = self.extra.as_mut() else {
+      return;
+    };
+    let view = self.engine.info(id);
+    let peer = view.as_ref().map(ConnView::remote);
+    let local = match view.as_ref().and_then(ConnView::local_ip) {
+      Some(ip) => SocketAddr::new(ip, state.local_addr.port()),
+      None => state.local_addr,
+    };
+    let mut info = ConnectInfo::new(peer)
+      .with_local(Some(local))
+      .with_version(Some(Version::H3));
+    if let Some(tls) = view.as_ref().and_then(|v| v.tls(true)) {
+      info = info.with_tls(Some(tls));
+    }
+    let info = Arc::new(info);
+    if let Some(conn) = state.conns.get_mut(id) {
+      conn.info = info;
+      return;
+    }
+    let queue = S::Ref::from(Inbox::new());
+    let mut conn_handle = ServerConn::new(self.hub.clone(), id, queue.clone(), Arc::clone(&info));
+    state.conns.insert(id, Conn { queue, info });
+    if state.stopping {
+      conn_handle.mark_accepted();
+      self.engine.mark_conn_accepted(id);
+      drop(conn_handle);
+    } else if let Err(err) = state.accepts.push(Next::One(conn_handle), None) {
+      self.engine.mark_conn_accepted(id);
+      drop(err);
+    }
+  }
+}
+
 impl<U: Udp, S: Sharing> RoleOwnerOps<Server, S> for Owner<Server, U, S>
 where
   Received<Server, S>: Send,
@@ -3315,36 +3366,13 @@ where
   ) {
     if self.extra.is_some() {
       match &event {
-        Event::Connected(id) => {
-          if let Some(state) = self.extra.as_mut() {
-            let view = self.engine.info(*id);
-            let peer = view.as_ref().map(ConnView::remote);
-            let local = match view.as_ref().and_then(ConnView::local_ip) {
-              Some(ip) => SocketAddr::new(ip, state.local_addr.port()),
-              None => state.local_addr,
-            };
-            let mut info = ConnectInfo::new(peer)
-              .with_local(Some(local))
-              .with_version(Some(Version::H3));
-            if let Some(tls) = view.as_ref().and_then(|v| v.tls(true)) {
-              info = info.with_tls(Some(tls));
-            }
-            let info = Arc::new(info);
-            let queue = S::Ref::from(Inbox::new());
-            let mut conn_handle =
-              ServerConn::new(self.hub.clone(), *id, queue.clone(), Arc::clone(&info));
-            state.conns.insert(*id, Conn { queue, info });
-            if state.stopping {
-              conn_handle.mark_accepted();
-              self.engine.mark_conn_accepted(*id);
-              drop(conn_handle);
-            } else if let Err(err) = state.accepts.push(Next::One(conn_handle), None) {
-              self.engine.mark_conn_accepted(*id);
-              drop(err);
-            }
-          }
-        }
+        Event::Connected(id) => self.hand_out(*id),
         Event::Head(key) => {
+          // Its first request brings a connection along whose handshake goes on.
+          let is_new = |state: &ServerState<S>| state.conns.get(key.conn()).is_none();
+          if self.extra.as_deref().is_some_and(is_new) {
+            self.hand_out(key.conn());
+          }
           let ports = self.ports.get_or_insert_with(|| Box::new(Ports::new()));
           if let Some(state) = self.extra.as_ref() {
             let mut ops = EngineServerOps {

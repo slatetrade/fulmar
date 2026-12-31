@@ -506,4 +506,13 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
       _ => Version::H3,
     }
   }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn early(&self, to: &Origin) -> Option<SharedClient> {
+    // An attempt can have begun a moment before the server has said that it wants another version.
+    if self.highest(to) < Version::H3 {
+      return None;
+    }
+    self.h3_to(to)?.early(to).map(SharedClient::H3)
+  }
 }

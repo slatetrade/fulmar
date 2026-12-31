@@ -244,6 +244,30 @@ impl<U: Udp> Connecting<U> {
     self.heard
   }
 
+  /// A handle while the handshake goes on, if a ticket allows early data.
+  ///
+  /// A request that is [marked for it](Request::with_early_data) goes out over it at once, and any
+  /// other waits. The attempt may still fail, and then what was sent may have been done.
+  /// [`info`](ClientConnection::info) of this handle, and of an answer that comes over it, says
+  /// nothing about TLS.
+  pub fn early(&self) -> Option<ClientConnection> {
+    let ConnectingState::Running {
+      owner,
+      local_addr,
+      peer,
+      ..
+    } = &self.state
+    else {
+      return None;
+    };
+    let info = owner.early_info(*local_addr, *peer)?;
+    let hub = owner.hub().clone();
+    hub.handles.fetch_add(1, Ordering::Relaxed);
+    Some(ClientConnection {
+      inner: Handle { hub, info },
+    })
+  }
+
   #[cfg(test)]
   pub(crate) fn with_socket(
     to: SocketAddr,
@@ -402,8 +426,8 @@ impl<U: Udp> Future for Connecting<U> {
         else {
           return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown)));
         };
+        // The handle that the attempt has held all the time, so that no early one is the last.
         let hub = owner.hub().clone();
-        hub.handles.store(1, Ordering::Release);
         let handle = ClientConnection {
           inner: Handle { hub, info },
         };
@@ -484,7 +508,6 @@ pub(crate) struct Handle<S: Sharing> {
 impl<S: Sharing> Handle<S> {
   #[cfg(test)]
   pub(crate) fn from_owner_hub(hub: S::Ref<Hub<Client, S>>, info: Arc<ConnectInfo>) -> Self {
-    hub.handles.store(1, Ordering::Release);
     Self { hub, info }
   }
 
@@ -1024,7 +1047,9 @@ impl ClientConnection {
   ///
   /// - Keeping this future unpolled while waiting for room in the request body's sender will wait
   ///   forever.
-  /// - [`Request::with_early_data`] has no effect yet.
+  /// - [`Request::with_early_data`] counts while the handshake goes on, over a handle of
+  ///   [`Connecting::early`]. If the server refuses early data, or answers 425 (Too Early), nobody
+  ///   sends the request again but its caller.
   /// - A request whose future is dropped before it resolves may still have been sent.
   /// - A request that is waiting when [`shutdown`](Self::shutdown) is called may still go out, or
   ///   may fail with [`ErrorKind::ShutDown`].
@@ -1050,7 +1075,9 @@ impl ClientConnection {
   ///
   /// - Keeping this future unpolled while waiting for room in the request body's sender will wait
   ///   forever.
-  /// - [`Request::with_early_data`] has no effect yet.
+  /// - [`Request::with_early_data`] counts while the handshake goes on, over a handle of
+  ///   [`Connecting::early`]. If the server refuses early data, or answers 425 (Too Early), nobody
+  ///   sends the request again but its caller.
   /// - A request whose future is dropped before it resolves may still have been sent.
   /// - A request that is waiting when [`shutdown`](Self::shutdown) is called may still go out, or
   ///   may fail with [`ErrorKind::ShutDown`].
