@@ -1370,3 +1370,526 @@ mod tls_tests {
     srv.await.unwrap();
   }
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h1_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop() {
+  use agnostic_net::TcpListener as _;
+  use fulmar_http::{
+    AcceptorOptions, ErrorKind, Fields, Limit, Limits, Phase, Response, ServerConnection,
+    ServerOptions, StatusCode, Timeouts, Wait,
+  };
+  use std::{net::SocketAddr, time::Duration};
+  use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    time::timeout,
+  };
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  // 1. Exchange::set_max_body, Exchange::set_limit_for (including Wait::ResponseHead no-op),
+  //    and Exchange::request_mut().
+  {
+    let listener =
+      <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+      .unwrap()
+      .with_limits(Limits::server().with_max_body_bytes(Some(8)))
+      .with_timeouts(Timeouts::server().with_body(Some(Duration::from_secs(30))));
+
+    let srv = tokio::spawn(async move {
+      // (a) Tighten below default (4 vs 5 bytes) + Wait::ResponseHead no-op.
+      {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+        let mut ex = conn.next_request().await.unwrap().unwrap();
+        ex.set_max_body(Some(4));
+        ex.set_limit_for(Wait::ResponseHead, Some(Duration::from_millis(1)));
+        let err = loop {
+          match ex.request_mut().body_mut().data().await {
+            Some(Ok(_)) => {}
+            Some(Err(err)) => break err,
+            None => panic!("5-byte body must exceed set_max_body(Some(4))"),
+          }
+        };
+        assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
+        let (_req, resp) = ex.into_parts();
+        let _ = resp
+          .respond(Response::new(StatusCode::PAYLOAD_TOO_LARGE))
+          .await;
+      }
+
+      // (b) Raise/disable above default (None vs 32 bytes) and read via request_mut().
+      {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+        let mut ex = conn.next_request().await.unwrap().unwrap();
+        ex.set_max_body(None);
+        ex.set_limit_for(Wait::ResponseHead, Some(Duration::from_millis(1)));
+        let mut body = Vec::new();
+        while let Some(chunk) = ex.request_mut().body_mut().data().await {
+          body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(body.len(), 32);
+        let (_req, resp) = ex.into_parts();
+        resp
+          .respond(Response::new(StatusCode::OK).with_body(format!("raised:{}", body.len())))
+          .await
+          .unwrap();
+      }
+
+      // (c) Per-exchange Wait::Body timeout shorter than connection default (60 ms vs 30 s).
+      {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+        let mut ex = conn.next_request().await.unwrap().unwrap();
+        ex.set_limit_for(Wait::Body, Some(Duration::from_millis(60)));
+        let mut saw_first = false;
+        let err = loop {
+          match ex.request_mut().body_mut().data().await {
+            Some(Ok(chunk)) => {
+              if !chunk.is_empty() {
+                saw_first = true;
+              }
+            }
+            Some(Err(err)) => break err,
+            None => panic!("stalled body must time out"),
+          }
+        };
+        assert!(saw_first);
+        assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Body));
+      }
+    });
+
+    // Client (a): 5 bytes rejected under set_max_body(Some(4)).
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    c1.write_all(
+      b"POST /tighten HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    )
+    .await
+    .unwrap();
+    let mut out1 = Vec::new();
+    c1.read_to_end(&mut out1).await.unwrap();
+    assert!(
+      String::from_utf8_lossy(&out1).starts_with("HTTP/1.1 413 "),
+      "unexpected response: {:?}",
+      String::from_utf8_lossy(&out1)
+    );
+
+    // Client (b): 32 bytes accepted under set_max_body(None).
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    let payload = vec![b'b'; 32];
+    c2.write_all(
+      b"POST /raise HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    c2.write_all(&payload).await.unwrap();
+    let mut out2 = Vec::new();
+    c2.read_to_end(&mut out2).await.unwrap();
+    let text2 = String::from_utf8_lossy(&out2);
+    assert!(text2.starts_with("HTTP/1.1 200 OK\r\n"), "{text2:?}");
+    assert!(text2.ends_with("\r\n\r\nraised:32"), "{text2:?}");
+
+    // Client (c): sends 2 of 10 bytes then holds open so Wait::Body fires at 60 ms.
+    let mut c3 = TcpStream::connect(addr).await.unwrap();
+    c3.write_all(b"POST /stall HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhi")
+      .await
+      .unwrap();
+    timeout(Duration::from_secs(3), srv)
+      .await
+      .expect("server must finish promptly after 60 ms body timeout")
+      .unwrap();
+    drop(c3);
+  }
+
+  // 2. Responder::inform (103 on HTTP/1.1, rejects 100/101/200, enforces max_interim, no-op on HTTP/1.0).
+  {
+    let listener =
+      <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+      .unwrap()
+      .with_limits(Limits::server().with_max_interim(1));
+
+    let srv = tokio::spawn(async move {
+      let mut hints = Fields::new();
+      hints.append("link", "</a.css>; rel=preload").unwrap();
+
+      // (a) HTTP/1.1
+      {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+        let ex = conn.next_request().await.unwrap().unwrap();
+        let (_req, mut resp) = ex.into_parts();
+
+        for bad in [
+          StatusCode::CONTINUE,
+          StatusCode::SWITCHING_PROTOCOLS,
+          StatusCode::OK,
+        ] {
+          let err = resp.inform(bad, &hints).await.unwrap_err();
+          assert_eq!(err.kind(), ErrorKind::InvalidMessage, "status {bad}");
+        }
+        resp
+          .inform(StatusCode::EARLY_HINTS, &hints)
+          .await
+          .expect("first 103 must succeed");
+        let err = resp
+          .inform(StatusCode::EARLY_HINTS, &hints)
+          .await
+          .expect_err("second 103 exceeds max_interim(1)");
+        assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+        resp
+          .respond(Response::new(StatusCode::OK).with_body("after-inform"))
+          .await
+          .unwrap();
+      }
+
+      // (b) HTTP/1.0: inform is a silent no-op returning Ok(()).
+      {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+        let ex = conn.next_request().await.unwrap().unwrap();
+        let (_req, mut resp) = ex.into_parts();
+        resp
+          .inform(StatusCode::EARLY_HINTS, &hints)
+          .await
+          .expect("HTTP/1.0 inform must return Ok(())");
+        resp
+          .respond(Response::new(StatusCode::OK).with_body("v10"))
+          .await
+          .unwrap();
+      }
+    });
+
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    c1.write_all(b"GET /inform HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+      .await
+      .unwrap();
+    let mut out1 = Vec::new();
+    c1.read_to_end(&mut out1).await.unwrap();
+    let text1 = String::from_utf8_lossy(&out1);
+    assert!(
+      text1.starts_with("HTTP/1.1 103 Early Hints\r\n"),
+      "expected 103 interim head, got: {text1:?}"
+    );
+    assert!(
+      text1
+        .to_ascii_lowercase()
+        .contains("link: </a.css>; rel=preload")
+    );
+    assert!(text1.contains("\r\n\r\nHTTP/1.1 200 OK\r\n"));
+    assert!(text1.ends_with("\r\n\r\nafter-inform"));
+
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    c2.write_all(b"GET /v10 HTTP/1.0\r\n\r\n").await.unwrap();
+    let mut out2 = Vec::new();
+    c2.read_to_end(&mut out2).await.unwrap();
+    let text2 = String::from_utf8_lossy(&out2);
+    assert!(
+      !text2.contains("103"),
+      "HTTP/1.0 client must receive no 103 bytes: {text2:?}"
+    );
+    assert!(text2.starts_with("HTTP/1."), "{text2:?}");
+    assert!(text2.contains("200 OK\r\n"), "{text2:?}");
+    assert!(text2.ends_with("\r\n\r\nv10"), "{text2:?}");
+
+    srv.await.unwrap();
+  }
+
+  // 3. Responder::peer_closed resolves on client write-close.
+  {
+    let listener =
+      <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv = tokio::spawn(async move {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let mut conn = ServerConnection::accept(tcp, &options).await.unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, mut resp) = ex.into_parts();
+
+      assert!(
+        timeout(Duration::from_millis(30), resp.peer_closed())
+          .await
+          .is_err(),
+        "peer_closed must remain pending while client is open"
+      );
+      let _ = ready_tx.send(());
+      timeout(Duration::from_secs(3), resp.peer_closed())
+        .await
+        .expect("peer_closed must resolve when client closes its write side");
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client
+      .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      .await
+      .unwrap();
+    ready_rx.await.unwrap();
+    client.shutdown().await.unwrap();
+    srv.await.unwrap();
+  }
+
+  // 4. Unanswered Exchange drop and unanswered Responder drop send 500 and close HTTP/1.1.
+  {
+    let listener =
+      <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+    for drop_exchange in [true, false] {
+      let opts = options.clone();
+      let connect_fut = TcpStream::connect(addr);
+      let accept_fut = listener.accept();
+      let (client_res, accept_res) = tokio::join!(connect_fut, accept_fut);
+      let mut client = client_res.unwrap();
+      let (server_tcp, _) = accept_res.unwrap();
+
+      let srv = tokio::spawn(async move {
+        let mut conn = ServerConnection::accept(server_tcp, &opts).await.unwrap();
+        let ex = conn.next_request().await.unwrap().unwrap();
+        if drop_exchange {
+          drop(ex);
+        } else {
+          let (_req, resp) = ex.into_parts();
+          drop(resp);
+        }
+        assert!(
+          conn.next_request().await.unwrap().is_none(),
+          "HTTP/1.1 connection must close after unanswered 500"
+        );
+      });
+
+      client
+        .write_all(b"GET /unanswered HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+      let mut raw = Vec::new();
+      timeout(Duration::from_secs(3), client.read_to_end(&mut raw))
+        .await
+        .expect("client must observe 500 + EOF")
+        .unwrap();
+      let text = String::from_utf8_lossy(&raw);
+      assert!(
+        text.starts_with("HTTP/1.1 500 "),
+        "drop_exchange={drop_exchange}: expected 500, got {text:?}"
+      );
+      srv.await.unwrap();
+    }
+  }
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn serve_upgraded_connection_frees_slot_and_escapes_drain_and_drop() {
+  use agnostic_net::TcpListener as _;
+  use fulmar_http::{
+    AcceptorOptions, Exchange, Response, ServeOptions, ServerOptions, StatusCode, serve,
+  };
+  use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
+  use std::{net::SocketAddr, time::Duration};
+  use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    sync::oneshot,
+    time::timeout,
+  };
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  async fn read_http_head(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+      let n = stream.read(&mut byte).await.unwrap();
+      assert!(n > 0, "EOF before end of response head");
+      buf.push(byte[0]);
+      assert!(buf.len() <= 16 * 1024);
+    }
+    String::from_utf8(buf).unwrap()
+  }
+
+  // Part 1: Upgraded connection frees max_connections(1) slot and escapes drain on stop.
+  {
+    let listener =
+      <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    let serve_opts = ServeOptions::new(server_opts).with_max_connections(1);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let srv = tokio::spawn(serve::<TokioNet, _, _, _>(
+      listener,
+      serve_opts,
+      |exchange: Exchange<TokioNet>| async move {
+        let (req, resp) = exchange.into_parts();
+        if req.head().path() == "/up" {
+          let mut upgraded = resp
+            .upgrade(Response::new(StatusCode::SWITCHING_PROTOCOLS).map_body(|_| ()))
+            .await
+            .unwrap();
+          tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            loop {
+              match upgraded.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                  if upgraded.write_all(&buf[..n]).await.is_err() || upgraded.flush().await.is_err()
+                  {
+                    break;
+                  }
+                }
+              }
+            }
+          });
+        } else {
+          let _ = resp
+            .respond(Response::new(StatusCode::OK).with_body("regular"))
+            .await;
+        }
+      },
+      async move {
+        let _ = stop_rx.await;
+      },
+    ));
+
+    // Client 1 upgrades and stays connected.
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    c1.write_all(
+      b"GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let head1 = timeout(Duration::from_secs(3), read_http_head(&mut c1))
+      .await
+      .expect("101 head");
+    assert!(head1.starts_with("HTTP/1.1 101 "), "{head1:?}");
+    c1.write_all(b"ping1").await.unwrap();
+    let mut echo = [0u8; 5];
+    timeout(Duration::from_secs(3), c1.read_exact(&mut echo))
+      .await
+      .expect("echo ping1")
+      .unwrap();
+    assert_eq!(&echo, b"ping1");
+
+    // While Client 1's upgraded stream is still open, Client 2 must be admitted under max_connections(1).
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    c2.write_all(b"GET /regular HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+      .await
+      .unwrap();
+    let mut out2 = Vec::new();
+    timeout(Duration::from_secs(3), c2.read_to_end(&mut out2))
+      .await
+      .expect("second connection must not be blocked by upgraded connection's slot")
+      .unwrap();
+    let text2 = String::from_utf8_lossy(&out2);
+    assert!(text2.starts_with("HTTP/1.1 200 OK\r\n"), "{text2:?}");
+    assert!(text2.ends_with("\r\n\r\nregular"), "{text2:?}");
+
+    // Trigger stop: serve must return 0 immediately while Client 1's upgraded stream keeps echoing.
+    let _ = stop_tx.send(());
+    let remaining = timeout(Duration::from_secs(3), srv)
+      .await
+      .expect("serve must finish immediately without waiting on upgraded stream")
+      .unwrap();
+    assert_eq!(remaining, 0);
+
+    c1.write_all(b"ping2").await.unwrap();
+    timeout(Duration::from_secs(3), c1.read_exact(&mut echo))
+      .await
+      .expect("upgraded stream must survive serve drain/exit")
+      .unwrap();
+    assert_eq!(&echo, b"ping2");
+    drop(c1);
+  }
+
+  // Part 2: Dropping the serve future leaves detached upgraded streams alive.
+  {
+    let listener =
+      <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    let (upgraded_tx, upgraded_rx) = oneshot::channel::<()>();
+    let upgraded_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(upgraded_tx)));
+
+    let serve_fut = serve::<TokioNet, _, _, _>(
+      listener,
+      ServeOptions::new(server_opts),
+      move |exchange: Exchange<TokioNet>| {
+        let upgraded_tx = std::sync::Arc::clone(&upgraded_tx);
+        async move {
+          let (_req, resp) = exchange.into_parts();
+          let mut upgraded = resp
+            .upgrade(Response::new(StatusCode::SWITCHING_PROTOCOLS).map_body(|_| ()))
+            .await
+            .unwrap();
+          tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            loop {
+              match upgraded.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                  if upgraded.write_all(&buf[..n]).await.is_err() || upgraded.flush().await.is_err()
+                  {
+                    break;
+                  }
+                }
+              }
+            }
+          });
+          if let Some(tx) = upgraded_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+          }
+        }
+      },
+      std::future::pending::<()>(),
+    );
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client
+      .write_all(
+        b"GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n",
+      )
+      .await
+      .unwrap();
+
+    // Drive `serve_fut` until the handler has spawned the detached upgraded task and returned,
+    // then drop `serve_fut` directly.
+    tokio::pin!(serve_fut);
+    tokio::select! {
+      _ = &mut serve_fut => panic!("serve must not end while stop is pending"),
+      res = upgraded_rx => res.unwrap(),
+    }
+    drop(serve_fut);
+
+    let head = timeout(Duration::from_secs(3), read_http_head(&mut client))
+      .await
+      .expect("101 head");
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head:?}");
+    client.write_all(b"after-drop").await.unwrap();
+    let mut echo = [0u8; 10];
+    timeout(Duration::from_secs(3), client.read_exact(&mut echo))
+      .await
+      .expect("detached upgraded stream must keep running after serve is dropped")
+      .unwrap();
+    assert_eq!(&echo, b"after-drop");
+  }
+}
