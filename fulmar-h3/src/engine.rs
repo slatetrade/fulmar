@@ -1300,67 +1300,106 @@ impl<Ro: Role> Engine<Ro> {
         }
         continue;
       }
-      out.clear();
-      let polled = {
-        let Some(conn) = self.get_mut(id) else {
-          continue;
+      let mut retried = false;
+      loop {
+        out.clear();
+        let (dgram_empty_before, polled) = {
+          let Some(conn) = self.get_mut(id) else {
+            break;
+          };
+          let dgram_empty_before = conn.datagram_queue_empty();
+          let polled = wall(isolate, || {
+            #[cfg(test)]
+            conn.maybe_panic(PanicAt::PollTransmit);
+            conn.quic.poll_transmit(now, max_segments, out)
+          });
+          (dgram_empty_before, polled)
         };
-        wall(isolate, || {
-          #[cfg(test)]
-          conn.maybe_panic(PanicAt::PollTransmit);
-          conn.quic.poll_transmit(now, max_segments, out)
-        })
-      };
-      match polled {
-        Ok(Some(qt)) => {
-          let mut ready_finish = false;
-          if let Some(conn) = conn_mut(&mut self.conns, id) {
-            if qt.destination == conn.quic.remote_address() {
-              conn.moved = false;
-            }
-            if let Some(d) = conn.doubt.as_mut() {
-              if d.given.is_none() {
-                d.given = Some(now);
-              } else {
-                d.more = true;
+        match polled {
+          Ok(Some(qt)) => {
+            let mut ready_finish = false;
+            if let Some(conn) = conn_mut(&mut self.conns, id) {
+              if qt.destination == conn.quic.remote_address() {
+                conn.moved = false;
+              }
+              if let Some(d) = conn.doubt.as_mut() {
+                if d.given.is_none() {
+                  d.given = Some(now);
+                } else {
+                  d.more = true;
+                }
+              }
+              conn.sync_datagrams_out(&mut self.stats);
+              let dgram_empty_after = conn.datagram_queue_empty();
+              let has_send_streams = conn.quic.streams().send_streams() > 0;
+              if let Some(cdg) = conn.datagrams.as_deref_mut() {
+                if dgram_empty_before {
+                  cdg.yield_to_streams = false;
+                } else if dgram_empty_after && has_send_streams {
+                  cdg.yield_to_streams = true;
+                }
+              }
+              ready_finish = conn.datagram_finish_ready();
+              if ready_finish {
+                conn.fresh = true;
               }
             }
-            conn.sync_datagrams_out(&mut self.stats);
-            ready_finish = conn.datagram_finish_ready();
-            if ready_finish {
-              conn.fresh = true;
+            // QUIC says that there is room again inside of the call that sends, and the engine has
+            // to look then; when yielding to streams, hold off refilling until an empty transmit.
+            if ready_finish
+              || self
+                .get(id)
+                .and_then(|c| c.datagrams.as_deref())
+                .is_some_and(|d| !d.ring.is_empty() && !d.yield_to_streams)
+            {
+              self.touch(id);
             }
+            self.send.push_back(id);
+            self.rearm(id);
+            self.answered = false;
+            let datagrams = match qt.segment_size.and_then(|s| NonZeroU64::new(s as u64)) {
+              Some(seg) => (qt.size as u64).div_ceil(seg.get()),
+              None => 1,
+            };
+            self.stats.datagrams_out = self.stats.datagrams_out.saturating_add(datagrams);
+            self.stats.bytes_out = self.stats.bytes_out.saturating_add(qt.size as u64);
+            return Some(Transmit::from_quic(qt));
           }
-          // QUIC says that there is room again inside of the call that sends, and the engine has
-          // to look then.
-          if ready_finish
-            || self
-              .get(id)
-              .and_then(|c| c.datagrams.as_deref())
-              .is_some_and(|d| !d.ring.is_empty())
-          {
-            self.touch(id);
+          Ok(None) => {
+            let retry_dgram = !retried
+              && dgram_empty_before
+              && self
+                .get(id)
+                .and_then(|c| c.datagrams.as_deref())
+                .is_some_and(|d| d.yield_to_streams && !d.blocked && !d.ring.is_empty());
+            if retry_dgram {
+              retried = true;
+              if let Some(conn) = self.get_mut(id) {
+                conn.on_send = false;
+                conn.fresh = true;
+                if let Some(cdg) = conn.datagrams.as_deref_mut() {
+                  cdg.yield_to_streams = false;
+                  cdg.single_next = true;
+                }
+              }
+              self.turn(id);
+              if self.send.back() == Some(&id) {
+                let _ = self.send.pop_back();
+                continue;
+              }
+              break;
+            }
+            if let Some(conn) = self.get_mut(id) {
+              conn.on_send = false;
+            }
+            self.rearm(id);
+            break;
           }
-          self.send.push_back(id);
-          self.rearm(id);
-          self.answered = false;
-          let datagrams = match qt.segment_size.and_then(|s| NonZeroU64::new(s as u64)) {
-            Some(seg) => (qt.size as u64).div_ceil(seg.get()),
-            None => 1,
-          };
-          self.stats.datagrams_out = self.stats.datagrams_out.saturating_add(datagrams);
-          self.stats.bytes_out = self.stats.bytes_out.saturating_add(qt.size as u64);
-          return Some(Transmit::from_quic(qt));
-        }
-        Ok(None) => {
-          if let Some(conn) = self.get_mut(id) {
-            conn.on_send = false;
+          Err(Fell) => {
+            out.clear();
+            self.fell(id, "poll_transmit");
+            break;
           }
-          self.rearm(id);
-        }
-        Err(Fell) => {
-          out.clear();
-          self.fell(id, "poll_transmit");
         }
       }
     }

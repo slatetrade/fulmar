@@ -1172,3 +1172,191 @@ fn datagrams_for_nobody() {
   let err = closed.expect("malformed datagram must end connection");
   assert_eq!(err.code(), Some(h3_proto::H3Error::DatagramError.code()));
 }
+
+#[test]
+fn datagrams_do_not_starve_a_stream() {
+  fn upload_100k(flood: bool) -> (Duration, u64) {
+    let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+    net.set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10)));
+
+    let tunnel = if flood {
+      Some(open_tunnel_pair(
+        &mut client,
+        &mut server,
+        &mut net,
+        cid,
+        ca,
+        sa,
+        "connect-udp",
+      ))
+    } else {
+      None
+    };
+
+    let t0 = net.now();
+    let total = 100 * 1024usize;
+    let payload = vec![0x5au8; total];
+    let head = Request::new(Method::POST, "https://localhost/upload-100k")
+      .unwrap()
+      .into_parts()
+      .0;
+    let req_ck = client
+      .request(
+        net.now(),
+        cid,
+        head,
+        BodyLength::Exact(total as u64),
+        false,
+        RequestSettings::default(),
+      )
+      .unwrap();
+
+    let mut off = 0usize;
+    let mut writable = true;
+    let mut req_sk: Option<StreamKey> = None;
+    let mut rx_bytes = 0usize;
+    let mut dg_rx = 0u64;
+    let mut done = false;
+    let mut read_buf = Vec::new();
+    let mut tx_buf = Vec::with_capacity(2_048);
+    let deadline = t0 + Duration::from_secs(30);
+
+    while !done && net.now() < deadline {
+      if let Some((tk, _)) = tunnel
+        && let Some(max) = client.max_datagram(tk)
+      {
+        let dg = Bytes::from(vec![0x77u8; max]);
+        for _ in 0..8 {
+          let _ = client.send_datagram(net.now(), tk, dg.clone());
+        }
+      }
+      while writable && off < total {
+        let end = (off + 16 * 1024).min(total);
+        writable = client
+          .send(
+            net.now(),
+            req_ck,
+            Bytes::copy_from_slice(&payload[off..end]),
+          )
+          .unwrap();
+        off = end;
+        if off == total {
+          client.finish(net.now(), req_ck, None).unwrap();
+        }
+      }
+
+      // Single-segment transmits exercise the worst case where QUIC would otherwise refill its
+      // datagram queue after every single UDP packet.
+      flush_engine(&mut client, ca, &mut net, 1, &mut tx_buf);
+      flush_engine(&mut server, sa, &mut net, 1, &mut tx_buf);
+
+      while let Some(ev) = server.poll_event() {
+        match ev {
+          Event::Head(sk) if server.take_request(sk).is_some() => {
+            req_sk = Some(sk);
+          }
+          Event::Datagram(sk) => {
+            if tunnel.is_some_and(|(_, t_sk)| t_sk == sk) {
+              while server.take_datagram(sk).is_some() {
+                dg_rx = dg_rx.saturating_add(1);
+              }
+            }
+          }
+          Event::Readable(_) => {}
+          _ => {}
+        }
+      }
+      if let Some(sk) = req_sk {
+        loop {
+          read_buf.clear();
+          match server.read_body_into(net.now(), sk, 64 * 1024, &mut read_buf) {
+            Ok(BodyRead::More) => rx_bytes += read_buf.len(),
+            Ok(BodyRead::Wait) => {
+              rx_bytes += read_buf.len();
+              break;
+            }
+            Ok(BodyRead::End) => {
+              rx_bytes += read_buf.len();
+              let _ = server.respond(
+                net.now(),
+                sk,
+                &ResponseHead::new(StatusCode::OK),
+                BodyLength::Exact(0),
+                true,
+              );
+              server.release(net.now(), sk);
+              req_sk = None;
+              break;
+            }
+            Err(e) => panic!("server read error: {e:?}"),
+          }
+        }
+      }
+      if let Some((_, t_sk)) = tunnel {
+        while server.take_datagram(t_sk).is_some() {
+          dg_rx = dg_rx.saturating_add(1);
+        }
+      }
+
+      while let Some(ev) = client.poll_event() {
+        match ev {
+          Event::Writable(k) if k == req_ck => writable = true,
+          Event::Head(k) if k == req_ck => {
+            let r = client.take_response(k).unwrap();
+            assert_eq!(r.head().status(), StatusCode::OK);
+            done = true;
+          }
+          Event::Failed(k) if k == req_ck => {
+            panic!("upload stream failed: {:?}", client.failure(k))
+          }
+          _ => {}
+        }
+      }
+      if done {
+        break;
+      }
+
+      let Some(at) = [net.next(), client.poll_timeout(), server.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+      else {
+        break;
+      };
+      if at > deadline {
+        break;
+      }
+      for a in net.advance(at) {
+        if a.to() == ca {
+          deliver_arrival(&mut client, at, &a);
+        } else {
+          deliver_arrival(&mut server, at, &a);
+        }
+      }
+      if client.poll_timeout().is_some_and(|t| t <= at) {
+        client.handle_timeout(at);
+      }
+      if server.poll_timeout().is_some_and(|t| t <= at) {
+        server.handle_timeout(at);
+      }
+    }
+
+    assert!(
+      done,
+      "100 KiB upload must finish (flood={flood}, rx_bytes={rx_bytes})"
+    );
+    assert_eq!(rx_bytes, total);
+    (net.now().saturating_duration_since(t0), dg_rx)
+  }
+
+  let (alone, _) = upload_100k(false);
+  let (with_flood, dg_rx) = upload_100k(true);
+  assert!(
+    dg_rx > 0,
+    "flooding tunnel must actually transmit datagrams"
+  );
+  assert!(
+    with_flood <= alone.saturating_mul(4),
+    "100 KiB beside a max-size datagram flood took {with_flood:?}, over 4x alone ({alone:?}); dg_rx={dg_rx}"
+  );
+}

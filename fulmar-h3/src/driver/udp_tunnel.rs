@@ -123,8 +123,8 @@ pub(crate) fn build_connect_udp_request(
 ///
 /// # Notes
 ///
-/// - QUIC sends datagrams ahead of all stream data, so a tunnel that sends continuously can starve
-///   ordinary requests on the same connection; place heavy UDP tunnels on a dedicated connection.
+/// - Datagrams share congestion control with streams on the same connection; place heavy UDP
+///   tunnels on a dedicated connection when you want them isolated from ordinary requests.
 /// - Carrying QUIC inside a UDP tunnel requires at least 1,200 octets for Initial packets; poll
 ///   [`max_payload`](Self::max_payload) again until it reports at least 1,200 octets once path MTU
 ///   discovery has run.
