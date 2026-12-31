@@ -1566,6 +1566,10 @@ fn queued_connect_hears_datagram_size_and_sends() {
   );
 
   // Release the first tunnel so the server grants another bidi stream credit.
+  // Also advance past any PMTUD probe first so `ck2`'s `Event::Datagram` comes strictly from
+  // gaining its stream ID rather than from a simultaneous MTU change.
+  let settle_until = net.now() + Duration::from_secs(1);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, settle_until);
   client.reset(net.now(), ck1, Code::NO_ERROR);
   client.release(net.now(), ck1);
   server.reset(net.now(), sk1, Code::NO_ERROR);

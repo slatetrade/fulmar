@@ -246,7 +246,11 @@ impl<Ro: Role> Conn<Ro> {
         self.fresh = true;
       }
       for slot in self.streams.all_indices() {
-        if self.streams.get(slot).is_some_and(|s| s.takes_datagrams) {
+        if self
+          .streams
+          .get(slot)
+          .is_some_and(|s| s.takes_datagrams && s.id.is_some())
+        {
           self.mark_stream(slot, EV_DATAGRAM);
         }
       }
