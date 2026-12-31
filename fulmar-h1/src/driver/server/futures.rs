@@ -79,8 +79,15 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for LoopSlotGuard<'_, T, C> {
       return;
     }
     let taken = {
-      let _core = sync::lock(&self.link.core);
-      self.link.fan().slot(Party::Loop).unpark_and_take()
+      let mut core = sync::lock(&self.link.core);
+      let idx = Party::Loop.idx();
+      core.waiting[idx] = false;
+      if core.has_waker[idx] {
+        core.has_waker[idx] = false;
+        self.link.fan().slot(Party::Loop).take()
+      } else {
+        None
+      }
     };
     drop(taken);
   }
@@ -100,9 +107,16 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for WriterSlotGuard<'_, T, C> {
       return;
     }
     let taken = {
-      let core = sync::lock(&self.link.core);
+      let mut core = sync::lock(&self.link.core);
       if core.exchange_no == self.exchange_no {
-        self.link.fan().slot(Party::Writer).unpark_and_take()
+        let idx = Party::Writer.idx();
+        core.waiting[idx] = false;
+        if core.has_waker[idx] {
+          core.has_waker[idx] = false;
+          self.link.fan().slot(Party::Writer).take()
+        } else {
+          None
+        }
       } else {
         None
       }
@@ -128,7 +142,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for PeerClosedGuard<'_, T, C> {
       let mut core = sync::lock(&self.link.core);
       if core.exchange_no == self.exchange_no {
         core.peer_closed_waiter = false;
-        self.link.fan().slot(Party::Writer).unpark_and_take()
+        let idx = Party::Writer.idx();
+        core.waiting[idx] = false;
+        if core.has_waker[idx] {
+          core.has_waker[idx] = false;
+          self.link.fan().slot(Party::Writer).take()
+        } else {
+          None
+        }
       } else {
         None
       }
