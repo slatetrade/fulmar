@@ -1551,7 +1551,8 @@ where
       SendErrorClass::Icmp
     } else if matches!(
       err.kind(),
-      io::ErrorKind::NetworkUnreachable
+      io::ErrorKind::NetworkDown
+        | io::ErrorKind::NetworkUnreachable
         | io::ErrorKind::HostUnreachable
         | io::ErrorKind::AddrNotAvailable
         | io::ErrorKind::PermissionDenied

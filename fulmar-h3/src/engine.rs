@@ -628,10 +628,10 @@ impl Engine<Client> {
 
   /// Reports that the client UDP socket was read empty (`WouldBlock` / `Poll::Pending`).
   ///
-  /// After [`handle_unreachable`](Self::handle_unreachable) is called with [`Unreachable::Local`]
-  /// on an open connection, nothing leaves that connection until the caller reports that it has
-  /// read its socket empty through this method. Once called, held packets may leave again and
-  /// later inbound packets can clear suspicion or doubt.
+  /// After [`handle_unreachable`](Self::handle_unreachable) is called on an open connection (with
+  /// either [`Unreachable::Local`] or [`Unreachable::Icmp`]), nothing leaves that connection until
+  /// the caller reports that it has read its socket empty through this method. Once called, held
+  /// packets may leave again and later inbound packets can clear suspicion or doubt.
   pub fn socket_is_empty(&mut self, conn: ConnId) {
     let touched = if let Some(c) = self.get_mut(conn)
       && let Some(d) = c.doubt.as_mut()
@@ -1074,11 +1074,11 @@ impl<Ro: Role> Engine<Ro> {
   /// Reports an ICMP or local routing unreachable error for `remote`.
   ///
   /// On a client, connections still in [`Stage::Handshake`] to `remote` fail immediately with
-  /// [`ErrorKind::Connect`]. On an open client connection, [`Unreachable::Local`] feeds path doubt
-  /// tracking and holds back all further transmits on that connection until the caller reports
-  /// that it has read its socket empty via [`Engine::socket_is_empty`], while
-  /// [`Unreachable::Icmp`] changes nothing. Servers only count the signal.
-  pub fn handle_unreachable(&mut self, now: Instant, remote: SocketAddr, who: Unreachable) {
+  /// [`ErrorKind::Connect`]. On an open client connection, both [`Unreachable::Local`] and
+  /// [`Unreachable::Icmp`] feed path doubt tracking and hold back all further transmits on that
+  /// connection until the caller reports that it has read its socket empty via
+  /// [`Engine::socket_is_empty`]. Servers only count the signal.
+  pub fn handle_unreachable(&mut self, now: Instant, remote: SocketAddr, _who: Unreachable) {
     self.now = now;
     self.stats.unreachable = self.stats.unreachable.saturating_add(1);
     if !Ro::IS_CLIENT {
@@ -1097,7 +1097,7 @@ impl<Ro: Role> Engine<Ro> {
         };
         if conn.stage == Stage::Handshake {
           matching.push(id);
-        } else if conn.stage == Stage::Open && who == Unreachable::Local {
+        } else if conn.stage == Stage::Open {
           open_matching.push(id);
         }
       }
@@ -1203,7 +1203,10 @@ impl<Ro: Role> Engine<Ro> {
               && d.more
               && d
                 .given
-                .and_then(|at| at.checked_add(conn.quic.stats().path.min_rtt))
+                .and_then(|at| {
+                  // RFC 9000 §18.2: a peer may delay its ACK by up to max_ack_delay (25 ms).
+                  at.checked_add(conn.quic.rtt().saturating_add(Duration::from_millis(25)))
+                })
                 .is_some_and(|until| now < until) => {}
           _ => {
             conn.begin_doubt(None, false, &mut sc);
