@@ -6906,12 +6906,8 @@ impl<Ro: Role> Connection<Ro, Tunnel> {
   }
 
   /// Closes the tunnel: moves to phase `Closing` (from any non-terminal phase) and
-  /// enqueues an empty FIN transmit on the request stream.
-  ///
-  /// Unlike the other tunnel methods this has no general per-id counterpart in
-  /// Phase 0: it is connection-level (the tunnel-slot pointer `tunnel_id` IS the
-  /// connection's one stream), so it half-closes the connection rather than a single
-  /// general stream. A per-id graceful half-close for general streams is future work.
+  /// enqueues an empty FIN transmit on the request stream. The tunnel is the connection's
+  /// one stream, so this half-closes the connection.
   ///
   /// If the transmit ring is momentarily full (or the request stream has not been
   /// opened yet), the FIN cannot be enqueued now; it is marked pending and

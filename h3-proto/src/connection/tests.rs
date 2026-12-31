@@ -3414,7 +3414,7 @@ fn interims_with_consistent_last_then_final_accepted() {
 #[test]
 fn start_data_before_established_errors() {
   // A fresh client (only `start`ed, no CONNECT exchange) cannot send tunnel DATA.
-  let mut h = Harness::new();
+  let mut h = Harness::<Tunnel>::new();
   h.client.start().unwrap();
   assert_eq!(h.client.start_data(1), Err(Error::Closed));
 }
