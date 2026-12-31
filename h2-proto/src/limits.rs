@@ -578,6 +578,12 @@ impl Limits {
 
   /// Returns the connection-lifetime cap on stream errors caused by bad peer
   /// frames.
+  ///
+  /// Streams refused for exceeding `SETTINGS_MAX_CONCURRENT_STREAMS` do not
+  /// count: they cost less than accepted requests, pending replies are already
+  /// bounded by [`Limits::max_pending_control_frames`], and local open-stream
+  /// accounting can temporarily exceed the peer's during resets or
+  /// `PRIORITY_UPDATE`.
   #[inline]
   pub const fn max_peer_stream_errors(&self) -> u32 {
     self.max_peer_stream_errors
