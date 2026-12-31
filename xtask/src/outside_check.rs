@@ -668,3 +668,304 @@ fn inline_modules(frames: &[Frame]) -> Vec<String> {
     })
     .collect()
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::{
+    fs,
+    sync::atomic::{AtomicU64, Ordering},
+  };
+
+  static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+  fn temp_dir(label: &str) -> PathBuf {
+    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+      "xtask-outside-check-{label}-{}-{n}",
+      std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+  }
+
+  fn hits(source: &str) -> Vec<(usize, &'static str)> {
+    scan(&tokenize(source), false)
+      .hits
+      .into_iter()
+      .map(|hit| (hit.line, hit.pattern))
+      .collect()
+  }
+
+  #[test]
+  fn all_six_patterns_are_detected_and_comments_or_literals_are_ignored() {
+    let source = r###"
+// Instant::now() SystemTime::now() RandomState getrandom rand::rng() thread_rng()
+/* nested /* Instant::now() */ getrandom */
+/// `SystemTime::now()` and `rand::rng()`
+const A: &str = "Instant::now() RandomState getrandom rand::rng() thread_rng()";
+const B: &str = r#"SystemTime::now()"#;
+const C: &[u8] = b"Instant::now()";
+fn runtime_ok() {
+  let _ = LazyTimer::<R>::now();
+  let _ = R::now();
+  let _ = Instant::checked_add;
+  let _ = thread_rng;
+}
+fn bad() {
+  let _ = Instant::now();
+  let _ = std::time::Instant::now();
+  let _ = SystemTime::now();
+  let _ = std::collections::hash_map::RandomState::new();
+  let _ = getrandom::fill(&mut []);
+  let _ = r#getrandom();
+  let _ = rand::rng();
+  let _ = rand::thread_rng();
+}
+"###;
+    assert_eq!(
+      hits(source),
+      vec![
+        (15, "Instant::now("),
+        (16, "Instant::now("),
+        (17, "SystemTime::now("),
+        (18, "RandomState"),
+        (19, "getrandom"),
+        (20, "getrandom"),
+        (21, "rand::rng("),
+        (22, "thread_rng("),
+      ]
+    );
+  }
+
+  #[test]
+  fn test_only_items_and_modules_are_skipped_while_mixed_cfg_still_counts() {
+    let source = "\
+#[cfg(test)]
+use std::collections::hash_map::RandomState;
+
+#[cfg(test)]
+const TEST_ONLY: usize = { let _ = Instant::now(); 1 };
+
+#[cfg(test)]
+mod inline_tests {
+  fn helper() {
+    let _ = Instant::now();
+  }
+}
+
+#[cfg(all(test, feature = \"std\"))]
+fn gated_helper() {
+  let _ = SystemTime::now();
+}
+
+#[test]
+fn bare_test() {
+  let _ = rand::rng();
+}
+
+struct S;
+impl S {
+  #[cfg(test)]
+  pub fn test_method<A, B>() {
+    let _ = Instant::now();
+  }
+
+  pub fn prod_method() {
+    foo(
+      1,
+      #[cfg(all(test, fulmar_loom))]
+      bar(Instant::now()),
+      2,
+    );
+    #[cfg(test)]
+    if cond() {
+      let _ = Instant::now();
+    } else {
+      let _ = SystemTime::now();
+    }
+    let _ = getrandom::fill(&mut []);
+  }
+}
+
+#[cfg(any(test, feature = \"net\"))]
+fn also_in_non_test_builds() {
+  let _ = Instant::now();
+}
+
+#[cfg(not(test))]
+fn prod_only() {
+  let _ = SystemTime::now();
+}
+";
+    assert_eq!(
+      hits(source),
+      vec![
+        (44, "getrandom"),
+        (50, "Instant::now("),
+        (55, "SystemTime::now("),
+      ]
+    );
+
+    let whole_test_file = "#![cfg(test)]\nfn f() { let _ = Instant::now(); }\n";
+    let scanned = scan(&tokenize(whole_test_file), false);
+    assert!(scanned.file_is_test);
+    assert!(scanned.hits.is_empty());
+  }
+
+  #[test]
+  fn the_walk_skips_test_submodules_and_scans_unreached_files() {
+    let dir = temp_dir("walk");
+    let src = dir.join("src");
+    for (file, text) in [
+      (
+        "lib.rs",
+        "mod prod;\n#[cfg(test)]\nmod tests;\n#[cfg(all(test, feature = \"std\"))]\nmod testing;\n",
+      ),
+      ("prod.rs", "pub fn f() { let _ = Instant::now(); }\n"),
+      (
+        "tests.rs",
+        "mod nested;\nfn t() { let _ = Instant::now(); }\n",
+      ),
+      ("tests/nested.rs", "fn n() { let _ = SystemTime::now(); }\n"),
+      ("testing.rs", "fn h() { let _ = rand::rng(); }\n"),
+      (
+        "orphan.rs",
+        "fn o() { let _ = getrandom::fill(&mut []); }\n",
+      ),
+    ] {
+      let target = src.join(file);
+      fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+      fs::write(target, text).expect("write");
+    }
+
+    let walked = walk(&dir, &src.join("lib.rs"));
+    let _ = fs::remove_dir_all(&dir);
+    let walked = walked.expect("walk");
+
+    let found: Vec<(String, usize, &'static str)> = walked
+      .hits
+      .iter()
+      .map(|(file, hit)| (shown(&dir, file), hit.line, hit.pattern))
+      .collect();
+    assert_eq!(
+      found,
+      vec![
+        ("src/orphan.rs".to_string(), 1, "getrandom"),
+        ("src/prod.rs".to_string(), 1, "Instant::now("),
+      ]
+    );
+    assert_eq!(walked.prod_files, 2);
+    assert_eq!(walked.test_files, 3);
+    assert_eq!(walked.unreached_files, 1);
+    assert!(walked.unresolved.is_empty());
+  }
+
+  #[test]
+  fn allowlist_rejects_unlisted_hits_stale_entries_duplicates_and_empty_reasons() {
+    let dir = temp_dir("policy");
+    for (file, text) in [
+      ("demo/src/lib.rs", "mod bad;\nmod clean;\n"),
+      (
+        "demo/src/bad.rs",
+        "pub fn f() { let _ = Instant::now(); }\n",
+      ),
+      ("demo/src/clean.rs", "pub fn g() {}\n"),
+      (
+        "tests/harness/src/lib.rs",
+        "pub fn h() { let _ = Instant::now(); }\n",
+      ),
+    ] {
+      let target = dir.join(file);
+      fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+      fs::write(target, text).expect("write");
+    }
+
+    let pkgs = vec![
+      Package::library_for_test("demo", dir.join("demo"), dir.join("demo/src/lib.rs")),
+      Package::library_for_test(
+        "harness",
+        dir.join("tests/harness"),
+        dir.join("tests/harness/src/lib.rs"),
+      ),
+    ];
+
+    // Unlisted hit fails, while tests/harness is skipped.
+    let mut report = Report::new("outside-check");
+    check(&dir, &pkgs, &[], &mut report).expect("check");
+    assert_eq!(report.failures.len(), 1, "{:#?}", report.failures);
+    assert!(report.failures[0].contains("demo/src/bad.rs:1"));
+    assert!(report.failures[0].contains("Instant::now("));
+
+    // Allowlisted file with a reason passes.
+    let valid = [Allowed {
+      file: "demo/src/bad.rs",
+      reason: "test exemption",
+    }];
+    let mut report = Report::new("outside-check");
+    check(&dir, &pkgs, &valid, &mut report).expect("check");
+    assert!(report.failures.is_empty(), "{:#?}", report.failures);
+
+    // Stale entry, empty reason, and duplicate all fail.
+    let bad_list = [
+      Allowed {
+        file: "demo/src/bad.rs",
+        reason: "   ",
+      },
+      Allowed {
+        file: "demo/src/bad.rs",
+        reason: "duplicate",
+      },
+      Allowed {
+        file: "demo/src/clean.rs",
+        reason: "no longer needed",
+      },
+    ];
+    let mut report = Report::new("outside-check");
+    check(&dir, &pkgs, &bad_list, &mut report).expect("check");
+    assert!(
+      report
+        .failures
+        .iter()
+        .any(|f| f.contains("has an empty reason")),
+      "{:#?}",
+      report.failures
+    );
+    assert!(
+      report
+        .failures
+        .iter()
+        .any(|f| f.contains("listed more than once")),
+      "{:#?}",
+      report.failures
+    );
+    assert!(
+      report
+        .failures
+        .iter()
+        .any(|f| f.contains("demo/src/clean.rs") && f.contains("no production hit")),
+      "{:#?}",
+      report.failures
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn this_workspace_meets_its_own_outside_policy() {
+    let root = crate::workspace_root().expect("workspace root");
+    let all_packages = packages(&root).expect("cargo metadata");
+    let mut report = Report::new("outside-check");
+    check(&root, &all_packages, ALLOWLIST, &mut report).expect("the check runs");
+    assert!(report.failures.is_empty(), "{:#?}", report.failures);
+
+    for workflow in [".github/workflows/docs.yml", ".github/workflows/ci.yml"] {
+      let text = fs::read_to_string(root.join(workflow)).expect("read workflow");
+      assert!(
+        text.contains("cargo run -p xtask -- outside-check"),
+        "{workflow} must run `xtask outside-check`"
+      );
+    }
+  }
+}

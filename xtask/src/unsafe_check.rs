@@ -193,6 +193,18 @@ pub(crate) struct Package {
   deps: Vec<String>,
 }
 
+#[cfg(test)]
+impl Package {
+  pub(crate) fn library_for_test(name: &str, dir: PathBuf, lib: PathBuf) -> Self {
+    Self {
+      name: name.to_string(),
+      dir,
+      lib: Some(lib),
+      deps: Vec::new(),
+    }
+  }
+}
+
 /// One allowlist line: a crate and a module in it.
 #[derive(Debug, PartialEq)]
 struct Entry {
