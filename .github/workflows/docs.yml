@@ -50,3 +50,6 @@ jobs:
       # `GATED_CRATES` claims. None of them is a skip, so none of them depends
       # on the flag that is missing here.
       - run: cargo run -p xtask -- doc-check
+      # Ensure production library files do not ask the system for time or
+      # randomness outside xtask/src/outside_check.rs's allowlist.
+      - run: cargo run -p xtask -- outside-check
