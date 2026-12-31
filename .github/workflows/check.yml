@@ -7,10 +7,11 @@ name: Check
 #     gh workflow run check.yml -f ref=<branch>
 #
 # With the name of a crate it runs the tests of that crate instead, all of them
-# although one is red, and its models under loom. So whoever writes a crate sees
-# what is red without a turn:
+# although one is red, and its models under loom (on Linux). So whoever writes a
+# crate sees what is red without a turn:
 #
 #     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2
+#     gh workflow run check.yml -f ref=<branch> -f test=fulmar-h2 -f os=windows-latest
 #
 # And with a crate as `tiers` it builds that crate as `--all-features` never does,
 # and runs its tests: without a feature, with `alloc` alone and with `no-atomic` alone.
@@ -33,6 +34,15 @@ on:
         required: false
         default: ''
         type: string
+      os:
+        description: Runner operating system for the check job
+        required: false
+        default: ubuntu-latest
+        type: choice
+        options:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
       tiers:
         description: A crate that is built and tested without features, with `alloc` and with `no-atomic`, in place of the check
         required: false
@@ -63,14 +73,14 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}-${{ inputs.seam_seeds }}-${{ inputs.fuzz_seconds }}
+  group: check-${{ inputs.os }}-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}-${{ inputs.seam_seeds }}-${{ inputs.fuzz_seconds }}
   cancel-in-progress: true
 
 jobs:
   check:
-    name: check ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
+    name: check ${{ inputs.os }} ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
     if: ${{ !inputs.fuzz }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -98,9 +108,10 @@ jobs:
       # Each fuzz crate is a workspace of its own, which the first step does not see.
       # `cargo fuzz` sets this cfg, and some targets need what stands behind it.
       - name: The fuzz targets
-        if: ${{ !cancelled() && !inputs.test && !inputs.tiers }}
+        if: ${{ !cancelled() && !inputs.test && !inputs.tiers && inputs.os == 'ubuntu-latest' }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fuzzing
+        shell: bash
         run: |
           failed=0
           for manifest in */fuzz/Cargo.toml; do
@@ -117,6 +128,7 @@ jobs:
         if: ${{ !cancelled() && inputs.tiers }}
         env:
           CRATE: ${{ inputs.tiers }}
+        shell: bash
         run: |
           failed=0
           build() {
@@ -153,18 +165,21 @@ jobs:
         env:
           CRATE: ${{ inputs.test }}
           RUSTFLAGS: ''
+        shell: bash
         run: cargo test -p "$CRATE" --all-features --no-fail-fast
       - name: The seam between QUIC and HTTP/3
-        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' && inputs.os == 'ubuntu-latest' }}
         env:
           H3_SEAM_SEEDS: ${{ inputs.seam_seeds }}
           RUSTFLAGS: ''
+        shell: bash
         run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
       - name: Its models under loom
-        if: ${{ !cancelled() && inputs.test }}
+        if: ${{ !cancelled() && inputs.test && inputs.os == 'ubuntu-latest' }}
         env:
           CRATE: ${{ inputs.test }}
           RUSTFLAGS: --cfg fulmar_loom
+        shell: bash
         run: |
           case "$CRATE" in
             fulmar-proto) cargo test -p fulmar-proto --release --test loom_mux ;;
@@ -175,16 +190,17 @@ jobs:
             *) echo "$CRATE has no model" ;;
           esac
       - uses: dtolnay/rust-toolchain@nightly
-        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' && inputs.os == 'ubuntu-latest' }}
       - uses: taiki-e/install-action@v2
-        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' && inputs.os == 'ubuntu-latest' }}
         with:
           tool: cargo-fuzz
       - name: Its fuzz targets (10 seconds each)
-        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' }}
+        if: ${{ !cancelled() && inputs.test == 'fulmar-h3' && inputs.os == 'ubuntu-latest' }}
         working-directory: fulmar-h3
         env:
           RUSTFLAGS: ''
+        shell: bash
         run: |
           failed=0
           for target in $(cargo fuzz list); do
