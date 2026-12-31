@@ -104,8 +104,7 @@ fn ticket(message: &[u8]) -> Vec<u8> {
 /// Two connections, the second one with a ticket of the first, and then all that can go
 /// wrong. Returns what every type has printed, and the tickets.
 fn play(configs: &Configs) -> (String, Vec<Vec<u8>>) {
-  let client = ClientTls::new(Arc::new(configs.client.clone())).unwrap();
-  let server = ServerTls::new(Arc::new(configs.server.clone())).unwrap();
+  let (client, server) = super::tls(configs);
   let params = parameters(PARAMETERS);
   let mut text = format!("{client:?} {client:#?} {server:?} {server:#?}");
   let mut tickets = Vec::new();

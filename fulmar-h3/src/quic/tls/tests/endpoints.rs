@@ -144,7 +144,7 @@ impl Endpoints {
     configs: &Configs,
     change: impl FnOnce(&mut quinn_proto::ServerConfig),
   ) -> Self {
-    let tls = ServerTls::new(Arc::new(configs.server.clone())).unwrap();
+    let (_, tls) = super::tls(configs);
     let endpoint = || {
       let secret = Secret::random(tls.random()).unwrap();
       let mut config = EndpointConfig::new(Arc::new(ResetKey::new(&secret, tls.hkdf())));
@@ -205,7 +205,7 @@ impl Endpoints {
     change: impl FnOnce(&mut quinn_proto::ServerConfig),
   ) -> Self {
     let mut endpoints = Self::new(configs, change);
-    let client = ClientTls::new(Arc::new(configs.client.clone())).unwrap();
+    let (client, _) = super::tls(configs);
     endpoints.connect(client.attempt(), NAME).unwrap();
     endpoints.drive();
     for party in [&endpoints.client, &endpoints.server] {

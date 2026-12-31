@@ -69,11 +69,13 @@ fn code(code: TransportErrorCode) -> u64 {
   code.into()
 }
 
-/// The two configurations as this module takes them.
+/// The two configurations as this module takes them, with early data if they have it.
 fn tls(configs: &Configs) -> (Arc<ClientTls>, Arc<ServerTls>) {
+  let (client, server) = (configs.client.clone(), configs.server.clone());
+  let (sends, takes) = (client.enable_early_data, server.max_early_data_size != 0);
   (
-    ClientTls::new(Arc::new(configs.client.clone())).unwrap(),
-    ServerTls::new(Arc::new(configs.server.clone())).unwrap(),
+    ClientTls::new(Arc::new(client), sends).unwrap(),
+    ServerTls::new(Arc::new(server), takes).unwrap(),
   )
 }
 
@@ -1229,15 +1231,16 @@ fn a_server_that_rustls_refuses(provider: &CryptoProvider) {
   let refusal = |change: &dyn Fn(&mut Configs)| {
     let mut configs = Configs::new(provider);
     change(&mut configs);
-    let client = ClientTls::new(Arc::new(configs.client)).err();
-    let server = ServerTls::new(Arc::new(configs.server)).err();
+    let client = ClientTls::new(Arc::new(configs.client), false).err();
+    let server = ServerTls::new(Arc::new(configs.server), true).err();
     (client, server)
   };
   let misuse = |why: ApiMisuse| Some(rustls::Error::from(why));
   assert_eq!(refusal(&|_| ()), (None, None));
+  // rustls takes no such number for QUIC. It is not the configuration that decides about it.
   assert_eq!(
     refusal(&|configs| configs.server.max_early_data_size = 1_000),
-    (None, misuse(ApiMisuse::QuicRestrictsMaxEarlyDataSize))
+    (None, None)
   );
   // Without the suite for Initial packets, and without TLS 1.3.
   let mut poor = provider.clone();

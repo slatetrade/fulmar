@@ -27,6 +27,7 @@ pub struct ClientOptions {
   pub(crate) timeouts: Timeouts,
   pub(crate) keep_alive: Option<Duration>,
   pub(crate) local_address: Option<IpAddr>,
+  pub(crate) early_data: bool,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
   #[cfg(test)]
@@ -43,6 +44,7 @@ impl Default for ClientOptions {
       timeouts: Timeouts::client(),
       keep_alive: Some(Duration::from_secs(15)),
       local_address: None,
+      early_data: false,
       rng_seed: None,
       isolate_panics: true,
       #[cfg(test)]
@@ -89,6 +91,17 @@ impl ClientOptions {
     self
   }
 
+  /// Lets a connection to a server that is known send early data, for the requests that are
+  /// [marked for it](fulmar_proto::Request::with_early_data) and for no other. Off by default.
+  ///
+  /// It takes a ticket of an earlier connection over the same TLS configuration, from a server that
+  /// allows it. **Early data can be recorded by anybody on the path, and sent again.**
+  #[must_use]
+  pub fn with_early_data(mut self, yes: bool) -> Self {
+    self.early_data = yes;
+    self
+  }
+
   /// Returns the configured [`Limits`].
   pub const fn limits(&self) -> Limits {
     self.limits
@@ -107,6 +120,11 @@ impl ClientOptions {
   /// Returns the configured local bind IP address, if any.
   pub const fn local_address(&self) -> Option<IpAddr> {
     self.local_address
+  }
+
+  /// Returns whether marked requests may go out in early data.
+  pub const fn early_data(&self) -> bool {
+    self.early_data
   }
 
   /// Returns the TLS client configuration, if explicitly set.
@@ -140,8 +158,29 @@ impl fmt::Debug for ClientOptions {
       .field("timeouts", &self.timeouts)
       .field("keep_alive", &self.keep_alive)
       .field("local_address", &self.local_address)
+      .field("early_data", &self.early_data)
       .finish_non_exhaustive()
   }
+}
+
+/// What a server does with early data: what a client sends before its handshake is over.
+///
+/// **Anybody on the path can record it, and send it again.** The server takes the early data of one
+/// ticket once. But the copy can be the first to come. Then the client sends its request again, and
+/// the application sees it twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum EarlyData {
+  /// Its tickets allow none, and what comes all the same is not decrypted.
+  #[default]
+  Refuse,
+  /// A request with a safe method and without a body may be given out before the handshake is over,
+  /// and its `is_early()` says so. The application may answer 425 (Too Early). Any other request
+  /// waits until the handshake is over.
+  ///
+  /// **If several processes share a session store its `take` has to be atomic, and their options
+  /// equal.** Otherwise two of them take the same request.
+  SafeOnly,
 }
 
 /// Configuration options for a server HTTP/3 endpoint, validated by
@@ -156,6 +195,7 @@ pub struct ServerOptions {
   pub(crate) stateless_resets: Option<bool>,
   pub(crate) session_memory: Option<usize>,
   pub(crate) extended_connect: bool,
+  pub(crate) early_data: EarlyData,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
   #[cfg(test)]
@@ -177,6 +217,7 @@ impl ServerOptions {
       stateless_resets: None,
       session_memory: Some(DEFAULT_SESSION_MEMORY),
       extended_connect: false,
+      early_data: EarlyData::Refuse,
       rng_seed: None,
       isolate_panics: true,
       #[cfg(test)]
@@ -256,6 +297,17 @@ impl ServerOptions {
     self
   }
 
+  /// Sets what is done with early data: [`EarlyData::Refuse`] by default.
+  ///
+  /// With [`EarlyData::SafeOnly`] the server remembers its tickets itself, and a ticketer of the TLS
+  /// configuration is not used. A configuration that keeps no sessions is refused by
+  /// [`engine::ServerConfig::new`](crate::engine::ServerConfig::new) under the name `early_data`.
+  #[must_use]
+  pub fn with_early_data(mut self, what: EarlyData) -> Self {
+    self.early_data = what;
+    self
+  }
+
   /// Returns the configured [`Limits`].
   pub const fn limits(&self) -> Limits {
     self.limits
@@ -284,6 +336,11 @@ impl ServerOptions {
   /// Returns whether `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 9220 §3) is advertised to peers.
   pub const fn extended_connect(&self) -> bool {
     self.extended_connect
+  }
+
+  /// Returns what is done with early data.
+  pub const fn early_data(&self) -> EarlyData {
+    self.early_data
   }
 
   /// Sets a deterministic seed for QUIC and connection-ID randomness. For tests only.
@@ -322,6 +379,7 @@ impl fmt::Debug for ServerOptions {
       .field("stateless_resets", &self.stateless_resets())
       .field("session_memory", &self.session_memory)
       .field("extended_connect", &self.extended_connect)
+      .field("early_data", &self.early_data)
       .finish_non_exhaustive()
   }
 }

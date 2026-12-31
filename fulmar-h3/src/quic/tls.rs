@@ -90,10 +90,19 @@ pub(crate) struct ClientTls {
 }
 
 impl ClientTls {
+  /// `early`: whether a connect may send early data, if it has a ticket that allows it. rustls
+  /// gives each ticket out once.
+  ///
   /// # Errors
   ///
   /// rustls's, when `config` cannot be used for QUIC.
-  pub(crate) fn new(config: Arc<ClientConfig>) -> Result<Arc<Self>, rustls::Error> {
+  pub(crate) fn new(
+    mut config: Arc<ClientConfig>,
+    early: bool,
+  ) -> Result<Arc<Self>, rustls::Error> {
+    if config.enable_early_data != early {
+      Arc::make_mut(&mut config).enable_early_data = early;
+    }
     let initial = Initial::new(config.check_quic()?);
     Ok(Arc::new(Self { config, initial }))
   }
@@ -203,10 +212,26 @@ pub(crate) struct ServerTls {
 }
 
 impl ServerTls {
+  /// `early`: whether early data is taken. **Each ticket allows it once:** without a ticketer
+  /// rustls remembers the tickets in its session storage, and takes one out before it looks at
+  /// what comes with it. So a first flight that comes again finds none.
+  ///
   /// # Errors
   ///
   /// rustls's, when `config` cannot be used for QUIC.
-  pub(crate) fn new(config: Arc<ServerConfig>) -> Result<Arc<Self>, rustls::Error> {
+  pub(crate) fn new(
+    mut config: Arc<ServerConfig>,
+    early: bool,
+  ) -> Result<Arc<Self>, rustls::Error> {
+    // For QUIC there is no other number than these two (RFC 9001 section 4.6.1).
+    let size = if early { u32::MAX } else { 0 };
+    if config.max_early_data_size != size || (early && config.ticketer.is_some()) {
+      let config = Arc::make_mut(&mut config);
+      config.max_early_data_size = size;
+      if early {
+        config.ticketer = None;
+      }
+    }
     let initial = Initial::new(config.check_quic()?);
     Ok(Arc::new(Self { config, initial }))
   }

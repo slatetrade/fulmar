@@ -3,7 +3,7 @@
 #[cfg(any(test, feature = "__test-harness"))]
 use crate::quic::{FixedTimeSource, SeededTokenKey};
 use crate::{
-  Admission, ClientOptions, Limits, ServerOptions,
+  Admission, ClientOptions, EarlyData, Limits, ServerOptions,
   engine::keys::{CidKey, ResetKey, Secret},
   quic::{
     IdleTimeout, QuicServerConfig, TransportConfig, VarInt,
@@ -34,7 +34,8 @@ pub struct ClientConfig {
 impl ClientConfig {
   /// Validates `options` and constructs a shared client configuration.
   ///
-  /// Early data is always disabled on the validated TLS configuration.
+  /// [`ClientOptions::with_early_data`] alone decides about early data, whatever the TLS
+  /// configuration says.
   ///
   /// # Errors
   ///
@@ -45,14 +46,11 @@ impl ClientConfig {
     if options.keep_alive.is_some_and(|d| d.is_zero()) {
       return Err(OptionsError::new("keep_alive"));
     }
-    let mut tls_config = options.tls.ok_or_else(|| OptionsError::new("tls"))?;
+    let tls_config = options.tls.ok_or_else(|| OptionsError::new("tls"))?;
     #[cfg(feature = "__interop")]
     let use_hq = select_hq_alpn(&tls_config.alpn_protocols)?;
-    if tls_config.enable_early_data {
-      Arc::make_mut(&mut tls_config).enable_early_data = false;
-    }
-    let tls =
-      ClientTls::new(tls_config).map_err(|error| OptionsError::new("tls").with_source(error))?;
+    let tls = ClientTls::new(tls_config, options.early_data)
+      .map_err(|error| OptionsError::new("tls").with_source(error))?;
     Ok(Arc::new(Self {
       tls,
       transport,
@@ -119,6 +117,7 @@ pub struct ServerConfig {
   pub(crate) admission: Option<Arc<dyn Admission>>,
   pub(crate) stateless_resets: bool,
   pub(crate) extended_connect: bool,
+  pub(crate) early_data: EarlyData,
   pub(crate) shards: usize,
   pub(crate) limits: Limits,
   pub(crate) timeouts: Timeouts,
@@ -139,7 +138,8 @@ const MAX_SESSION_MEMORY: usize = 1_048_576;
 impl ServerConfig {
   /// Validates `options` and constructs a single-shard server configuration.
   ///
-  /// Early data is always disabled on the validated TLS configuration.
+  /// [`ServerOptions::with_early_data`] alone decides about early data, whatever the TLS
+  /// configuration says.
   ///
   /// # Errors
   ///
@@ -152,12 +152,14 @@ impl ServerConfig {
   /// Validates `options` and `shards` (in `1..=256`) and constructs a shared server configuration.
   ///
   /// Datagrams naming a shard at or above `shards` are handled locally rather than queued for
-  /// forwarding. Early data is always disabled on the validated TLS configuration.
+  /// forwarding. All shards have one memory of TLS sessions, so early data that comes to two of
+  /// them is taken once.
   ///
   /// # Errors
   ///
-  /// Returns [`OptionsError`] naming `"shards"` if `shards` is outside `1..=256`, or naming any
-  /// invalid limit, timeout, secret source, or TLS setting.
+  /// Returns [`OptionsError`] naming `"shards"` if `shards` is outside `1..=256`, `"early_data"` if
+  /// that is to be taken and the TLS configuration remembers no sessions, or naming any invalid
+  /// limit, timeout, secret source, or TLS setting.
   pub fn with_shards(options: ServerOptions, shards: usize) -> Result<Arc<Self>, OptionsError> {
     if !(1..=MAX_SHARDS).contains(&shards) {
       return Err(OptionsError::new("shards"));
@@ -172,19 +174,20 @@ impl ServerConfig {
     let mut tls_config = options.tls;
     #[cfg(feature = "__interop")]
     let use_hq = select_hq_alpn(&tls_config.alpn_protocols)?;
-    let needs_early_off = tls_config.max_early_data_size != 0;
-    let replace_sessions = options
-      .session_memory
-      .filter(|_| tls_config.session_storage.can_cache());
-    if needs_early_off || replace_sessions.is_some() {
-      let cfg = Arc::make_mut(&mut tls_config);
-      cfg.max_early_data_size = 0;
-      if let Some(n) = replace_sessions {
-        cfg.session_storage = fulmar_tls::rustls::server::ServerSessionMemoryCache::new(n);
-      }
+    let early = match options.early_data {
+      EarlyData::Refuse => false,
+      EarlyData::SafeOnly => true,
+    };
+    let can_cache = tls_config.session_storage.can_cache();
+    if early && !can_cache {
+      return Err(OptionsError::new("early_data"));
     }
-    let tls =
-      ServerTls::new(tls_config).map_err(|error| OptionsError::new("tls").with_source(error))?;
+    if let Some(n) = options.session_memory.filter(|_| can_cache) {
+      Arc::make_mut(&mut tls_config).session_storage =
+        fulmar_tls::rustls::server::ServerSessionMemoryCache::new(n);
+    }
+    let tls = ServerTls::new(tls_config, early)
+      .map_err(|error| OptionsError::new("tls").with_source(error))?;
 
     let stateless_resets = options.stateless_resets.unwrap_or(options.secret.is_none());
     let secret = match options.secret {
@@ -221,6 +224,7 @@ impl ServerConfig {
       admission: options.admission,
       stateless_resets,
       extended_connect: options.extended_connect,
+      early_data: options.early_data,
       shards,
       limits: options.limits,
       timeouts: options.timeouts,
@@ -261,6 +265,11 @@ impl ServerConfig {
     self.extended_connect
   }
 
+  /// Returns what is done with early data.
+  pub const fn early_data(&self) -> EarlyData {
+    self.early_data
+  }
+
   /// Returns the number of shards sharing this configuration.
   pub const fn shards(&self) -> usize {
     self.shards
@@ -275,6 +284,7 @@ impl fmt::Debug for ServerConfig {
       .field("has_admission", &self.admission.is_some())
       .field("stateless_resets", &self.stateless_resets)
       .field("extended_connect", &self.extended_connect)
+      .field("early_data", &self.early_data)
       .field("shards", &self.shards)
       .finish_non_exhaustive()
   }

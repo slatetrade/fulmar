@@ -113,7 +113,7 @@ mod options;
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
-pub use options::{Admission, Admit, Attempt, ClientOptions, Limits, ServerOptions};
+pub use options::{Admission, Admit, Attempt, ClientOptions, EarlyData, Limits, ServerOptions};
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 mod quic;
@@ -148,7 +148,8 @@ pub mod harness {
   pub fn client(
     config: Arc<rustls::ClientConfig>,
   ) -> Result<Arc<dyn crypto::ClientConfig>, rustls::Error> {
-    Ok(ClientTls::new(config)?.attempt())
+    let early = config.enable_early_data;
+    Ok(ClientTls::new(config, early)?.attempt())
   }
 
   /// For a server.
@@ -159,7 +160,8 @@ pub mod harness {
   pub fn server(
     config: Arc<rustls::ServerConfig>,
   ) -> Result<Arc<dyn crypto::ServerConfig>, rustls::Error> {
-    Ok(ServerTls::new(config)?)
+    let early = config.max_early_data_size != 0;
+    Ok(ServerTls::new(config, early)?)
   }
 
   /// The protocol and the server name in what `Session::handshake_data` gave.
