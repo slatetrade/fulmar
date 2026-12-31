@@ -202,6 +202,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) last_heard_at: Option<Instant>,
   pub(crate) asked_at: Option<Instant>,
   pub(crate) asked_sum: u64,
+  pub(crate) peer: SocketAddr,
   pub(crate) given: u64,
   /// Server: number of held streams whose send half QUIC already received (`given && holds()`).
   pub(crate) kept: u32,
@@ -2361,6 +2362,7 @@ impl<Ro: Role> Engine<Ro> {
     let core = self.state.new_core();
     let datagrams = (self.state.limits().datagram_buffer() != 0)
       .then(|| Box::new(datagrams::ConnDatagrams::new()));
+    let peer = quic.remote_address();
     let conn = Box::new(Conn {
       id,
       quic,
@@ -2411,6 +2413,7 @@ impl<Ro: Role> Engine<Ro> {
       last_heard_at: None,
       asked_at: None,
       asked_sum: 0,
+      peer,
       given: 0,
       kept: 0,
       max_request_streams: self.state.limits().max_request_streams(),
@@ -2741,6 +2744,13 @@ impl<Ro: Role> Engine<Ro> {
       wall(isolate, || {
         conn.sync_keep_alive(sc.now, sc.timeouts, sc.keep_alive);
         conn.end_if_done(&mut sc);
+        if !Ro::IS_CLIENT && conn.was_connected {
+          let current = conn.quic.remote_address();
+          if current != conn.peer {
+            conn.peer = current;
+            sc.events.push_back(Event::Moved(conn.id));
+          }
+        }
       })
     };
     if turn_end.is_err() {

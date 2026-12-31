@@ -2019,7 +2019,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         }
         self.handle_client_failed(*key, now, lease);
       }
-      Event::Sent(_) => {}
+      Event::Sent(_) | Event::Moved(_) => {}
     }
     #[cfg(test)]
     if let Some(mut cb) = self.on_event.take() {
@@ -3551,9 +3551,24 @@ where
             }
             let info = Arc::new(info);
             let queue = S::Ref::from(Inbox::new());
-            let mut conn_handle =
-              ServerConn::new(self.hub.clone(), *id, queue.clone(), Arc::clone(&info));
-            state.conns.insert(*id, Conn { queue, info });
+            let peer_lock = S::Ref::from(S::Lock::new(
+              peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
+            ));
+            let mut conn_handle = ServerConn::new(
+              self.hub.clone(),
+              *id,
+              queue.clone(),
+              Arc::clone(&info),
+              peer_lock.clone(),
+            );
+            state.conns.insert(
+              *id,
+              Conn {
+                queue,
+                info,
+                peer: peer_lock,
+              },
+            );
             if state.stopping {
               conn_handle.mark_accepted();
               self.engine.mark_conn_accepted(*id);
@@ -3642,6 +3657,15 @@ where
             with_wake(lease, |wake| {
               served::part(*conn, state, ports, err, false, wake)
             });
+          }
+        }
+        Event::Moved(id) => {
+          if let Some(state) = self.extra.as_ref()
+            && let Some(conn) = state.conns.get(*id)
+            && let Some(view) = self.engine.info(*id)
+          {
+            let remote = view.remote();
+            conn.peer.with(|addr| *addr = remote);
           }
         }
         Event::Sent(_) | Event::Stopped(_) => {}

@@ -124,6 +124,7 @@ pub(crate) struct ServerHubExtra<S: Sharing> {
 pub(crate) struct Conn<S: Sharing> {
   pub(crate) queue: S::Ref<Inbox<Next<ServerExchange<S>>, S>>,
   pub(crate) info: Arc<ConnectInfo>,
+  pub(crate) peer: S::Ref<S::Lock<SocketAddr>>,
 }
 
 /// Server-only owner state stored inside `Owner<Server, U, S>` (`()` on `Client`).

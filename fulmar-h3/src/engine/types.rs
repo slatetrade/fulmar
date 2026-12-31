@@ -989,6 +989,8 @@ impl Code {
 pub enum Event {
   /// The QUIC and TLS handshake completed and the three critical HTTP/3 streams are open.
   Connected(ConnId),
+  /// On a server, the client's current address changed (or reverted after an unconfirmed migration).
+  Moved(ConnId),
   /// The connection is gone, and why. The [`ConnId`] and all of its keys name nothing from now on.
   Closed(ConnId, Error),
   /// A request head (on a server) or interim/final response head (on a client) is ready to take.

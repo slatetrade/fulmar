@@ -335,6 +335,8 @@ impl<Ro: Role> Conn<Ro> {
       self.clk_connect = None;
       if Ro::IS_CLIENT {
         self.asked_sum = crate::quic::frame_tx_asks(&self.quic);
+      } else {
+        self.peer = self.quic.remote_address();
       }
       sc.events.push_back(Event::Connected(self.id));
     }

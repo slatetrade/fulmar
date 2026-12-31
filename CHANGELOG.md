@@ -1,5 +1,17 @@
 # UNRELEASED
 
+## `fulmar-h3` — notice a path that has died
+
+### Added
+
+- Silence-based path doubt in `Engine<Client>` after `max(3 s, 4 * rtt)` without an answer behind an ACK-eliciting frame (excluding `ACK`, `CONNECTION_CLOSE`, `IMMEDIATE_ACK`, and PLPMTUD probes), with periodic `PING` probes every `max(3 s, 4 * rtt)` while exchanges remain open.
+- `Engine::<Client>::network_changed`, `ClientConnection::network_changed`, and `H3::network_changed` (tracking dialled connections via `Weak` references pruned on each new dial) to put open connections into immediate doubt and probe with a `PING`.
+- `engine::Event::Moved(ConnId)` and `ServerConnection::peer(&self) -> SocketAddr` tracking the client's current address as it moves or reverts after an unconfirmed migration.
+
+### Changed
+
+- `Engine::handle_unreachable` now feeds open-connection path doubt for both `Unreachable::Local` and `Unreachable::Icmp`, `io::ErrorKind::NetworkDown` maps to `Unreachable::Local`, and a second send refusal waits for `rtt + 25 ms` (RFC 9000 §18.2) instead of `min_rtt`.
+
 ## `fulmar-h3` — HTTP datagrams, and UDP through a proxy
 
 ### Added
