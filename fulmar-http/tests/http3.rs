@@ -773,12 +773,12 @@ impl Tcp {
           if let Some((hold_num, ref release)) = hold_tcp
             && number == hold_num
           {
-            let head = ResponseHead::new(StatusCode::OK);
+            let head = Response::new(StatusCode::OK).map_body(|_| ());
             let mut writer = responder.start(head, BodyLength::Unknown).await.unwrap();
-            writer.write(Bytes::from(b"chunk-".to_vec())).await.unwrap();
+            writer.send(Bytes::from(b"chunk-".to_vec())).await.unwrap();
             release.notified().await;
             writer
-              .write(Bytes::from(number.to_string().into_bytes()))
+              .send(Bytes::from(number.to_string().into_bytes()))
               .await
               .unwrap();
             let _ = writer.finish(None).await;
@@ -2766,7 +2766,10 @@ async fn the_second_request_brings_http3() {
 
   // Start a streaming download that keeps the HTTP/2 connection busy.
   let dl_resp = client.send_request(world.get(hold_num)).await.unwrap();
-  assert_eq!(dl_resp.version(), Version::H2);
+  assert_eq!(
+    dl_resp.info().and_then(|info| info.version()),
+    Some(Version::H2)
+  );
   let dl_task = tokio::spawn(async move { dl_resp.into_body().collect(1 << 20).await.unwrap() });
 
   // Second request goes over HTTP/2 and starts the background HTTP/3 dial to `udp_port`.
@@ -3057,7 +3060,10 @@ async fn alt_used() {
     .send_request(world.order(501, Mark::Marked))
     .await
     .unwrap();
-  assert_eq!(resp.version(), Version::H2);
+  assert_eq!(
+    resp.info().and_then(|info| info.version()),
+    Some(Version::H2)
+  );
   let _ = resp.into_body().collect(1 << 20).await.unwrap();
   assert_eq!(
     world.book.alt_used_of(501),

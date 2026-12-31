@@ -335,11 +335,6 @@ impl Known {
   }
 
   #[cfg(test)]
-  pub(crate) fn can_try_beside(&self, to: &Origin, now: Instant) -> Option<Target> {
-    self.lookup(to, now, true)
-  }
-
-  #[cfg(test)]
   pub(crate) fn len(&self) -> usize {
     self.lock().map.len()
   }
