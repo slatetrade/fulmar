@@ -546,19 +546,24 @@ impl ClientConnection {
     // RFC 9110 §10.1.1 forbids `expect: 100-continue` on requests without content.
     let expect_continue = has_body && start.expect_continue;
 
-    let headers = RequestHeaders {
-      host: start.host,
-      framing,
-      expect_continue,
-      upgrade: start.upgrade,
-      fields: start.fields,
-      proxy_authorization: start.proxy_authorization,
+    let written = if start.fields.len() <= 10 {
+      self.encode_request_slice::<16>(start, plan, framing, expect_continue, out)?
+    } else if start.fields.len() <= 58 {
+      self.encode_request_slice_large(start, plan, framing, expect_continue, out)?
+    } else {
+      let headers = RequestHeaders {
+        host: start.host,
+        framing,
+        expect_continue,
+        upgrade: start.upgrade,
+        fields: start.fields,
+        proxy_authorization: start.proxy_authorization,
+      };
+      self
+        .core
+        .open_request(start.method, &start.target, &headers, plan, out)
+        .map_err(map_out_error)?
     };
-
-    let written = self
-      .core
-      .open_request(start.method, &start.target, &headers, plan, out)
-      .map_err(map_out_error)?;
 
     self.state = State::Sending;
     self.request_body = if !has_body {
@@ -1423,6 +1428,85 @@ impl ClientConnection {
         h1_proto::Error::InvalidState(NO_REQUEST_BODY)
       }
     }
+  }
+
+  /// Encodes a request head through `h1-proto`'s zero-digest slice fast path
+  /// by collecting synthesized and caller fields into a stack array in exact
+  /// wire order.
+  #[inline]
+  fn encode_request_slice<'a, const N: usize>(
+    &mut self,
+    start: RequestStart<'a>,
+    plan: BodyPlan,
+    framing: Option<(&'static str, &'a [u8])>,
+    expect_continue: bool,
+    out: &mut [u8],
+  ) -> Result<usize, OutError> {
+    let mut pairs: [(&'a str, &'a [u8]); N] = [("", &[]); N];
+    let mut len = 0usize;
+    let mut overflow = false;
+
+    let mut push = |name: &'a str, value: &'a [u8]| {
+      if let Some(slot) = pairs.get_mut(len) {
+        *slot = (name, value);
+        len = len.saturating_add(1);
+      } else {
+        overflow = true;
+      }
+    };
+
+    if let Some(host) = start.host {
+      push("host", host.as_bytes());
+    }
+    if let Some((name, value)) = framing {
+      push(name, value);
+    }
+    if expect_continue {
+      push("expect", b"100-continue");
+    }
+    if let Some(protocol) = start.upgrade {
+      push("connection", b"upgrade");
+      push("upgrade", protocol.as_bytes());
+    }
+    start.fields.visit_borrowed(|name, value| push(name, value));
+    if let Some(value) = start.proxy_authorization {
+      push("proxy-authorization", value);
+    }
+
+    if overflow {
+      let headers = RequestHeaders {
+        host: start.host,
+        framing,
+        expect_continue,
+        upgrade: start.upgrade,
+        fields: start.fields,
+        proxy_authorization: start.proxy_authorization,
+      };
+      return self
+        .core
+        .open_request(start.method, &start.target, &headers, plan, out)
+        .map_err(map_out_error);
+    }
+
+    let slice = pairs.get(..len).unwrap_or_default();
+    self
+      .core
+      .open_request(start.method, &start.target, slice, plan, out)
+      .map_err(map_out_error)
+  }
+
+  /// Outlined 64-slot stack tier for requests carrying 11 to 58 caller fields.
+  #[cold]
+  #[inline(never)]
+  fn encode_request_slice_large<'a>(
+    &mut self,
+    start: RequestStart<'a>,
+    plan: BodyPlan,
+    framing: Option<(&'static str, &'a [u8])>,
+    expect_continue: bool,
+    out: &mut [u8],
+  ) -> Result<usize, OutError> {
+    self.encode_request_slice::<64>(start, plan, framing, expect_continue, out)
   }
 }
 

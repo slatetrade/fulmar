@@ -232,6 +232,26 @@ impl FieldList<'_> {
   }
 }
 
+impl<'a> FieldList<'a> {
+  /// Visits every `(name, value)` pair in order, preserving the `'a` borrow
+  /// lifetime and avoiding dynamic closure dispatch.
+  #[inline]
+  pub(crate) fn visit_borrowed(&self, mut f: impl FnMut(&'a str, &'a [u8])) {
+    match self.inner {
+      FieldListInner::Pairs(pairs) => {
+        for &(name, value) in pairs {
+          f(name, value);
+        }
+      }
+      FieldListInner::Fields(fields) => {
+        for field in fields.iter() {
+          f(field.name(), field.value());
+        }
+      }
+    }
+  }
+}
+
 impl fmt::Debug for FieldList<'_> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("FieldList")
