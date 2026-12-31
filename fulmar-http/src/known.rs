@@ -226,16 +226,19 @@ impl Known {
     let entry = map.get_mut(to)?;
     *clock = clock.saturating_add(1);
     entry.used = *clock;
-    if entry.is_blocked(now)
-      || (beside
-        && entry
-          .tried
-          .is_some_and(|t| now.saturating_duration_since(t) < BESIDE_GAP))
-    {
+    if entry.is_blocked(now) {
       return None;
     }
     let place = entry.place.as_ref()?;
     if place.said.as_ref().is_some_and(|s| now >= s.until) {
+      return None;
+    }
+    if beside
+      && (place.said.is_none()
+        || entry
+          .tried
+          .is_some_and(|t| now.saturating_duration_since(t) < BESIDE_GAP))
+    {
       return None;
     }
     Some(Target {

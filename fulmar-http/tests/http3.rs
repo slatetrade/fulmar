@@ -3352,11 +3352,15 @@ async fn a_connection_that_never_answers() {
     let world = World::new(Setup {
       alt_port: true,
       advertise_alt_svc: true,
-      script: Arc::new(|_| &[Step::GoAway, Step::Reset(REJECTED)]),
+      script: Arc::new(|_| &[Step::Reset(REJECTED)]),
       ..Setup::default()
     });
     let client = ClientHandle::new(world.alt_svc_options()).unwrap();
     bring_unanswered_h3(&world, &client).await;
+    // Close the unanswered HTTP/3 connection with GOAWAY right before the first request so the
+    // request arrives after the connection starts draining and fails Unprocessed (or hits
+    // REQUEST_REJECTED), triggering A4 over TCP without ever acting on a POST twice.
+    world.quic().order(Order::GoAway);
     let attempts = world.path.attempts();
 
     for i in 0..10 {
