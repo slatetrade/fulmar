@@ -1039,3 +1039,136 @@ fn with_and_without_offload() {
     );
   });
 }
+
+#[cfg(all(target_os = "linux", feature = "tokio"))]
+#[test]
+fn a_closed_port() {
+  use crate::{ClientOptions, H3, Never};
+  use fulmar_net::{ClientPool, DialOptions, Lease, Protocol, Resolve, TlsClient};
+  use fulmar_proto::{
+    Origin,
+    pool::{PoolLimits, Want},
+  };
+  use std::collections::VecDeque;
+
+  struct SeqResolver {
+    seq: Mutex<VecDeque<SocketAddr>>,
+    fallback: SocketAddr,
+  }
+
+  impl Resolve for SeqResolver {
+    fn resolve(
+      &self,
+      _host: &str,
+      _port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
+      let addr = self
+        .seq
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or(self.fallback);
+      Box::pin(std::future::ready(Ok(vec![addr])))
+    }
+  }
+
+  fn take_shared<P: Protocol<Exclusive = Never, Shared = ClientConnection>>(
+    lease: Lease<P>,
+  ) -> (ClientConnection, bool) {
+    match lease {
+      Lease::Shared { connection, reused } => (connection, reused),
+      Lease::Exclusive { connection, .. } => match connection {},
+    }
+  }
+
+  TokioRt::block_on(async {
+    let certs = make_certs();
+    let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+    let (s1_addr, _, s1_stop, s1_task) = spawn_echo_owner::<TokioRt, crate::tokio::TokioUdp>(
+      SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+      s_cfg.clone(),
+    );
+    let (s2_addr, _, s2_stop, s2_task) = spawn_echo_owner::<TokioRt, crate::tokio::TokioUdp>(
+      SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+      s_cfg,
+    );
+
+    let resolver = Arc::new(SeqResolver {
+      seq: Mutex::new(VecDeque::from([s1_addr])),
+      fallback: s2_addr,
+    });
+    let dial = DialOptions::new()
+      .with_tls(TlsClient::custom(certs.client.clone()))
+      .with_resolver(resolver);
+    let h3 = H3::<crate::tokio::TokioUdp>::new(ClientOptions::default(), dial).unwrap();
+    let pool = ClientPool::<agnostic_lite::tokio::TokioRuntime, H3<crate::tokio::TokioUdp>>::new(
+      h3,
+      PoolLimits::default(),
+      &Timeouts::client(),
+    );
+    let origin = Origin::parse("https://localhost:443").unwrap();
+
+    // Warm up on server 1.
+    let (conn1, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
+    let warm = conn1
+      .send_request(Request::get("https://localhost/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(warm.status(), StatusCode::OK);
+    let _ = warm.into_body().collect(64).await.unwrap();
+    assert!(conn1.is_open());
+
+    // Kill server 1 so its UDP port is closed and Linux returns ICMP Port Unreachable.
+    s1_stop.store(true, Ordering::Release);
+    s1_task.0.abort();
+    let _ = s1_task.0.await;
+    ::tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let t0 = Instant::now();
+    let mut stalled = Vec::new();
+    while conn1.is_open() && t0.elapsed() < Duration::from_secs(2) {
+      let c = conn1.clone();
+      stalled.push(::tokio::spawn(async move {
+        let _ = c
+          .send_request(Request::get("https://localhost/dead").unwrap())
+          .await;
+      }));
+      ::tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+      !conn1.is_open(),
+      "closed port must enter doubt within 2 s (elapsed={elapsed:?}, unreachable={})",
+      conn1.stats().unreachable()
+    );
+    assert!(
+      elapsed < Duration::from_secs(2),
+      "closed port doubt took {elapsed:?} >= 2 s"
+    );
+    assert!(
+      conn1.stats().unreachable() >= 1,
+      "Linux must report ECONNREFUSED on closed port"
+    );
+
+    // New requests through the pool now go to server 2 and succeed.
+    let (conn2, reused) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
+    assert!(!reused, "pool must dial server 2 once server 1 is in doubt");
+    let resp = conn2
+      .send_request(Request::get("https://localhost/elsewhere").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"");
+
+    for h in stalled {
+      h.abort();
+    }
+    conn2.shutdown();
+    drop(conn1);
+    drop(conn2);
+    drop(pool);
+    s2_stop.store(true, Ordering::Release);
+    drop(s2_task);
+  });
+}

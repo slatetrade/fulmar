@@ -7,6 +7,7 @@ mod h3_conformance;
 mod h3_rows;
 pub(crate) mod peer;
 mod seam;
+mod silent_paths;
 
 use super::*;
 use crate::{

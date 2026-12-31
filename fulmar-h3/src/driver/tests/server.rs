@@ -6197,3 +6197,127 @@ async fn stats_published_in_finish_report_zero_connections_for_both_roles() {
   bounded(accept_task).await.unwrap();
   env.stop_pump();
 }
+
+#[::tokio::test(start_paused = true)]
+async fn peer_follows() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_310, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+
+  let (cli, cli_drv_task) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sc = bounded(ep.accept()).await.expect("server accepted client");
+  let old_addr = sc.info().peer().expect("handshake peer recorded");
+  assert_eq!(sc.peer(), old_addr);
+
+  // Move the client behind a NAT rebinding: peer() follows to the new address while info().peer()
+  // keeps the handshake address.
+  let new_addr = sim_addr(99, 55_101);
+  env
+    .world
+    .lock()
+    .unwrap()
+    .net
+    .move_address(old_addr, new_addr);
+
+  let req_task = ::tokio::spawn({
+    let cli = cli.clone();
+    async move {
+      let resp = cli
+        .send_request(Request::get("https://localhost/moved").unwrap())
+        .await
+        .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      resp.into_body().collect(64).await.unwrap()
+    }
+  });
+  let ex = bounded(sc.next_request()).await.unwrap().unwrap();
+  let _ = ex
+    .into_parts()
+    .1
+    .respond(Response::new(StatusCode::OK).with_body("ok"))
+    .await;
+  assert_eq!(bounded(req_task).await.unwrap(), b"ok");
+
+  assert_eq!(
+    sc.peer(),
+    new_addr,
+    "peer() must follow the client's moved address"
+  );
+  assert_eq!(
+    sc.info().peer(),
+    Some(old_addr),
+    "info().peer() must remain the handshake address"
+  );
+
+  // Let PATH_CHALLENGE / PATH_RESPONSE finish confirming `new_addr` as the validated path.
+  ::tokio::time::sleep(Duration::from_millis(200)).await;
+  assert_eq!(sc.peer(), new_addr);
+
+  // Move to an address that never answers PATH_CHALLENGE: peer() observes it, then reverts back to
+  // `new_addr` once quinn-proto's path validation timer expires.
+  let dead_addr = sim_addr(99, 55_102);
+  let s_addr = env.server_addr;
+  {
+    let mut w = env.world.lock().unwrap();
+    w.net
+      .set_plan_between(s_addr, dead_addr, Plan::new().with_down(true));
+    w.net.move_address(new_addr, dead_addr);
+  }
+
+  let dead_req = ::tokio::spawn({
+    let cli = cli.clone();
+    async move {
+      let _ = cli
+        .send_request(Request::get("https://localhost/unconfirmed").unwrap())
+        .await;
+    }
+  });
+  // Wait until the server observes the packet from `dead_addr`.
+  for _ in 0..50 {
+    if sc.peer() == dead_addr {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert_eq!(
+    sc.peer(),
+    dead_addr,
+    "peer() must reflect the unconfirmed address while validation is pending"
+  );
+  assert_eq!(sc.info().peer(), Some(old_addr));
+
+  // Cut off further packets from `dead_addr` so client retransmits do not re-trigger migration
+  // after path validation fails and reverts to `new_addr`.
+  env
+    .world
+    .lock()
+    .unwrap()
+    .net
+    .set_plan_between(dead_addr, s_addr, Plan::new().with_down(true));
+
+  for _ in 0..100 {
+    if sc.peer() == new_addr {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(25)).await;
+  }
+  assert_eq!(
+    sc.peer(),
+    new_addr,
+    "peer() must revert to the validated address when the new address never answers"
+  );
+  assert_eq!(sc.info().peer(), Some(old_addr));
+
+  dead_req.abort();
+  cli.shutdown();
+  drop(cli);
+  cli_drv_task.abort();
+  drop(sc);
+  let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}

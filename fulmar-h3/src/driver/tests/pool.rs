@@ -1976,7 +1976,9 @@ async fn one_refused_send() {
       .unwrap()
       .refuse_every = None;
 
-    // 1,000 ICMP-caused receive errors do not close or mark the connection in doubt.
+    // 1,000 ICMP-caused receive errors do not close the connection; because ICMP feeds path doubt
+    // (two refusals -> doubt), the connection stays alive, recovers once the live path answers a
+    // probe, and serves requests without dialing a second connection.
     let icmp_kinds = [
       io::ErrorKind::ConnectionRefused,
       io::ErrorKind::HostUnreachable,
@@ -1995,7 +1997,7 @@ async fn one_refused_send() {
         yield_rounds(4).await;
       }
     }
-    step_paused(20, 10).await;
+    step_paused(60, 15).await;
     assert!(conn.is_open());
     let ok = conn
       .send_request(Request::get("https://localhost/ok").unwrap())
@@ -2064,7 +2066,7 @@ async fn a_path_that_answers_no() {
     let mut in_flight = Vec::new();
     let mut doubt_at: Option<Instant> = None;
 
-    for i in 0..12usize {
+    for i in 0..20usize {
       let c = conn1.clone();
       in_flight.push(::tokio::spawn(async move {
         let _ = c
@@ -2082,12 +2084,12 @@ async fn a_path_that_answers_no() {
     let doubt_at = doubt_at.expect("connection must enter doubt on a path that answers no");
     let elapsed = doubt_at.saturating_duration_since(t0);
     assert!(
-      elapsed >= Duration::from_millis(20),
-      "must not enter doubt before 1 RTT (20 ms) after first taken packet; entered at {elapsed:?}"
+      elapsed >= Duration::from_millis(45),
+      "must not enter doubt before rtt + 25 ms (45 ms) after first taken packet; entered at {elapsed:?}"
     );
     assert!(
-      elapsed <= Duration::from_millis(40),
-      "must enter doubt within 40 ms of first refused send; entered at {elapsed:?}"
+      elapsed <= Duration::from_millis(80),
+      "must enter doubt within 80 ms of first refused send; entered at {elapsed:?}"
     );
 
     // Next checkout through the pool dials connection 2.
@@ -4492,6 +4494,441 @@ async fn client_stats_publishes_answers_dropped() {
     s_stop.store(true, Ordering::Release);
     pump_stop.store(true, Ordering::Release);
     s_task.abort();
+    pump_task.abort();
+  })
+  .await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn a_server_that_thinks_for_a_minute() {
+  use crate::ServerEndpoint;
+  use fulmar_proto::Response;
+
+  bounded(async {
+    let certs = make_certs();
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(9_301, start);
+    world
+      .lock()
+      .unwrap()
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10)));
+    let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+    let s_addr = sim_addr(1, 443);
+
+    let srv_io = SimSocket::bind(Arc::clone(&world), s_addr);
+    let s_opts = ServerOptions::new(certs.server.clone()).with_timeouts(
+      Timeouts::server()
+        .with_idle(Some(Duration::from_secs(120)))
+        .with_request_head(Some(Duration::from_secs(90)))
+        .with_write(Some(Duration::from_secs(90))),
+    );
+    let (mut ep, srv_drv) = ServerEndpoint::with_socket::<SimUdp>(srv_io, s_opts).unwrap();
+    let ep_handle = ep.handle();
+    let srv_drv_task = ::tokio::spawn(srv_drv);
+    let accept_task = ::tokio::spawn(async move {
+      while let Some(mut sc) = ep.accept().await {
+        ::tokio::spawn(async move {
+          while let Ok(Some(ex)) = sc.next_request().await {
+            ::tokio::spawn(async move {
+              let (req, responder) = ex.into_parts();
+              if req.head().path() == "/think" {
+                ::tokio::time::sleep(Duration::from_secs(60)).await;
+                let _ = responder
+                  .respond(Response::new(StatusCode::OK).with_body("thought"))
+                  .await;
+              } else {
+                let _ = responder
+                  .respond(Response::new(StatusCode::OK).with_body("ok"))
+                  .await;
+              }
+            });
+          }
+        });
+      }
+    });
+
+    let socks = SimSocketPool::new(Arc::clone(&world), 31_000);
+    let (resolver, _) = ScriptedResolver::fixed(vec![s_addr]);
+    let c_opts = ClientOptions::default()
+      .with_keep_alive(Some(Duration::from_secs(15)))
+      .with_timeouts(
+        Timeouts::client()
+          .with_idle(Some(Duration::from_secs(120)))
+          .with_response_head(Some(Duration::from_secs(90))),
+      );
+    let h3 = make_h3_sim(&certs, resolver, &socks, c_opts);
+    let pool = ClientPool::<TokioRuntime, H3<SimUdp>>::new(
+      h3,
+      PoolLimits::default(),
+      &Timeouts::client().with_idle(Some(Duration::from_secs(120))),
+    );
+    let origin = Origin::parse("https://localhost:443").unwrap();
+
+    // Warmup exchange so handshake/SETTINGS settle before counting datagrams.
+    let (conn, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
+    let w = conn
+      .send_request(Request::get("https://localhost/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(w.into_body().collect(64).await.unwrap(), b"ok");
+    step_paused(100, 10).await;
+    let c_addr = socks.last_addr();
+
+    // Fire the 60-second thinking request.
+    let req_conn = conn.clone();
+    let slow_task = ::tokio::spawn(async move {
+      let resp = req_conn
+        .send_request(Request::get("https://localhost/think").unwrap())
+        .await
+        .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      resp.into_body().collect(64).await.unwrap()
+    });
+    // Wait for the request and its QUIC ACK to settle, then start recording client datagrams.
+    step_paused(200, 10).await;
+    {
+      let mut w = world.lock().unwrap();
+      let slot = w.endpoints.get_mut(&c_addr).unwrap();
+      slot.sent_log.clear();
+      slot.record_sent = true;
+    }
+
+    // Step across the full 60-second server think time: connection stays open, pool reuses it
+    // without a second dial, and only keep-alive PINGs leave the client.
+    for sec in 0..60u32 {
+      assert!(
+        conn.is_open(),
+        "connection must stay open at second {sec} while server thinks"
+      );
+      if sec == 30 {
+        let (again, reused) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
+        assert!(
+          reused,
+          "pool must reuse open connection while server thinks"
+        );
+        assert_eq!(socks.dial_count.load(Ordering::SeqCst), 1);
+        drop(again);
+      }
+      step_paused(1_000, 4).await;
+    }
+
+    let sent_during_think = world
+      .lock()
+      .unwrap()
+      .endpoints
+      .get(&c_addr)
+      .unwrap()
+      .sent_log
+      .len();
+    assert!(
+      (3..=5).contains(&sent_during_think),
+      "expected only 15 s keep-alive packets during 60 s think time, got {sent_during_think}"
+    );
+    assert_eq!(socks.dial_count.load(Ordering::SeqCst), 1);
+
+    let body = ::tokio::time::timeout(Duration::from_secs(5), slow_task)
+      .await
+      .expect("slow response did not arrive after 60 seconds")
+      .unwrap();
+    assert_eq!(body, b"thought");
+
+    conn.shutdown();
+    drop(conn);
+    drop(pool);
+    let _ = ep_handle.shutdown(Some(Duration::from_secs(2))).await;
+    srv_drv_task.abort();
+    accept_task.abort();
+    pump_stop.store(true, Ordering::Release);
+    pump_task.abort();
+  })
+  .await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn what_a_refused_send_says() {
+  bounded(async {
+    let certs = make_certs();
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(9_302, start);
+    world
+      .lock()
+      .unwrap()
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10)));
+    let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+    let s_addr = sim_addr(1, 443);
+
+    let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+    let (_, _, srv_stop, srv_task) = spawn_path_echo_server(Arc::clone(&world), s_addr, s_cfg);
+    let c_addr = sim_addr(10, 31_100);
+    let c_cfg = make_client_config(
+      &certs,
+      Limits::client(),
+      Timeouts::client().with_idle(Some(Duration::from_secs(60))),
+      None,
+    );
+    let c_io = SimSocket::bind(Arc::clone(&world), c_addr);
+    let (conn, drv) = Connecting::<SimUdp>::with_socket(s_addr, SERVER_NAME, c_cfg, c_io)
+      .await
+      .unwrap();
+    let drv_task = ::tokio::spawn(drv);
+    let w = conn
+      .send_request(Request::get("https://localhost/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(w.into_body().collect(64).await.unwrap(), b"/warm");
+    step_paused(60, 10).await;
+
+    // 1. Every local + ICMP unreachable kind increments `stats.unreachable()`.
+    let unreachable_kinds = [
+      io::ErrorKind::ConnectionRefused,
+      io::ErrorKind::NetworkDown,
+      io::ErrorKind::NetworkUnreachable,
+      io::ErrorKind::HostUnreachable,
+      io::ErrorKind::AddrNotAvailable,
+      io::ErrorKind::PermissionDenied,
+    ];
+    let mut expected_unreachable = 0u64;
+    for (i, kind) in unreachable_kinds.into_iter().enumerate() {
+      world
+        .lock()
+        .unwrap()
+        .endpoints
+        .get_mut(&c_addr)
+        .unwrap()
+        .scripted_send_faults
+        .push_back(SendFault::Error(io::Error::from(kind)));
+      let r = conn
+        .send_request(Request::get(&format!("https://localhost/u/{i}")).unwrap())
+        .await
+        .unwrap();
+      assert_eq!(r.status(), StatusCode::OK);
+      step_paused(80, 10).await;
+      expected_unreachable += 1;
+      assert_eq!(
+        conn.stats().unreachable(),
+        expected_unreachable,
+        "send error {kind:?} must count as unreachable"
+      );
+      assert!(conn.is_open(), "single {kind:?} on working path stays open");
+    }
+
+    // 2. EMSGSIZE counts as MTU (not unreachable, no doubt).
+    #[cfg(target_os = "linux")]
+    let emsgsize_code = 90;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let emsgsize_code = 40;
+    #[cfg(windows)]
+    let emsgsize_code = 10040;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
+    let emsgsize_code = 90;
+    let mtu_err = io::Error::from_raw_os_error(emsgsize_code);
+    assert!(quinn_udp::is_msg_size_err(&mtu_err));
+    world
+      .lock()
+      .unwrap()
+      .endpoints
+      .get_mut(&c_addr)
+      .unwrap()
+      .scripted_send_faults
+      .push_back(SendFault::Error(mtu_err));
+    let r = conn
+      .send_request(Request::get("https://localhost/mtu").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    step_paused(80, 10).await;
+    assert_eq!(
+      conn.stats().unreachable(),
+      expected_unreachable,
+      "EMSGSIZE must not count as unreachable"
+    );
+    assert!(conn.is_open());
+
+    // 3. Every other send error kind counts as `Other` (no unreachable increment, no doubt).
+    let other_kinds = [
+      io::ErrorKind::InvalidInput,
+      io::ErrorKind::OutOfMemory,
+      io::ErrorKind::BrokenPipe,
+      io::ErrorKind::Interrupted,
+      io::ErrorKind::TimedOut,
+      io::ErrorKind::Other,
+    ];
+    for (i, kind) in other_kinds.into_iter().enumerate() {
+      world
+        .lock()
+        .unwrap()
+        .endpoints
+        .get_mut(&c_addr)
+        .unwrap()
+        .scripted_send_faults
+        .push_back(SendFault::Error(io::Error::from(kind)));
+      let r = conn
+        .send_request(Request::get(&format!("https://localhost/o/{i}")).unwrap())
+        .await
+        .unwrap();
+      assert_eq!(r.status(), StatusCode::OK);
+      step_paused(80, 10).await;
+      assert_eq!(
+        conn.stats().unreachable(),
+        expected_unreachable,
+        "send error {kind:?} must count as Other"
+      );
+      assert!(conn.is_open());
+    }
+
+    conn.shutdown();
+    drop(conn);
+    let _ = drv_task.await;
+    srv_stop.store(true, Ordering::Release);
+    pump_stop.store(true, Ordering::Release);
+    srv_task.abort();
+    pump_task.abort();
+  })
+  .await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn network_changed() {
+  bounded(async {
+    let certs = make_certs();
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(9_303, start);
+    world
+      .lock()
+      .unwrap()
+      .set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10)));
+    let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+    let s1_addr = sim_addr(1, 443);
+    let s2_addr = sim_addr(2, 443);
+
+    let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+    let (_, _, s1_stop, s1_task) =
+      spawn_path_echo_server(Arc::clone(&world), s1_addr, s_cfg.clone());
+    let (s2_seen, _, s2_stop, s2_task) = spawn_path_echo_server(Arc::clone(&world), s2_addr, s_cfg);
+
+    let socks = SimSocketPool::new(Arc::clone(&world), 31_200);
+    let (resolver, _) = ScriptedResolver::sequence(vec![Ok(vec![s1_addr])], vec![s2_addr]);
+    let h3 = make_h3_sim(&certs, resolver, &socks, ClientOptions::default());
+    let h3_handle = h3.clone();
+    let pool = Arc::new(ClientPool::<TokioRuntime, H3<SimUdp>>::new(
+      h3,
+      PoolLimits::default(),
+      &Timeouts::client(),
+    ));
+    let origin = Origin::parse("https://localhost:443").unwrap();
+
+    let (conn1, _) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
+    let w = conn1
+      .send_request(Request::get("https://localhost/warm").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(w.into_body().collect(64).await.unwrap(), b"/warm");
+    step_paused(50, 10).await;
+    assert_eq!(socks.dial_count.load(Ordering::SeqCst), 1);
+
+    // Drop outgoing packets on old connection so it stays in doubt after network_changed().
+    let c1_addr = socks.last_addr();
+    world
+      .lock()
+      .unwrap()
+      .endpoints
+      .get_mut(&c1_addr)
+      .unwrap()
+      .drop_outgoing_after = Some(0);
+
+    h3_handle.network_changed();
+    yield_rounds(6).await;
+    assert!(
+      !conn1.is_open(),
+      "H3::network_changed must mark existing connection in doubt at once"
+    );
+
+    // Two concurrent requests immediately behind network_changed must coalesce into ONE new dial.
+    let p1 = Arc::clone(&pool);
+    let p2 = Arc::clone(&pool);
+    let o1 = origin.clone();
+    let o2 = origin.clone();
+    let t1 = ::tokio::spawn(async move {
+      let (c, _) = take_shared(p1.checkout(&o1, Want::new()).await.unwrap());
+      let r = c
+        .send_request(Request::get("https://localhost/a").unwrap())
+        .await
+        .unwrap();
+      r.into_body().collect(64).await.unwrap()
+    });
+    let t2 = ::tokio::spawn(async move {
+      let (c, _) = take_shared(p2.checkout(&o2, Want::new()).await.unwrap());
+      let r = c
+        .send_request(Request::get("https://localhost/b").unwrap())
+        .await
+        .unwrap();
+      r.into_body().collect(64).await.unwrap()
+    });
+    let (b1, b2) = (t1.await.unwrap(), t2.await.unwrap());
+    assert_eq!(b1, b"/a");
+    assert_eq!(b2, b"/b");
+    assert_eq!(
+      socks.dial_count.load(Ordering::SeqCst),
+      2,
+      "two concurrent requests behind network_changed must share one new dial"
+    );
+    assert_eq!(s2_seen.lock().unwrap().len(), 2);
+
+    drop(conn1);
+    drop(pool);
+    s1_stop.store(true, Ordering::Release);
+    s2_stop.store(true, Ordering::Release);
+    pump_stop.store(true, Ordering::Release);
+    s1_task.abort();
+    s2_task.abort();
+    pump_task.abort();
+  })
+  .await;
+}
+
+#[::tokio::test(start_paused = true)]
+async fn the_list_does_not_grow() {
+  bounded(async {
+    let certs = make_certs();
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(9_304, start);
+    let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+    let s_addr = sim_addr(1, 443);
+
+    let s_cfg = make_server_config(
+      &certs,
+      Limits::server().with_max_connections(256),
+      Timeouts::server().with_idle(Some(Duration::from_secs(5))),
+    );
+    let (_, _, srv_stop, srv_task) = spawn_path_echo_server(Arc::clone(&world), s_addr, s_cfg);
+
+    let socks = SimSocketPool::new(Arc::clone(&world), 32_000);
+    let (resolver, _) = ScriptedResolver::fixed(vec![s_addr]);
+    let h3 = make_h3_sim(&certs, resolver, &socks, ClientOptions::default());
+    let origin = Origin::parse("https://localhost:443").unwrap();
+
+    for i in 0..1_000usize {
+      let conn = h3.dial(&origin).await.unwrap();
+      let len = h3.test_hubs_len();
+      assert!(
+        len <= 8,
+        "dead hub entries must be pruned on dial; len={len} at iteration {i}"
+      );
+      conn.shutdown();
+      drop(conn);
+      step_paused(20, 4).await;
+    }
+    step_paused(100, 10).await;
+    h3.network_changed();
+    assert_eq!(
+      h3.test_hubs_len(),
+      0,
+      "all dead hub entries must be pruned after shutdown"
+    );
+
+    srv_stop.store(true, Ordering::Release);
+    pump_stop.store(true, Ordering::Release);
+    srv_task.abort();
     pump_task.abort();
   })
   .await;
