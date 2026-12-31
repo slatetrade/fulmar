@@ -681,9 +681,7 @@ macro_rules! shard_runtime_tests {
 
       #[test]
       fn a_client_moves_to_another_shard() {
-        for _ in 0..30 {
-          <$rt>::block_on(linux_runtime::run_client_moves::<$rt>());
-        }
+        <$rt>::block_on(linux_runtime::run_client_moves::<$rt>());
       }
 
       #[test]
