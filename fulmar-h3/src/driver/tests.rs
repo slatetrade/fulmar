@@ -11,6 +11,8 @@ mod real;
 #[cfg(feature = "tokio")]
 mod server;
 #[cfg(feature = "tokio")]
+mod shards;
+#[cfg(feature = "tokio")]
 mod sim;
 #[cfg(feature = "tokio")]
 mod suite;

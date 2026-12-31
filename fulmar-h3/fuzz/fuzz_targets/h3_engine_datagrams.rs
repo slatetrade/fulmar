@@ -70,7 +70,7 @@ static CONFIGS: LazyLock<(Arc<ClientConfig>, Arc<ServerConfig>)> = LazyLock::new
       .isolate_panics(false),
   )
   .unwrap();
-  let s_cfg = ServerConfig::new(
+  let s_cfg = ServerConfig::with_shards(
     ServerOptions::new(Arc::new(server_tls))
       .with_limits(
         Limits::server()
@@ -80,6 +80,7 @@ static CONFIGS: LazyLock<(Arc<ClientConfig>, Arc<ServerConfig>)> = LazyLock::new
       .with_secret([0x3au8; 32])
       .with_stateless_resets(true)
       .isolate_panics(false),
+    2,
   )
   .unwrap();
   (c_cfg, s_cfg)
@@ -187,7 +188,9 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
         server.handle_unreachable(now, client_addr, who);
       }
       10 => {
-        let _ = server.poll_foreign();
+        while let Some((_shard, meta, data)) = server.poll_foreign() {
+          server.handle_datagrams(now, &meta.with_forwarded(true), &data);
+        }
       }
       11 => {
         for &id in &client_ids {

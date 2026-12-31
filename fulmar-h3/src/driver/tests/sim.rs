@@ -108,9 +108,17 @@ impl EndpointSlot {
   }
 }
 
+pub(super) type GroupRouter = Box<dyn FnMut(SocketAddr, &[usize]) -> usize + Send>;
+
+pub(super) struct EndpointGroup {
+  pub(super) members: Vec<Option<EndpointSlot>>,
+  router: GroupRouter,
+}
+
 pub(super) struct SimWorld {
   pub(super) net: SimNet,
   pub(super) endpoints: HashMap<SocketAddr, EndpointSlot>,
+  pub(super) groups: HashMap<SocketAddr, EndpointGroup>,
   pub(super) pump_waker: Option<Waker>,
   rng: u64,
 }
@@ -120,9 +128,40 @@ impl SimWorld {
     Arc::new(Mutex::new(Self {
       net: SimNet::new(seed, start),
       endpoints: HashMap::new(),
+      groups: HashMap::new(),
       pump_waker: None,
       rng: seed ^ 0x9e37_79b9_7f4a_7c15,
     }))
+  }
+
+  fn slot(&self, addr: SocketAddr, member: Option<usize>) -> Option<&EndpointSlot> {
+    match member {
+      None => self.endpoints.get(&addr),
+      Some(idx) => self
+        .groups
+        .get(&addr)
+        .and_then(|g| g.members.get(idx))
+        .and_then(Option::as_ref),
+    }
+  }
+
+  fn slot_mut(&mut self, addr: SocketAddr, member: Option<usize>) -> Option<&mut EndpointSlot> {
+    match member {
+      None => self.endpoints.get_mut(&addr),
+      Some(idx) => self
+        .groups
+        .get_mut(&addr)
+        .and_then(|g| g.members.get_mut(idx))
+        .and_then(Option::as_mut),
+    }
+  }
+
+  pub(super) fn group_slot_mut(
+    &mut self,
+    addr: SocketAddr,
+    member: usize,
+  ) -> Option<&mut EndpointSlot> {
+    self.slot_mut(addr, Some(member))
   }
 
   fn next_u32(&mut self) -> u32 {
@@ -155,9 +194,33 @@ impl SimWorld {
           slot.socket_wakes += 1;
           wakers.push(wk);
         }
+      } else if let Some(group) = self.groups.get_mut(&a.to()) {
+        let live: Vec<usize> = group
+          .members
+          .iter()
+          .enumerate()
+          .filter_map(|(i, s)| s.is_some().then_some(i))
+          .collect();
+        if !live.is_empty() {
+          let chosen = (group.router)(a.from(), &live);
+          if let Some(slot) = group.members.get_mut(chosen).and_then(Option::as_mut) {
+            slot.rx.push_back(a);
+            if !slot.hold_rx
+              && let Some(wk) = slot.recv_waker.take()
+            {
+              slot.socket_wakes += 1;
+              wakers.push(wk);
+            }
+          }
+        }
       }
     }
-    for slot in self.endpoints.values_mut() {
+    for slot in self.endpoints.values_mut().chain(
+      self
+        .groups
+        .values_mut()
+        .flat_map(|g| g.members.iter_mut().flatten()),
+    ) {
       if let Some(at) = slot.drain_at
         && at <= now
       {
@@ -177,7 +240,17 @@ impl SimWorld {
 
   pub(super) fn next_event_time(&self) -> Option<Instant> {
     let next_net = self.net.next();
-    let next_drain = self.endpoints.values().filter_map(|s| s.drain_at).min();
+    let next_drain = self
+      .endpoints
+      .values()
+      .chain(
+        self
+          .groups
+          .values()
+          .flat_map(|g| g.members.iter().flatten()),
+      )
+      .filter_map(|s| s.drain_at)
+      .min();
     match (next_net, next_drain) {
       (Some(a), Some(b)) => Some(a.min(b)),
       (a, b) => a.or(b),
@@ -217,6 +290,7 @@ impl Udp for SimUdp {}
 
 pub(super) struct SimSocket {
   addr: SocketAddr,
+  group_member: Option<usize>,
   world: Arc<Mutex<SimWorld>>,
   dropped: Option<Arc<AtomicBool>>,
 }
@@ -230,9 +304,34 @@ impl SimSocket {
       .insert(addr, EndpointSlot::new());
     Self {
       addr,
+      group_member: None,
       world,
       dropped: None,
     }
+  }
+
+  pub(super) fn bind_group(
+    world: Arc<Mutex<SimWorld>>,
+    addr: SocketAddr,
+    n: usize,
+    router: impl FnMut(SocketAddr, &[usize]) -> usize + Send + 'static,
+  ) -> Vec<Self> {
+    let members = (0..n).map(|_| Some(EndpointSlot::new())).collect();
+    world.lock().unwrap().groups.insert(
+      addr,
+      EndpointGroup {
+        members,
+        router: Box::new(router),
+      },
+    );
+    (0..n)
+      .map(|idx| Self {
+        addr,
+        group_member: Some(idx),
+        world: world.clone(),
+        dropped: None,
+      })
+      .collect()
   }
 
   pub(super) fn with_drop_flag(mut self, flag: Arc<AtomicBool>) -> Self {
@@ -247,7 +346,21 @@ impl Drop for SimSocket {
       flag.store(true, Ordering::Release);
     }
     if let Ok(mut w) = self.world.lock() {
-      w.endpoints.remove(&self.addr);
+      match self.group_member {
+        None => {
+          w.endpoints.remove(&self.addr);
+        }
+        Some(idx) => {
+          if let Some(group) = w.groups.get_mut(&self.addr) {
+            if let Some(slot) = group.members.get_mut(idx) {
+              *slot = None;
+            }
+            if group.members.iter().all(Option::is_none) {
+              w.groups.remove(&self.addr);
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -290,7 +403,7 @@ impl UdpIo for SimSocket {
   ) -> Poll<io::Result<usize>> {
     let mut w = self.world.lock().unwrap();
     let short_rand = w.next_u32();
-    let Some(slot) = w.endpoints.get_mut(&self.addr) else {
+    let Some(slot) = w.slot_mut(self.addr, self.group_member) else {
       return Poll::Pending;
     };
 
@@ -338,7 +451,7 @@ impl UdpIo for SimSocket {
 
   fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let mut w = self.world.lock().unwrap();
-    let Some(slot) = w.endpoints.get_mut(&self.addr) else {
+    let Some(slot) = w.slot_mut(self.addr, self.group_member) else {
       return Poll::Pending;
     };
     if slot.writable || slot.spurious_writable {
@@ -358,7 +471,7 @@ impl UdpIo for SimSocket {
       let mut w = self.world.lock().unwrap();
       let mut wake_list = w.advance_to(now);
       let roll = w.next_u32() % 100;
-      let Some(slot) = w.endpoints.get_mut(&self.addr) else {
+      let Some(slot) = w.slot_mut(self.addr, self.group_member) else {
         drop(w);
         for wk in wake_list {
           wk.wake();
@@ -514,8 +627,7 @@ impl UdpIo for SimSocket {
       .world
       .lock()
       .unwrap()
-      .endpoints
-      .get(&self.addr)
+      .slot(self.addr, self.group_member)
       .map_or(1, |s| s.max_send_segments)
   }
 
@@ -524,8 +636,7 @@ impl UdpIo for SimSocket {
       .world
       .lock()
       .unwrap()
-      .endpoints
-      .get(&self.addr)
+      .slot(self.addr, self.group_member)
       .map_or(1, |s| s.receive_segments)
   }
 
@@ -534,8 +645,7 @@ impl UdpIo for SimSocket {
       .world
       .lock()
       .unwrap()
-      .endpoints
-      .get(&self.addr)
+      .slot(self.addr, self.group_member)
       .is_some_and(|s| s.may_fragment)
   }
 }
