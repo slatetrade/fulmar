@@ -200,6 +200,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) closed_end: Option<End>,
   pub(crate) last_heard_sum: u64,
   pub(crate) last_heard_at: Option<Instant>,
+  pub(crate) asked_at: Option<Instant>,
+  pub(crate) asked_sum: u64,
   pub(crate) given: u64,
   /// Server: number of held streams whose send half QUIC already received (`given && holds()`).
   pub(crate) kept: u32,
@@ -1204,13 +1206,7 @@ impl<Ro: Role> Engine<Ro> {
                 .and_then(|at| at.checked_add(conn.quic.stats().path.min_rtt))
                 .is_some_and(|until| now < until) => {}
           _ => {
-            if !was_twice {
-              let waiting = conn.wait_queue.drain_all();
-              for slot in waiting {
-                conn.fail_waiting_end(slot, End::Transport, None, &mut sc);
-              }
-              conn.reclaim_freed();
-            }
+            conn.begin_doubt(None, false, &mut sc);
             conn.doubt = Some(Doubt {
               twice: true,
               empty: false,
@@ -1318,6 +1314,9 @@ impl<Ro: Role> Engine<Ro> {
               } else {
                 d.more = true;
               }
+            }
+            if Ro::IS_CLIENT {
+              conn.note_asked(now);
             }
             conn.sync_datagrams_out(&mut self.stats);
           }
@@ -2387,6 +2386,8 @@ impl<Ro: Role> Engine<Ro> {
       closed_end: None,
       last_heard_sum: 0,
       last_heard_at: None,
+      asked_at: None,
+      asked_sum: 0,
       given: 0,
       kept: 0,
       max_request_streams: self.state.limits().max_request_streams(),

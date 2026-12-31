@@ -333,6 +333,9 @@ impl<Ro: Role> Conn<Ro> {
       };
       self.was_connected = true;
       self.clk_connect = None;
+      if Ro::IS_CLIENT {
+        self.asked_sum = crate::quic::frame_tx_asks(&self.quic);
+      }
       sc.events.push_back(Event::Connected(self.id));
     }
   }
@@ -377,6 +380,63 @@ impl<Ro: Role> Conn<Ro> {
     self.goaway_target_sent = None;
     self.clk_keep_alive = None;
     self.clk_quiet = None;
+    self.asked_at = None;
+  }
+
+  /// How long a client waits for a sign of life. 99 % of the answers of nine addresses in ten are
+  /// there within 3 s (Padmanabhan et al., IMC 2015, table 2).
+  fn silence(&self) -> Duration {
+    self
+      .quic
+      .rtt()
+      .saturating_mul(4)
+      .max(Duration::from_secs(3))
+  }
+
+  /// Behind each datagram that a client's connection gives out (`poll_send`, in front of `rearm`).
+  pub(crate) fn note_asked(&mut self, now: Instant) {
+    if self.asked_at.is_some() || self.stage != Stage::Open {
+      return;
+    }
+    let sum = crate::quic::frame_tx_asks(&self.quic);
+    if sum > self.asked_sum {
+      self.asked_sum = sum;
+      self.asked_at = Some(now);
+      self.note_next_opt(now.checked_add(self.silence()));
+    }
+  }
+
+  /// Marks this open client connection as in path doubt (`twice = true`) and returns queued
+  /// requests as `Unprocessed`. Does nothing if already in doubt; a prior suspicion keeps its own
+  /// `empty`.
+  pub(crate) fn begin_doubt(&mut self, given: Option<Instant>, empty: bool, sc: &mut Scratch<'_>) {
+    if self.doubt.is_some_and(|d| d.twice) {
+      return;
+    }
+    let waiting = self.wait_queue.drain_all();
+    for slot in waiting {
+      self.fail_waiting_end(slot, End::Transport, None, sc);
+    }
+    self.reclaim_freed();
+    let keep_empty = match self.doubt {
+      Some(prev) => prev.empty,
+      None => empty,
+    };
+    self.doubt = Some(crate::engine::Doubt {
+      twice: true,
+      empty: keep_empty,
+      given,
+      more: false,
+    });
+  }
+
+  fn silent(&mut self, sc: &mut Scratch<'_>) {
+    let since = self.asked_at.take();
+    self.begin_doubt(since, true, sc);
+    if self.has_active_exchange() {
+      self.quic.ping();
+      self.asked_at = Some(sc.now);
+    }
   }
 
   /// Whether this connection accepts new client requests.
@@ -405,6 +465,10 @@ impl<Ro: Role> Conn<Ro> {
     if heard_sum > self.last_heard_sum {
       self.last_heard_sum = heard_sum;
       self.last_heard_at = Some(now);
+      self.asked_at = None;
+      // What went out until now is not asked about again, or the next lone ACK would look like a
+      // question.
+      self.asked_sum = crate::quic::frame_tx_asks(&self.quic);
       if self.clk_keep_alive.is_some() {
         self.clk_keep_alive = Some(now);
       }
@@ -1024,6 +1088,16 @@ impl<Ro: Role> Conn<Ro> {
 
     if Ro::IS_CLIENT
       && self.stage == Stage::Open
+      && let Some(start) = self.asked_at
+      && start
+        .checked_add(self.silence())
+        .is_some_and(|dl| dl <= sc.now)
+    {
+      self.silent(sc);
+    }
+
+    if Ro::IS_CLIENT
+      && self.stage == Stage::Open
       && !self.has_active_exchange()
       && self.wait_queue.is_empty()
       && let Some(start) = self.clk_quiet
@@ -1231,6 +1305,9 @@ impl<Ro: Role> Conn<Ro> {
         .zip(keep_alive)
         .and_then(|(s, d)| s.checked_add(d)),
     );
+    if Ro::IS_CLIENT && self.stage == Stage::Open {
+      note(self.asked_at.and_then(|s| s.checked_add(self.silence())));
+    }
     note(
       self
         .clk_quiet
