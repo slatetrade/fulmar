@@ -3333,12 +3333,18 @@ async fn quiet_and_gone() {
         "row 5: must stay open while exchange is active"
       );
 
-      // Cancel the exchange at t = 20.1 s. Because `last_heard_at` was at ~0.1 s, `quiet` must
-      // fire at 28.1 s (= 8 s after cancel), NOT 48.1 s (= 28 s after cancel)!
+      // Cancel the exchange at t = 20.1 s. The unacked cancel frame puts the connection into
+      // silence doubt after 3 s (t = 23.1 s), while `quiet` itself must not close the connection
+      // until 28.1 s (= 8 s after cancel, measured from `last_heard_at`, NOT 48.1 s).
       req_task.abort();
       let _ = (&mut req_task).await;
-      step_paused(7_500, 10).await;
-      assert!(c1.is_open(), "row 5: still open at 27.6 s");
+      step_paused(2_500, 10).await;
+      assert!(c1.is_open(), "row 5: still open at 22.6 s before silence");
+      step_paused(5_000, 10).await;
+      assert!(
+        closed.lock().unwrap().is_empty(),
+        "row 5: quiet must not close before 27.6 s"
+      );
       step_paused(700, 20).await;
       assert!(
         !c1.is_open(),
@@ -3377,8 +3383,9 @@ async fn quiet_and_gone() {
     }
 
     // Row 6: our 30 s, server 30 s, network becomes a hole from 1 s on, requests go at 27 s and
-    // every second after -> all given this connection and fail together at 57 s (56 s after 1 s),
-    // then next checkout dials!
+    // every second after -> silence doubt stops sending new requests after 3 s (at ~30 s, 29 s
+    // after 1 s), next checkout dials immediately, and the requests already on conn 1 fail
+    // together at QUIC's idle timeout (~57 s, 56 s after 1 s).
     {
       let (world, socks, pool, _closed, s_stop, s_task, p_stop, p_task) = setup_pair(
         &certs,
@@ -3406,13 +3413,13 @@ async fn quiet_and_gone() {
         .unwrap()
         .drop_outgoing_after = Some(0);
 
-      // Advance to 27 s (26 s after hole), then send 1 request per second until conn 1 fails!
+      // Advance to 27 s (26 s after hole), then send 1 request per second until conn 1 doubts.
       step_paused(26_000, 10).await;
       let mut sent_tasks = Vec::new();
-      let mut fail_time: Option<Instant> = None;
+      let mut doubt_time: Option<Instant> = None;
       for sec in 27..=65usize {
         if !c1.is_open() {
-          fail_time = Some(LazyTimer::<TokioRuntime>::now());
+          doubt_time = Some(LazyTimer::<TokioRuntime>::now());
           break;
         }
         let (checked, reused) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
@@ -3429,24 +3436,19 @@ async fn quiet_and_gone() {
         step_paused(1_000, 10).await;
       }
 
-      let fail_time = fail_time.expect("row 6: connection must fail at QUIC idle timeout");
-      let since_hole = fail_time.saturating_duration_since(t_hole);
+      let doubt_time = doubt_time.expect("row 6: connection must enter silence doubt after 3 s");
+      let since_hole = doubt_time.saturating_duration_since(t_hole);
       assert!(
-        since_hole >= Duration::from_secs(55) && since_hole <= Duration::from_secs(58),
-        "row 6: expected failure ~56 s after hole (at 57 s), got {since_hole:?}"
+        since_hole >= Duration::from_secs(28) && since_hole <= Duration::from_secs(31),
+        "row 6: expected silence doubt ~29 s after hole (at 30 s), got {since_hole:?}"
       );
       assert!(
-        sent_tasks.len() >= 25,
-        "expected ~30 requests queued onto conn 1"
+        (2..=4).contains(&sent_tasks.len()),
+        "row 6: expected ~3 requests before silence doubt, got {}",
+        sent_tasks.len()
       );
-      for h in sent_tasks {
-        assert!(
-          h.await.unwrap().is_err(),
-          "row 6: all hole requests must fail together"
-        );
-      }
 
-      // Next checkout dials a fresh connection!
+      // Next checkout immediately dials a fresh connection while conn 1 is in doubt.
       let (c2, reused2) = take_shared(pool.checkout(&origin, Want::new()).await.unwrap());
       assert!(!reused2);
       assert_eq!(socks.dial_count.load(Ordering::SeqCst), 2);
@@ -3455,6 +3457,19 @@ async fn quiet_and_gone() {
         .await
         .unwrap();
       assert_eq!(ok.into_body().collect(64).await.unwrap(), b"/ok");
+
+      // The requests already open on conn 1 still fail together at QUIC's 30 s idle timeout.
+      for h in sent_tasks {
+        assert!(
+          h.await.unwrap().is_err(),
+          "row 6: all hole requests must fail together"
+        );
+      }
+      let end_since_hole = LazyTimer::<TokioRuntime>::now().saturating_duration_since(t_hole);
+      assert!(
+        end_since_hole >= Duration::from_secs(55) && end_since_hole <= Duration::from_secs(58),
+        "row 6: expected QUIC idle end ~56 s after hole (at 57 s), got {end_since_hole:?}"
+      );
 
       drop(c1);
       drop(c2);
@@ -4918,7 +4933,13 @@ async fn the_list_does_not_grow() {
       drop(conn);
       step_paused(20, 4).await;
     }
-    step_paused(100, 10).await;
+    for _ in 0..50 {
+      h3.network_changed();
+      if h3.test_hubs_len() == 0 {
+        break;
+      }
+      step_paused(100, 10).await;
+    }
     h3.network_changed();
     assert_eq!(
       h3.test_hubs_len(),

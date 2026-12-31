@@ -20,7 +20,7 @@ use fulmar_net::Change;
 use fulmar_proto::{
   BodyLength, BodySource, Bytes, ConnectInfo, Error, ErrorKind, Fields, Request, RequestHead,
   RequestOptions, RetryClass, SendError,
-  mux::{Flag, InboundCell, Inbox, Lock, Reply, Threads},
+  mux::{Flag, InboundCell, Inbox, Reply, Threads},
 };
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, crypto::kx::NamedGroup,
@@ -28,7 +28,7 @@ use fulmar_tls::rustls::{
 use loom::{
   future::block_on,
   sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
   },
   thread,
@@ -1147,7 +1147,7 @@ fn loom_first_read() {
     };
     let queue_inbox = Arc::new(Inbox::new());
     let info = StdArc::new(ConnectInfo::new(None));
-    let peer = Arc::new(Lock::new("127.0.0.1:40000".parse().unwrap()));
+    let peer = Arc::new(Mutex::new("127.0.0.1:40000".parse().unwrap()));
     let mut conn_handle = ServerConn::new(
       hub.clone(),
       conn_id,
@@ -1651,7 +1651,7 @@ fn loom_the_last_shard_ends_the_queue() {
             conn_id,
             Arc::new(Inbox::new()),
             std::sync::Arc::new(ConnectInfo::new(None)),
-            Arc::new(Lock::new("127.0.0.1:40000".parse().unwrap())),
+            Arc::new(Mutex::new("127.0.0.1:40000".parse().unwrap())),
           );
           let _ = accepts.push(Next::One(conn), None);
           shards.leave(&accepts);

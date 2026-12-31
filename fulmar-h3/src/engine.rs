@@ -1106,7 +1106,7 @@ impl<Ro: Role> Engine<Ro> {
   /// [`Unreachable::Icmp`] feed path doubt tracking and hold back all further transmits on that
   /// connection until the caller reports that it has read its socket empty via
   /// [`Engine::socket_is_empty`]. Servers only count the signal.
-  pub fn handle_unreachable(&mut self, now: Instant, remote: SocketAddr, _who: Unreachable) {
+  pub fn handle_unreachable(&mut self, now: Instant, remote: SocketAddr, who: Unreachable) {
     self.now = now;
     self.stats.unreachable = self.stats.unreachable.saturating_add(1);
     if !Ro::IS_CLIENT {
@@ -1173,12 +1173,12 @@ impl<Ro: Role> Engine<Ro> {
       self.gone(id);
     }
     for id in open_matching {
-      self.refused(id, now);
+      self.refused(id, now, who);
     }
   }
 
-  /// Records a locally refused send on an open client connection.
-  fn refused(&mut self, id: ConnId, now: Instant) {
+  /// Records a locally refused send or ICMP unreachable error on an open client connection.
+  fn refused(&mut self, id: ConnId, now: Instant, who: Unreachable) {
     // One send that the system refuses is a suspicion, and a second one is a doubt.
     let isolate = self.state.isolate_panics();
     let limits = self.state.limits();
@@ -1236,6 +1236,11 @@ impl<Ro: Role> Engine<Ro> {
                   at.checked_add(conn.quic.rtt().saturating_add(Duration::from_millis(25)))
                 })
                 .is_some_and(|until| now < until) => {}
+          Some(d) if d.twice && who == Unreachable::Icmp => {
+            // Keep `given` when already in doubt without queueing another PING so a burst of
+            // forged ICMP errors cannot wedge an idle connection after its probe has left.
+            conn.doubt = Some(Doubt { empty: false, ..d });
+          }
           _ => {
             conn.begin_doubt(None, false, &mut sc);
             conn.doubt = Some(Doubt {

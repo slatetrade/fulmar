@@ -44,10 +44,8 @@ fn setup_pair(
   certs: &Ed25519Certs,
   seed: u64,
   plan: Plan,
-  c_limits: Limits,
-  s_limits: Limits,
-  c_timeouts: Timeouts,
-  s_timeouts: Timeouts,
+  limits: (Limits, Limits),
+  timeouts: (Timeouts, Timeouts),
   keep_alive: Option<Duration>,
 ) -> (
   Engine<Client>,
@@ -58,6 +56,8 @@ fn setup_pair(
   SocketAddr,
   SocketAddr,
 ) {
+  let (c_limits, s_limits) = limits;
+  let (c_timeouts, s_timeouts) = timeouts;
   let start = epoch();
   let mut c_opts = ClientOptions::new(Arc::new(certs.client.clone()))
     .with_limits(c_limits)
@@ -130,18 +130,17 @@ fn setup_pair(
   (client, server, net, cid, sid.unwrap(), ca, sa)
 }
 
-/// Steps `client`, `server`, and `net` until `until`, handling simple echo / 1 MB download /
-/// 1 MB upload traffic on the server.
+/// Steps `client`, `server`, and `net` until `until`.
 fn drive_until(
   client: &mut Engine<Client>,
   server: &mut Engine<Server>,
   net: &mut SimNet,
-  ca: SocketAddr,
-  sa: SocketAddr,
+  addrs: (SocketAddr, SocketAddr),
   until: Instant,
   c_events: &mut Vec<Event>,
   s_events: &mut Vec<Event>,
 ) {
+  let (ca, sa) = addrs;
   let mut buf = Vec::with_capacity(16_384);
   loop {
     flush_engine(client, ca, net, 10, &mut buf);
@@ -245,23 +244,20 @@ fn silence_is_a_doubt() {
           &certs,
           seed,
           base_plan.clone(),
-          Limits::client(),
-          s_limits,
-          timeouts,
-          s_timeouts,
+          (Limits::client(), s_limits),
+          (timeouts, s_timeouts),
           None,
         );
 
         // Settle handshake ACKs so the RTT estimate is converged and asked_at is None.
         let mut ce = Vec::new();
         let mut se = Vec::new();
-        let settle = net.now() + Duration::from_millis(rtt_ms * 3);
+        let settle = net.now() + Duration::from_millis(rtt_ms * 4 + 200);
         drive_until(
           &mut client,
           &mut server,
           &mut net,
-          ca,
-          sa,
+          (ca, sa),
           settle,
           &mut ce,
           &mut se,
@@ -372,14 +368,11 @@ fn silence_is_a_doubt() {
           }
           flush_one(&mut server, sa, &mut net, &mut tx_buf);
 
-          // Track the exact start of the unanswered question while the path is down.
-          if down_at.is_some()
-            && !restored
-            && doubt_at.is_none()
-            && first_unanswered_asked_at.is_none()
-            && let Some(asked) = client.get(cid).and_then(|c| c.asked_at())
-          {
-            first_unanswered_asked_at = Some(asked);
+          // Track the unanswered question while the path is down and still open. If a packet that
+          // was already on the wire arrives right after `down_at`, `note_heard` clears `asked_at`
+          // and the next outgoing question / tail-loss probe starts a fresh silence window.
+          if down_at.is_some() && !restored && doubt_at.is_none() && client.is_open(cid) {
+            first_unanswered_asked_at = client.get(cid).and_then(|c| c.asked_at());
           }
 
           // Check doubt transition and timing.
@@ -673,6 +666,145 @@ fn silence_is_a_doubt() {
 }
 
 #[test]
+fn silence_after_late_in_flight_packet() {
+  // If a server packet that was already in flight arrives right after the client sends a request
+  // into a dead path, `note_heard` clears `asked_at`. Subsequent QUIC tail-loss probes
+  // (`IMMEDIATE_ACK` when the peer supports ACK frequency) must restart `asked_at` so doubt still
+  // fires after `PTO + 3 s` rather than waiting for the idle timeout.
+  let certs = Ed25519Certs::new(fast_provider());
+  let base_plan = Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10));
+  let timeouts = Timeouts::client()
+    .with_idle(Some(Duration::from_secs(60)))
+    .with_response_head(Some(Duration::from_secs(60)));
+  let (mut client, mut server, mut net, cid, _sid, ca, sa) = setup_pair(
+    &certs,
+    10_020,
+    base_plan.clone(),
+    (Limits::client(), Limits::server()),
+    (
+      timeouts,
+      Timeouts::server().with_idle(Some(Duration::from_secs(60))),
+    ),
+    None,
+  );
+  // Short settle so a server ACK can still be on the wire, then send an explicit request and cut
+  // the path while a response/ACK is already in flight.
+  let mut tx_buf = Vec::with_capacity(4_096);
+  let warmup = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/warm"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  // Drive until the server responds and its response packet is queued in `net` toward the client.
+  let mut srv_sent = false;
+  let lim = net.now() + Duration::from_secs(5);
+  while !srv_sent && net.now() < lim {
+    flush_one(&mut client, ca, &mut net, &mut tx_buf);
+    flush_one(&mut server, sa, &mut net, &mut tx_buf);
+    while let Some(ev) = server.poll_event() {
+      if let Event::Head(sk) = ev
+        && server.take_request(sk).is_some()
+      {
+        let _ = server.respond(
+          net.now(),
+          sk,
+          &ResponseHead::new(StatusCode::OK),
+          BodyLength::Exact(2),
+          false,
+        );
+        let _ = server.send(net.now(), sk, Bytes::from(b"ok".to_vec()));
+        let _ = server.finish(net.now(), sk, None);
+        server.release(net.now(), sk);
+        flush_one(&mut server, sa, &mut net, &mut tx_buf);
+        srv_sent = true;
+      }
+    }
+    if srv_sent {
+      break;
+    }
+    let at = [net.next(), client.poll_timeout(), server.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+      .unwrap();
+    for a in net.advance(at) {
+      if a.to() == ca {
+        deliver_arrival(&mut client, at, &a);
+      } else {
+        deliver_arrival(&mut server, at, &a);
+      }
+    }
+    if client.poll_timeout().is_some_and(|t| t <= at) {
+      client.handle_timeout(at);
+    }
+    if server.poll_timeout().is_some_and(|t| t <= at) {
+      server.handle_timeout(at);
+    }
+  }
+  assert!(srv_sent);
+
+  // Kill the path NOW (while the warmup response is already in `net.queue`), and send a second GET
+  // into the dead path. 10 ms later the in-flight warmup response arrives and clears `asked_at`.
+  net.set_plan(base_plan.with_down(true));
+  let _req2 = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::GET, "https://localhost/lost"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let cut_at = net.now();
+  flush_one(&mut client, ca, &mut net, &mut tx_buf);
+  assert!(client.get(cid).unwrap().asked_at().is_some());
+
+  let mut doubt_at = None;
+  let until = cut_at + Duration::from_secs(6);
+  while net.now() < until {
+    flush_one(&mut client, ca, &mut net, &mut tx_buf);
+    if !client.is_open(cid) {
+      doubt_at = Some(net.now());
+      break;
+    }
+    let Some(at) = [net.next(), client.poll_timeout(), server.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+      .filter(|&t| t <= until)
+    else {
+      break;
+    };
+    for a in net.advance(at) {
+      if a.to() == ca {
+        deliver_arrival(&mut client, at, &a);
+      } else {
+        deliver_arrival(&mut server, at, &a);
+      }
+    }
+    if client.poll_timeout().is_some_and(|t| t <= at) {
+      client.handle_timeout(at);
+    }
+    if server.poll_timeout().is_some_and(|t| t <= at) {
+      server.handle_timeout(at);
+    }
+  }
+  client.release(net.now(), warmup);
+  let doubt_at = doubt_at.expect("PTO IMMEDIATE_ACK must restart silence doubt within 6 s");
+  let elapsed = doubt_at.saturating_duration_since(cut_at);
+  assert!(
+    (Duration::from_secs(3)..=Duration::from_millis(4_000)).contains(&elapsed),
+    "expected doubt shortly after PTO + 3 s, got {elapsed:?}"
+  );
+}
+
+#[test]
 fn no_doubt_on_a_path_that_works() {
   let certs = Ed25519Certs::new(fast_provider());
 
@@ -693,10 +825,11 @@ fn no_doubt_on_a_path_that_works() {
       &certs,
       20_000 + seed,
       plan,
-      Limits::client(),
-      Limits::server(),
-      Timeouts::client().with_idle(Some(Duration::from_secs(120))),
-      Timeouts::server().with_idle(Some(Duration::from_secs(120))),
+      (Limits::client(), Limits::server()),
+      (
+        Timeouts::client().with_idle(Some(Duration::from_secs(120))),
+        Timeouts::server().with_idle(Some(Duration::from_secs(120))),
+      ),
       None,
     );
 
@@ -707,17 +840,18 @@ fn no_doubt_on_a_path_that_works() {
     let mut active: Option<StreamKey> = None;
 
     while net.now() < end_time {
-      if active.is_none() && net.now() >= next_req_at {
-        if let Ok(k) = client.request(
+      if active.is_none()
+        && net.now() >= next_req_at
+        && let Ok(k) = client.request(
           net.now(),
           cid,
           make_req(Method::GET, "https://localhost/q"),
           BodyLength::Exact(0),
           true,
           RequestSettings::default(),
-        ) {
-          active = Some(k);
-        }
+        )
+      {
+        active = Some(k);
       }
       flush_one(&mut client, ca, &mut net, &mut tx_buf);
       flush_one(&mut server, sa, &mut net, &mut tx_buf);
@@ -815,10 +949,11 @@ fn no_doubt_on_a_path_that_works() {
       &certs,
       40_000 + seed,
       plan_700.clone(),
-      Limits::client(),
-      Limits::server(),
-      Timeouts::client().with_idle(Some(Duration::from_secs(120))),
-      Timeouts::server().with_idle(Some(Duration::from_secs(120))),
+      (Limits::client(), Limits::server()),
+      (
+        Timeouts::client().with_idle(Some(Duration::from_secs(120))),
+        Timeouts::server().with_idle(Some(Duration::from_secs(120))),
+      ),
       None,
     );
     let mut tx_buf = Vec::with_capacity(4_096);
@@ -833,8 +968,7 @@ fn no_doubt_on_a_path_that_works() {
           &mut client,
           &mut server,
           &mut net,
-          ca,
-          sa,
+          (ca, sa),
           wait_dl,
           &mut ce,
           &mut se,
@@ -955,10 +1089,11 @@ fn a_radio_that_wakes_up() {
       &certs,
       50_000 + wake_ms,
       normal_plan.clone(),
-      Limits::client(),
-      Limits::server(),
-      Timeouts::client().with_idle(Some(Duration::from_secs(60))),
-      Timeouts::server().with_idle(Some(Duration::from_secs(60))),
+      (Limits::client(), Limits::server()),
+      (
+        Timeouts::client().with_idle(Some(Duration::from_secs(60))),
+        Timeouts::server().with_idle(Some(Duration::from_secs(60))),
+      ),
       None,
     );
     let mut ce = Vec::new();
@@ -968,8 +1103,7 @@ fn a_radio_that_wakes_up() {
       &mut client,
       &mut server,
       &mut net,
-      ca,
-      sa,
+      (ca, sa),
       settle,
       &mut ce,
       &mut se,
@@ -1098,10 +1232,11 @@ fn what_is_no_question() {
     &certs,
     60_000,
     plan_1280,
-    Limits::client(),
-    Limits::server(),
-    Timeouts::client().with_idle(Some(Duration::from_secs(3_600))),
-    Timeouts::server().with_idle(Some(Duration::from_secs(3_600))),
+    (Limits::client(), Limits::server()),
+    (
+      Timeouts::client().with_idle(Some(Duration::from_secs(3_600))),
+      Timeouts::server().with_idle(Some(Duration::from_secs(3_600))),
+    ),
     None,
   );
 
@@ -1302,10 +1437,11 @@ fn a_closed_port_forged_icmp() {
     &certs,
     70_000,
     plan,
-    Limits::client(),
-    Limits::server(),
-    Timeouts::client().with_idle(Some(Duration::from_secs(120))),
-    Timeouts::server().with_idle(Some(Duration::from_secs(120))),
+    (Limits::client(), Limits::server()),
+    (
+      Timeouts::client().with_idle(Some(Duration::from_secs(120))),
+      Timeouts::server().with_idle(Some(Duration::from_secs(120))),
+    ),
     None,
   );
   let mut ce = Vec::new();
@@ -1315,8 +1451,7 @@ fn a_closed_port_forged_icmp() {
     &mut client,
     &mut server,
     &mut net,
-    ca,
-    sa,
+    (ca, sa),
     settle,
     &mut ce,
     &mut se,
@@ -1342,8 +1477,7 @@ fn a_closed_port_forged_icmp() {
     &mut client,
     &mut server,
     &mut net,
-    ca,
-    sa,
+    (ca, sa),
     after_one,
     &mut ce,
     &mut se,
@@ -1464,10 +1598,11 @@ fn network_changed() {
     &certs,
     80_000,
     plan,
-    Limits::client(),
-    Limits::server(),
-    Timeouts::client().with_idle(Some(Duration::from_secs(60))),
-    Timeouts::server().with_idle(Some(Duration::from_secs(60))),
+    (Limits::client(), Limits::server()),
+    (
+      Timeouts::client().with_idle(Some(Duration::from_secs(60))),
+      Timeouts::server().with_idle(Some(Duration::from_secs(60))),
+    ),
     None,
   );
   let mut ce = Vec::new();
@@ -1477,8 +1612,7 @@ fn network_changed() {
     &mut client,
     &mut server,
     &mut net,
-    ca,
-    sa,
+    (ca, sa),
     settle,
     &mut ce,
     &mut se,
@@ -1564,8 +1698,7 @@ fn network_changed() {
     &mut client,
     &mut server,
     &mut net,
-    ca,
-    sa,
+    (ca, sa),
     mid,
     &mut ce,
     &mut se,
@@ -1582,8 +1715,7 @@ fn network_changed() {
     &mut client,
     &mut server,
     &mut net,
-    ca,
-    sa,
+    (ca, sa),
     after_rtt,
     &mut ce,
     &mut se,
