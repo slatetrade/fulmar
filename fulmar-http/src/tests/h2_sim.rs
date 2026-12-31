@@ -44,14 +44,16 @@ type DialFn = Arc<dyn Fn(Origin, Vec<Version>) -> DialFuture + Send + Sync>;
 /// Simulated [`Connector`] invoking a user-supplied async factory for each dial and recording
 /// counts and offered ALPN lists.
 #[derive(Clone)]
-struct SimConnector {
+pub(super) struct SimConnector {
   dials: Arc<AtomicUsize>,
   offered: Arc<Mutex<Vec<Vec<Version>>>>,
   dial_fn: DialFn,
 }
 
 impl SimConnector {
-  fn new(f: impl Fn(Origin, Vec<Version>) -> DialFuture + Send + Sync + 'static) -> Self {
+  pub(super) fn new(
+    f: impl Fn(Origin, Vec<Version>) -> DialFuture + Send + Sync + 'static,
+  ) -> Self {
     Self {
       dials: Arc::new(AtomicUsize::new(0)),
       offered: Arc::new(Mutex::new(Vec::new())),
@@ -78,6 +80,11 @@ impl Connector<TokioNet> for SimConnector {
   async fn dial_forward(&self, _origin: &Origin) -> Result<Option<Forward<TokioNet>>, Error> {
     Ok(None)
   }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn is_proxied(&self, _to: &Origin) -> bool {
+    false
+  }
 }
 
 fn plain_options() -> ClientOptions {
@@ -95,6 +102,15 @@ fn make_client(
   connector: SimConnector,
   options: ClientOptions,
 ) -> (Client<Http<TokioNet, SimConnector>>, Arc<AtomicUsize>) {
+  make_client_with(connector, options, |http| http)
+}
+
+/// As [`make_client`], with `more` in the protocol.
+pub(super) fn make_client_with(
+  connector: SimConnector,
+  options: ClientOptions,
+  more: impl FnOnce(Http<TokioNet, SimConnector>) -> Http<TokioNet, SimConnector>,
+) -> (Client<Http<TokioNet, SimConnector>>, Arc<AtomicUsize>) {
   let dials = connector.dials();
   let split = options.validate_and_split().unwrap();
   let dummy_dialer = Dialer::<TokioNet>::new(DialOptions::new()).unwrap();
@@ -107,11 +123,11 @@ fn make_client(
     split.config.versions,
     split.h2_prior_knowledge,
   );
-  let pool = ClientPool::new(proto, split.pool, &split.timeouts);
+  let pool = ClientPool::new(more(proto), split.pool, &split.timeouts);
   (Client::new(pool, split.config), dials)
 }
 
-fn boxed_with_version(end: End, version: Option<Version>) -> NetStream<TokioTcp> {
+pub(super) fn boxed_with_version(end: End, version: Option<Version>) -> NetStream<TokioTcp> {
   let mut info = ConnectInfo::new(None);
   if let Some(v) = version {
     info = info.with_version(v);
@@ -150,7 +166,7 @@ impl Rng {
 }
 
 /// Spawns a simple bare `H2Server` that answers every completed stream with `200 OK` and its path.
-fn spawn_h2_echo_server(end: End, max_streams: u32) -> tokio::task::JoinHandle<()> {
+pub(super) fn spawn_h2_echo_server(end: End, max_streams: u32) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
     let mut server = H2Server::with_limits(
       end,
