@@ -2,6 +2,8 @@
 
 #[cfg(feature = "tokio")]
 mod client_suite;
+#[cfg(feature = "tokio")]
+mod early;
 #[cfg(fulmar_loom)]
 mod loom;
 #[cfg(feature = "tokio")]
