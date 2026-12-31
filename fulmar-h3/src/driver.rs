@@ -22,6 +22,7 @@ pub use server::{
   BodyWriter, Driver, EndpointHandle, Exchange, Responder, ServerConnection, ServerEndpoint,
   ServerError, UpgradeError,
 };
+pub use socket::bind_shards;
 pub use tunnel::{Switch, Tunnel};
 pub use udp::Udp;
 

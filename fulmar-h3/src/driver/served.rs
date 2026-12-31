@@ -13,7 +13,8 @@ use crate::{
     tunnel::OutboundCell,
   },
   engine::{
-    BodyRead, BodyRule, Code, ConnId, Engine, InboundRequest, SendRefused, Server, StreamKey,
+    BodyRead, BodyRule, Code, ConnId, Engine, InboundRequest, RecvMeta, SendRefused, Server,
+    ShardId, StreamKey,
   },
 };
 use core::{
@@ -24,7 +25,7 @@ use core::{
 use fulmar_proto::{
   Body, BodyLength, BodyReceiver, Bytes, ConnectInfo, Error, ErrorKind, Fields, Limit, Method,
   Phase, Request, RequestHead, RequestOptions, ResponseHead, RetryClass, StatusCode, Wait,
-  mux::{InboundCell, Inbox, Reply, Sharing},
+  mux::{InboundCell, Inbox, Lock, Reply, Sharing},
 };
 use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Instant};
 
@@ -65,12 +66,56 @@ pub(crate) type SetLimitCmd = (StreamKey, Wait, Option<Duration>);
 pub(crate) type SetMaxBodyCmd = (StreamKey, Option<u64>);
 pub(crate) type StopCmd<S> = (Option<Instant>, Option<<S as Sharing>::Ref<Reply<(), S>>>);
 
+/// What the shards of one server share. Made once, by `ServerEndpoint::build`.
+// An exchange touches nothing that two shards share. What they share is asked for a connection
+// (`accept`, the configuration, the sessions), at the end, and for a datagram that takes the
+// detour.
+pub(crate) struct Shards<S: Sharing> {
+  pub(crate) hubs: Box<[S::Ref<Hub<Server, S>>]>,
+  pub(crate) live: S::Lock<usize>,
+}
+
+impl<S: Sharing> Shards<S> {
+  pub(crate) fn new(hubs: Vec<S::Ref<Hub<Server, S>>>) -> S::Ref<Self> {
+    let count = hubs.len();
+    S::Ref::from(Self {
+      hubs: hubs.into_boxed_slice(),
+      live: Lock::new(count),
+    })
+  }
+
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    self.hubs.len()
+  }
+
+  #[inline]
+  pub(crate) fn hub(&self, shard: ShardId) -> Option<&S::Ref<Hub<Server, S>>> {
+    self.hubs.get(usize::from(shard.get()))
+  }
+
+  /// Records that one shard can bring no more connections; the last shard ends `accepts`.
+  // One queue of connections, and the last shard ends it. `accept` says `None` when no shard
+  // can bring another one.
+  pub(crate) fn leave(&self, accepts: &Inbox<Next<ServerConn<S>>, S>) {
+    let last = self.live.with(|live| {
+      *live = live.saturating_sub(1);
+      *live == 0
+    });
+    if last {
+      let _ = accepts.push(Next::End(None), None);
+    }
+  }
+}
+
 /// Server-only fields stored inside `Hub<Server, S>` (`()` on `Client`).
-pub(crate) struct ServerHubExtra {
+pub(crate) struct ServerHubExtra<S: Sharing> {
   pub(crate) left: AtomicUsize,
   pub(crate) max_interim: u32,
   pub(crate) send_high_water: usize,
   pub(crate) drain: Option<Duration>,
+  pub(crate) shard: ShardId,
+  pub(crate) foreign: Inbox<(RecvMeta, Vec<u8>), S>,
 }
 
 /// Per-connection server driver record pointing to the application's request queue.
@@ -83,6 +128,8 @@ pub(crate) struct Conn<S: Sharing> {
 pub(crate) struct ServerState<S: Sharing> {
   pub(crate) accepts: S::Ref<Inbox<Next<ServerConn<S>>, S>>,
   pub(crate) accepts_ended: bool,
+  pub(crate) shards: S::Ref<Shards<S>>,
+  pub(crate) passed: Vec<(RecvMeta, Vec<u8>)>,
   pub(crate) conns: Table<Conn<S>>,
   pub(crate) local_addr: SocketAddr,
   pub(crate) max_body: Option<u64>,
@@ -100,6 +147,7 @@ pub(crate) struct ServerState<S: Sharing> {
 impl<S: Sharing> ServerState<S> {
   pub(crate) fn new(
     accepts: S::Ref<Inbox<Next<ServerConn<S>>, S>>,
+    shards: S::Ref<Shards<S>>,
     local_addr: SocketAddr,
     max_body: Option<u64>,
     body_limit: Option<Duration>,
@@ -109,6 +157,8 @@ impl<S: Sharing> ServerState<S> {
     Self {
       accepts,
       accepts_ended: false,
+      shards,
+      passed: Vec::new(),
       conns: Table::new(),
       local_addr,
       max_body,
@@ -951,7 +1001,7 @@ pub(crate) fn stop<S: Sharing>(
     engine.stop(now);
     if !state.accepts_ended {
       state.accepts_ended = true;
-      let _ = state.accepts.push(Next::End(None), None);
+      state.shards.leave(&state.accepts);
     }
   }
 }
