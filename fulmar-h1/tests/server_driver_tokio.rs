@@ -3494,3 +3494,80 @@ async fn server_streamed_counted_finishes_at_last_byte_without_reasking() {
     assert_eq!(a2.load(Ordering::SeqCst), 0);
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn new_at_anchors_first_request_head_timeout_to_accepted_at() {
+  let (client, server) = link(23_100, Plan::new());
+  let mut caller = Caller::new(client);
+  let opts = ServerOptions::new()
+    .with_timeouts(Timeouts::server().with_request_head(Some(Duration::from_secs(10))));
+
+  let accepted_at = TokioInstant::now();
+  // Simulate 4 seconds spent in protocol detection before constructing `ServerConnection`.
+  tokio::time::advance(Duration::from_secs(4)).await;
+
+  let mut conn = ServerConnection::<TokioNet>::new_at(
+    NetStream::boxed(server, ConnectInfo::new(None)),
+    &opts,
+    accepted_at.into_std(),
+  );
+
+  // Send a partial request line so a half-head 408 timeout fires at `accepted_at + 10 s`.
+  caller.send(b"GET /slow ").await.unwrap();
+
+  let mut next = pin!(conn.next_request());
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  assert!(next.as_mut().poll(&mut cx).is_pending());
+
+  // At +9.9 s from `accepted_at` (5.9 s after `new_at`), the head timeout must not have fired yet.
+  tokio::time::advance(Duration::from_millis(5_900)).await;
+  tokio::task::yield_now().await;
+  assert!(next.as_mut().poll(&mut cx).is_pending());
+
+  // At +10.1 s from `accepted_at` (6.1 s after `new_at`), the 408 fires and `next_request` errors.
+  tokio::time::advance(Duration::from_millis(200)).await;
+  let err = next
+    .await
+    .expect_err("head timeout must anchor to accepted_at");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+  assert_eq!(accepted_at.elapsed(), Duration::from_millis(10_100));
+
+  let ans = caller.answer(false).await.unwrap();
+  assert_eq!(ans.status(), 408);
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_error_into_error_preserves_kind() {
+  let (client, server) = link(23_101, Plan::new());
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  let srv = tokio::spawn(async move {
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, responder) = ex.into_parts();
+    // Request offered no upgrade; `upgrade` must fail and `into_error()` returns the exact error.
+    let err = responder
+      .upgrade(
+        Response::new(StatusCode::SWITCHING_PROTOCOLS)
+          .with_field("upgrade", "echo")
+          .unwrap()
+          .map_body(|_| ()),
+      )
+      .await
+      .expect_err("upgrade without offer must fail");
+    let kind = err.error().kind();
+    assert_eq!(kind, ErrorKind::InvalidMessage);
+    assert_eq!(err.into_error().kind(), kind);
+    // Dropping the recovered responder inside `into_error()` sends 500 and closes.
+    assert!(conn.next_request().await.unwrap().is_none());
+  });
+
+  caller
+    .send(b"GET /plain HTTP/1.1\r\nHost: h\r\n\r\n")
+    .await
+    .unwrap();
+  let ans = caller.answer(false).await.unwrap();
+  assert_eq!(ans.status(), 500);
+  srv.await.unwrap();
+}
