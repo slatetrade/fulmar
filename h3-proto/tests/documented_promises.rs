@@ -211,18 +211,20 @@ fn capsule_item_oversized_datagram_len_accessor() {
 
   let mut storage = [0u8; 4];
   let mut dec = CapsuleDecoder::with_buffer(&mut storage[..]);
-  let mut items = dec.feed(&wire[..n1 + n2]);
+  {
+    let mut items = dec.feed(&wire[..n1 + n2]);
 
-  let first = items.next().expect("no error").expect("oversized item");
-  assert_eq!(first.oversized_datagram_len(), Some(10));
-  assert!(first.as_capsule().is_none());
+    let first = items.next().expect("no error").expect("oversized item");
+    assert_eq!(first.oversized_datagram_len(), Some(10));
+    assert!(first.as_capsule().is_none());
 
-  let second = items.next().expect("no error").expect("small capsule");
-  assert_eq!(second.oversized_datagram_len(), None);
-  let cap = second.as_capsule().expect("capsule");
-  assert_eq!(cap.payload(), b"ok");
+    let second = items.next().expect("no error").expect("small capsule");
+    assert_eq!(second.oversized_datagram_len(), None);
+    let cap = second.as_capsule().expect("capsule");
+    assert_eq!(cap.payload(), b"ok");
 
-  assert_eq!(items.next(), Ok(None));
+    assert_eq!(items.next(), Ok(None));
+  }
   assert_eq!(dec.fin(), Ok(()));
 }
 
@@ -317,9 +319,8 @@ mod owned_qpack_decode {
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 mod heap_contracts {
   use h3_proto::{
-    Client, Connection, Error, Frame, FrameType, General, H3Error, Limits, Priority,
-    PriorityTarget, Server, StreamId, StreamKind, StreamRole, Tunnel, backend,
-    capsule::OwnedCapsuleBuf,
+    Client, Connection, Error, Frame, General, H3Error, Limits, Priority, PriorityTarget, Server,
+    StreamId, StreamKind, StreamRole, Tunnel, backend, capsule::OwnedCapsuleBuf, frame::FrameType,
   };
 
   const GET_REQUEST: [(&str, &str); 4] = [

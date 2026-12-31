@@ -191,7 +191,7 @@ mod engine_promises {
     let sa = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
 
     // Invalid server name and invalid remote address (port 0) return InvalidMessage / Unprocessed.
-    let cfg_default = Arc::new(ClientConfig::new(ClientOptions::new(c_tls.clone())).unwrap());
+    let cfg_default = ClientConfig::new(ClientOptions::new(c_tls.clone())).unwrap();
     let mut eng = Engine::<Client>::new(cfg_default, false, now).unwrap();
     for bad_name in ["", "bad~host"] {
       let err = eng.connect(now, sa, bad_name).unwrap_err();
@@ -204,16 +204,14 @@ mod engine_promises {
     assert_eq!(err.retry_class(), RetryClass::Unprocessed);
 
     // `max_handshakes = 1` refuses a second simultaneous handshake with Connect / Unprocessed.
-    let cfg_hs = Arc::new(
-      ClientConfig::new(
-        ClientOptions::new(c_tls.clone()).with_limits(
-          Limits::client()
-            .with_max_connections(4)
-            .with_max_handshakes(1),
-        ),
-      )
-      .unwrap(),
-    );
+    let cfg_hs = ClientConfig::new(
+      ClientOptions::new(c_tls.clone()).with_limits(
+        Limits::client()
+          .with_max_connections(4)
+          .with_max_handshakes(1),
+      ),
+    )
+    .unwrap();
     let mut eng_hs = Engine::<Client>::new(cfg_hs, false, now).unwrap();
     let _c1 = eng_hs.connect(now, sa, "localhost").unwrap();
     let err = eng_hs.connect(now, sa, "localhost").unwrap_err();
@@ -221,16 +219,14 @@ mod engine_promises {
     assert_eq!(err.retry_class(), RetryClass::Unprocessed);
 
     // `max_connections = 1` refuses a second connection even with higher `max_handshakes`.
-    let cfg_conn = Arc::new(
-      ClientConfig::new(
-        ClientOptions::new(c_tls).with_limits(
-          Limits::client()
-            .with_max_connections(1)
-            .with_max_handshakes(4),
-        ),
-      )
-      .unwrap(),
-    );
+    let cfg_conn = ClientConfig::new(
+      ClientOptions::new(c_tls).with_limits(
+        Limits::client()
+          .with_max_connections(1)
+          .with_max_handshakes(4),
+      ),
+    )
+    .unwrap();
     let mut eng_conn = Engine::<Client>::new(cfg_conn, false, now).unwrap();
     let _c1 = eng_conn.connect(now, sa, "localhost").unwrap();
     let err = eng_conn.connect(now, sa, "localhost").unwrap_err();
@@ -252,8 +248,8 @@ mod engine_promises {
     assert!(!meta_raw.is_forwarded());
     assert!(meta_raw.with_forwarded(true).is_forwarded());
 
-    let c_cfg = Arc::new(ClientConfig::new(ClientOptions::new(c_tls)).unwrap());
-    let s_cfg = Arc::new(ServerConfig::new(ServerOptions::new(s_tls)).unwrap());
+    let c_cfg = ClientConfig::new(ClientOptions::new(c_tls)).unwrap();
+    let s_cfg = ServerConfig::new(ServerOptions::new(s_tls)).unwrap();
     let mut client = Engine::<Client>::new(Arc::clone(&c_cfg), false, now).unwrap();
     let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, now).unwrap();
     assert!(!server.is_stopping());
@@ -427,10 +423,13 @@ mod driver_promises {
     where
       F: Future<Output = ()> + Send + 'static;
     fn sleep(dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-    fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+    fn timeout<'a, F>(
+      dur: Duration,
+      fut: F,
+    ) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send + 'a>>
     where
-      F: Future + Send + 'static,
-      F::Output: Send + 'static;
+      F: Future + Send + 'a,
+      F::Output: Send + 'a;
   }
 
   #[cfg(feature = "tokio")]
@@ -486,10 +485,13 @@ mod driver_promises {
       Box::pin(tokio::time::sleep(dur))
     }
 
-    fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+    fn timeout<'a, F>(
+      dur: Duration,
+      fut: F,
+    ) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send + 'a>>
     where
-      F: Future + Send + 'static,
-      F::Output: Send + 'static,
+      F: Future + Send + 'a,
+      F::Output: Send + 'a,
     {
       Box::pin(async move { tokio::time::timeout(dur, fut).await.ok() })
     }
@@ -530,10 +532,13 @@ mod driver_promises {
       })
     }
 
-    fn timeout<F>(dur: Duration, fut: F) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send>>
+    fn timeout<'a, F>(
+      dur: Duration,
+      fut: F,
+    ) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send + 'a>>
     where
-      F: Future + Send + 'static,
-      F::Output: Send + 'static,
+      F: Future + Send + 'a,
+      F::Output: Send + 'a,
     {
       Box::pin(async move {
         smol::future::or(async move { Some(fut.await) }, async move {
@@ -549,7 +554,7 @@ mod driver_promises {
     addr: SocketAddr,
     c_tls: Arc<fulmar_tls::rustls::ClientConfig>,
   ) -> (ClientConnection, R::Join<Result<(), fulmar_proto::Error>>) {
-    let cfg = Arc::new(ClientConfig::new(ClientOptions::new(c_tls)).unwrap());
+    let cfg = ClientConfig::new(ClientOptions::new(c_tls)).unwrap();
     let (conn, drv) = R::timeout(
       Duration::from_secs(10),
       Connecting::<R::Udp>::new(addr, "localhost", cfg),
