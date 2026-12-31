@@ -326,9 +326,9 @@ mod engine_promises {
         .unwrap()
     );
     client.finish(now, ckey, None).unwrap();
-    assert_eq!(client.stats().body_out(), req_body.len() as u64);
 
     let (_, se) = pump_pair(&mut client, ca1, &mut server, sa, now, None);
+    assert_eq!(client.stats().body_out(), req_body.len() as u64);
     let skey = se
       .iter()
       .find_map(|e| match e {
@@ -361,9 +361,9 @@ mod engine_promises {
         .unwrap()
     );
     server.finish(now, skey, None).unwrap();
-    assert_eq!(server.stats().body_out(), resp_body.len() as u64);
 
     let (ce, _) = pump_pair(&mut client, ca1, &mut server, sa, now, None);
+    assert_eq!(server.stats().body_out(), resp_body.len() as u64);
     assert!(ce.iter().any(|e| matches!(e, Event::Head(k) if *k == ckey)));
     let _in_resp = client.take_response(ckey).expect("take_response");
     let mut got_resp = Vec::new();
