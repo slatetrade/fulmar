@@ -336,6 +336,26 @@ fn broken_for_longer_each_time() {
   // Failure of the current port 9443 DOES block it.
   known.failed(&fresh, now + secs(3), net2, 9443);
   assert!(known.place(&fresh, now + secs(3)).is_none());
+
+  // Beyond 64 consecutive failures, the backoff stays capped at 2 days and never overflows to 0.
+  let long = origin("https://many-failures.example");
+  let net3 = known.network();
+  let mut t = now;
+  for step in 0..70u32 {
+    known.learn(
+      &long,
+      &fields(&[("alt-svc", r#"h3=":8443"; ma=604800"#)]),
+      t,
+    );
+    known.failed(&long, t, net3, 8443);
+    let expected = (300u64 << step.min(10)).min(2 * 86_400);
+    assert!(
+      known.place(&long, t + secs(expected - 1)).is_none(),
+      "step {step} must stay blocked for {expected}s"
+    );
+    t += secs(expected);
+    assert_eq!(known.place(&long, t).map(|p| p.port), Some(8443));
+  }
 }
 
 #[test]

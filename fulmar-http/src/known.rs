@@ -273,10 +273,7 @@ impl Known {
     if entry.broken_until.is_some_and(|u| now < u) {
       return;
     }
-    let secs = 300u64
-      .checked_shl(entry.failures)
-      .unwrap_or(u64::MAX)
-      .min(TWO_DAYS);
+    let secs = (300u64 << entry.failures.min(10)).min(TWO_DAYS);
     entry.failures = entry.failures.saturating_add(1);
     entry.broken_until = now.checked_add(Duration::from_secs(secs));
   }
