@@ -263,10 +263,11 @@ mod engine_promises {
       Some(observed_local_ip),
     );
 
-    // After `Event::Connected`: `local_ip()` reports the `RecvMeta::with_local_ip` address,
+    // After `Event::Connected`: server `local_ip()` reports the `RecvMeta::with_local_ip` address
+    // observed when the connection was accepted (client outbound `local_ip()` is `None`),
     // `tls(false)` omits certificates, and `tls(true)` includes the peer's DER certificate chain.
     let c_view = client.info(cid).expect("client view");
-    assert_eq!(c_view.local_ip(), Some(observed_local_ip));
+    assert_eq!(c_view.local_ip(), None);
     let tls_no_certs = c_view.tls(false).expect("client tls(false)");
     assert!(tls_no_certs.peer_certificates().is_empty());
     let tls_with_certs = c_view.tls(true).expect("client tls(true)");
@@ -641,6 +642,9 @@ mod driver_promises {
                     .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
                     .await
                     .unwrap();
+                  // Wait until the client has observed `Switch::Switched` and sent a byte.
+                  let mut go = [0u8; 1];
+                  tun.read_exact(&mut go).await.unwrap();
                   // Buffer < 16 KiB without flushing, then reset with a custom error code.
                   tun.write_all(b"must-be-discarded").await.unwrap();
                   tun.reset(Code::CONNECT_ERROR);
@@ -755,6 +759,8 @@ mod driver_promises {
     .unwrap() else {
       panic!("expected Switched");
     };
+    tun_reset.write_all(b"g").await.unwrap();
+    tun_reset.flush().await.unwrap();
     let mut got_after_reset = Vec::new();
     let read_res = R::timeout(
       Duration::from_secs(5),
