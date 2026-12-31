@@ -4,7 +4,7 @@
 
 use std::{collections::VecDeque, vec::Vec};
 
-use super::QpackError;
+use super::{FieldTag, QpackError, static_table};
 
 /// Per-entry fixed overhead defined by RFC 9204 §3.2.1 (32 octets).
 pub(crate) const ENTRY_OVERHEAD: usize = 32;
@@ -77,11 +77,20 @@ struct DynamicEntry {
   nv_hash: u64,
   prev_name: u64,
   prev_nv: u64,
+  /// Pre-validated HTTP/3 field metadata (computed once on decoder table
+  /// insert; always `UNKNOWN` on encoder tables).
+  tag: FieldTag,
 }
 
 impl DynamicEntry {
   #[inline]
-  const fn new_meta(name_off: u32, name_len: u32, val_off: u32, val_len: u32) -> Self {
+  const fn new_meta(
+    name_off: u32,
+    name_len: u32,
+    val_off: u32,
+    val_len: u32,
+    tag: FieldTag,
+  ) -> Self {
     Self {
       name_off,
       name_len,
@@ -93,6 +102,7 @@ impl DynamicEntry {
       nv_hash: 0,
       prev_name: 0,
       prev_nv: 0,
+      tag,
     }
   }
   #[inline]
@@ -628,6 +638,42 @@ impl DynamicTable {
     if need > self.capacity {
       return Err(QpackError::EntryTooLarge);
     }
+    let tag = if self.enforce_known_received {
+      FieldTag::UNKNOWN
+    } else {
+      crate::validate::classify_regular_field(name, value)
+    };
+    self.insert_with_tag(name, value, need, tag)
+  }
+
+  /// Inserts an entry whose name comes from QPACK static-table `static_idx`
+  /// (RFC 9204 §4.3.2), reusing the compile-time static name tag on decoder
+  /// tables so only `value` is scanned.
+  pub(crate) fn insert_with_static_name(
+    &mut self,
+    static_idx: usize,
+    name: &[u8],
+    value: &[u8],
+  ) -> Result<u64, QpackError> {
+    let need = entry_size(name.len(), value.len()).ok_or(QpackError::EntryTooLarge)?;
+    if need > self.capacity {
+      return Err(QpackError::EntryTooLarge);
+    }
+    let tag = if self.enforce_known_received {
+      FieldTag::UNKNOWN
+    } else {
+      crate::validate::promote_value_tag(static_table::name_tag(static_idx), value)
+    };
+    self.insert_with_tag(name, value, need, tag)
+  }
+
+  fn insert_with_tag(
+    &mut self,
+    name: &[u8],
+    value: &[u8],
+    need: usize,
+    tag: FieldTag,
+  ) -> Result<u64, QpackError> {
     let next_ic = self
       .insert_count
       .checked_add(1)
@@ -651,7 +697,7 @@ impl DynamicTable {
     let val_off = u32::try_from(self.buf.len()).map_err(|_| QpackError::EntryTooLarge)?;
     self.buf.extend_from_slice(value);
     Ok(self.push_inserted(
-      DynamicEntry::new_meta(name_off, name_len, val_off, val_len),
+      DynamicEntry::new_meta(name_off, name_len, val_off, val_len, tag),
       next_ic,
     ))
   }
@@ -699,7 +745,7 @@ impl DynamicTable {
     self.buf.extend_from_slice(name);
     self.buf.extend_from_slice(value);
     let abs = self.push_inserted(
-      DynamicEntry::new_meta(name_off, name_len, val_off, val_len),
+      DynamicEntry::new_meta(name_off, name_len, val_off, val_len, FieldTag::UNKNOWN),
       next_ic,
     );
     journal.ops.push(TableOp::Inserted { prev_buf_len });
@@ -775,12 +821,12 @@ impl DynamicTable {
     value: &[u8],
   ) -> Result<u64, QpackError> {
     let offset = self.encoder_relative_offset(rel_index)?;
-    let (src_name_off, src_name_len) = {
+    let (src_name_off, src_name_len, src_name_tag) = {
       let src = self
         .entries
         .get(offset)
         .ok_or(QpackError::BadDynamicIndex)?;
-      (src.name_off, src.name_len)
+      (src.name_off, src.name_len, src.tag.name_only())
     };
     let src_len = u32_to_usize(src_name_len);
     let need = entry_size(src_len, value.len()).ok_or(QpackError::EntryTooLarge)?;
@@ -799,10 +845,15 @@ impl DynamicTable {
     let val_len = u32::try_from(value.len()).map_err(|_| QpackError::EntryTooLarge)?;
     let _ = u32::try_from(self.buf.len().saturating_add(value.len()))
       .map_err(|_| QpackError::EntryTooLarge)?;
+    let tag = if self.enforce_known_received {
+      FieldTag::UNKNOWN
+    } else {
+      crate::validate::promote_value_tag(src_name_tag, value)
+    };
     self.evict_to(target);
     self.buf.extend_from_slice(value);
     let abs = self.push_inserted(
-      DynamicEntry::new_meta(src_name_off, src_name_len, val_off, val_len),
+      DynamicEntry::new_meta(src_name_off, src_name_len, val_off, val_len, tag),
       next_ic,
     );
     self.maybe_compact(0);
@@ -829,7 +880,7 @@ impl DynamicTable {
   /// compaction.
   pub(crate) fn duplicate(&mut self, rel_index: u64) -> Result<u64, QpackError> {
     let offset = self.encoder_relative_offset(rel_index)?;
-    let (name_off, name_len, val_off, val_len, need) = {
+    let (name_off, name_len, val_off, val_len, need, src_tag) = {
       let src = self
         .entries
         .get(offset)
@@ -840,6 +891,7 @@ impl DynamicTable {
         src.val_off,
         src.val_len,
         src.entry_size(),
+        src.tag,
       )
     };
     if need > self.capacity {
@@ -855,7 +907,7 @@ impl DynamicTable {
     }
     self.evict_to(target);
     let abs = self.push_inserted(
-      DynamicEntry::new_meta(name_off, name_len, val_off, val_len),
+      DynamicEntry::new_meta(name_off, name_len, val_off, val_len, src_tag),
       next_ic,
     );
     self.maybe_compact(0);
@@ -905,7 +957,7 @@ impl DynamicTable {
       journal.ops.push(TableOp::Evicted(old));
     }
     let abs = self.push_inserted(
-      DynamicEntry::new_meta(name_off, name_len, val_off, val_len),
+      DynamicEntry::new_meta(name_off, name_len, val_off, val_len, FieldTag::UNKNOWN),
       next_ic,
     );
     journal.ops.push(TableOp::Inserted { prev_buf_len });
@@ -941,8 +993,9 @@ impl DynamicTable {
     self.entries.get(offset).map(DynamicEntry::entry_size)
   }
 
-  /// Looks up a live entry by absolute index (`dropped_count <= abs < insert_count`).
-  pub fn get_abs(&self, abs: u64) -> Result<(&[u8], &[u8]), QpackError> {
+  /// Looks up a live entry by absolute index (`dropped_count <= abs < insert_count`),
+  /// returning `(name, value, tag)`.
+  pub(crate) fn get_abs_tagged(&self, abs: u64) -> Result<(&[u8], &[u8], FieldTag), QpackError> {
     if abs < self.dropped_count || abs >= self.insert_count {
       return Err(QpackError::BadDynamicIndex);
     }
@@ -952,7 +1005,17 @@ impl DynamicTable {
       .entries
       .get(offset)
       .ok_or(QpackError::BadDynamicIndex)?;
-    Ok((entry.name_in(&self.buf), entry.value_in(&self.buf)))
+    Ok((
+      entry.name_in(&self.buf),
+      entry.value_in(&self.buf),
+      entry.tag,
+    ))
+  }
+
+  /// Looks up a live entry by absolute index (`dropped_count <= abs < insert_count`).
+  pub fn get_abs(&self, abs: u64) -> Result<(&[u8], &[u8]), QpackError> {
+    let (name, value, _) = self.get_abs_tagged(abs)?;
+    Ok((name, value))
   }
 
   /// Looks up a live entry by encoder-stream relative index (RFC 9204 §3.2.4:
@@ -968,8 +1031,13 @@ impl DynamicTable {
   }
 
   /// Looks up a live entry by field-section pre-base relative index (RFC 9204
-  /// §3.2.5: `base - 1 - rel`, enforcing `abs < ric`).
-  pub fn get_pre_base(&self, base: u64, ric: u64, rel: u64) -> Result<(&[u8], &[u8]), QpackError> {
+  /// §3.2.5: `base - 1 - rel`, enforcing `abs < ric`), returning `(name, value, tag)`.
+  pub(crate) fn get_pre_base_tagged(
+    &self,
+    base: u64,
+    ric: u64,
+    rel: u64,
+  ) -> Result<(&[u8], &[u8], FieldTag), QpackError> {
     let abs = base
       .checked_sub(1)
       .and_then(|top| top.checked_sub(rel))
@@ -977,24 +1045,24 @@ impl DynamicTable {
     if abs >= ric {
       return Err(QpackError::BadDynamicIndex);
     }
-    self.get_abs(abs)
+    self.get_abs_tagged(abs)
   }
 
   /// Looks up a live entry by field-section post-base index (RFC 9204 §3.2.6:
-  /// `base + post_base`, enforcing `abs < ric`).
-  pub fn get_post_base(
+  /// `base + post_base`, enforcing `abs < ric`), returning `(name, value, tag)`.
+  pub(crate) fn get_post_base_tagged(
     &self,
     base: u64,
     ric: u64,
     post_base: u64,
-  ) -> Result<(&[u8], &[u8]), QpackError> {
+  ) -> Result<(&[u8], &[u8], FieldTag), QpackError> {
     let abs = base
       .checked_add(post_base)
       .ok_or(QpackError::BadDynamicIndex)?;
     if abs >= ric {
       return Err(QpackError::BadDynamicIndex);
     }
-    self.get_abs(abs)
+    self.get_abs_tagged(abs)
   }
 
   /// Increments the encoder reference count of live entry `abs`.
