@@ -8,7 +8,7 @@
 use core::{
   future::{Future, poll_fn},
   pin::Pin,
-  task::{Context, Poll},
+  task::Poll,
   time::Duration,
 };
 use fulmar_h3::{
@@ -56,7 +56,7 @@ struct TokioJoin<T>(tokio::task::JoinHandle<T>);
 impl<T> Future for TokioJoin<T> {
   type Output = T;
 
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+  fn poll(mut self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<Self::Output> {
     Pin::new(&mut self.0).poll(cx).map(Result::unwrap)
   }
 }

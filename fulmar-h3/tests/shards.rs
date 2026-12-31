@@ -164,12 +164,7 @@ fn ports_and_addresses() {
 #[cfg(target_os = "linux")]
 mod linux_runtime {
   use super::*;
-  use core::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
-  };
+  use core::{future::Future, pin::Pin, time::Duration};
   use fulmar_h3::{ClientOptions, Connecting, Limits, Udp, engine::ClientConfig};
   use fulmar_proto::{Bytes, Request, Response, StatusCode, Timeouts};
   use std::{
@@ -202,7 +197,10 @@ mod linux_runtime {
   impl<T> Future for TokioJoin<T> {
     type Output = T;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(
+      mut self: Pin<&mut Self>,
+      cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
       Pin::new(&mut self.0).poll(cx).map(Result::unwrap)
     }
   }
