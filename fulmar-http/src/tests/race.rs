@@ -454,7 +454,7 @@ impl QuicDial<ClientConnection> for Stuck {
 }
 
 impl QuicDialer for StuckDialer {
-  fn dial(&self, _to: &Origin) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
+  fn dial(&self, _to: &Origin, _port: u16) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
     self.dials.fetch_add(1, Ordering::Relaxed);
     Box::pin(Stuck {
       dial: Quic::new(*self.end.lock().unwrap(), None),
@@ -476,44 +476,60 @@ async fn one_attempt() {
   let at = || vec![one.clone(), two.clone()];
   let h3 = Http3::over(StuckDialer::new(End::Never), at(), None);
 
-  let first = h3.dial(&one).unwrap();
-  assert!(h3.dial(&one).is_none(), "one is under way");
-  let other = h3.dial(&two).expect("another origin has its own");
-  assert!(h3.dial(&unknown).is_none(), "nobody has named it");
+  let first = h3.dial::<TokioRuntime>(&one, false).unwrap();
+  assert!(
+    h3.dial::<TokioRuntime>(&one, false).is_none(),
+    "one is under way"
+  );
+  let other = h3
+    .dial::<TokioRuntime>(&two, false)
+    .expect("another origin has its own");
+  assert!(
+    h3.dial::<TokioRuntime>(&unknown, false).is_none(),
+    "nobody has named it"
+  );
 
   // It was never polled.
   drop(first);
-  let (mut second, _) = h3.dial(&one).expect("the entry is gone with the dial");
+  let (mut second, _, _) = h3
+    .dial::<TokioRuntime>(&one, false)
+    .expect("the entry is gone with the dial");
   assert!(poll_once(second.as_mut()).is_pending());
-  assert!(h3.dial(&one).is_none());
+  assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
   drop(second);
 
   // A race holds it, and is dropped under way.
   let start = || -> Dial<()> { Box::pin(pending()) };
-  let (quic, _) = h3.dial(&one).expect("the entry is gone with the dial");
+  let (quic, _, _) = h3
+    .dial::<TokioRuntime>(&one, false)
+    .expect("the entry is gone with the dial");
   let mut race = Box::pin(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
-  assert!(h3.dial(&one).is_none());
+  assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
   drop(race);
-  let last = h3.dial(&one).expect("the entry is gone with the race");
+  let last = h3
+    .dial::<TokioRuntime>(&one, false)
+    .expect("the entry is gone with the race");
   drop((other, last));
 
   // One that has failed ends its entry when the race drops it, and TCP goes on.
   let fails = StuckDialer::new(End::Fails(0, ErrorKind::Tls));
   let h3 = Arc::new(Http3::over(fails, at(), None));
-  let (quic, _) = h3.dial(&one).unwrap();
+  let (quic, _, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
-  let (late, _) = h3.dial(&one).expect("the entry is gone with the failure");
+  let (late, _, target) = h3
+    .dial::<TokioRuntime>(&one, false)
+    .expect("the entry is gone with the failure");
 
   // A late one has it until it is known what became of it. From then on nobody tries there.
-  let mut late = pin!(Arc::clone(&h3).late::<TokioRuntime>(late, one.clone()));
-  assert!(!h3.has_failed(&one));
-  assert!(h3.dial(&one).is_none());
+  let mut late = pin!(Arc::clone(&h3).late::<TokioRuntime>(late, one.clone(), target));
+  assert!(!h3.has_failed::<TokioRuntime>(&one));
+  assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
   assert!(poll_once(late.as_mut()).is_ready());
-  assert!(h3.has_failed(&one) && !h3.has_failed(&two));
-  assert!(h3.dial(&one).is_none());
-  assert!(h3.dial(&two).is_some());
+  assert!(h3.has_failed::<TokioRuntime>(&one) && !h3.has_failed::<TokioRuntime>(&two));
+  assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
+  assert!(h3.dial::<TokioRuntime>(&two, false).is_some());
 }
 
 /// The start belongs to the origin. An attempt whose caller has given up leaves none for the next
@@ -527,33 +543,36 @@ async fn one_start() {
   let h3 = Arc::new(h3);
 
   // The first one is never polled.
-  let (attempt, has_start) = h3.dial(&one).unwrap();
+  let (attempt, has_start, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(has_start);
   drop(attempt);
   for _ in 0..2 {
-    let (mut attempt, has_start) = h3.dial(&one).unwrap();
+    let (mut attempt, has_start, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
     assert!(!has_start, "nobody has waited for the end");
     assert!(poll_once(attempt.as_mut()).is_pending());
   }
-  let (_, has_start) = h3.dial(&two).unwrap();
+  let (_, has_start, _) = h3.dial::<TokioRuntime>(&two, false).unwrap();
   assert!(has_start, "it is another origin");
 
   quic.set(End::Fails(0, ErrorKind::Connect));
-  let (mut attempt, has_start) = h3.dial(&one).unwrap();
+  let (mut attempt, has_start, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(!has_start, "nobody has waited for the end");
   assert!(poll_once(attempt.as_mut()).is_ready());
   drop(attempt);
 
   // One that goes on behind TCP has not been given up.
   quic.set(End::Fails(50, ErrorKind::Connect));
-  let (attempt, has_start) = h3.dial(&one).unwrap();
+  let (attempt, has_start, target) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(!has_start, "the last one has failed");
-  let late = Arc::clone(&h3).late::<TokioRuntime>(attempt, one.clone());
+  let late = Arc::clone(&h3).late::<TokioRuntime>(attempt, one.clone(), target);
   let late = tokio::spawn(late);
   sleep(ms(49)).await;
-  assert!(h3.dial(&one).is_none(), "it is under way");
+  assert!(
+    h3.dial::<TokioRuntime>(&one, false).is_none(),
+    "it is under way"
+  );
   late.await.unwrap();
-  let (_, has_start) = h3.dial(&one).unwrap();
+  let (_, has_start, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(!has_start, "the late one has failed");
 }
 
@@ -736,10 +755,10 @@ async fn late_has_a_clock() {
 
     sleep(ms(limit - 1)).await;
     assert_eq!(quic.under_way(), 1, "{connect:?}");
-    assert!(!h3.has_failed(&origin), "{connect:?}");
+    assert!(!h3.has_failed::<TokioRuntime>(&origin), "{connect:?}");
     sleep(ms(2)).await;
     assert_eq!(quic.under_way(), 0, "{connect:?}");
-    assert!(h3.has_failed(&origin), "{connect:?}");
+    assert!(h3.has_failed::<TokioRuntime>(&origin), "{connect:?}");
   }
 }
 

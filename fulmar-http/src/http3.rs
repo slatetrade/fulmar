@@ -1,12 +1,15 @@
 //! What a client has for HTTP/3: the origins that speak it, its dials, and what becomes of one that
 //! is ready behind TCP.
 
-use crate::race::{QuicDial, counts};
+use crate::{
+  known::{Known, Target},
+  race::{QuicDial, counts},
+};
 use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
 use fulmar_h3::{ClientConnection, ClientOptions, Dialing, H3, Udp};
 use fulmar_net::{DialOptions, LazyTimer};
-use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass};
+use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, pool::Shared as _};
 use std::{
   any::TypeId,
   collections::HashMap,
@@ -17,7 +20,7 @@ use std::{
     atomic::{AtomicBool, Ordering},
   },
   task::{Context, Poll, ready},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 /// How long a dial goes on behind TCP if the client has no limit for a connection.
@@ -27,15 +30,82 @@ const LATE: Duration = Duration::from_secs(10);
 type Attempted = Pin<Box<dyn QuicDial<ClientConnection>>>;
 
 /// Gives a connection to the pool for which nobody has asked.
-type Offer = Box<dyn Fn(&Origin, ClientConnection) + Send + Sync>;
+type Offer = Box<dyn Fn(&Origin, ClientConnection, Arc<Found>) + Send + Sync>;
+
+/// Per-connection HTTP/3 provenance kept beside `SharedClient::H3`.
+pub(crate) struct Found {
+  pub(crate) alt_used: Option<Box<str>>,
+  answered: AtomicBool,
+  pub(crate) network: u32,
+}
+
+impl Found {
+  pub(crate) fn new(to: &Origin, target: Target) -> Arc<Self> {
+    let alt_used = target.is_alternative.then(|| {
+      let host = to.host();
+      let (o, c) = if host.contains(':') {
+        ("[", "]")
+      } else {
+        ("", "")
+      };
+      if target.port == 443 {
+        format!("{o}{host}{c}").into_boxed_str()
+      } else {
+        format!("{o}{host}{c}:{}", target.port).into_boxed_str()
+      }
+    });
+    Arc::new(Self {
+      alt_used,
+      answered: AtomicBool::new(false),
+      network: target.network,
+    })
+  }
+
+  pub(crate) fn is_answered(&self) -> bool {
+    self.answered.load(Ordering::Acquire)
+  }
+
+  pub(crate) fn mark_answered(&self) -> bool {
+    !self.answered.swap(true, Ordering::AcqRel)
+  }
+}
+
+/// Exchange guard held from [`Wire::begin`](crate::wire::Wire::begin) until
+/// [`Wire::end`](crate::wire::Wire::end) (or request drop).
+pub(crate) struct Beside {
+  pub(crate) connection: ClientConnection,
+  pub(crate) found: Arc<Found>,
+  pub(crate) origin: Origin,
+  pub(crate) known: Arc<Known>,
+  pub(crate) now: fn() -> Instant,
+  pub(crate) armed: bool,
+}
+
+impl Beside {
+  pub(crate) fn may_retry_421(&self) -> bool {
+    !self.found.is_answered() && self.found.alt_used.is_some()
+  }
+}
+
+impl Drop for Beside {
+  fn drop(&mut self) {
+    if self.armed && !self.found.is_answered() && !self.connection.is_open() {
+      self
+        .known
+        .failed(&self.origin, (self.now)(), self.found.network);
+    }
+  }
+}
 
 /// What a client has for HTTP/3.
 ///
-/// `Http` has none if nobody has named an origin: then nothing here runs, and no UDP socket is made.
+/// `Http` has none if neither `with_http3` nor `with_http3_at` is set: then nothing here runs, and
+/// no UDP socket is made.
 pub(crate) struct Http3 {
   dialer: Arc<dyn QuicDialer>,
-  known: Known,
+  pub(crate) known: Arc<Known>,
   attempts: Attempts,
+  pub(crate) discover: bool,
   /// How long a dial goes on behind TCP.
   late: Duration,
   /// Where a late connection goes. Set once, when the pool is there.
@@ -43,74 +113,100 @@ pub(crate) struct Http3 {
 }
 
 impl Http3 {
-  /// For a client on the network `N`. `None` if no origin is named.
+  /// For a client on the network `N`. `None` if neither `discover` nor `origins` is enabled.
   ///
   /// # Errors
   ///
-  /// The option `http3_at` if one of the origins is not https, or if there is no HTTP/3 on `N`, and
-  /// whatever [`H3::new`] refuses.
+  /// The option `http3_at` if one of the origins is not https, `http3` or `http3_at` if there is
+  /// no HTTP/3 on `N`, and whatever [`H3::new`] refuses.
   pub(crate) fn new<N: Net>(
+    discover: bool,
     origins: Vec<Origin>,
     dial: &DialOptions,
     options: ClientOptions,
   ) -> Result<Option<Arc<Self>>, OptionsError> {
-    if origins.is_empty() {
+    if !discover && origins.is_empty() {
       return Ok(None);
     }
     if !origins.iter().all(Origin::is_tls) {
       return Err(OptionsError::new("http3_at"));
     }
-    let dialer = dialer::<N>(dial, options)?.ok_or(OptionsError::new("http3_at"))?;
-    let connect = dial.timeouts().connect();
-    Ok(Some(Arc::new(Self::over(dialer, origins, connect))))
+    let option = if origins.is_empty() {
+      "http3"
+    } else {
+      "http3_at"
+    };
+    let dialer = dialer::<N>(dial, options)?.ok_or(OptionsError::new(option))?;
+    Ok(Some(Arc::new(Self {
+      dialer,
+      known: Arc::new(Known::new(origins)),
+      attempts: Attempts::default(),
+      discover,
+      late: dial.timeouts().connect().unwrap_or(LATE),
+      offer: OnceLock::new(),
+    })))
   }
 
   /// Over any dialer. `connect` is the client's limit for a connection.
+  #[cfg(test)]
   pub(crate) fn over(
     dialer: Arc<dyn QuicDialer>,
     origins: Vec<Origin>,
     connect: Option<Duration>,
   ) -> Self {
-    let known = origins.into_iter().map(|to| (to, AtomicBool::new(false)));
     Self {
       dialer,
-      known: Known(known.collect()),
+      known: Arc::new(Known::new(origins)),
       attempts: Attempts::default(),
+      discover: false,
       late: connect.unwrap_or(LATE),
       offer: OnceLock::new(),
     }
   }
 
   /// Sets where a late connection goes.
-  pub(crate) fn offer_to(&self, offer: impl Fn(&Origin, ClientConnection) + Send + Sync + 'static) {
+  pub(crate) fn offer_to(
+    &self,
+    offer: impl Fn(&Origin, ClientConnection, Arc<Found>) + Send + Sync + 'static,
+  ) {
     let _ = self.offer.set(Box::new(offer));
   }
 
   /// Begins a dial to an https origin that no proxy stands before, and says whether HTTP/3 has a
   /// start. `None` if HTTP/3 is not to be tried there, or is being tried.
-  pub(crate) fn dial(&self, to: &Origin) -> Option<(Attempted, bool)> {
-    if !self.known.speaks(to) {
-      return None;
-    }
+  pub(crate) fn dial<R: RuntimeLite>(
+    &self,
+    to: &Origin,
+    beside: bool,
+  ) -> Option<(Attempted, bool, Target)> {
+    let now = LazyTimer::<R>::now();
+    let target = self.known.lookup(to, now, beside)?;
     let (attempt, has_start) = self.attempts.begin(to)?;
-    let dial = self.dialer.dial(to);
-    let attempted: Attempted = Box::pin(WithAttempt { dial, attempt });
-    Some((attempted, has_start))
+    if beside {
+      self.known.note_tried(to, now, target.network);
+    }
+    let dial = self.dialer.dial(to, target.port);
+    Some((Box::pin(WithAttempt { dial, attempt }), has_start, target))
   }
 
-  /// HTTP/3 has failed at this origin. It is not tried there again.
-  pub(crate) fn failed(&self, to: &Origin) {
-    self.known.failed(to);
+  #[cfg(test)]
+  pub(crate) fn has_failed<R: RuntimeLite>(&self, to: &Origin) -> bool {
+    self.known.is_blocked(to, LazyTimer::<R>::now())
   }
 
-  /// Whether it has.
-  pub(crate) fn has_failed(&self, to: &Origin) -> bool {
-    self.known.has_failed(to)
+  pub(crate) fn network_changed(&self) {
+    self.known.network_changed();
+    self.attempts.clear_dropped();
   }
 
   /// Goes on with a dial when TCP was first. It has no request, and nobody waits for it. So it has a
   /// clock of its own, or it could stay for ever.
-  pub(crate) async fn late<R: RuntimeLite>(self: Arc<Self>, mut quic: Attempted, to: Origin) {
+  pub(crate) async fn late<R: RuntimeLite>(
+    self: Arc<Self>,
+    mut quic: Attempted,
+    to: Origin,
+    target: Target,
+  ) {
     let until = LazyTimer::<R>::now().checked_add(self.late);
     let mut timer = LazyTimer::<R>::new();
     let end = poll_fn(|cx| {
@@ -124,15 +220,21 @@ impl Http3 {
       )))
     })
     .await;
+    let now = LazyTimer::<R>::now();
     match end {
-      // HTTP/3 has failed there meanwhile, on another connection. Nobody would get this one.
-      Ok(connection) if self.has_failed(&to) => drop(connection),
+      Ok(connection)
+        if self.known.is_blocked(&to, now) || self.known.network() != target.network =>
+      {
+        drop(connection);
+      }
       Ok(connection) => {
         if let Some(offer) = self.offer.get() {
-          offer(&to, connection);
+          offer(&to, connection, Found::new(&to, target));
         }
       }
-      Err(error) if counts(quic.heard(), &error) => self.failed(&to),
+      Err(error) if counts(quic.heard(), &error) => {
+        self.known.failed(&to, now, target.network);
+      }
       Err(_) => {}
     }
     // The attempt ends behind that, so that nobody begins another one in between.
@@ -140,14 +242,14 @@ impl Http3 {
   }
 }
 
-/// [`H3::dial`] for the network of a client.
+/// [`H3::dial_at`] for the network of a client.
 pub(crate) trait QuicDialer: Send + Sync {
-  fn dial(&self, to: &Origin) -> Pin<Box<dyn QuicDial<ClientConnection>>>;
+  fn dial(&self, to: &Origin, port: u16) -> Pin<Box<dyn QuicDial<ClientConnection>>>;
 }
 
 impl<U: Udp> QuicDialer for H3<U> {
-  fn dial(&self, to: &Origin) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
-    Box::pin(H3::dial(self, to))
+  fn dial(&self, to: &Origin, port: u16) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
+    Box::pin(H3::dial_at(self, to, port))
   }
 }
 
@@ -175,27 +277,6 @@ fn dialer<N: Net>(
     return Ok(Some(Arc::new(h3)));
   }
   Ok(None)
-}
-
-/// The origins that speak HTTP/3, and whether it has failed there.
-struct Known(HashMap<Origin, AtomicBool>);
-
-impl Known {
-  fn speaks(&self, to: &Origin) -> bool {
-    let known = self.0.get(to);
-    known.is_some_and(|failed| !failed.load(Ordering::Relaxed))
-  }
-
-  fn has_failed(&self, to: &Origin) -> bool {
-    let known = self.0.get(to);
-    known.is_some_and(|failed| failed.load(Ordering::Relaxed))
-  }
-
-  fn failed(&self, to: &Origin) {
-    if let Some(failed) = self.0.get(to) {
-      failed.store(true, Ordering::Relaxed);
-    }
-  }
 }
 
 /// The origins where the last attempt has not brought a connection.
@@ -227,6 +308,10 @@ impl Attempts {
       is_ready: false,
     };
     Some((attempt, last.is_none()))
+  }
+
+  fn clear_dropped(&self) {
+    self.lock().retain(|_, state| *state == Unended::UnderWay);
   }
 
   fn lock(&self) -> MutexGuard<'_, HashMap<Origin, Unended>> {

@@ -6,8 +6,9 @@ use crate::options::SmallVersions;
 use crate::wire::Wire;
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 use crate::{
-  http3::Http3,
+  http3::{Beside, Found, Http3},
   race::{Other, Race, Won},
+  wire::Ended,
 };
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 use agnostic_lite::RuntimeLite as _;
@@ -15,11 +16,13 @@ use agnostic_net::Net;
 use fulmar_h1::{ClientOptions as H1ClientOptions, H1Connection};
 #[cfg(feature = "h2")]
 use fulmar_h2::{ClientConnection as H2ClientConnection, H2};
-#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-use fulmar_net::ClientPool;
 use fulmar_net::{
   Change, Dialer, Established, Forward, Home, Lease, NetStream, Protocol, SharedConnection,
 };
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+use fulmar_net::{ClientPool, LazyTimer};
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+use fulmar_proto::StatusCode;
 use fulmar_proto::{
   Error, Limits, Origin, Request, Response, SendError, Timeouts, Version, pool::Shared,
 };
@@ -116,7 +119,7 @@ impl SharedConnection for NoShared {
 pub(crate) enum SharedClient {
   H2(H2ClientConnection),
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  H3(fulmar_h3::ClientConnection),
+  H3(fulmar_h3::ClientConnection, Arc<Found>),
 }
 
 #[cfg(feature = "h2")]
@@ -125,7 +128,7 @@ impl Shared for SharedClient {
     match self {
       Self::H2(connection) => connection.version(),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-      Self::H3(connection) => connection.version(),
+      Self::H3(connection, _) => connection.version(),
     }
   }
 
@@ -133,7 +136,7 @@ impl Shared for SharedClient {
     match self {
       Self::H2(connection) => connection.is_open(),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-      Self::H3(connection) => connection.is_open(),
+      Self::H3(connection, _) => connection.is_open(),
     }
   }
 
@@ -141,7 +144,7 @@ impl Shared for SharedClient {
     match self {
       Self::H2(connection) => connection.free_streams(),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-      Self::H3(connection) => connection.free_streams(),
+      Self::H3(connection, _) => connection.free_streams(),
     }
   }
 
@@ -149,7 +152,7 @@ impl Shared for SharedClient {
     match self {
       Self::H2(connection) => connection.queued(),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-      Self::H3(connection) => connection.queued(),
+      Self::H3(connection, _) => connection.queued(),
     }
   }
 }
@@ -160,7 +163,7 @@ impl SharedConnection for SharedClient {
     match self {
       Self::H2(connection) => connection.poll_change(cx),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-      Self::H3(connection) => connection.poll_change(cx),
+      Self::H3(connection, _) => connection.poll_change(cx),
     }
   }
 }
@@ -269,9 +272,9 @@ pub(crate) fn offer_late_to<N: Net, D: Connector<N>>(pool: &ClientPool<N::Runtim
     return;
   };
   let pool = pool.downgrade();
-  h3.offer_to(move |to, connection| {
+  h3.offer_to(move |to, connection, found| {
     if let Some(pool) = pool.upgrade() {
-      pool.offer(to, Established::Shared(SharedClient::H3(connection)));
+      pool.offer(to, Established::Shared(SharedClient::H3(connection, found)));
     }
   });
 }
@@ -391,7 +394,7 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     if at_most == Version::H3
       && let Some(h3) = self.h3_to(to)
-      && let Some((quic, has_start)) = h3.dial(to)
+      && let Some((quic, has_start, target)) = h3.dial::<N::Runtime>(to, false)
     {
       let mut race = Race::<N::Runtime, _, _, _>::new(quic, move || tcp);
       if !has_start {
@@ -400,13 +403,22 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
       let (h3, to) = (Arc::clone(h3), to.clone());
       return Box::pin(async move {
         let (connection, other) = match race.await? {
-          Won::Quic(connection) => return Ok(Established::Shared(SharedClient::H3(connection))),
+          Won::Quic(connection) => {
+            return Ok(Established::Shared(SharedClient::H3(
+              connection,
+              Found::new(&to, target),
+            )));
+          }
           Won::Tcp(connection, other) => (connection, other),
         };
         match other {
           Other::Nothing => {}
-          Other::Failed => h3.failed(&to),
-          Other::UnderWay(quic) => N::Runtime::spawn_detach(h3.late::<N::Runtime>(quic, to)),
+          Other::Failed => h3
+            .known
+            .failed(&to, LazyTimer::<N::Runtime>::now(), target.network),
+          Other::UnderWay(quic) => {
+            N::Runtime::spawn_detach(h3.late::<N::Runtime>(quic, to, target));
+          }
         }
         Ok(connection)
       });
@@ -447,15 +459,39 @@ fn exchange_h2(
   })
 }
 
-/// The same over HTTP/3.
+/// The same over HTTP/3, adding `Alt-Used` for discovered alternatives (RFC 7838 §5) and stripping
+/// it again from any returned request.
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 #[inline(never)]
 fn exchange_h3(
   connection: fulmar_h3::ClientConnection,
-  request: Request,
+  found: Arc<Found>,
+  mut request: Request,
   total: Option<Instant>,
 ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send>> {
-  Box::pin(async move { connection.send_request_until(request, total).await })
+  let added = found.alt_used.as_deref().is_some_and(|v| {
+    request.head().fields().get("alt-used").is_none()
+      && request
+        .head_mut()
+        .fields_mut()
+        .append("alt-used", v)
+        .is_ok()
+  });
+  Box::pin(async move {
+    connection
+      .send_request_until(request, total)
+      .await
+      .map_err(|send_err| {
+        if !added {
+          return send_err;
+        }
+        let (err, mut returned) = send_err.into_parts();
+        if let Some(req) = returned.as_deref_mut() {
+          let _ = req.head_mut().fields_mut().remove("alt-used");
+        }
+        SendError::new(err, returned)
+      })
+  })
 }
 
 impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
@@ -487,23 +523,97 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
       Lease::Shared { connection, .. } => futures_util::future::Either::Right(match connection {
         SharedClient::H2(connection) => exchange_h2(connection, request, total),
         #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-        SharedClient::H3(connection) => exchange_h3(connection, request, total),
+        SharedClient::H3(connection, found) => exchange_h3(connection, found, request, total),
       }),
     }
   }
 
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  fn other_version(&self, to: &Origin) {
-    if let Some(h3) = &self.h3 {
-      h3.failed(to);
+  fn begin(&self, to: &Origin, lease: &Lease<Self>, first_try: bool) -> Option<Beside> {
+    let h3 = self.h3.as_ref()?;
+    if let Lease::Shared {
+      connection: SharedClient::H3(connection, found),
+      ..
+    } = lease
+    {
+      return Some(Beside {
+        connection: connection.clone(),
+        found: Arc::clone(found),
+        origin: to.clone(),
+        known: Arc::clone(&h3.known),
+        now: LazyTimer::<N::Runtime>::now,
+        armed: true,
+      });
+    }
+    if first_try
+      && let Some(h3) = self.h3_to(to)
+      && let Some((quic, _, target)) = h3.dial::<N::Runtime>(to, true)
+    {
+      N::Runtime::spawn_detach(Arc::clone(h3).late::<N::Runtime>(quic, to.clone(), target));
+    }
+    None
+  }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn end(
+    &self,
+    to: &Origin,
+    mut beside: Option<Beside>,
+    outcome: &Result<Response, SendError>,
+  ) -> Ended {
+    if self.h3.is_none() {
+      return Ended::AsIt;
+    }
+    let now = LazyTimer::<N::Runtime>::now();
+    if let Ok(r) = outcome
+      && r.status() != StatusCode::MISDIRECTED_REQUEST
+      && let Some(h3) = self.h3_to(to)
+      && h3.discover
+    {
+      h3.known.learn(to, r.head().fields(), now);
+    }
+    let Some(mut b) = beside.take() else {
+      return Ended::AsIt;
+    };
+    b.armed = false;
+    match outcome {
+      Ok(r) if r.status() != StatusCode::MISDIRECTED_REQUEST => {
+        if b.found.mark_answered() {
+          b.known.worked(to, b.found.network);
+        }
+        Ended::AsIt
+      }
+      Ok(_) if b.found.alt_used.is_some() => {
+        b.known.refused(to, now);
+        if b.found.is_answered() {
+          Ended::AsIt
+        } else {
+          Ended::Misdirected
+        }
+      }
+      Err(e) if e.error().kind() == ErrorKind::OtherVersion => {
+        b.known.refused(to, now);
+        Ended::AsIt
+      }
+      Err(_) if !b.found.is_answered() && !b.connection.is_open() => {
+        b.known.failed(to, now, b.found.network);
+        Ended::Lost
+      }
+      _ => Ended::AsIt,
     }
   }
 
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   fn highest(&self, to: &Origin) -> Version {
-    match &self.h3 {
-      Some(h3) if h3.has_failed(to) => Version::H2,
-      _ => Version::H3,
+    self.h3.as_ref().map_or(Version::H3, |h3| {
+      h3.known.highest(to, LazyTimer::<N::Runtime>::now())
+    })
+  }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn network_changed(&self) {
+    if let Some(h3) = &self.h3 {
+      h3.network_changed();
     }
   }
 }

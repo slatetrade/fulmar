@@ -47,6 +47,8 @@ mod decode;
 mod http1;
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 mod http3;
+#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+mod known;
 mod options;
 mod prepare;
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
@@ -122,8 +124,8 @@ impl<N: Net> ClientHandle<N> {
   /// `max_connections_per_origin` or `max_connections` is 0, `urgent_reserve` leaves no place for
   /// normal requests, `max_expansion` is 0, `default_fields` contains a reserved request field,
   /// `versions` or `h2` options are invalid, or the underlying dial options are invalid. With
-  /// `http3_at`: if one of these origins is not `https`, if there is no HTTP/3 on this network, or
-  /// if the `h3` options are invalid.
+  /// `http3` or `http3_at`: if one of these origins is not `https`, if there is no HTTP/3 on this
+  /// network, or if the `h3` options are invalid.
   pub fn new(options: ClientOptions) -> Result<Self, OptionsError> {
     let split = options.validate_and_split()?;
     #[cfg(feature = "h2")]
@@ -136,7 +138,7 @@ impl<N: Net> ClientHandle<N> {
     #[cfg(not(feature = "h2"))]
     let dial = split.dial;
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-    let h3 = Http3::new::<N>(split.http3_at, &dial, split.h3)?;
+    let h3 = Http3::new::<N>(split.http3, split.http3_at, &dial, split.h3)?;
     let dialer = Dialer::<N>::new(dial)?;
     #[cfg(feature = "h2")]
     let protocol = Http::new(
@@ -195,6 +197,19 @@ impl<N: Net> ClientHandle<N> {
   /// Returns a snapshot of connection-pool statistics across all origins.
   pub fn stats(&self) -> PoolStats {
     self.inner.stats()
+  }
+
+  /// The operating system says that the network has changed: what has failed may be tried again,
+  /// and alternatives without `persist=1` are forgotten (RFC 7838 §2.2).
+  ///
+  /// Where a server has refused HTTP/3 itself, that stays.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  pub fn network_changed(&self) {
+    self.inner.network_changed();
   }
 }
 
