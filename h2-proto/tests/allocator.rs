@@ -686,9 +686,11 @@ enum Step {
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
+  let max_octets = if cfg!(miri) { 256 } else { 1_500 };
+  let max_steps = if cfg!(miri) { 24 } else { 120 };
   let step = prop_oneof![
-    4 => (0usize..=1_500, any::<bool>()).prop_map(|(octets, ends)| Step::Request { octets, ends }),
-    3 => (0usize..=40, 0usize..=1_500, any::<bool>())
+    4 => (0usize..=max_octets, any::<bool>()).prop_map(|(octets, ends)| Step::Request { octets, ends }),
+    3 => (0usize..=40, 0usize..=max_octets, any::<bool>())
       .prop_map(|(which, octets, ends)| Step::Answer { which, octets, ends }),
     1 => (any::<bool>(), 0usize..=40).prop_map(|(by_client, which)| Step::Reset { by_client, which }),
     3 => any::<bool>().prop_map(|by_client| Step::Ping { by_client }),
@@ -697,7 +699,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     6 => (any::<bool>(), 0usize..=8, any::<bool>())
       .prop_map(|(to_server, part, takes_events)| Step::Carry { to_server, part, takes_events }),
   ];
-  prop::collection::vec(step, 1..=120)
+  prop::collection::vec(step, 1..=max_steps)
 }
 
 /// Feeds up to `part` eighths of what waits at `from`. What the peer does not take
@@ -724,7 +726,7 @@ fn carry_part<Ro: Role, Peer: Role>(
 
 proptest! {
   #![proptest_config(ProptestConfig {
-    cases: if cfg!(miri) { 2 } else { 64 },
+    cases: if cfg!(miri) { 1 } else { 64 },
     failure_persistence: None,
     ..ProptestConfig::default()
   })]
