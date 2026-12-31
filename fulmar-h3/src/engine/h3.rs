@@ -20,8 +20,8 @@ use crate::{
     stream::{
       COALESCE_LIMIT, CRITICAL_LIMIT, EV_BODY_LATE, EV_FAILED, EV_HEAD, EV_READABLE, EV_SENT,
       EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS, Piece, RxState,
-      SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream, TxState,
-      WRITE_PROGRESS_THRESHOLD,
+      SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream, TUNNEL_END_TIMEOUT,
+      TxState, WRITE_PROGRESS_THRESHOLD,
     },
     types::{
       BodyRead, BodyRule, Code, Event, InboundRequest, InboundResponse, InvalidHead, OpenRefused,
@@ -45,6 +45,19 @@ use std::{collections::VecDeque, time::Instant};
 
 /// Maximum `DataItem` slices gathered into one `read_body` chunk before materializing.
 const MAX_GATHER_SLICES: usize = 64;
+
+/// The engine makes it a tunnel, at the 2xx to a CONNECT, and nobody else does.
+/// From then on no clock of a body, of an answer or of `total` runs, no `max_body` counts, and it
+/// always shares its turns.
+fn becomes_a_tunnel(s: &mut Stream) {
+  s.tunnel = true;
+  s.total_deadline = None;
+  s.max_body = None;
+  s.limit_response_head = None;
+  s.limit_body = None;
+  s.limit_write = None;
+  s.clear_body_clock();
+}
 
 /// Computes `last_call`: two round trips, at least 50 ms and at most 1 s.
 pub(crate) fn last_call_duration(rtt: Duration) -> Duration {
@@ -481,8 +494,13 @@ impl<Ro: Role> Conn<Ro> {
       s.clk_continue_wait = None;
     }
 
-    // response_head: client while `s.rx` is `Head` and our send half has ended (`Sent` or `Done`).
-    if Ro::IS_CLIENT && s.rx == RxState::Head && matches!(s.tx, TxState::Sent | TxState::Done) {
+    // response_head: client while `s.rx` is `Head` and either our send half has ended (`Sent` or
+    // `Done`) or this is a `CONNECT` whose head QUIC has taken (`Open` with an empty queue).
+    if Ro::IS_CLIENT
+      && s.rx == RxState::Head
+      && (matches!(s.tx, TxState::Sent | TxState::Done)
+        || (s.connect && s.tx == TxState::Open && s.queue.is_empty()))
+    {
       if s.clk_response_head.is_none() {
         s.clk_response_head = Some(now);
         note(s.limit_response_head.and_then(|d| now.checked_add(d)));
@@ -493,9 +511,9 @@ impl<Ro: Role> Conn<Ro> {
 
     // body: tracks elapsed wait while `s.rx` is `Body` and held; expiry is suppressed while bytes
     // wait to be read (`s.waits || !s.kept.is_empty()`), and the interval only restarts on actual
-    // body octets or `wait_longer`.
+    // body octets or `wait_longer`. Tunnels have no body clock.
     let mut renotify_body_late = false;
-    if s.rx == RxState::Body && s.holds() {
+    if s.rx == RxState::Body && s.holds() && !s.tunnel {
       if !s.waits && s.kept.is_empty() {
         if s.clk_body.is_none() && !s.body_late_sent {
           s.clk_body = Some(now);
@@ -526,6 +544,21 @@ impl<Ro: Role> Conn<Ro> {
       s.excused_at = None;
     }
 
+    // A clean end has an end. As long as our FIN is not with QUIC the `write` clock of the
+    // connection's options runs, and from our FIN on the peer has 5 s for its own.
+    if s.released
+      && s.tunnel
+      && s.rx == RxState::Body
+      && matches!(s.tx, TxState::Sent | TxState::Done)
+    {
+      if s.tunnel_end.is_none() {
+        s.tunnel_end = Some(now);
+        note(now.checked_add(TUNNEL_END_TIMEOUT));
+      }
+    } else {
+      s.tunnel_end = None;
+    }
+
     if renotify_body_late {
       self.told.push_back(slot);
     }
@@ -536,7 +569,7 @@ impl<Ro: Role> Conn<Ro> {
     // streams by one for every held stream whose send half QUIC already received.
     if !Ro::IS_CLIENT {
       let update = self.streams.get_mut(slot).and_then(|s| {
-        let should_count = s.given && s.holds();
+        let should_count = s.given && s.holds() && s.rx != RxState::Body;
         if should_count != s.counted_kept {
           s.counted_kept = should_count;
           Some(should_count)
@@ -616,7 +649,7 @@ impl<Ro: Role> Conn<Ro> {
       let Some(s) = self.streams.get_mut(slot) else {
         return;
       };
-      if s.rx != RxState::Body || !s.holds() {
+      if s.rx != RxState::Body || !s.holds() || s.tunnel {
         return;
       }
       s.body_late_sent = false;
@@ -1011,8 +1044,13 @@ impl<Ro: Role> Conn<Ro> {
         return;
       }
       let Some((
+        id,
         rx,
         tx,
+        connect,
+        tunnel,
+        released,
+        queue_empty,
         held_back,
         total_ended,
         total_dl,
@@ -1023,10 +1061,16 @@ impl<Ro: Role> Conn<Ro> {
         limit_response_head,
         write_dl,
         body_dl,
+        tunnel_end_dl,
       )) = self.streams.get(slot).map(|s| {
         (
+          s.id,
           s.rx,
           s.tx,
+          s.connect,
+          s.tunnel,
+          s.released,
+          s.queue.is_empty(),
           s.held_back,
           s.total_ended(),
           s.total_deadline,
@@ -1037,6 +1081,7 @@ impl<Ro: Role> Conn<Ro> {
           s.limit_response_head,
           s.write_deadline(),
           s.body_deadline(),
+          s.tunnel_end_deadline(),
         )
       })
       else {
@@ -1095,7 +1140,8 @@ impl<Ro: Role> Conn<Ro> {
       // response_head
       if Ro::IS_CLIENT
         && rx == RxState::Head
-        && matches!(tx, TxState::Sent | TxState::Done)
+        && (matches!(tx, TxState::Sent | TxState::Done)
+          || (connect && tx == TxState::Open && queue_empty))
         && let Some(start) = clk_response_head
         && let Some(lim) = limit_response_head
         && start.checked_add(lim).is_some_and(|dl| dl <= sc.now)
@@ -1107,6 +1153,23 @@ impl<Ro: Role> Conn<Ro> {
       // write
       if write_dl.is_some_and(|dl| dl <= sc.now) {
         self.fail_stream_clock(slot, Phase::Write, Code::REQUEST_CANCELLED, sc);
+        continue;
+      }
+
+      // tunnel_end
+      if released
+        && tunnel
+        && rx == RxState::Body
+        && matches!(tx, TxState::Sent | TxState::Done)
+        && tunnel_end_dl.is_some_and(|dl| dl <= sc.now)
+      {
+        self.stop_in_with_end(slot, Code::REQUEST_CANCELLED, End::OwnReset, true, sc);
+        if let Some(id) = id {
+          self
+            .core
+            .stop_receiving(h3_stream_id(id), Code::REQUEST_CANCELLED.get());
+          self.flush(sc);
+        }
         continue;
       }
 
@@ -1200,6 +1263,7 @@ impl<Ro: Role> Conn<Ro> {
       );
       note(s.body_deadline());
       note(s.write_deadline());
+      note(s.tunnel_end_deadline());
     }
     self.next = earliest;
   }
@@ -1475,14 +1539,14 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     loop {
-      let (rx, blocked, id) = {
+      let (rx, blocked, released, id) = {
         let Some(s) = self.streams.get(slot) else {
           return;
         };
         let Some(id) = s.id else {
           return;
         };
-        (s.rx, s.blocked, id)
+        (s.rx, s.blocked, s.released, id)
       };
 
       if matches!(rx, RxState::End | RxState::Over) {
@@ -1512,7 +1576,9 @@ impl<Ro: Role> Conn<Ro> {
         return;
       }
 
-      let room = if rx == RxState::Head {
+      // What nobody will read any more is read by us and thrown away, so that the peer's credit
+      // does not run out before its FIN.
+      let room = if rx == RxState::Head || (rx == RxState::Body && released) {
         STREAM_CHUNK_LIMIT
       } else {
         ask.as_ref().map_or(0, |a| a.room)
@@ -1671,10 +1737,18 @@ impl<Ro: Role> Conn<Ro> {
     let mut handle_err = false;
     let mut frame_err_code: Option<u64> = None;
 
-    let (max_body, current_body, current_interim, held_back) = match self.streams.get(slot) {
-      Some(s) => (s.max_body, s.body_received, s.interim_received, s.held_back),
-      None => return,
-    };
+    let (mut max_body, current_body, current_interim, held_back, is_connect, is_released) =
+      match self.streams.get(slot) {
+        Some(s) => (
+          s.max_body,
+          s.body_received,
+          s.interim_received,
+          s.held_back,
+          s.connect,
+          s.released,
+        ),
+        None => return,
+      };
     let mut body_so_far = current_body;
     let mut interim_so_far = current_interim;
     let mut held_so_far = held_back;
@@ -1707,6 +1781,9 @@ impl<Ro: Role> Conn<Ro> {
               Ok(Some(Frame::Request(lines))) => {
                 match decode_request_head(head_builder, lines, max_fields, max_head_bytes) {
                   Ok(res) => {
+                    if res.0.method() == &Method::CONNECT {
+                      max_body = None;
+                    }
                     decoded_req = Some(res);
                     got_final_head = true;
                   }
@@ -1741,6 +1818,9 @@ impl<Ro: Role> Conn<Ro> {
                         got_interim_event = true;
                       }
                     } else {
+                      if is_connect && head.status().is_success() {
+                        max_body = None;
+                      }
                       decoded_resps.push((head, false));
                       got_final_head = true;
                       if held_so_far {
@@ -1775,6 +1855,10 @@ impl<Ro: Role> Conn<Ro> {
               Ok(Some(Frame::Data(item))) => {
                 let len = item.payload().len();
                 body_so_far = body_so_far.saturating_add(len as u64);
+                if is_released {
+                  body_bytes_added = body_bytes_added.saturating_add(len as u64);
+                  continue;
+                }
                 if max_body.is_some_and(|limit| body_so_far > limit) {
                   late.body_too_long = true;
                   continue;
@@ -1866,6 +1950,10 @@ impl<Ro: Role> Conn<Ro> {
 
       if let Some((req_head, expects_continue, prio_override)) = decoded_req {
         s.req_is_head = req_head.method() == &Method::HEAD;
+        s.connect = req_head.method() == &Method::CONNECT;
+        if s.connect {
+          s.max_body = None;
+        }
         let mut req_prio = Priority::DEFAULT;
         if let Some(over) = prio_override {
           self.has_priority_signal = true;
@@ -1893,6 +1981,9 @@ impl<Ro: Role> Conn<Ro> {
         if !is_interim {
           // client keeps request head until final answer arrives.
           s.head = None;
+          if s.connect && resp_head.status().is_success() {
+            becomes_a_tunnel(s);
+          }
         }
         s.inbound_resps
           .push_back(InboundResponse::new(resp_head, is_interim, false));
@@ -2221,6 +2312,15 @@ impl<Ro: Role> Conn<Ro> {
       // even while encoded frames still sit in `s.queue` (`TxState::Ending`). Drop the queue and
       // reset the send half here so a request reported `Unprocessed` can never be written later.
       self.end_out(slot, Code::REQUEST_CANCELLED, sc);
+    } else if !Ro::IS_CLIENT
+      && self
+        .streams
+        .get(slot)
+        .is_some_and(|s| s.tunnel && s.tx == TxState::Open)
+    {
+      // RFC 9114 §4.4: cancelling a tunnel's read half with a code outside the client-abort set
+      // still ends an open server send half, while an `Ending` send half finishes cleanly.
+      self.cancel_with_end(slot, Code::REQUEST_CANCELLED, end, sc);
     }
     self.free(slot, sc);
   }
@@ -2301,6 +2401,10 @@ impl<Ro: Role> Conn<Ro> {
     } else {
       Code::NO_ERROR
     };
+    if let Some(s) = self.streams.get_mut(slot) {
+      s.kept.clear();
+      s.kept_bytes = 0;
+    }
     self.stop_in_with_end(slot, code, End::OwnReset, true, sc);
     self.core.stop_receiving(h3_stream_id(id), code.get());
     self.flush(sc);
@@ -2625,7 +2729,10 @@ impl<Ro: Role> Conn<Ro> {
   /// Ensures stream `slot` is on its scheduling list (`ring[u]` or `seq[u]`) and updates its QUIC
   /// stream priority rank for QUIC stream scheduling.
   fn ensure_listed(&mut self, slot: u32) {
-    let Some((sched, prio, id)) = self.streams.get(slot).map(|s| (s.sched, s.priority, s.id))
+    let Some((sched, prio, id, tunnel)) = self
+      .streams
+      .get(slot)
+      .map(|s| (s.sched, s.priority, s.id, s.tunnel))
     else {
       return;
     };
@@ -2636,7 +2743,7 @@ impl<Ro: Role> Conn<Ro> {
       return;
     };
     let u = prio.urgency().min(7);
-    let use_seq = !Ro::IS_CLIENT && !prio.incremental() && self.has_priority_signal;
+    let use_seq = !Ro::IS_CLIENT && !(prio.incremental() || tunnel) && self.has_priority_signal;
     let new_place = if use_seq {
       self.sched.add_seq(u, slot, u64::from(id), &self.streams);
       SchedPlace::Seq(u)
@@ -2702,11 +2809,16 @@ impl<Ro: Role> Conn<Ro> {
   /// Updates priority on stream `slot`, relocating between `ring` and `seq` if currently listed
   /// and refreshing its QUIC rank on urgency changes while its send half remains live.
   pub(crate) fn apply_stream_priority(&mut self, slot: u32, priority: Priority) {
-    let (old_place, live_id, prev_rank) = match self.streams.get_mut(slot) {
+    let (old_place, live_id, prev_rank, tunnel) = match self.streams.get_mut(slot) {
       Some(s) => {
         s.priority = priority;
         let live = !matches!(s.tx, TxState::Done | TxState::Held(_) | TxState::Waiting);
-        (s.sched, if live { s.id } else { None }, s.quic_rank)
+        (
+          s.sched,
+          if live { s.id } else { None },
+          s.quic_rank,
+          s.tunnel,
+        )
       }
       None => return,
     };
@@ -2731,6 +2843,7 @@ impl<Ro: Role> Conn<Ro> {
       if new_u != prev_u {
         let high = Ro::IS_CLIENT
           || priority.incremental()
+          || tunnel
           || !self.has_priority_signal
           || self
             .sched
@@ -3485,10 +3598,10 @@ impl<Ro: Role> Conn<Ro> {
 
   /// Releases application ownership of stream `slot`.
   pub(crate) fn release(&mut self, slot: u32, sc: &mut Scratch<'_>) {
-    let Some((id, rx, tx)) = self.streams.get_mut(slot).map(|s| {
+    let Some((id, rx, tx, tunnel)) = self.streams.get_mut(slot).map(|s| {
       s.released = true;
       s.events = 0;
-      (s.id, s.rx, s.tx)
+      (s.id, s.rx, s.tx, s.tunnel)
     }) else {
       return;
     };
@@ -3507,7 +3620,21 @@ impl<Ro: Role> Conn<Ro> {
       return;
     }
 
-    if !Ro::IS_CLIENT {
+    if tunnel && matches!(tx, TxState::Ending | TxState::Sent | TxState::Done) {
+      if let Some(s) = self.streams.get_mut(slot) {
+        s.kept.clear();
+        s.kept_bytes = 0;
+        // Clear `clk_write` before restoring `limit_write` so a tunnel that previously stalled
+        // before a shut window gets a fresh write budget behind its clean drop.
+        s.clk_write = None;
+        s.write_progress_bytes = 0;
+        s.excused_at = None;
+        s.limit_write = sc.timeouts.write();
+      }
+      if rx == RxState::Body {
+        self.pump_in(slot, None, sc);
+      }
+    } else if !Ro::IS_CLIENT {
       match tx {
         TxState::Held(code) => {
           if let Some(id) = id {
@@ -4001,6 +4128,10 @@ impl<Ro: Role> Conn<Ro> {
         }
         match started {
           Ok(start) => {
+            #[cfg(all(test, feature = "tokio"))]
+            if let Some(log) = self.data_frames_sent.as_mut() {
+              log.push(len);
+            }
             sc.stats.body_out = sc.stats.body_out.saturating_add(len as u64);
             let hdr = start.header();
             if !hdr.is_empty() {
@@ -4189,7 +4320,10 @@ impl<Ro: Role> Conn<Ro> {
     end: bool,
     sc: &mut Scratch<'_>,
   ) -> Result<BodyRule, SendRefused> {
-    let Some((id, tx, req_is_head)) = self.streams.get(slot).map(|s| (s.id, s.tx, s.req_is_head))
+    let Some((id, tx, req_is_head, is_connect)) = self
+      .streams
+      .get(slot)
+      .map(|s| (s.id, s.tx, s.req_is_head, s.connect))
     else {
       return Err(SendRefused::Gone);
     };
@@ -4203,7 +4337,8 @@ impl<Ro: Role> Conn<Ro> {
     if status < 200 {
       return Err(SendRefused::Invalid);
     }
-    let omit = req_is_head || status == 204 || status == 304;
+    let is_tunnel = is_connect && head.status().is_success();
+    let omit = !is_tunnel && (req_is_head || status == 204 || status == 304);
     let rule = if omit { BodyRule::Omit } else { BodyRule::Send };
     if end && !omit && length != BodyLength::Exact(0) {
       return Err(SendRefused::Invalid);
@@ -4212,8 +4347,9 @@ impl<Ro: Role> Conn<Ro> {
     let Some(id) = id else {
       return Err(SendRefused::Gone);
     };
-    let keep_caller_cl = req_is_head || status == 304;
-    let adapter = ResponseHeaders::new(head, sc.date.as_ref(), Some(length), rule, keep_caller_cl);
+    let keep_caller_cl = !is_tunnel && (req_is_head || status == 304);
+    let header_length = if is_tunnel { None } else { Some(length) };
+    let adapter = ResponseHeaders::new(head, sc.date.as_ref(), header_length, rule, keep_caller_cl);
     sc.out_buf.clear();
     let res = self
       .core
@@ -4235,11 +4371,20 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     let bytes = mem::take(sc.out_buf);
-    if let Some(s) = self.streams.get_mut(slot) {
+    let prio = if let Some(s) = self.streams.get_mut(slot) {
       s.tx = TxState::Open;
       s.omit_body = omit;
-    }
+      if is_tunnel {
+        becomes_a_tunnel(s);
+      }
+      Some(s.priority)
+    } else {
+      None
+    };
     self.queue_piece(slot, Piece::from_owned(bytes, true), sc);
+    if is_tunnel && let Some(prio) = prio {
+      self.apply_stream_priority(slot, prio);
+    }
     if end || omit {
       let _ = self.finish(slot, None, sc);
     }

@@ -9,7 +9,9 @@ use crate::{
   quic::{QuicBytes, StreamId},
 };
 use core::time::Duration;
-use fulmar_proto::{BodyLength, Bytes, Error, Fields, RequestHead, Timeouts, Wait, pool::Lane};
+use fulmar_proto::{
+  BodyLength, Bytes, Error, Fields, Method, RequestHead, Timeouts, Wait, pool::Lane,
+};
 use h3_proto::{
   Client, Connection as H3Connection, DataStart, Error as H3ProtoError, Event as H3Event, Frame,
   Frames, General, H3Error, Headers, Limits as H3Limits, PriorityTarget, Provided, Server,
@@ -89,9 +91,9 @@ impl H3Core {
     Self::Client(conn)
   }
 
-  pub(crate) fn new_server(limits: H3Limits) -> Self {
+  pub(crate) fn new_server(limits: H3Limits, extended_connect: bool) -> Self {
     let mut conn = Box::new(H3Connection::<Server, General>::new(limits));
-    let _ = conn.set_extended_connect(false);
+    let _ = conn.set_extended_connect(extended_connect);
     Self::Server(conn)
   }
 
@@ -291,8 +293,8 @@ impl Core {
     Self::H3(H3Core::new_client(limits))
   }
 
-  pub(crate) fn new_server(limits: H3Limits) -> Self {
-    Self::H3(H3Core::new_server(limits))
+  pub(crate) fn new_server(limits: H3Limits, extended_connect: bool) -> Self {
+    Self::H3(H3Core::new_server(limits, extended_connect))
   }
 
   pub(crate) fn new_hq_client() -> Self {
@@ -518,6 +520,8 @@ pub(crate) const CRITICAL_LIMIT: usize = 64 * 1024;
 pub(crate) const WRITE_PROGRESS_THRESHOLD: usize = 1_024;
 /// Silence duration before a connection counts as idle for failure facts (1 s).
 pub(crate) const IDLE_THRESHOLD: Duration = Duration::from_secs(1);
+/// Grace period a peer has to send its own FIN behind our FIN on a cleanly released tunnel (5 s).
+pub(crate) const TUNNEL_END_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Stream event bitmask in exact `Event` enum order:
 // Head -> Readable -> Writable -> Sent -> Stopped -> BodyLate -> Failed.
@@ -737,6 +741,9 @@ pub(crate) struct Stream {
   pub(crate) clk_response_head: Option<Instant>,
   pub(crate) clk_body: Option<Instant>,
   pub(crate) clk_write: Option<Instant>,
+  /// Start instant of the 5 s peer-FIN grace period after a tunnel is cleanly released and our
+  /// FIN is with QUIC.
+  pub(crate) tunnel_end: Option<Instant>,
   pub(crate) write_progress_bytes: usize,
   /// Last pass in which a refused or held stream was excused because the connection moved without
   /// showing free connection credit. The `write` clock never resets a stream that may be waiting
@@ -750,6 +757,10 @@ pub(crate) struct Stream {
   pub(crate) inbound_req: Option<InboundRequest>,
   /// Whether the inbound request was `HEAD` (server: determines `BodyRule::Omit` and CL rule).
   pub(crate) req_is_head: bool,
+  /// Whether the request method is `CONNECT` (set on both client and server).
+  pub(crate) connect: bool,
+  /// Whether this stream has become a tunnel (a `2xx` to a `CONNECT`, set by the engine alone).
+  pub(crate) tunnel: bool,
   /// Decoded inbound interim/final responses awaiting `take_response` (client).
   pub(crate) inbound_resps: VecDeque<InboundResponse>,
   pub(crate) interim_received: u32,
@@ -851,6 +862,7 @@ impl Stream {
       clk_response_head: None,
       clk_body: None,
       clk_write: None,
+      tunnel_end: None,
       write_progress_bytes: 0,
       excused_at: None,
       body_late_sent: false,
@@ -858,6 +870,8 @@ impl Stream {
       trailers: None,
       inbound_req: None,
       req_is_head: false,
+      connect: false,
+      tunnel: false,
       inbound_resps: VecDeque::new(),
       interim_received: 0,
       interim_sent: 0,
@@ -930,6 +944,7 @@ impl Stream {
       .limit_for(Wait::Write)
       .unwrap_or_else(|| timeouts.write());
     let total_deadline = settings.deadline();
+    let connect = head.method() == &Method::CONNECT;
     Self {
       id: None,
       slot_index,
@@ -957,6 +972,7 @@ impl Stream {
       clk_response_head: None,
       clk_body: None,
       clk_write: None,
+      tunnel_end: None,
       write_progress_bytes: 0,
       excused_at: None,
       body_late_sent: false,
@@ -964,6 +980,8 @@ impl Stream {
       trailers: None,
       inbound_req: None,
       req_is_head: false,
+      connect,
+      tunnel: false,
       inbound_resps: VecDeque::new(),
       interim_received: 0,
       interim_sent: 0,
@@ -1038,6 +1056,11 @@ impl Stream {
       return None;
     }
     self.clk_body?.checked_add(self.limit_body?)
+  }
+
+  /// Current deadline of the post-release peer-FIN grace period on a tunnel (`5 s`).
+  pub(crate) fn tunnel_end_deadline(&self) -> Option<Instant> {
+    self.tunnel_end?.checked_add(TUNNEL_END_TIMEOUT)
   }
 
   /// Clears the body clock, one-shot latch, and any pending `BodyLate` event.
