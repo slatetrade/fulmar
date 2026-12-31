@@ -460,6 +460,21 @@ async fn omitted_writers_finish_http2() {
   }
 }
 
+/// An answer that the server has cut never looks whole. The client gets its head and then an error,
+/// or no head at all where the end of the connection overtakes what was sent before it.
+async fn assert_is_cut(sent: Result<Response, fulmar_http::SendError>, path: &str) {
+  match sent {
+    Ok(response) => {
+      let body = response.into_body().collect(1024).await;
+      assert!(body.is_err(), "{path}: a cut body looks whole");
+    }
+    Err(error) => {
+      let kind = error.error().kind();
+      assert_eq!(kind, fulmar_http::ErrorKind::Closed, "{path}");
+    }
+  }
+}
+
 #[tokio::test]
 async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
   use agnostic_net::TcpStream as _;
@@ -565,14 +580,10 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
       NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
       &H1ClientOptions::new(),
     );
-    let resp = conn
+    let sent = conn
       .send_request(Request::get(&format!("http://127.0.0.1:{}{path}", addr.port())).unwrap())
-      .await
-      .unwrap();
-    assert!(
-      resp.into_body().collect(1024).await.is_err(),
-      "{path}: truncated body must fail on client"
-    );
+      .await;
+    assert_is_cut(sent, path).await;
   }
 
   // Client 3: full body + trailer delivered.
@@ -607,14 +618,10 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
       NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
       &H1ClientOptions::new(),
     );
-    let resp = conn
+    let sent = conn
       .send_request(Request::get(&format!("http://127.0.0.1:{}{path}", addr.port())).unwrap())
-      .await
-      .unwrap();
-    assert!(
-      resp.into_body().collect(1024).await.is_err(),
-      "{path}: dropped BodyWriter must fail on client"
-    );
+      .await;
+    assert_is_cut(sent, path).await;
   }
 
   srv.await.unwrap();
