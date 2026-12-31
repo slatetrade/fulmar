@@ -36,6 +36,7 @@ use quinn_proto::{
   transport_parameters::TransportParameters,
 };
 use std::{
+  borrow::Cow,
   collections::VecDeque,
   sync::{Arc, Mutex, PoisonError},
 };
@@ -730,11 +731,16 @@ impl crypto::Session for Session {
     if let Some(code) = self.failed {
       return Err(code.into());
     }
-    let Some(mut bytes) = self.conn.as_ref().and_then(Conn::peer_parameters) else {
+    let Some(bytes) = self.conn.as_ref().and_then(Conn::peer_parameters) else {
       return Ok(None);
     };
+    let bytes = if self.side.is_client() && self.is_handshaking() {
+      Cow::Owned(without_greasing(bytes))
+    } else {
+      Cow::Borrowed(bytes)
+    };
     // The side is that of the reader: a server refuses what only a server may send.
-    match TransportParameters::read(self.side, &mut bytes) {
+    match TransportParameters::read(self.side, &mut &*bytes) {
       Ok(params) => Ok(Some(params)),
       Err(error) => {
         fulmar_trace::debug!(error = %error, "bad transport parameters");
@@ -1000,6 +1006,28 @@ fn idle_timeout(mut parameters: &[u8]) -> Option<Duration> {
     parameters = rest;
   }
   None
+}
+
+/// What a client remembers of a server's `parameters`, without `grease_quic_bit`.
+///
+/// Before the server's own have come a client may clear the QUIC bit only if it has a token of that
+/// server (RFC 9287 section 3.1). quinn-proto 0.11.19 clears it in half of its first packets as
+/// soon as it finds the parameter here, and a server that keeps to the RFC drops those.
+fn without_greasing(mut parameters: &[u8]) -> Vec<u8> {
+  const GREASE_QUIC_BIT: u64 = 0x2ab2;
+
+  let mut kept = Vec::with_capacity(parameters.len());
+  while let Some((id, value, rest)) = parameter(parameters) {
+    if (id != GREASE_QUIC_BIT || !value.is_empty())
+      && let Some(one) = parameters.strip_suffix(rest)
+    {
+      kept.extend_from_slice(one);
+    }
+    parameters = rest;
+  }
+  // Nothing, or what quinn-proto cannot read either.
+  kept.extend_from_slice(parameters);
+  kept
 }
 
 /// The identifier of the first of `parameters`, its value, and what comes behind it.

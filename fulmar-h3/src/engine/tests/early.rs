@@ -1362,6 +1362,25 @@ fn numbers_begin_again() {
 // 7. an_attempt_that_ends
 // ============================================================================
 
+/// A client that knows a server from a connection before must not clear the QUIC bit before that
+/// has said again that it may (RFC 9287 section 3.1). A strict server would drop such a packet, and
+/// the client would lose a second.
+#[test]
+fn the_quic_bit_is_set() {
+  let mut place = Place::new();
+  let mut server = place.server(EarlyData::SafeOnly);
+  for _ in 0..20 {
+    place.get_tickets(&mut server);
+    let (mut client, conn, _) = place.dial();
+    start(&mut client, conn, place.now, ("GET", 1), marked());
+    let flight = client.say(place.now);
+    assert!(client.takes_early(conn) && !flight.is_empty());
+    for (_, datagram) in &flight {
+      assert_ne!(datagram[0] & 0x40, 0, "{:#04x}", datagram[0]);
+    }
+  }
+}
+
 /// The attempt ends before its handshake does. What has left may have been done. What has not left
 /// has not.
 #[test]

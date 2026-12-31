@@ -1000,6 +1000,31 @@ fn contract_s4(provider: &CryptoProvider) {
   let params = session.transport_parameters().unwrap().unwrap();
   assert_eq!(params, parameters(PARAMETERS));
 
+  // But for `grease_quic_bit`, which counts when the server itself has said it.
+  const GREASE: &[u8] = &[0x6a, 0xb2, 0x00];
+  let configs = Configs::with_early_data(provider);
+  let said = [PARAMETERS, GREASE].concat();
+  let mut client = client_of(&configs);
+  shake(&mut client, &mut server_with(&configs, &said)).unwrap();
+  let params = client.session.transport_parameters().unwrap().unwrap();
+  assert_eq!(params, parameters(&said));
+  assert_ne!(params, parameters(PARAMETERS));
+  let params = client_of(&configs).session.transport_parameters();
+  assert_eq!(params.unwrap().unwrap(), parameters(PARAMETERS));
+
+  // First, last, alone and twice, and one that has a value and so cannot be read.
+  let bad = &[0x6a, 0xb2, 0x01, 0x00][..];
+  for (parts, kept) in [
+    (&[GREASE, PARAMETERS][..], PARAMETERS),
+    (&[PARAMETERS, GREASE], PARAMETERS),
+    (&[GREASE, GREASE], &[]),
+    (&[], &[]),
+    (&[bad], bad),
+    (&[GREASE, &PARAMETERS[..4]], &PARAMETERS[..4]),
+  ] {
+    assert_eq!(without_greasing(&parts.concat()), kept, "{parts:x?}");
+  }
+
   // A ticket from a server whose parameters cannot be read gives no early data.
   let configs = Configs::with_early_data(provider);
   let mut server = server_with(&configs, &[0x04, 0x04, 0x80]);
