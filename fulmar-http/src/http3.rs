@@ -40,6 +40,7 @@ type AcquirePermit = Box<dyn Fn() -> Option<__PoolPermit> + Send + Sync>;
 pub(crate) struct Found {
   pub(crate) alt_used: Option<Box<str>>,
   answered: AtomicBool,
+  pub(crate) port: u16,
   pub(crate) network: u32,
 }
 
@@ -61,6 +62,7 @@ impl Found {
     Arc::new(Self {
       alt_used,
       answered: AtomicBool::new(false),
+      port: target.port,
       network: target.network,
     })
   }
@@ -94,9 +96,12 @@ impl Beside {
 impl Drop for Beside {
   fn drop(&mut self) {
     if self.armed && !self.found.is_answered() && !self.connection.is_open() {
-      self
-        .known
-        .failed(&self.origin, (self.now)(), self.found.network);
+      self.known.failed(
+        &self.origin,
+        (self.now)(),
+        self.found.network,
+        self.found.port,
+      );
     }
   }
 }
@@ -264,7 +269,7 @@ impl Http3 {
       }
       Err(error) if counts(quic.heard(), &error) => {
         drop(permit);
-        self.known.failed(&to, now, target.network);
+        self.known.failed(&to, now, target.network, target.port);
       }
       Err(_) => {
         drop(permit);

@@ -253,13 +253,13 @@ fn broken_for_longer_each_time() {
       &fields(&[("alt-svc", r#"h3=":8443"; ma=604800"#)]),
       now,
     );
-    known.failed(&to, now, net);
+    known.failed(&to, now, net, 8443);
     assert!(known.place(&to, now).is_none(), "step {idx}");
     assert_eq!(known.highest(&to, now), Version::H2, "step {idx}");
 
     // Ten failures while already broken count once and do not extend backoff.
     for extra in 1..=10u64 {
-      known.failed(&to, now + secs(extra), net);
+      known.failed(&to, now + secs(extra), net, 8443);
     }
 
     // Naming a new port while broken changes nothing until the backoff expires.
@@ -286,8 +286,9 @@ fn broken_for_longer_each_time() {
   }
 
   // A real answer resets backoff to 300 s.
+  let current_port = known.place(&to, now).unwrap().port;
   known.worked(&to, net);
-  known.failed(&to, now, net);
+  known.failed(&to, now, net, current_port);
   assert!(known.place(&to, now + secs(299)).is_none());
   assert!(known.place(&to, now + secs(300)).is_some());
 
@@ -297,15 +298,44 @@ fn broken_for_longer_each_time() {
     &fields(&[("alt-svc", r#"h3=":8443"; ma=604800; persist=1"#)]),
     now,
   );
-  known.failed(&to, now, net);
+  known.failed(&to, now, net, 8443);
   assert!(known.place(&to, now).is_none());
   known.network_changed();
   assert_eq!(known.place(&to, now).map(|t| t.port), Some(8443));
   assert_eq!(known.highest(&to, now), Version::H3);
 
   // A failure from the old network generation teaches nothing behind network_changed.
-  known.failed(&to, now, net);
+  known.failed(&to, now, net, 8443);
   assert_eq!(known.place(&to, now).map(|t| t.port), Some(8443));
+
+  // A failure or refusal from an old port does not block a newly advertised port.
+  let fresh = origin("https://port-move.example");
+  let net2 = known.network();
+  known.learn(
+    &fresh,
+    &fields(&[("alt-svc", r#"h3=":8443"; ma=604800"#)]),
+    now,
+  );
+  known.learn(
+    &fresh,
+    &fields(&[("alt-svc", r#"h3=":9443"; ma=604800"#)]),
+    now + secs(1),
+  );
+  known.failed(&fresh, now + secs(2), net2, 8443);
+  assert_eq!(
+    known.place(&fresh, now + secs(2)).map(|t| t.port),
+    Some(9443),
+    "failure of stale port 8443 must not block port 9443"
+  );
+  known.refused(&fresh, now + secs(2), 8443, true);
+  assert_eq!(
+    known.place(&fresh, now + secs(2)).map(|t| t.port),
+    Some(9443),
+    "refusal of stale port 8443 must not clear or block port 9443"
+  );
+  // Failure of the current port 9443 DOES block it.
+  known.failed(&fresh, now + secs(3), net2, 9443);
+  assert!(known.place(&fresh, now + secs(3)).is_none());
 }
 
 #[test]
@@ -323,7 +353,7 @@ fn the_servers_own_word() {
   assert_eq!(known.place(&to, t0).map(|t| t.port), Some(8443));
 
   // Server refuses HTTP/3 (OtherVersion): 2 days at once, keeps place.
-  known.refused(&to, t0, false);
+  known.refused(&to, t0, 8443, false);
   assert!(known.place(&to, t0).is_none());
   assert_eq!(known.highest(&to, t0), Version::H2);
 
@@ -347,7 +377,7 @@ fn the_servers_own_word() {
 
   // A 421 on a learned alternative removes the learned place (RFC 7838 §6) AND refuses for 2 days,
   // so it does NOT come back after 2 days unless re-advertised.
-  known.refused(&to, t0 + secs(two_days), true);
+  known.refused(&to, t0 + secs(two_days), 9443, true);
   assert!(known.place(&to, t0 + secs(two_days)).is_none());
   assert_eq!(known.highest(&to, t0 + secs(two_days)), Version::H2);
   assert!(
@@ -359,7 +389,7 @@ fn the_servers_own_word() {
   // A 421 on a pinned origin keeps its pinned place behind the 2-day refusal.
   let pinned = origin("https://pinned-421.example");
   let known_pinned = Known::new(vec![pinned.clone()]);
-  known_pinned.refused(&pinned, t0, true);
+  known_pinned.refused(&pinned, t0, 443, true);
   assert!(
     known_pinned
       .place(&pinned, t0 + secs(two_days - 1))
@@ -375,7 +405,7 @@ fn the_servers_own_word() {
   // An entry that has gone (evicted) is made again by `refused`.
   let gone = origin("https://gone.example");
   assert!(!known.has_entry(&gone));
-  known.refused(&gone, t0, false);
+  known.refused(&gone, t0, 8443, false);
   assert!(known.has_entry(&gone));
   assert_eq!(known.highest(&gone, t0), Version::H2);
   known.learn(

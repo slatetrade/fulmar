@@ -259,7 +259,7 @@ impl Known {
     }
   }
 
-  pub(crate) fn failed(&self, to: &Origin, now: Instant, network: u32) {
+  pub(crate) fn failed(&self, to: &Origin, now: Instant, network: u32, port: u16) {
     let mut entries = self.lock();
     if entries.network != network {
       return;
@@ -267,6 +267,9 @@ impl Known {
     let Some(entry) = entries.get_mut(to) else {
       return;
     };
+    if matches!(entry.place, Some(Place { port: p, said: Some(_) }) if p != port) {
+      return;
+    }
     if entry.broken_until.is_some_and(|u| now < u) {
       return;
     }
@@ -278,11 +281,14 @@ impl Known {
     entry.broken_until = now.checked_add(Duration::from_secs(secs));
   }
 
-  pub(crate) fn refused(&self, to: &Origin, now: Instant, clear_place: bool) {
+  pub(crate) fn refused(&self, to: &Origin, now: Instant, port: u16, clear_place: bool) {
     let mut entries = self.lock();
     let until = now.checked_add(Duration::from_secs(TWO_DAYS));
     match entries.get_mut(to) {
       Some(entry) => {
+        if matches!(entry.place, Some(Place { port: p, said: Some(_) }) if p != port) {
+          return;
+        }
         if clear_place && matches!(entry.place, Some(Place { said: Some(_), .. })) {
           entry.place = None;
         }

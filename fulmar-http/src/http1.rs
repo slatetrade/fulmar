@@ -428,9 +428,12 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
         };
         match other {
           Other::Nothing => {}
-          Other::Failed => h3
-            .known
-            .failed(&to, LazyTimer::<N::Runtime>::now(), target.network),
+          Other::Failed => h3.known.failed(
+            &to,
+            LazyTimer::<N::Runtime>::now(),
+            target.network,
+            target.port,
+          ),
           Other::UnderWay(quic) => {
             N::Runtime::spawn_detach(h3.late::<N::Runtime>(quic, to, target, permit));
           }
@@ -599,7 +602,7 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
         Ended::AsIt
       }
       Ok(_) if b.found.alt_used.is_some() => {
-        b.known.refused(to, now, true);
+        b.known.refused(to, now, b.found.port, true);
         if b.found.is_answered() {
           Ended::AsIt
         } else {
@@ -607,11 +610,11 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
         }
       }
       Err(e) if e.error().kind() == ErrorKind::OtherVersion => {
-        b.known.refused(to, now, false);
+        b.known.refused(to, now, b.found.port, false);
         Ended::AsIt
       }
       Err(_) if !b.found.is_answered() && !b.connection.is_open() => {
-        b.known.failed(to, now, b.found.network);
+        b.known.failed(to, now, b.found.network, b.found.port);
         Ended::Lost
       }
       _ => Ended::AsIt,
