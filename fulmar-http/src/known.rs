@@ -217,11 +217,15 @@ impl Known {
 
   pub(crate) fn lookup(&self, to: &Origin, now: Instant, beside: bool) -> Option<Target> {
     let mut entries = self.lock();
-    let network = entries.network;
-    let used = entries.clock.saturating_add(1);
-    let entry = entries.map.get_mut(to)?;
-    entries.clock = used;
-    entry.used = used;
+    let Entries {
+      map,
+      clock,
+      network,
+      ..
+    } = &mut *entries;
+    let entry = map.get_mut(to)?;
+    *clock = clock.saturating_add(1);
+    entry.used = *clock;
     if entry.is_blocked(now)
       || (beside
         && entry
@@ -237,7 +241,7 @@ impl Known {
     Some(Target {
       port: place.port,
       is_alternative: place.said.is_some(),
-      network,
+      network: *network,
     })
   }
 
