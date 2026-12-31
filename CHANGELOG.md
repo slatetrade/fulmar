@@ -34,6 +34,11 @@
 
 - `Dialer::dial_names`, `blocking::Dialer::dial_names`, `TlsClient::connect_names`, and `TlsServer::from_config_names` for offering and accepting arbitrary ALPN protocol names alongside or instead of HTTP's (`h2`, `http/1.1`), with validation of 1–255 octet names within `fulmar_tls::MAX_ALPN_BYTES` and deduplication.
 - `TlsInfo::protocol` (and `TlsInfo::with_protocol`) reporting the negotiated ALPN protocol name for HTTP and non-HTTP protocols alike without extra heap allocation for HTTP's names.
+## `fulmar-reactor` — clean TLS close when peer closes TCP first
+
+### Fixed
+
+- **Post-handshake transport shutdown errors:** once the WebSocket closing handshake has completed, `poll_close` errors indicating the peer already closed the socket (`ConnectionReset`, `BrokenPipe`, and `ConnectionAborted`, alongside `NotConnected`) are treated as a clean close instead of failing `WebSocket::close` over TLS. Reset errors before the closing handshake finishes and all other shutdown errors continue to surface.
 
 ## `fulmar-h2` — tunnel timeouts, expect-continue, omit drain bound, and hub publication
 
