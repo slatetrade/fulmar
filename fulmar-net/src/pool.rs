@@ -157,6 +157,18 @@ impl<R: RuntimeLite, P: Protocol> ClientPool<R, P> {
     self.core.offer(to, connection);
   }
 
+  /// Acquires one connection permit without blocking, for a background dial beside a request.
+  #[doc(hidden)]
+  pub fn __try_acquire_permit(&self) -> Option<PoolPermit> {
+    self.core.try_acquire_permit().map(PoolPermit)
+  }
+
+  /// Offers a shared connection together with a permit acquired from [`Self::__try_acquire_permit`].
+  #[doc(hidden)]
+  pub fn __offer_with_permit(&self, to: &Origin, connection: P::Shared, permit: PoolPermit) {
+    self.core.offer_with_permit(to, connection, permit.0);
+  }
+
   /// Creates a weak handle to this pool for callers that may call [`offer`](Self::offer) later
   /// without keeping the pool alive.
   pub fn downgrade(&self) -> WeakClientPool<R, P> {
@@ -187,6 +199,16 @@ impl<R: RuntimeLite, P: Protocol> fmt::Debug for ClientPool<R, P> {
       .field("draining", &stats.draining())
       .field("waiting", &stats.waiting())
       .finish()
+  }
+}
+
+/// Connection permit held across a background dial and handed on with the established connection.
+#[doc(hidden)]
+pub struct PoolPermit(Permit);
+
+impl fmt::Debug for PoolPermit {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("PoolPermit").finish_non_exhaustive()
   }
 }
 

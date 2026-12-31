@@ -4007,3 +4007,41 @@ async fn a_421_returns_421_when_retry_has_no_permit() {
     assert_eq!(world.book.versions(n2), [Version::H3]);
   }
 }
+
+/// A background dial beside a request acquires a pool permit before binding a UDP socket; when
+/// `max_connections = 1` is already held by the HTTP/2 connection, zero UDP packets are sent and
+/// requests continue over TCP.
+#[tokio::test]
+async fn beside_dial_requires_free_pool_permit() {
+  let world = World::new(Setup {
+    alt_port: true,
+    advertise_alt_svc: true,
+    ..Setup::default()
+  });
+  let pool = PoolLimits::default()
+    .with_max_connections(1)
+    .with_max_idle_per_origin(1);
+  let client = ClientHandle::new(world.alt_svc_options().with_pool(pool)).unwrap();
+
+  // Request 1 establishes the single permitted HTTP/2 connection and learns Alt-Svc.
+  let n1 = world.number();
+  assert_eq!(
+    hear(n1, client.send_request(world.get(n1)).await).await,
+    answer(200, Version::H2)
+  );
+  // Requests 2..5 run on the existing HTTP/2 connection while `max_connections = 1` has no free
+  // permit: no background UDP dial is started.
+  for _ in 0..4 {
+    let n = world.number();
+    assert_eq!(
+      hear(n, client.send_request(world.get(n)).await).await,
+      answer(200, Version::H2)
+    );
+  }
+  sleep(ms(150)).await;
+  assert_eq!(
+    world.path.arrived(),
+    0,
+    "no UDP packet may be sent when no pool permit is free for a beside dial"
+  );
+}

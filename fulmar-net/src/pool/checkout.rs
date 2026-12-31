@@ -101,6 +101,11 @@ impl<T: Tasks, P: Protocol> PoolCore<T, P> {
     }
   }
 
+  /// Acquires one permit from the pool's global connection limit without blocking.
+  pub(super) fn try_acquire_permit(&self) -> Option<Permit> {
+    self.inner.permits.try_acquire()
+  }
+
   /// Offers a connection established beside the pool.
   ///
   /// Exclusive connections and shared connections that have no permit or are surplus are closed.
@@ -113,6 +118,16 @@ impl<T: Tasks, P: Protocol> PoolCore<T, P> {
       drop(handle);
       return;
     };
+    self.offer_with_permit(to, handle, permit);
+  }
+
+  /// Offers a shared connection together with a permit already acquired from this pool.
+  pub(super) fn offer_with_permit(&self, to: &Origin, handle: P::Shared, permit: Permit) {
+    if !Arc::ptr_eq(&permit.permits, &self.inner.permits) {
+      drop(handle);
+      drop(permit);
+      return;
+    }
     let now = T::now();
     let born_epoch = self.inner.next_shared_epoch();
     let mark = Mark::new_set(Arc::clone(&self.inner.janitor));

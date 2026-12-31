@@ -271,12 +271,20 @@ pub(crate) fn offer_late_to<N: Net, D: Connector<N>>(pool: &ClientPool<N::Runtim
   let Some(h3) = &pool.protocol().h3 else {
     return;
   };
-  let pool = pool.downgrade();
-  h3.offer_to(move |to, connection, found| {
-    if let Some(pool) = pool.upgrade() {
-      pool.offer(to, Established::Shared(SharedClient::H3(connection, found)));
-    }
-  });
+  let offer_pool = pool.downgrade();
+  let permit_pool = pool.downgrade();
+  h3.offer_to(
+    move |to, connection, found, permit| {
+      if let Some(pool) = offer_pool.upgrade() {
+        let shared = SharedClient::H3(connection, found);
+        match permit {
+          Some(permit) => pool.__offer_with_permit(to, shared, permit),
+          None => pool.offer(to, Established::Shared(shared)),
+        }
+      }
+    },
+    move || permit_pool.upgrade()?.__try_acquire_permit(),
+  );
 }
 
 #[cfg(not(feature = "h2"))]
@@ -394,7 +402,7 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     if at_most == Version::H3
       && let Some(h3) = self.h3_to(to)
-      && let Some((quic, has_start, target)) = h3.dial::<N::Runtime>(to, false)
+      && let Some((quic, has_start, target, permit)) = h3.dial::<N::Runtime>(to, false)
     {
       let mut race = Race::<N::Runtime, _, _, _>::new(quic, move || tcp);
       if !has_start {
@@ -424,7 +432,7 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
             .known
             .failed(&to, LazyTimer::<N::Runtime>::now(), target.network),
           Other::UnderWay(quic) => {
-            N::Runtime::spawn_detach(h3.late::<N::Runtime>(quic, to, target));
+            N::Runtime::spawn_detach(h3.late::<N::Runtime>(quic, to, target, permit));
           }
         }
         Ok(connection)
@@ -554,9 +562,9 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
     }
     if first_try
       && let Some(h3) = self.h3_to(to)
-      && let Some((quic, _, target)) = h3.dial::<N::Runtime>(to, true)
+      && let Some((quic, _, target, permit)) = h3.dial::<N::Runtime>(to, true)
     {
-      N::Runtime::spawn_detach(Arc::clone(h3).late::<N::Runtime>(quic, to.clone(), target));
+      N::Runtime::spawn_detach(Arc::clone(h3).late::<N::Runtime>(quic, to.clone(), target, permit));
     }
     None
   }

@@ -52,6 +52,8 @@ pub use fulmar_proto::{
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
 pub use fulmar_tls::rustls;
 pub use options::{AcceptorOptions, DialOptions, Family, Keepalive, TcpOptions};
+#[doc(hidden)]
+pub use pool::PoolPermit as __PoolPermit;
 pub use pool::{ClientPool, Home, Lease, WeakClientPool};
 pub use protocol::{Change, Established, Exclusive, Parking, Protocol, SharedConnection};
 pub use proxy::{Forward, ProxyOptions};

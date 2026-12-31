@@ -8,7 +8,7 @@ use crate::{
 use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
 use fulmar_h3::{ClientConnection, ClientOptions, Dialing, H3, Udp};
-use fulmar_net::{DialOptions, LazyTimer};
+use fulmar_net::{__PoolPermit, DialOptions, LazyTimer};
 use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, pool::Shared as _};
 use std::{
   any::TypeId,
@@ -29,8 +29,12 @@ const LATE: Duration = Duration::from_secs(10);
 /// A dial over HTTP/3 that has an entry in [`Attempts`].
 type Attempted = Pin<Box<dyn QuicDial<ClientConnection>>>;
 
-/// Gives a connection to the pool for which nobody has asked.
-type Offer = Box<dyn Fn(&Origin, ClientConnection, Arc<Found>) + Send + Sync>;
+/// Gives a connection to the pool for which nobody has asked, optionally handing on a pre-acquired
+/// pool permit.
+type Offer = Box<dyn Fn(&Origin, ClientConnection, Arc<Found>, Option<__PoolPermit>) + Send + Sync>;
+
+/// Acquires a non-blocking connection permit from the pool before starting a background dial.
+type AcquirePermit = Box<dyn Fn() -> Option<__PoolPermit> + Send + Sync>;
 
 /// Per-connection HTTP/3 provenance kept beside `SharedClient::H3`.
 pub(crate) struct Found {
@@ -110,6 +114,8 @@ pub(crate) struct Http3 {
   late: Duration,
   /// Where a late connection goes. Set once, when the pool is there.
   offer: OnceLock<Offer>,
+  /// Acquires a pool connection permit before starting a background dial. Set once with `offer`.
+  acquire_permit: OnceLock<AcquirePermit>,
 }
 
 impl Http3 {
@@ -144,6 +150,7 @@ impl Http3 {
       discover,
       late: dial.timeouts().connect().unwrap_or(LATE),
       offer: OnceLock::new(),
+      acquire_permit: OnceLock::new(),
     })))
   }
 
@@ -161,33 +168,51 @@ impl Http3 {
       discover: false,
       late: connect.unwrap_or(LATE),
       offer: OnceLock::new(),
+      acquire_permit: OnceLock::new(),
     }
   }
 
-  /// Sets where a late connection goes.
+  /// Sets where a late connection goes and how background dials reserve a pool permit.
   pub(crate) fn offer_to(
     &self,
-    offer: impl Fn(&Origin, ClientConnection, Arc<Found>) + Send + Sync + 'static,
+    offer: impl Fn(&Origin, ClientConnection, Arc<Found>, Option<__PoolPermit>) + Send + Sync + 'static,
+    acquire_permit: impl Fn() -> Option<__PoolPermit> + Send + Sync + 'static,
   ) {
     let _ = self.offer.set(Box::new(offer));
+    let _ = self.acquire_permit.set(Box::new(acquire_permit));
   }
 
   /// Begins a dial to an https origin that no proxy stands before, and says whether HTTP/3 has a
-  /// start. `None` if HTTP/3 is not to be tried there, or is being tried.
+  /// start. `None` if HTTP/3 is not to be tried there, is being tried, or (for a background dial
+  /// beside a request) no pool permit is free.
   pub(crate) fn dial<R: RuntimeLite>(
     &self,
     to: &Origin,
     beside: bool,
-  ) -> Option<(Attempted, bool, Target)> {
+  ) -> Option<(Attempted, bool, Target, Option<__PoolPermit>)> {
     let now = LazyTimer::<R>::now();
     let target = self.known.lookup(to, now, beside)?;
+    let permit = if beside {
+      if let Some(acquire) = self.acquire_permit.get() {
+        Some(acquire()?)
+      } else {
+        None
+      }
+    } else {
+      None
+    };
     let attempt = self.attempts.begin(to, Arc::clone(&self.known))?;
     let has_start = self.known.has_start(to);
     if beside {
       self.known.note_tried(to, now, target.network);
     }
     let dial = self.dialer.dial(to, target.port);
-    Some((Box::pin(WithAttempt { dial, attempt }), has_start, target))
+    Some((
+      Box::pin(WithAttempt { dial, attempt }),
+      has_start,
+      target,
+      permit,
+    ))
   }
 
   #[cfg(test)]
@@ -204,13 +229,14 @@ impl Http3 {
     self.known.network_changed();
   }
 
-  /// Goes on with a dial when TCP was first. It has no request, and nobody waits for it. So it has a
-  /// clock of its own, or it could stay for ever.
+  /// Goes on with a dial when TCP was first or beside a request. It has no request, and nobody
+  /// waits for it. So it has a clock of its own, or it could stay for ever.
   pub(crate) async fn late<R: RuntimeLite>(
     self: Arc<Self>,
     mut quic: Attempted,
     to: Origin,
     target: Target,
+    permit: Option<__PoolPermit>,
   ) {
     let until = LazyTimer::<R>::now().checked_add(self.late);
     let mut timer = LazyTimer::<R>::new();
@@ -229,16 +255,20 @@ impl Http3 {
     match end {
       Ok(connection) if !self.known.still_same_place(&to, now, target) => {
         drop(connection);
+        drop(permit);
       }
       Ok(connection) => {
         if let Some(offer) = self.offer.get() {
-          offer(&to, connection, Found::new(&to, target));
+          offer(&to, connection, Found::new(&to, target), permit);
         }
       }
       Err(error) if counts(quic.heard(), &error) => {
+        drop(permit);
         self.known.failed(&to, now, target.network);
       }
-      Err(_) => {}
+      Err(_) => {
+        drop(permit);
+      }
     }
     // The attempt ends behind that, so that nobody begins another one in between.
     drop(quic);
