@@ -355,7 +355,13 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
     parse_content_length(req_head.fields().get("content-length"))
   };
 
-  let mut port = Port::new_server(state.max_body, expects, content_length, state.body_limit);
+  let mut port = Port::new_server(
+    state.max_body,
+    expects,
+    is_connect,
+    content_length,
+    state.body_limit,
+  );
   let (body, responder) = if is_connect {
     let cell = InboundCell::<S>::new(state.body_buffer, hub.clock);
     let datagrams = (state.datagram_buffer != 0 && is_datagram_protocol(req_head.protocol()))
@@ -504,6 +510,19 @@ pub(crate) fn respond<S: Sharing, E: ServerEngine>(
   port.role.ours = stays;
   if !stays {
     port.role.watch = None;
+  }
+  // Answering a `CONNECT` via `respond` or `start` refuses the tunnel; stop reading the peer's
+  // stream immediately so a failed or cancelled streamed refusal can still settle and release it.
+  let stop_connect = port.role.connect && !port.role.begun && port.cell.is_some();
+  if stop_connect {
+    port.arrived.clear();
+    port.end = None;
+    port.cell = None;
+    port.cell_ended = true;
+    port.reads = false;
+  }
+  if stop_connect {
+    engine.stop_reading(key);
   }
   let (resp_len, end) = match &body {
     RespondBody::Known { data, trailers } => (

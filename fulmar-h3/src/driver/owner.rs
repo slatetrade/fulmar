@@ -2971,6 +2971,13 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         if head.status().is_success() {
           let body_buffer = self.hub.config.limits().body_buffer();
           let datagram_buffer = self.hub.config.limits().datagram_buffer();
+          let mut arrived = VecDeque::new();
+          let read_res = self.engine.read_body(now, key, body_buffer, &mut arrived);
+          let initial_end = match read_res {
+            Ok(BodyRead::End) => Some(Ok(self.engine.take_trailers(key))),
+            Ok(BodyRead::More | BodyRead::Wait) => None,
+            Err(err) => Some(Err(err)),
+          };
           let inbound = InboundCell::<S>::new(body_buffer, self.hub.clock);
           let outbound = OutboundCell::<S>::new();
           let datagrams = (takes_datagrams && datagram_buffer != 0)
@@ -2985,6 +2992,8 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
                 stopped_early = true;
                 push_or_wake(lease, outbound.fail());
               }
+              port.arrived.append(&mut arrived);
+              port.end = initial_end;
               port.cell = Some(inbound.clone());
               port.reads = true;
               port.tunnel = true;
