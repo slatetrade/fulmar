@@ -445,6 +445,15 @@ jobs:
             || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
           found="$(grep -Ex 'fulmar-h2|h2-proto' <<<"$names" || true)"
           [ -z "$found" ] || { echo "::error::fulmar-http without h2 depends on" $found; exit 1; }
+      - name: fulmar-http without h3 brings neither fulmar-h3 nor quinn-proto
+        run: |
+          set -euo pipefail
+          names="$(cargo tree -p fulmar-http -e normal --no-default-features --features tokio,tls,h2 --target all \
+            --prefix none --format '{p}' | awk '{print $1}' | sort -u)"
+          grep -qx fulmar-h2 <<<"$names" \
+            || { echo "::error::the tree of fulmar-http was not read"; exit 1; }
+          found="$(grep -Ex 'fulmar-h3|h3-proto|quinn-proto' <<<"$names" || true)"
+          [ -z "$found" ] || { echo "::error::fulmar-http without h3 depends on" $found; exit 1; }
       - name: the engine of fulmar-h2 stands on no async crate and on no TLS
         run: |
           set -euo pipefail
