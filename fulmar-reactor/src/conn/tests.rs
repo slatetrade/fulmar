@@ -2635,3 +2635,116 @@ async fn the_wrapping_changes_nothing() {
     );
   }
 }
+
+#[cfg(feature = "deflate")]
+#[tokio::test]
+async fn split_write_half_compressed_sends_and_unnegotiated_errors() {
+  use websocket_proto::{connection::EncodeError, negotiation::DeflateParams};
+
+  // 1. Negotiated deflate on split `(ReadHalf, WriteHalf)`: empty, tiny, and 65 KiB text & binary
+  //    payloads round-trip concurrently, and compressed sends fail after close.
+  {
+    let negotiated = Negotiated::none().with_deflate(Some(DeflateParams::default()));
+    let (c_pipe, s_pipe) = duplex();
+    let client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      c_pipe,
+      &negotiated,
+      &ClientOptions::new(),
+    );
+    let mut server = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+      s_pipe,
+      &negotiated,
+      &AcceptOptions::new(),
+    );
+
+    let big_text = "fulmar-reactor ".repeat(4_500);
+    let big_bin = vec![0x5Au8; 65_536];
+
+    let server_task = tokio::spawn(async move {
+      while let Some(res) = server.next().await {
+        match res.unwrap() {
+          Message::Text(t) => server.send_text_compressed(&t).await.unwrap(),
+          Message::Binary(b) => server.send_binary_compressed(&b).await.unwrap(),
+        }
+      }
+      assert!(server.closed().expect("server closed").clean());
+    });
+
+    let (mut cread, mut cwrite) = client.split();
+    let (done_tx, done_rx) = futures_channel::oneshot::channel::<()>();
+    let big_text_send = big_text.clone();
+    let big_bin_send = big_bin.clone();
+    let writer = tokio::spawn(async move {
+      cwrite.send_text_compressed("").await.unwrap();
+      cwrite.send_text_compressed("a").await.unwrap();
+      cwrite.send_text_compressed(&big_text_send).await.unwrap();
+      cwrite.send_binary_compressed(b"").await.unwrap();
+      cwrite.send_binary_compressed(b"b").await.unwrap();
+      cwrite.send_binary_compressed(&big_bin_send).await.unwrap();
+      let _ = done_rx.await;
+      cwrite.close(CloseCode::Normal, "done").await.unwrap();
+      assert!(cwrite.send_text_compressed("late").await.is_err());
+      assert!(cwrite.send_binary_compressed(b"late").await.is_err());
+    });
+
+    assert_eq!(cread.next().await.unwrap().unwrap(), Message::text(""));
+    assert_eq!(cread.next().await.unwrap().unwrap(), Message::text("a"));
+    assert_eq!(
+      cread.next().await.unwrap().unwrap(),
+      Message::text(big_text)
+    );
+    assert_eq!(
+      cread.next().await.unwrap().unwrap(),
+      Message::Binary(Vec::new().into())
+    );
+    assert_eq!(
+      cread.next().await.unwrap().unwrap(),
+      Message::Binary(b"b".to_vec().into())
+    );
+    assert_eq!(
+      cread.next().await.unwrap().unwrap(),
+      Message::Binary(big_bin.into())
+    );
+    let _ = done_tx.send(());
+    assert!(cread.next().await.is_none());
+    assert!(cread.closed().expect("client closed").clean());
+    writer.await.unwrap();
+    server_task.await.unwrap();
+  }
+
+  // 2. Unnegotiated deflate (`Negotiated::none()`): both unsplit `WebSocket` and split `WriteHalf`
+  //    return `EncodeError::CompressionUnavailable` without corrupting subsequent plain sends.
+  {
+    let (mut client, server) = pair();
+    let echo = spawn_echo(server);
+
+    assert!(matches!(
+      client.send_text_compressed("no-deflate").await,
+      Err(Error::Encode(EncodeError::CompressionUnavailable))
+    ));
+    assert!(matches!(
+      client.send_binary_compressed(b"no-deflate").await,
+      Err(Error::Encode(EncodeError::CompressionUnavailable))
+    ));
+
+    let (mut cread, mut cwrite) = client.split();
+    assert!(matches!(
+      cwrite.send_text_compressed("no-deflate-split").await,
+      Err(Error::Encode(EncodeError::CompressionUnavailable))
+    ));
+    assert!(matches!(
+      cwrite.send_binary_compressed(b"no-deflate-split").await,
+      Err(Error::Encode(EncodeError::CompressionUnavailable))
+    ));
+
+    // Connection remains completely usable for ordinary messages after refusal.
+    cwrite.send_text("still-alive").await.unwrap();
+    assert_eq!(
+      cread.next().await.unwrap().unwrap(),
+      Message::text("still-alive")
+    );
+    cwrite.close(CloseCode::Normal, "ok").await.unwrap();
+    assert!(cread.next().await.is_none());
+    echo.await.unwrap();
+  }
+}
