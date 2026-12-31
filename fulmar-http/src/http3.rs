@@ -12,7 +12,7 @@ use fulmar_net::{DialOptions, LazyTimer};
 use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, pool::Shared as _};
 use std::{
   any::TypeId,
-  collections::HashMap,
+  collections::HashSet,
   future::{Future, poll_fn},
   pin::Pin,
   sync::{
@@ -181,7 +181,8 @@ impl Http3 {
   ) -> Option<(Attempted, bool, Target)> {
     let now = LazyTimer::<R>::now();
     let target = self.known.lookup(to, now, beside)?;
-    let (attempt, has_start) = self.attempts.begin(to)?;
+    let attempt = self.attempts.begin(to, Arc::clone(&self.known))?;
+    let has_start = self.known.has_start(to);
     if beside {
       self.known.note_tried(to, now, target.network);
     }
@@ -194,9 +195,13 @@ impl Http3 {
     self.known.is_blocked(to, LazyTimer::<R>::now())
   }
 
+  #[cfg(test)]
+  pub(crate) fn in_flight_attempts(&self) -> usize {
+    self.attempts.len()
+  }
+
   pub(crate) fn network_changed(&self) {
     self.known.network_changed();
-    self.attempts.clear_dropped();
   }
 
   /// Goes on with a dial when TCP was first. It has no request, and nobody waits for it. So it has a
@@ -279,61 +284,47 @@ fn dialer<N: Net>(
   Ok(None)
 }
 
-/// The origins where the last attempt has not brought a connection.
+/// Origins with a dial currently under way. Failure/drop history lives inside bounded [`Known`].
 #[derive(Clone, Default)]
-struct Attempts(Arc<Mutex<HashMap<Origin, Unended>>>);
-
-/// What became of an attempt that has not brought one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Unended {
-  UnderWay,
-  /// Its caller has given up, and the pool could not go on with the dial: on another runtime of
-  /// tokio than that of its task, or without a permit or a place for another dial. Or it has
-  /// failed. The start of HTTP/3 belongs to the origin and not to the dial: until an attempt has
-  /// brought a connection there, TCP begins at once. If each dial gave HTTP/3 a start of its own,
-  /// TCP would never be ready for callers who all give up before that.
-  Dropped,
-}
+struct Attempts(Arc<Mutex<HashSet<Origin>>>);
 
 impl Attempts {
-  /// Also says whether HTTP/3 has a start. `None` if an attempt is under way.
-  fn begin(&self, to: &Origin) -> Option<(Attempt, bool)> {
-    let last = self.lock().insert(to.clone(), Unended::UnderWay);
-    if last == Some(Unended::UnderWay) {
+  /// Marks `to` as having an in-flight dial, returning `None` if one is already under way.
+  fn begin(&self, to: &Origin, known: Arc<Known>) -> Option<Attempt> {
+    if !self.lock().insert(to.clone()) {
       return None;
     }
-    let attempt = Attempt {
+    Some(Attempt {
       attempts: self.clone(),
+      known,
       to: to.clone(),
       is_ready: false,
-    };
-    Some((attempt, last.is_none()))
+    })
   }
 
-  fn clear_dropped(&self) {
-    self.lock().retain(|_, state| *state == Unended::UnderWay);
+  #[cfg(test)]
+  fn len(&self) -> usize {
+    self.lock().len()
   }
 
-  fn lock(&self) -> MutexGuard<'_, HashMap<Origin, Unended>> {
+  fn lock(&self) -> MutexGuard<'_, HashSet<Origin>> {
     self.0.lock().unwrap_or_else(PoisonError::into_inner)
   }
 }
 
-/// An entry in [`Attempts`]. Its drop takes the origin out if the dial has brought a connection.
+/// An in-flight entry in [`Attempts`]. Dropping removes it from `Attempts` and records in
+/// [`Known`] whether the dial brought a connection.
 struct Attempt {
   attempts: Attempts,
+  known: Arc<Known>,
   to: Origin,
   is_ready: bool,
 }
 
 impl Drop for Attempt {
   fn drop(&mut self) {
-    let mut attempts = self.attempts.lock();
-    if self.is_ready {
-      attempts.remove(&self.to);
-    } else if let Some(attempt) = attempts.get_mut(&self.to) {
-      *attempt = Unended::Dropped;
-    }
+    self.known.note_attempt(&self.to, self.is_ready);
+    self.attempts.lock().remove(&self.to);
   }
 }
 

@@ -74,6 +74,8 @@ struct Entry {
   refused_until: Option<Instant>,
   /// When an attempt has last begun beside a request.
   tried: Option<Instant>,
+  /// Whether the last dial attempt to this origin ended without bringing a connection.
+  dropped: bool,
   /// For the one that goes first.
   used: u64,
 }
@@ -324,6 +326,17 @@ impl Known {
 
   /// Clears failure backoffs, beside-request throttles, and non-persistent alternatives; preserves
   /// server refusals and `with_http3_at` origins (RFC 7838 §2.2).
+  pub(crate) fn has_start(&self, to: &Origin) -> bool {
+    !self.lock().map.get(to).is_some_and(|entry| entry.dropped)
+  }
+
+  pub(crate) fn note_attempt(&self, to: &Origin, ready: bool) {
+    let mut entries = self.lock();
+    if let Some(entry) = entries.get_mut(to) {
+      entry.dropped = !ready;
+    }
+  }
+
   pub(crate) fn network_changed(&self) {
     let mut entries = self.lock();
     entries.network = entries.network.wrapping_add(1);
@@ -331,6 +344,7 @@ impl Known {
       entry.failures = 0;
       entry.broken_until = None;
       entry.tried = None;
+      entry.dropped = false;
       if matches!(entry.place, Some(Place { said: Some(ref s), .. }) if !s.persist) {
         entry.place = None;
       }

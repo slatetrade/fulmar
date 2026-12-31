@@ -576,6 +576,33 @@ async fn one_start() {
   assert!(!has_start, "the late one has failed");
 }
 
+/// Failed/dropped dials leave nothing in `Attempts` and stay bounded by `Known`'s 256-origin cap.
+#[tokio::test(start_paused = true)]
+async fn dropped_marks_stay_bounded_with_known() {
+  let quic = StuckDialer::new(End::Never);
+  let h3 = Http3::over(quic, Vec::new(), None);
+  let now = LazyTimer::<TokioRuntime>::now();
+  let mut alt = fulmar_proto::Fields::new();
+  alt.append("alt-svc", r#"h3=":8443"; ma=604800"#).unwrap();
+
+  for i in 0..400usize {
+    let to = Origin::parse(&format!("https://o-{i}.example")).unwrap();
+    h3.known.learn(&to, &alt, now);
+    let (attempt, has_start, _) = h3.dial::<TokioRuntime>(&to, false).unwrap();
+    assert!(has_start);
+    assert_eq!(h3.in_flight_attempts(), 1);
+    drop(attempt);
+    assert_eq!(h3.in_flight_attempts(), 0);
+    // Still in `Known`: next dial to the same origin starts without HTTP/3 head start.
+    let (second, has_start_2, _) = h3.dial::<TokioRuntime>(&to, false).unwrap();
+    assert!(!has_start_2);
+    drop(second);
+    assert_eq!(h3.in_flight_attempts(), 0);
+  }
+  assert_eq!(h3.in_flight_attempts(), 0);
+  assert_eq!(h3.known.len(), 256);
+}
+
 const URL: &str = "https://one.example/";
 
 type SimClient = Client<Http<TokioNet, SimConnector>>;
