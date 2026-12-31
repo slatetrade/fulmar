@@ -288,6 +288,32 @@ fn warm_cwnd_1mb(
       match ev {
         Event::Head(sk) if server.take_request(sk).is_some() => {
           sk_opt = Some(sk);
+          loop {
+            buf.clear();
+            match server.read_body_into(net.now(), sk, 64 * 1024, &mut buf) {
+              Ok(BodyRead::More) => s_rx += buf.len(),
+              Ok(BodyRead::Wait) => {
+                s_rx += buf.len();
+                break;
+              }
+              Ok(BodyRead::End) => {
+                s_rx += buf.len();
+                server
+                  .respond(
+                    net.now(),
+                    sk,
+                    &ResponseHead::new(StatusCode::OK),
+                    BodyLength::Exact(0),
+                    true,
+                  )
+                  .unwrap();
+                server.release(net.now(), sk);
+                sk_opt = None;
+                break;
+              }
+              Err(e) => panic!("warm server read error: {e}"),
+            }
+          }
         }
         Event::Readable(sk) if Some(sk) == sk_opt => loop {
           buf.clear();
@@ -309,6 +335,7 @@ fn warm_cwnd_1mb(
                 )
                 .unwrap();
               server.release(net.now(), sk);
+              sk_opt = None;
               break;
             }
             Err(e) => panic!("warm server read error: {e}"),
@@ -427,6 +454,10 @@ fn it_goes_out_when_there_is_room() {
 #[test]
 fn a_head_and_its_datagrams() {
   let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+  // Drain any post-handshake ACK packets already in flight before sending the CONNECT burst.
+  let settle_until = net.now() + Duration::from_millis(50);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, settle_until);
+
   let now = net.now();
   let ck = client
     .request(
@@ -452,8 +483,11 @@ fn a_head_and_its_datagrams() {
   let arrivals = net.advance(arrive_at);
   assert!(!arrivals.is_empty());
   for a in &arrivals {
-    assert_eq!(a.to(), sa);
-    deliver_arrival(&mut server, arrive_at, a);
+    if a.to() == sa {
+      deliver_arrival(&mut server, arrive_at, a);
+    } else {
+      deliver_arrival(&mut client, arrive_at, a);
+    }
   }
 
   let mut sk_opt = None;
@@ -1115,10 +1149,26 @@ fn datagrams_for_nobody() {
     .send(QuicBytes::from_static(&[0x40]), false)
     .unwrap();
   let evs = step_peer(&mut peer, &mut server, &mut net);
-  let closed = evs.into_iter().find_map(|ev| match ev {
+  let mut closed = evs.into_iter().find_map(|ev| match ev {
     Event::Closed(_, err) => Some(err),
     _ => None,
   });
+  let drain_limit = net.now() + Duration::from_secs(5);
+  while closed.is_none() {
+    flush(&mut server, sa, &mut net);
+    while let Some(ev) = server.poll_event() {
+      if let Event::Closed(_, err) = ev {
+        closed = Some(err);
+      }
+    }
+    if closed.is_some() {
+      break;
+    }
+    let Some(next_at) = server.poll_timeout().filter(|&t| t <= drain_limit) else {
+      break;
+    };
+    server.handle_timeout(next_at);
+  }
   let err = closed.expect("malformed datagram must end connection");
   assert_eq!(err.code(), Some(h3_proto::H3Error::DatagramError.code()));
 }
