@@ -31,7 +31,7 @@ fn an_id_that_is_stored_keeps_its_slot() {
   let (slot, _) = store.get_mut_indexed(a).unwrap();
   assert_eq!(store.insert(a, 99), Some(10));
   assert_eq!(store.len(), 2);
-  assert_eq!(store.get_at_mut(slot).copied(), Some(99));
+  assert_eq!(store.get_at_mut(slot), Some((a, &mut 99)));
   assert_eq!(store.get(b), Some(&20));
 }
 

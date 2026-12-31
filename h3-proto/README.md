@@ -78,7 +78,8 @@ has to hold, and the value itself holds the handles:
 - **Nothing that arrives whole is held.** `handle_stream` reads a field section where
   it lies in the input, and lends the pieces of a body. Of a section that comes in
   pieces the connection keeps what has arrived, not what its frame announces, and
-  gives the memory back when the section has been read.
+  gives the memory back when the section has been read. So many can be held at once as
+  `Limits::with_max_held_heads` says (16), and the next one waits.
 - **What waits to be sent** lies in one queue of at most 8 transmits of up to 2,048
   octets, whose memory grows with what waits there at once. The payload of a body never
   comes there, and a driver that sends its heads with the `_into` calls leaves only
@@ -146,10 +147,11 @@ while let Some(tx) = conn.poll_transmit() {
 //    fine. A field line that does not fit makes its section too large, and
 //    `Limits::max_field_section_bytes` octets are always enough.
 let mut scratch = [0u8; 4096]; // Huffman decode scratch
-// Drain `frames` to receive all DATA / HEADERS in this call. Every supplied
-// request-stream byte is validated regardless — dropping the iterator early still
-// checks the rest for protocol errors (a forbidden frame makes the connection
-// terminal) — but unread DATA in a call you stop draining is discarded.
+// Drain `frames` to receive all DATA / HEADERS in this call, and to learn whether a
+// head has to wait. Every supplied request-stream byte is validated regardless —
+// dropping the iterator early still checks the rest for protocol errors (a forbidden
+// frame makes the connection terminal) — but unread DATA in a call you stop draining is
+// discarded.
 let mut frames = conn.handle_stream(stream_id, bytes, &mut scratch)?;
 while let Some(frame) = frames.next()? {
     match frame {
@@ -163,8 +165,8 @@ while let Some(frame) = frames.next()? {
         _ => {}
     }
 }
-// Only with a dynamic QPACK table, or on the control stream of a server whose events
-// nobody polls, this can be fewer octets than were given: give the rest again.
+// This can be fewer octets than were given: a head waits (see "Streams that wait"), or
+// nobody polls the events of a server's control stream. Give the rest again.
 let taken = frames.taken();
 
 // 4. Once the peer's SETTINGS have arrived, send the CONNECT request. Call this
@@ -320,7 +322,7 @@ phase, so the driver-visible contract reduces to:
   connection-fatal (`Event::ConnError`, terminal), like every connection-fatal
   inbound error.
 
-### Dynamic QPACK and blocked streams
+### Dynamic QPACK
 
 Dynamic QPACK is disabled by default (`SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`,
 `SETTINGS_QPACK_BLOCKED_STREAMS = 0`). `Limits::with_qpack(table, blocked, encoder)`
@@ -334,15 +336,31 @@ enables it:
   `set-cookie`) and any field marked via `HeaderField::never_indexed` are
   always encoded as never-indexed literals and never inserted into the dynamic table.
 
-**Driver obligations for blocked streams:**
+Always continue pumping `QpackEncIn` (`0x02`), `QpackDecIn` (`0x03`), and
+`poll_transmit()` (`QpackEncOut` / `QpackDecOut`) while streams are blocked, so inserts
+and acknowledgements keep advancing.
 
-- When a request, response, or push stream blocks waiting for peer QPACK
-  encoder-stream inserts, the `handle_stream` call in which the block occurs takes
-  the octets up to the end of the field section that waits, and none behind it. Read
-  its frames until `next()` says `Ok(None)`: then `Frames::taken()` says how many
-  octets that is, and `is_stream_blocked(stream_id)` that the stream waits. The
-  driver keeps the rest. The connection holds the section alone, at most
-  `Limits::max_field_section_bytes` octets for each stream that waits.
+### Streams that wait
+
+A field section (a head, trailers, a promise) can have to wait for two things, and the
+driver treats both alike:
+
+- **for the peer's QPACK encoder stream,** if it refers to entries of the dynamic table
+  that have not come. The `handle_stream` call in which that happens takes the octets up
+  to the section's end, and none behind it.
+- **for a buffer,** if it does not lie in the input whole, or has to wait for the encoder
+  stream, and `Limits::with_max_held_heads` others are held. The call takes the header of
+  its frame, and none of the section's octets. The next one that is read gives its buffer
+  to the stream that has waited longest.
+
+**What the driver has to do:**
+
+- **Read the frames of every call until `next()` says `Ok(None)`.** Then
+  `Frames::taken()` says how many octets were taken, and `is_stream_blocked(stream_id)`
+  whether the stream waits. The driver keeps the rest. If it drops the iterator before,
+  nobody learns that a section waits for a buffer, and its stream ends: with
+  `H3_REQUEST_REJECTED` if it is the head of a request, and with `H3_REQUEST_CANCELLED`
+  if it is another section. The connection of a tunnel fails with `H3_INTERNAL_ERROR`.
 - Every subsequent `handle_stream` or `handle_stream_fin` call on that blocked
   stream returns `Err(Error::Blocked)` and takes nothing (`handle_stream`
   consumes zero bytes; `handle_stream_fin` does not record the FIN). The driver
@@ -354,9 +372,8 @@ enables it:
   with `&[]` if there are none. The head that waited comes out first. Then
   call `handle_stream_fin(stream_id)` again if the stream ended (`Ok(())`
   confirms a whole message; `Err(...)` reports a refused or incomplete end).
-- Always continue pumping `QpackEncIn` (`0x02`), `QpackDecIn` (`0x03`), and
-  `poll_transmit()` (`QpackEncOut` / `QpackDecOut`) while streams are blocked,
-  so inserts and acknowledgements keep advancing.
+- Give a head that does not come whole a time to live. It keeps its buffer, and what a
+  waiting stream has sent keeps its part of the connection's flow control.
 
 ### Server Push
 

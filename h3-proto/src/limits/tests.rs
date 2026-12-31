@@ -5,6 +5,7 @@ fn a_number_that_cannot_be_is_the_nearest_that_can() {
   let least = Limits::new()
     .with_max_field_section(0, 0)
     .with_max_streams(0)
+    .with_max_held_heads(0)
     .with_max_events(0)
     .with_max_aborts(0);
   assert_eq!(
@@ -12,10 +13,11 @@ fn a_number_that_cannot_be_is_the_nearest_that_can() {
       least.max_field_section_bytes(),
       least.max_field_section_lines(),
       least.max_streams(),
+      least.max_held_heads(),
       least.max_events(),
       least.max_aborts()
     ),
-    (1_024, 16, 1, 1, 4)
+    (1_024, 16, 1, 1, 1, 4)
   );
   let most = Limits::new()
     .with_max_field_section(usize::MAX, usize::MAX)
@@ -57,6 +59,7 @@ fn a_number_that_cannot_be_is_the_nearest_that_can() {
   );
   // RFC 9114 §6.1: "at least 100 request streams SHOULD be permitted at a time".
   assert_eq!(Limits::new().max_streams(), 100);
+  assert_eq!(Limits::new().max_held_heads(), 16);
   assert_eq!(Limits::new().max_pushes(), 0, "push is asked for");
   assert_ne!(within, Limits::new());
   assert_eq!(Limits::default(), Limits::new());

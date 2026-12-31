@@ -64,7 +64,10 @@ use crate::{
   origin::{self, OriginValidator, PeerOrigins},
   qpack::{self, SectionLimits},
   settings::Settings,
-  stream::{AdvanceError, Advanced, BodyPhase, HeadersKind, Section, Stream},
+  stream::{
+    AdvanceError, Advanced, BodyPhase, HeadersKind, Section, Stream,
+    heads::{HeadBuffer, Slot},
+  },
   validate::{self, MessageKind},
   varint,
 };
@@ -753,12 +756,17 @@ impl StreamEntry {
     self.peer_closed
   }
 
-  /// Reads nothing more of the stream, and gives back what its parser holds.
-  fn stop_reading(&mut self) {
-    self.unseen = true;
-    if let Some(fsm) = self.fsm.as_mut() {
-      fsm.release();
+  /// What the stream has of the buffers for heads.
+  const fn head_buffer(&self) -> HeadBuffer {
+    match self.fsm.as_ref() {
+      Some(fsm) => fsm.buffer(),
+      None => HeadBuffer::None,
     }
+  }
+
+  /// Whether the next field section of the stream waits for a buffer.
+  const fn waits_for_buffer(&self) -> bool {
+    matches!(self.head_buffer(), HeadBuffer::Waits { .. })
   }
 
   /// What the connection still needs to know of this entry once it is removed.
@@ -858,6 +866,8 @@ struct RequestFrames<'a, Ro: Role> {
   /// `pending_resets` channel (see [`fail_or_reset`](Self::fail_or_reset)); on the
   /// tunnel it is unused (a tunnel error fails the connection instead).
   id: StreamId,
+  /// Where the stream lies among the streams, for the line of those that wait for a buffer.
+  slot: Slot,
   /// A disjoint borrow of the connection's lifecycle phase (see the struct docs).
   phase: &'a mut Phase,
   /// A disjoint borrow of the connection's event queue (see the struct docs).
@@ -1082,6 +1092,10 @@ impl<Ro: Role> Frames<'_, Ro> {
           rf.handle_blocked(ric)?;
           return Ok(None);
         }
+        Err(AdvanceError::NoBuffer { .. }) => {
+          rf.wait_for_buffer();
+          return Ok(None);
+        }
         Err(AdvanceError::TooLarge { leading: true }) if rf.reports_a_large_head() => {
           rf.give_up_head()?;
           return Ok(Some(Frame::HeadersTooLarge));
@@ -1229,20 +1243,28 @@ impl<Ro: Role> Frames<'_, Ro> {
   /// How many octets of the input this [`handle_stream`](Connection::handle_stream) call
   /// has taken, once [`next`](Self::next) has said `Ok(None)`.
   ///
-  /// All of them, but for two cases. What is not taken has had no effect and is not kept:
+  /// All of them, but for three cases. What is not taken has had no effect and is not kept:
   /// the driver gives it again, in front of what comes behind it.
   ///
   /// - **A field section waits** for the peer's QPACK encoder stream (RFC 9204 §2.1.2).
-  ///   The octets up to its end are taken, and
-  ///   [`is_stream_blocked`](Connection::is_stream_blocked) says yes. The stream goes on
-  ///   after [`Event::StreamUnblocked`], with a call that has what was left, or nothing;
-  ///   the head that waited comes out first.
+  ///   The octets up to its end are taken.
+  /// - **A field section waits for a buffer** ([`Limits::with_max_held_heads`]), since it
+  ///   has not come whole, or has to wait for the encoder stream. The octets in front of it
+  ///   are taken, and the header of its frame.
+  ///
+  ///   In both cases [`is_stream_blocked`](Connection::is_stream_blocked) says yes. The
+  ///   stream goes on after [`Event::StreamUnblocked`], with a call that has what was left,
+  ///   or nothing; the section that waited comes out first.
   /// - **An event would find no place** ([`Limits::with_max_events`]), on the peer's
   ///   control stream. What lies in front of its frame is taken. The stream goes on as soon
   ///   as [`poll_event`](Connection::poll_event) has made a place, without a further sign.
   ///
-  /// Only a driver that calls [`next`](Self::next) to the end learns of the first case. One
-  /// that drops the iterator before cannot, so it must not ask for a dynamic table
+  /// **So every driver has to call [`next`](Self::next) to the end.** One that drops the
+  /// iterator before does not learn that a field section waits. One that waits for a buffer
+  /// then ends its stream, with [`H3Error::RequestRejected`] if it is a request and with
+  /// [`H3Error::RequestCancelled`] if not, and a [`Tunnel`] connection fails with
+  /// [`H3Error::InternalError`]. Octets behind one that waits for the encoder stream are
+  /// lost, so such a driver must not ask for a dynamic table either
   /// ([`Limits::with_qpack`]).
   pub fn taken(&self) -> usize {
     self
@@ -1468,6 +1490,13 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
     Ok(())
   }
 
+  /// The next field section of the stream waits for a buffer, and all from its first octet
+  /// on stays with the driver.
+  fn wait_for_buffer(&mut self) {
+    self.over = true;
+    self.items.wait(self.slot);
+  }
+
   /// Yields a [`HeaderSet`] from either the octets of the section or the
   /// dynamically decoded QPACK lines buffer.
   fn decode_source(&mut self, src: SectionSource) -> Result<HeaderSet<'_>, H3Error> {
@@ -1588,6 +1617,8 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
   /// (RFC 9114 §7.2.5 / §4.4: `FrameUnexpected` on a server, push stream, or
   /// established CONNECT tunnel; `IdError` on a client with server push disabled),
   /// and malformed wire framing or peer QPACK decoding violations stay connection-fatal.
+  /// A field section that finds no buffer comes here only from a drain, where nobody can be
+  /// told that it has to wait.
   fn route_advance_error(&mut self, error: AdvanceError) -> H3Error {
     let h3 = match error {
       AdvanceError::Protocol(e) => e,
@@ -1601,6 +1632,13 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
       AdvanceError::TooLarge { .. } => H3Error::ExcessiveLoad,
       AdvanceError::InvalidFieldName => H3Error::MessageError,
       AdvanceError::Blocked(_) => H3Error::QpackDecompressionFailed,
+      // Of a request nothing was handed out, so the client may send it again (RFC 9114
+      // §4.1.1). Only a server may say so.
+      AdvanceError::NoBuffer { leading } => match (self.is_tunnel, leading && !Ro::IS_CLIENT) {
+        (true, _) => H3Error::InternalError,
+        (false, true) => H3Error::RequestRejected,
+        (false, false) => H3Error::RequestCancelled,
+      },
     };
     self.fail_or_reset(h3);
     h3
@@ -1989,6 +2027,10 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
   /// stops at the first error after calling [`Phase::fail_into`] (idempotent). It is
   /// the body [`Drop`] calls so the drain logic owns the `&mut` borrows directly
   /// rather than fighting the borrow checker across the drop glue.
+  ///
+  /// The driver does not learn here how many octets were taken. So a field section that
+  /// would have to wait for a buffer, in front of its first octet, ends its stream
+  /// ([`route_advance_error`](Self::route_advance_error)).
   fn drain_for_errors(&mut self) {
     // Already in the truly-terminal Failed state: the FSM error already routed
     // through `fail_into` (either eagerly by `Frames::next` or by an earlier drain),
@@ -3928,7 +3970,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       settings_peer: None,
       section_limits: limits.section(),
       max_pushes: limits.max_pushes(),
-      streams: Streams::new(limits.max_streams()),
+      streams: Streams::new(limits.max_streams(), limits.max_held_heads()),
       tunnel_id: None,
       roles: [None; ROLE_COUNT],
       ctrl: ControlState::new(),
@@ -4658,7 +4700,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// Pops the next guaranteed-delivery `Event::StreamUnblocked`,
   /// discarding stale notifications for streams that have already been replayed,
   /// cancelled, or retired.
-  fn pop_qpack_unblocked_event(&mut self) -> Option<Event> {
+  fn pop_qpack_unblocked(&mut self) -> Option<StreamId> {
     let Self {
       streams, extras, ..
     } = self;
@@ -4666,10 +4708,20 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     while let Some(id) = decoder.pop_unblocked() {
       let live = streams.get(id).is_some_and(|e| !e.is_cancel_pending());
       if live && decoder.is_ready_to_unblock(id) {
-        return Some(Event::StreamUnblocked(id));
+        return Some(id);
       }
     }
     None
+  }
+
+  /// The next stream that can go on: the inserts that it waited for have come, or it is its
+  /// turn to get a buffer for a head. Buffers are handed on here alone, so a stream that
+  /// gets one always has its event.
+  fn pop_unblocked_event(&mut self) -> Option<Event> {
+    self
+      .pop_qpack_unblocked()
+      .or_else(|| self.streams.hand_on_buffer())
+      .map(Event::StreamUnblocked)
   }
 
   /// Reconciles dynamic QPACK field sections reported in `summary` after
@@ -5028,6 +5080,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     let Some(slot_tag) = idx.checked_add(1).and_then(core::num::NonZeroUsize::new) else {
       return;
     };
+    self.streams.stop_reading(id);
     let Some(entry) = self.streams.get_at_mut(idx) else {
       return;
     };
@@ -5405,8 +5458,8 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     }
     entry.peer_closed = true;
     let send_over = entry.send == SendState::Closed;
-    if !entry.unseen {
-      entry.stop_reading();
+    if !core::mem::replace(&mut entry.unseen, true) {
+      self.streams.stop_reading(id);
       // For QPACK an abandoned stream is a cancelled one (RFC 9204 §2.2.2.2).
       self.qpack_cancel_inbound_stream(id);
     }
@@ -5973,7 +6026,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       None => (None, None),
     };
     let local_goaway = *local_goaway;
-    let entry = streams.get_mut(id)?;
+    let (slot, entry, heads) = streams.to_read(id)?;
     let first_headers_seen = entry.fsm.as_ref()?.headers_seen();
     let is_tunnel = Mo::IS_TUNNEL;
     let is_push = entry.is_push;
@@ -5988,7 +6041,10 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     let observed = &mut entry.observed;
     let on_first_request = needs_request.then_some(observed);
     let unseen = &mut entry.unseen;
-    let items = entry.fsm.as_mut()?.handle(bytes, at, scratch, limits);
+    let items = entry
+      .fsm
+      .as_mut()?
+      .handle(bytes, at, scratch, limits, heads);
     let (qpack_dec, qpack_decoded) = match qpack {
       Some(q) => (Some(&mut q.decoder), Some(&mut q.decoded)),
       None => (None, None),
@@ -5997,6 +6053,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       _ro: PhantomData,
       items,
       id,
+      slot,
       phase,
       events,
       close_pending,
@@ -6472,11 +6529,14 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     // not a single `tunnel_id` — selects the frame-stream path. ONE lookup decides it
     // and reads every flag the path needs. An id with no entry is routed by its QUIC
     // type alone (RFC 9000 §2.1).
-    let Some((unseen, abandoned, observed)) = self
-      .streams
-      .get(id)
-      .map(|e| (e.unseen || e.is_cancel_pending(), e.abandoned, e.observed))
-    else {
+    let Some((unseen, waits, abandoned, observed)) = self.streams.get(id).map(|e| {
+      (
+        e.unseen || e.is_cancel_pending(),
+        e.waits_for_buffer(),
+        e.abandoned,
+        e.observed,
+      )
+    }) else {
       return match absent_stream(Ro::IS_CLIENT, id.get()) {
         // A unidirectional stream (control, QPACK, GREASE, or a new inbound push
         // stream). If a brand-new push stream completes its Push ID varint here, its
@@ -6503,7 +6563,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     if unseen {
       return Ok(Frames::empty(bytes.len()));
     }
-    if self.is_stream_blocked(id) {
+    if waits || self.waits_for_inserts(id) {
       return Err(Error::Blocked);
     }
     let prefix = self.qpack_mut().and_then(|q| q.decoder.take_ready(id));
@@ -6516,19 +6576,32 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
 
   /// Whether [`handle_stream`](Self::handle_stream) would answer [`Error::Blocked`] for
   /// `id` now: a field section on it waits for inserts that have not come on the peer's
-  /// QPACK encoder stream (RFC 9204 §2.1.2).
+  /// QPACK encoder stream (RFC 9204 §2.1.2), or for one of the buffers that heads have
+  /// ([`Limits::with_max_held_heads`]).
   ///
-  /// `false` once the inserts are here, also before `handle_stream` has taken the section
-  /// up again, and for an id that the connection does not know.
+  /// `false` once the inserts are here, or the buffer, also before `handle_stream` has taken
+  /// the section up again, and for an id that the connection does not know.
   pub fn is_stream_blocked(&self, id: StreamId) -> bool {
-    !self.phase.is_failed()
-      && self.qpack_ref().is_some_and(|q| {
-        // An error of the peer's decoder stream that the next call will find fails the
-        // connection, and then nothing waits.
-        q.encoder.decoder_stream_error().is_none()
-          && q.decoder.is_blocked(id)
-          && !q.decoder.is_ready_to_unblock(id)
-      })
+    // An error of the peer's decoder stream that the next call will find fails the
+    // connection, and then nothing waits.
+    let fails = self
+      .qpack_ref()
+      .is_some_and(|q| q.encoder.decoder_stream_error().is_some());
+    let waits = || {
+      self
+        .streams
+        .get(id)
+        .is_some_and(StreamEntry::waits_for_buffer)
+    };
+    !self.phase.is_failed() && !fails && (self.waits_for_inserts(id) || waits())
+  }
+
+  /// Whether a field section on `id` waits for inserts of the peer's QPACK encoder that have
+  /// not come yet.
+  fn waits_for_inserts(&self, id: StreamId) -> bool {
+    self
+      .qpack_ref()
+      .is_some_and(|q| q.decoder.is_blocked(id) && !q.decoder.is_ready_to_unblock(id))
   }
 
   /// Processes inbound `bytes` on a stream `id` not currently in `streams`. A newly
@@ -7303,6 +7376,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       {
         if send != SendState::Closed {
           entry.peer_closed = true;
+          self.streams.stop_reading(id);
         } else {
           self.remove_stream_at(idx);
         }
@@ -7346,6 +7420,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       // emits only the local `RESET_STREAM` with no obsolete `STOP_SENDING`.
       entry.peer_closed = true;
       let abandoned = entry.abandoned;
+      self.streams.stop_reading(id);
       self.qpack_cancel_inbound_stream(id);
       // An abandoned tunnel request stream is inert and a `RESET_STREAM` carries no
       // frame bytes, so — unlike a FIN (which `handle_stream_fin` still validates for
@@ -7505,6 +7580,14 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
           self.forget_stream(id);
         }
         return Err(Error::Closed);
+      }
+      // Its next field section waits for a buffer, or has got one and the driver has not
+      // given its octets yet: the end comes behind them.
+      if matches!(
+        entry.head_buffer(),
+        HeadBuffer::Waits { .. } | HeadBuffer::SetAside
+      ) {
+        return Err(Error::Blocked);
       }
       // A second FIN after an accepted one: the verdict stands.
       if entry.peer_closed {
@@ -8471,7 +8554,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
         .events
         .pop_lifecycle()
         .or_else(|| self.pop_push_event())
-        .or_else(|| self.pop_qpack_unblocked_event())
+        .or_else(|| self.pop_unblocked_event())
       {
         return Some(lifecycle);
       }
@@ -8484,7 +8567,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     if let Some(event) = self.pop_push_event() {
       return Some(event);
     }
-    if let Some(event) = self.pop_qpack_unblocked_event() {
+    if let Some(event) = self.pop_unblocked_event() {
       return Some(event);
     }
     if let Some(info) = self.origin_event_due.take() {

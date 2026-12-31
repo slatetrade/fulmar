@@ -50,9 +50,9 @@ impl<S> SlabStore<S> {
     self.slab.get_mut(k).map(|(_, s)| (k, s))
   }
 
-  /// A mutable reference to the stream in slot `index`, if any.
-  pub(crate) fn get_at_mut(&mut self, index: usize) -> Option<&mut S> {
-    self.slab.get_mut(index).map(|(_, s)| s)
+  /// The stream in slot `index`, if any, and its id.
+  pub(crate) fn get_at_mut(&mut self, index: usize) -> Option<(StreamId, &mut S)> {
+    self.slab.get_mut(index).map(|(id, s)| (*id, s))
   }
 
   /// Stores `s` under `id`, and returns the stream that was there.

@@ -298,6 +298,41 @@ fn a_body_behind_a_head_that_waits_is_not_copied() {
 }
 
 #[test]
+fn what_waits_for_a_buffer_is_not_copied() {
+  // One stream may wait for the table, so there are two buffers.
+  let limits = Limits::new().with_qpack(4096, 1, 0).with_max_held_heads(1);
+  let mut s = started::<Server>(limits);
+  let mut scratch = vec![0u8; 4096];
+  let encoder = StreamId::new(6);
+  assert_eq!(
+    read(&mut s, encoder, &[0x02, 0x3f, 0xe1, 0x1f], &mut scratch),
+    (0, 0)
+  );
+  let request = request_head();
+  let id = |n| StreamId::new(4 * n);
+  for n in 0..2 {
+    let _ = s.provide_stream(StreamRole::Request, id(n));
+    assert_eq!(read(&mut s, id(n), &request[..8], &mut scratch), (0, 0));
+  }
+  // A whole head that refers to an entry which has not come, and a body behind it.
+  let mut stream = vec![
+    0x01, 0x09, 0x02, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x01, b'a', 0x80,
+  ];
+  stream.extend_from_slice(&[0x00, 0x80, 0x01, 0x00, 0x00]);
+  stream.resize(stream.len() + 65_536, b'b');
+  let _ = s.provide_stream(StreamRole::Request, id(2));
+  let (used, taken) = heap_of(|| {
+    let mut frames = s
+      .handle_stream(id(2), &stream, &mut scratch)
+      .expect("no more than a wait");
+    assert!(frames.next().expect("a good stream").is_none());
+    frames.taken()
+  });
+  assert!(s.is_stream_blocked(id(2)));
+  assert_eq!((used, taken), (NOTHING, 2), "the header of the frame alone");
+}
+
+#[test]
 fn one_allocation_for_a_head() {
   let mut c = started::<Client>(Limits::new());
   // The first stream makes the table of streams.

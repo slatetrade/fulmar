@@ -475,11 +475,12 @@ pub enum Event {
   /// `General` mode). Read its associated Push ID with `Connection::push_id_of`.
   #[unwrap(ignore)]
   PushStream(StreamId),
-  /// A stream that had been blocked awaiting RFC 9204 QPACK dynamic-table
-  /// inserts now has all required entries available. Call
-  /// `Connection::handle_stream` on this stream (even with an empty slice `&[]`)
-  /// to decode and drain its unblocked headers and buffered frames, then give
-  /// again a FIN that `Connection::handle_stream_fin` refused with `Error::Blocked`.
+  /// A stream that had been blocked can go on: the RFC 9204 QPACK dynamic-table inserts
+  /// that it awaited are here, or a buffer for its next field section
+  /// (`Limits::with_max_held_heads`). Call `Connection::handle_stream` on this stream with
+  /// the octets that were not taken (or with an empty slice `&[]`, if there are none),
+  /// then give again a FIN that `Connection::handle_stream_fin` refused with
+  /// `Error::Blocked`.
   #[unwrap(ignore)]
   StreamUnblocked(StreamId),
   /// A terminal connection-level HTTP/3 error; the driver closes the connection.

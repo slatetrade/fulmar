@@ -3,8 +3,9 @@
 //! Streams overtake each other, every read and write has a random size, drivers
 //! write a transmit whole, partly, or not at all (and sometimes leave a whole write
 //! unreported), readers come late, the client cancels requests and pushes, the
-//! server pushes, and both sides send GOAWAY at the end. The dynamic QPACK table is
-//! off in one test and on (with random limits per side) in the other.
+//! server pushes, and both sides send GOAWAY at the end. Each side has its own number of
+//! buffers for heads, from one on. The dynamic QPACK table is off in one test and on
+//! (with random limits per side) in the other.
 //!
 //! Everybody is honest, so at the end: no connection error, every message that
 //! nobody cancelled arrived whole on the other side (the core said so at its end of
@@ -453,7 +454,10 @@ impl Sim {
     let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ u64::from(dynamic));
     let mut limits = [(); 2].map(|()| {
       let pushes = rng.pick(&[64, 64, 64, 3, 1, 0]);
-      Limits::new().with_max_pushes(pushes)
+      let heads = rng.pick(&[1, 2, 4, 16]);
+      Limits::new()
+        .with_max_pushes(pushes)
+        .with_max_held_heads(heads)
     });
     if dynamic {
       for side in &mut limits {
