@@ -7201,20 +7201,21 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       };
     }
     let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
-    let (pairs, _) =
-      qpack::collect_headers_with_limit(headers, max_decoded).map_err(map_encode_err)?;
-    check(headers)?;
     let Self { tx, extras, .. } = self;
     let enc = &mut extras
       .as_deref_mut()
       .and_then(HeapExtras::qpack_mut)
       .ok_or(Error::Closed)?
       .encoder;
+    let _ = enc
+      .stage_headers_with_limit(headers, max_decoded)
+      .map_err(map_encode_err)?;
+    check(headers)?;
     let mut token = 0u16;
     match to {
       HeadTo::Ring => {
         tx.enqueue(StreamKind::Existing(id), false, |out| {
-          write_dynamic_headers_frame(out, enc, id, &pairs, &mut token)
+          write_dynamic_headers_frame(out, enc, id, &mut token)
         })
         .map_err(map_tx)?;
         tx.tag_last_qpack_token(token);
@@ -7222,16 +7223,11 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       HeadTo::Buffer(out) => {
         let written = append_headers_frame(out, |out, at| {
           // What the encoder can need: a literal for every line, and the prefix.
-          let room = pairs.iter().fold(24usize, |room, field| {
-            room
-              .saturating_add(field.name.len())
-              .saturating_add(field.value.len())
-              .saturating_add(24)
-          });
+          let room = enc.staged_max_wire_len();
           out.resize(at.saturating_add(room), 0);
           let workspace = out.get_mut(at..).ok_or_else(too_large)?;
           let (len, section) = enc
-            .encode_pairs_tracked(Some(id), &pairs, workspace)
+            .encode_staged_tracked(Some(id), workspace)
             .map_err(map_encode_err)?;
           token = section;
           Ok(len)
@@ -9154,19 +9150,20 @@ impl Connection<Server, Tunnel> {
         return Err(Error::WouldBlock);
       }
       let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
-      let (pairs, _) =
-        qpack::collect_headers_with_limit(&observer, max_decoded).map_err(map_encode_err)?;
-      observer.validate_outbound(MessageKind::Response, capsule_rules, true)?;
-      observer.require_2xx()?;
       let Self { tx, extras, .. } = self;
       let enc = &mut extras
         .as_deref_mut()
         .and_then(HeapExtras::qpack_mut)
         .ok_or(Error::Closed)?
         .encoder;
+      let _ = enc
+        .stage_headers_with_limit(&observer, max_decoded)
+        .map_err(map_encode_err)?;
+      observer.validate_outbound(MessageKind::Response, capsule_rules, true)?;
+      observer.require_2xx()?;
       let mut qpack_token = 0u16;
       tx.enqueue(StreamKind::Existing(id), false, |out| {
-        write_dynamic_headers_frame(out, enc, id, &pairs, &mut qpack_token)
+        write_dynamic_headers_frame(out, enc, id, &mut qpack_token)
       })
       .map_err(map_tx)?;
       tx.tag_last_qpack_token(qpack_token);
@@ -9553,8 +9550,14 @@ impl Connection<Server, General> {
     let validator = OutboundPushValidator::new(headers);
     if self.can_encode_dynamic_on(request_stream) {
       let max_decoded = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
-      let (pairs, _) =
-        qpack::collect_headers_with_limit(&validator, max_decoded).map_err(map_encode_err)?;
+      let _ = self
+        .extras
+        .as_deref_mut()
+        .and_then(HeapExtras::qpack_mut)
+        .ok_or(Error::Closed)?
+        .encoder
+        .stage_headers_with_limit(&validator, max_decoded)
+        .map_err(map_encode_err)?;
       let fp = validator.finish()?;
       if let Some(tracker) = self.push_ref() {
         tracker
@@ -9569,14 +9572,7 @@ impl Connection<Server, General> {
         .encoder;
       let mut qpack_token = 0u16;
       tx.enqueue_push_promise(request_stream, |out| {
-        write_dynamic_push_promise_frame(
-          out,
-          enc,
-          request_stream,
-          push_id,
-          &pairs,
-          &mut qpack_token,
-        )
+        write_dynamic_push_promise_frame(out, enc, request_stream, push_id, &mut qpack_token)
       })
       .map_err(map_tx)?;
       tx.tag_last_qpack_token(qpack_token);
@@ -10178,13 +10174,12 @@ fn write_dynamic_headers_frame(
   out: &mut [u8],
   encoder: &mut qpack::QpackEncoder,
   id: StreamId,
-  pairs: &[qpack::OwnedHeaderField],
   token_out: &mut u16,
 ) -> Result<usize, Error> {
   let (fs_len, token) = {
     let workspace = out.get_mut(HEADERS_HDR_RESERVE..).ok_or_else(too_large)?;
     encoder
-      .encode_pairs_tracked(Some(id), pairs, workspace)
+      .encode_staged_tracked(Some(id), workspace)
       .map_err(map_encode_err)?
   };
   match finish_dynamic_headers_frame(out, fs_len) {
@@ -10238,7 +10233,6 @@ fn write_dynamic_push_promise_frame(
   encoder: &mut qpack::QpackEncoder,
   request_stream: StreamId,
   push_id: u64,
-  pairs: &[qpack::OwnedHeaderField],
   token_out: &mut u16,
 ) -> Result<usize, Error> {
   let (fs_len, token) = {
@@ -10246,7 +10240,7 @@ fn write_dynamic_push_promise_frame(
       .get_mut(PUSH_PROMISE_HDR_RESERVE..)
       .ok_or_else(too_large)?;
     encoder
-      .encode_pairs_tracked(Some(request_stream), pairs, workspace)
+      .encode_staged_tracked(Some(request_stream), workspace)
       .map_err(map_encode_err)?
   };
   match finish_dynamic_push_promise_frame(out, push_id, fs_len) {
