@@ -90,7 +90,7 @@ impl OwnedHeaderField {
 
 #[cfg(test)]
 pub(crate) use decode::SECTION_CACHE_CAP;
-#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub use decode::decode_field_section;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) use decode::field_lines_from_dynamic;
