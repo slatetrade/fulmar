@@ -296,11 +296,17 @@ mod linux_runtime {
     )
   }
 
-  /// Small UDP relay that rebinds its server-facing socket to a fresh ephemeral port every
-  /// `interval` up to `total_moves` times so Linux `SO_REUSEPORT` routes the client to other shards.
+  /// Small UDP relay that rebinds its server-facing socket to a fresh ephemeral port up to
+  /// `total_moves` times so Linux `SO_REUSEPORT` routes the client to other shards.
+  ///
+  /// When `armed_immediately` is `false`, moves begin only once the caller calls [`start_moves`]
+  /// (after the handshake finishes), and each move waits for `interval` AND at least one server
+  /// datagram received over the current port so a slow machine never burns through all moves
+  /// before the connection is established.
   struct PortRebindingRelay {
     listen_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
     moves_done: Arc<AtomicBool>,
     moves_count: Arc<AtomicUsize>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -308,39 +314,75 @@ mod linux_runtime {
 
   impl PortRebindingRelay {
     fn start(server_addr: SocketAddr, total_moves: usize, interval: Duration) -> Self {
+      Self::start_with(server_addr, total_moves, interval, false, Duration::ZERO)
+    }
+
+    fn start_with(
+      server_addr: SocketAddr,
+      total_moves: usize,
+      interval: Duration,
+      armed_immediately: bool,
+      initial_server_delay: Duration,
+    ) -> Self {
       let client_side = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
       client_side.set_nonblocking(true).unwrap();
       let listen_addr = client_side.local_addr().unwrap();
 
       let stop = Arc::new(AtomicBool::new(false));
+      let armed = Arc::new(AtomicBool::new(armed_immediately));
       let moves_done = Arc::new(AtomicBool::new(false));
       let moves_count = Arc::new(AtomicUsize::new(0));
       let stop_bg = Arc::clone(&stop);
+      let armed_bg = Arc::clone(&armed);
       let done_bg = Arc::clone(&moves_done);
       let count_bg = Arc::clone(&moves_count);
 
       let join = std::thread::spawn(move || {
         let mut server_side = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
         server_side.set_nonblocking(true).unwrap();
+        let mut old_server_sides: std::collections::VecDeque<UdpSocket> =
+          std::collections::VecDeque::new();
         let mut client_peer: Option<SocketAddr> = None;
         let mut moves = 0usize;
         let mut next_move: Option<Instant> = None;
+        let mut heard_on_port = false;
+        let mut delayed: std::collections::VecDeque<(Instant, Vec<u8>)> =
+          std::collections::VecDeque::new();
         let mut buf = [0u8; 65_535];
 
         while !stop_bg.load(Ordering::Acquire) {
-          if moves < total_moves
-            && let Some(at) = next_move
-            && Instant::now() >= at
-          {
+          let now = Instant::now();
+          let is_armed = armed_bg.load(Ordering::Acquire);
+          if is_armed && next_move.is_none() && client_peer.is_some() {
+            next_move = Some(now + interval);
+          }
+
+          let may_move = is_armed
+            && moves < total_moves
+            && next_move.is_some_and(|at| now >= at)
+            && (armed_immediately || heard_on_port);
+          if may_move {
             let fresh = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
             fresh.set_nonblocking(true).unwrap();
-            server_side = fresh;
+            if !armed_immediately {
+              // Keep the previous port open briefly so replies the server already addressed to it
+              // before learning our new address are not dropped as ICMP unreachable.
+              let prev = std::mem::replace(&mut server_side, fresh);
+              old_server_sides.push_back(prev);
+              if old_server_sides.len() > 2 {
+                let _ = old_server_sides.pop_front();
+              }
+            } else {
+              server_side = fresh;
+            }
+            heard_on_port = false;
+            delayed.clear();
             moves += 1;
             count_bg.store(moves, Ordering::Release);
             if moves >= total_moves {
               done_bg.store(true, Ordering::Release);
             } else {
-              next_move = Some(Instant::now() + interval);
+              next_move = Some(now + interval);
             }
           }
 
@@ -351,7 +393,9 @@ mod linux_runtime {
                 did = true;
                 if client_peer.is_none() {
                   client_peer = Some(src);
-                  next_move = Some(Instant::now() + interval);
+                  if is_armed {
+                    next_move = Some(Instant::now() + interval);
+                  }
                 }
                 let _ = server_side.send_to(&buf[..n], server_addr);
               }
@@ -359,16 +403,46 @@ mod linux_runtime {
               Err(_) => break,
             }
           }
+          for sock in old_server_sides.iter() {
+            loop {
+              match sock.recv_from(&mut buf) {
+                Ok((n, _src)) => {
+                  did = true;
+                  if let Some(peer) = client_peer {
+                    let _ = client_side.send_to(&buf[..n], peer);
+                  }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+              }
+            }
+          }
           loop {
             match server_side.recv_from(&mut buf) {
               Ok((n, _src)) => {
                 did = true;
+                heard_on_port = true;
                 if let Some(peer) = client_peer {
-                  let _ = client_side.send_to(&buf[..n], peer);
+                  if !initial_server_delay.is_zero() && moves < total_moves {
+                    delayed.push_back((Instant::now() + initial_server_delay, buf[..n].to_vec()));
+                  } else {
+                    let _ = client_side.send_to(&buf[..n], peer);
+                  }
                 }
               }
               Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
               Err(_) => break,
+            }
+          }
+          while let Some((due, _)) = delayed.front() {
+            if Instant::now() < *due {
+              break;
+            }
+            if let Some((_, pkt)) = delayed.pop_front()
+              && let Some(peer) = client_peer
+            {
+              did = true;
+              let _ = client_side.send_to(&pkt, peer);
             }
           }
           if !did {
@@ -380,10 +454,15 @@ mod linux_runtime {
       Self {
         listen_addr,
         stop,
+        armed,
         moves_done,
         moves_count,
         join: Some(join),
       }
+    }
+
+    fn start_moves(&self) {
+      self.armed.store(true, Ordering::Release);
     }
 
     fn shutdown(mut self) {
@@ -403,11 +482,17 @@ mod linux_runtime {
     let sockets = bind_shards(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 4).unwrap();
     let (mut ep, drivers) = ServerEndpoint::new::<R::Udp>(
       sockets,
-      ServerOptions::new(srv_tls).with_limits(
-        Limits::server()
-          .with_max_request_streams(64)
-          .with_common(fulmar_proto::Limits::server().with_max_body_bytes(Some(1024 * 1024))),
-      ),
+      ServerOptions::new(srv_tls)
+        .with_limits(
+          Limits::server()
+            .with_max_request_streams(64)
+            .with_common(fulmar_proto::Limits::server().with_max_body_bytes(Some(1024 * 1024))),
+        )
+        .with_timeouts(
+          Timeouts::server()
+            .with_body(Some(Duration::from_secs(30)))
+            .with_write(Some(Duration::from_secs(30))),
+        ),
     )
     .unwrap();
     let srv_addr = ep.local_addr();
@@ -465,7 +550,12 @@ mod linux_runtime {
     let c_cfg = ClientConfig::new(
       ClientOptions::new(cli_tls)
         .with_limits(Limits::client().with_max_queued(64))
-        .with_timeouts(Timeouts::client()),
+        .with_timeouts(
+          Timeouts::client()
+            .with_body(Some(Duration::from_secs(30)))
+            .with_response_head(Some(Duration::from_secs(30)))
+            .with_write(Some(Duration::from_secs(30))),
+        ),
     )
     .unwrap();
     let (cli, cli_drv) = R::timeout(
@@ -476,6 +566,7 @@ mod linux_runtime {
     .expect("connect timed out")
     .expect("connect failed");
     let cli_drv_task = R::spawn(cli_drv);
+    relay.start_moves();
 
     let moves_done = Arc::clone(&relay.moves_done);
     let mut workers = Vec::with_capacity(CONCURRENT);
@@ -572,6 +663,98 @@ mod linux_runtime {
       "20 port rebinds across 4 shards must forward foreign datagrams"
     );
     assert_eq!(stats.foreign_dropped(), 0);
+  }
+
+  /// Proves why a wall-clock relay that starts moving on the first datagram produces `foreign == 0`
+  /// when a busy runner slows the handshake: all moves finish during the handshake (dropping
+  /// server Initial replies to closed ports), so the final post-move handshake stays on one shard
+  /// with zero subsequent moves.
+  pub(super) async fn run_clock_moves_during_slow_handshake<R: TestRuntime>() {
+    const MOVES: usize = 6;
+
+    let (cli_tls, srv_tls) = make_tls(default_provider());
+    let sockets = bind_shards(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 4).unwrap();
+    let (mut ep, drivers) =
+      ServerEndpoint::new::<R::Udp>(sockets, ServerOptions::new(srv_tls)).unwrap();
+    let srv_addr = ep.local_addr();
+    let handle = ep.handle();
+    let drv_tasks: Vec<_> = drivers.into_iter().map(R::spawn).collect();
+    let accept_task = R::spawn(async move {
+      while let Some(mut conn) = ep.accept().await {
+        R::spawn_detached(async move {
+          while let Ok(Some(ex)) = conn.next_request().await {
+            let _ = ex
+              .into_parts()
+              .1
+              .respond(Response::new(StatusCode::OK).with_body("ok"))
+              .await;
+          }
+        });
+      }
+    });
+
+    // Move by the clock every 150 ms starting on the first datagram while delaying server replies
+    // by 220 ms (> 150 ms), so the relay rotates through all moves before the handshake completes.
+    // Once moves finish, replies stop being delayed and the client's retransmitted Initial
+    // completes the handshake on the final port with zero post-handshake moves.
+    let relay = PortRebindingRelay::start_with(
+      srv_addr,
+      MOVES,
+      Duration::from_millis(150),
+      true,
+      Duration::from_millis(220),
+    );
+    let c_cfg = ClientConfig::new(
+      ClientOptions::new(cli_tls)
+        .with_limits(Limits::client())
+        .with_timeouts(Timeouts::client().with_connect(Some(Duration::from_secs(20)))),
+    )
+    .unwrap();
+    let (cli, cli_drv) = R::timeout(
+      Duration::from_secs(25),
+      Connecting::<R::Udp>::new(relay.listen_addr, "localhost", c_cfg),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect failed");
+    let cli_drv_task = R::spawn(cli_drv);
+
+    assert!(
+      relay.moves_done.load(Ordering::Acquire),
+      "all clock-driven moves finished before handshake completed (moves={})",
+      relay.moves_count.load(Ordering::Acquire)
+    );
+    let resp = cli
+      .send_request(Request::get("https://localhost/after-moves").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+
+    cli.shutdown();
+    drop(cli);
+    let _ = R::timeout(Duration::from_secs(10), cli_drv_task)
+      .await
+      .unwrap();
+    relay.shutdown();
+
+    let shut_handle = handle.clone();
+    let left = R::timeout(Duration::from_secs(10), async move {
+      shut_handle.shutdown(Some(Duration::from_secs(5))).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    accept_task.await;
+    for t in drv_tasks {
+      t.await;
+    }
+
+    assert_eq!(
+      handle.stats().foreign(),
+      0,
+      "clock-driven moves that finish during a slow handshake yield zero foreign forwards"
+    );
   }
 
   pub(super) async fn run_kernel_spreads<R: TestRuntime>() {
@@ -680,6 +863,11 @@ macro_rules! shard_runtime_tests {
       #[test]
       fn a_client_moves_to_another_shard() {
         <$rt>::block_on(linux_runtime::run_client_moves::<$rt>());
+      }
+
+      #[test]
+      fn clock_moves_during_slow_handshake_cause_no_foreign() {
+        <$rt>::block_on(linux_runtime::run_clock_moves_during_slow_handshake::<$rt>());
       }
 
       #[test]
