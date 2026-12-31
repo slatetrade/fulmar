@@ -564,6 +564,7 @@ impl<Ro: Role> Conn<Ro> {
       self.told.push_back(slot);
     }
     self.note_next_opt(earliest);
+    self.note_next_opt(self.datagram_finish_deadline());
 
     // Server place accounting: QUIC releases a bidi stream slot as soon as both QUIC halves close,
     // even while an application handler still holds the stream. Lower QUIC's max concurrent bidi
@@ -1184,6 +1185,10 @@ impl<Ro: Role> Conn<Ro> {
       }
     }
 
+    if self.datagram_finish_ready(sc.now) {
+      self.fresh = true;
+    }
+
     self.reclaim_freed();
     self.sync_keep_alive(sc.now, sc.timeouts, sc.keep_alive);
     self.recompute_next(sc.timeouts, sc.keep_alive);
@@ -1237,6 +1242,7 @@ impl<Ro: Role> Conn<Ro> {
         .zip(self.quiet_limit(timeouts.idle()))
         .and_then(|(s, d)| s.checked_add(d)),
     );
+    note(self.datagram_finish_deadline());
 
     for s in self.streams.iter() {
       if !s.total_ended() {
@@ -3276,7 +3282,7 @@ impl<Ro: Role> Conn<Ro> {
       .get(slot)
       .is_some_and(|s| s.tx == TxState::Ending)
     {
-      if self.datagram_finish_blocked(slot) {
+      if self.datagram_finish_blocked(slot, sc.now) {
         self.look(slot, sc.now, sc.timeouts);
         return Offer::Held { wrote: false };
       }

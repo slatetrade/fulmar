@@ -10,12 +10,16 @@ use crate::{
   },
   quic::{QuicBytes, SendDatagramError, h3_stream_id},
 };
+use core::time::Duration;
 use fulmar_proto::Bytes;
 use h3_proto::{Error as H3ProtoError, Role};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 
 /// Fixed per-entry accounting overhead added to each queued datagram payload length.
 pub(crate) const ENTRY_OVERHEAD: usize = 64;
+
+/// Maximum time `STREAM(FIN)` waits behind queued QUIC datagrams before going out anyway.
+const DATAGRAM_FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Returns whether `:protocol` names an HTTP/3 datagram-capable Extended CONNECT protocol
 /// (`"connect-udp"` or `"connect-ip"`, ASCII case-insensitive).
@@ -50,7 +54,7 @@ pub(crate) struct ConnDatagrams {
   pub(crate) tx_queued: u64,
   pub(crate) yield_to_streams: bool,
   pub(crate) single_next: bool,
-  pub(crate) finish_waiters: Vec<(u32, u64)>,
+  pub(crate) finish_waiters: Vec<(u32, u64, Instant)>,
 }
 
 impl ConnDatagrams {
@@ -247,7 +251,7 @@ impl<Ro: Role> Conn<Ro> {
         }
       }
     }
-    if self.datagram_finish_ready() {
+    if self.datagram_finish_ready(sc.now) {
       self.fresh = true;
     }
   }
@@ -598,35 +602,53 @@ impl<Ro: Role> Conn<Ro> {
       && let Some(cdg) = self.datagrams.as_deref_mut()
     {
       let target = cdg.tx_queued;
-      if let Some(entry) = cdg.finish_waiters.iter_mut().find(|(s, _)| *s == slot) {
+      let deadline = sc
+        .now
+        .checked_add(DATAGRAM_FINISH_TIMEOUT)
+        .unwrap_or(sc.now);
+      let arm = if let Some(entry) = cdg.finish_waiters.iter_mut().find(|(s, _, _)| *s == slot) {
         entry.1 = target;
+        entry.2
       } else {
-        cdg.finish_waiters.push((slot, target));
-      }
+        cdg.finish_waiters.push((slot, target, deadline));
+        deadline
+      };
+      self.note_next_opt(Some(arm));
     }
   }
 
   /// Clears any pending post-datagram `STREAM(FIN)` wait for `slot`.
   pub(crate) fn clear_datagram_finish_waiter(&mut self, slot: u32) {
     if let Some(cdg) = self.datagrams.as_deref_mut() {
-      cdg.finish_waiters.retain(|&(s, _)| s != slot);
+      cdg.finish_waiters.retain(|&(s, _, _)| s != slot);
     }
   }
 
+  /// Earliest deadline across any stream waiting to send `STREAM(FIN)` behind queued datagrams.
+  pub(crate) fn datagram_finish_deadline(&self) -> Option<Instant> {
+    self
+      .datagrams
+      .as_deref()?
+      .finish_waiters
+      .iter()
+      .map(|&(_, _, deadline)| deadline)
+      .min()
+  }
+
   /// Returns `true` while `slot`'s `STREAM(FIN)` must wait for previously queued QUIC datagrams to
-  /// leave QUIC's outgoing queue, clearing the waiter once ready.
-  pub(crate) fn datagram_finish_blocked(&mut self, slot: u32) -> bool {
-    let Some((empty, target)) = self.datagrams.as_deref().and_then(|cdg| {
+  /// leave QUIC's outgoing queue, clearing the waiter once ready or after 2 seconds.
+  pub(crate) fn datagram_finish_blocked(&mut self, slot: u32, now: Instant) -> bool {
+    let Some((empty, target, deadline)) = self.datagrams.as_deref().and_then(|cdg| {
       cdg
         .finish_waiters
         .iter()
-        .find(|&&(s, _)| s == slot)
-        .map(|&(_, target)| (cdg.empty_send_space, target))
+        .find(|&&(s, _, _)| s == slot)
+        .map(|&(_, target, deadline)| (cdg.empty_send_space, target, deadline))
     }) else {
       return false;
     };
     let sent = self.quic.stats().frame_tx.datagram;
-    if sent >= target || self.quic.datagrams().send_buffer_space() >= empty {
+    if now >= deadline || sent >= target || self.quic.datagrams().send_buffer_space() >= empty {
       self.clear_datagram_finish_waiter(slot);
       false
     } else {
@@ -635,8 +657,8 @@ impl<Ro: Role> Conn<Ro> {
   }
 
   /// Returns `true` if any stream waiting to transmit `STREAM(FIN)` after queued datagrams is now
-  /// unblocked.
-  pub(crate) fn datagram_finish_ready(&mut self) -> bool {
+  /// unblocked (or past its 2-second wait deadline).
+  pub(crate) fn datagram_finish_ready(&mut self, now: Instant) -> bool {
     let Some(empty) = self
       .datagrams
       .as_deref()
@@ -648,10 +670,12 @@ impl<Ro: Role> Conn<Ro> {
       return true;
     }
     let sent = self.quic.stats().frame_tx.datagram;
-    self
-      .datagrams
-      .as_deref()
-      .is_some_and(|cdg| cdg.finish_waiters.iter().any(|&(_, target)| sent >= target))
+    self.datagrams.as_deref().is_some_and(|cdg| {
+      cdg
+        .finish_waiters
+        .iter()
+        .any(|&(_, target, deadline)| now >= deadline || sent >= target)
+    })
   }
 
   pub(crate) fn drop_out_datagrams(&mut self, slot: u32, sc: &mut Scratch<'_>) {

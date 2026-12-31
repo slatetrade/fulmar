@@ -1339,7 +1339,7 @@ impl<Ro: Role> Engine<Ro> {
                   cdg.yield_to_streams = true;
                 }
               }
-              ready_finish = conn.datagram_finish_ready();
+              ready_finish = conn.datagram_finish_ready(now);
               if ready_finish {
                 conn.fresh = true;
               }

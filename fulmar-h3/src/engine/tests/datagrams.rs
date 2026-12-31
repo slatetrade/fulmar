@@ -1360,3 +1360,117 @@ fn datagrams_do_not_starve_a_stream() {
     "100 KiB beside a max-size datagram flood took {with_flood:?}, over 4x alone ({alone:?}); dg_rx={dg_rx}"
   );
 }
+
+#[test]
+fn datagram_finish_timeout_sends_fin_when_queue_never_empties() {
+  let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+  let (ck, sk) = open_tunnel_pair(
+    &mut client,
+    &mut server,
+    &mut net,
+    cid,
+    ca,
+    sa,
+    "connect-udp",
+  );
+  let max = client.max_datagram(ck).expect("tunnel max_datagram");
+
+  // Drop server->client ACKs so CWND fills and QUIC's outgoing datagram queue cannot drain.
+  net.set_plan_between(sa, ca, Plan::new().with_down(true));
+  let fill = Bytes::from(vec![0x33u8; max]);
+  for _ in 0..16 {
+    client.send_datagram(net.now(), ck, fill.clone()).unwrap();
+  }
+  flush(&mut client, ca, &mut net);
+
+  // Queue more datagrams behind full CWND and finish the tunnel send half.
+  let t0 = net.now();
+  for _ in 0..12 {
+    client.send_datagram(t0, ck, fill.clone()).unwrap();
+  }
+  client.finish(t0, ck, None).unwrap();
+  flush(&mut client, ca, &mut net);
+
+  assert!(
+    !client.get_mut(cid).unwrap().datagram_queue_empty(),
+    "QUIC outgoing datagram queue must remain non-empty"
+  );
+  assert_eq!(
+    client.get(cid).unwrap().streams.get(ck.index).unwrap().tx,
+    crate::engine::stream::TxState::Ending,
+    "FIN must initially wait behind queued datagrams"
+  );
+  assert!(
+    client
+      .poll_timeout()
+      .is_some_and(|t| t <= t0 + Duration::from_secs(2)),
+    "engine timeout must arm at or before the 2-second finish deadline"
+  );
+
+  // Just before 2 seconds, FIN is still held while QUIC's queue has not emptied.
+  let _ = step_both(
+    &mut client,
+    &mut server,
+    &mut net,
+    ca,
+    sa,
+    t0 + Duration::from_millis(1_900),
+  );
+  assert!(
+    !client.get_mut(cid).unwrap().datagram_queue_empty(),
+    "QUIC outgoing datagram queue must still be non-empty before 2 s"
+  );
+  assert_eq!(
+    client.get(cid).unwrap().streams.get(ck.index).unwrap().tx,
+    crate::engine::stream::TxState::Ending,
+    "FIN must still wait at 1.9 s"
+  );
+
+  // Past 2 seconds, the wait times out and FIN is handed to QUIC even though the queue never emptied.
+  let _ = step_both(
+    &mut client,
+    &mut server,
+    &mut net,
+    ca,
+    sa,
+    t0 + Duration::from_millis(2_050),
+  );
+  assert!(
+    !client.get_mut(cid).unwrap().datagram_queue_empty(),
+    "QUIC outgoing datagram queue still did not empty"
+  );
+  assert_eq!(
+    client.get(cid).unwrap().streams.get(ck.index).unwrap().tx,
+    crate::engine::stream::TxState::Sent,
+    "FIN must go out once the 2-second deadline expires"
+  );
+
+  // Restoring the return path delivers that FIN to the server.
+  net.set_plan(Plan::new());
+  let _ = step_both(
+    &mut client,
+    &mut server,
+    &mut net,
+    ca,
+    sa,
+    net.now() + Duration::from_secs(2),
+  );
+  let mut buf = Vec::new();
+  let mut saw_end = false;
+  loop {
+    buf.clear();
+    match server.read_body_into(net.now(), sk, 16 * 1024, &mut buf) {
+      Ok(BodyRead::More) => {}
+      Ok(BodyRead::Wait) => break,
+      Ok(BodyRead::End) => {
+        saw_end = true;
+        break;
+      }
+      Err(e) => panic!("unexpected server read error: {e:?}"),
+    }
+  }
+  assert!(
+    saw_end,
+    "server must receive the tunnel FIN once path returns"
+  );
+}
