@@ -1020,19 +1020,13 @@ impl QpackEncoder {
     for &abs in &sec.refs {
       self.table.release_ref(abs);
     }
-    self.recycle_refs(sec.refs);
+    let queue_empty = queue.is_empty();
+    recycle_refs(&mut self.free_refs, sec.refs);
     self.table.note_acknowledged_ric(sec.ric);
-    if queue.is_empty() {
+    if queue_empty {
       let _ = self.unacked.swap_remove(pos);
     }
     Ok(())
-  }
-
-  fn recycle_refs(&mut self, mut refs: Vec<u64>) {
-    if self.free_refs.capacity() == 0 && refs.capacity() <= MAX_RECYCLED_REFS_CAP {
-      refs.clear();
-      self.free_refs = refs;
-    }
   }
 
   fn apply_stream_cancellation(&mut self, id: StreamId, on_cancel: &mut impl FnMut(StreamId)) {
@@ -1044,7 +1038,7 @@ impl QpackEncoder {
         for &abs in &sec.refs {
           self.table.release_ref(abs);
         }
-        self.recycle_refs(sec.refs);
+        recycle_refs(&mut self.free_refs, sec.refs);
       }
     }
     if !self.cancelled_streams.contains(&id) {
@@ -1263,15 +1257,21 @@ impl QpackEncoder {
     let Some(sec_idx) = queue.iter().position(|s| s.token == token) else {
       return;
     };
-    if let Some(sec) = queue.remove(sec_idx) {
+    let removed_refs = if let Some(sec) = queue.remove(sec_idx) {
       self.total_unacked_sections = self.total_unacked_sections.saturating_sub(1);
       self.total_unacked_refs = self.total_unacked_refs.saturating_sub(sec.refs.len());
       for &abs in &sec.refs {
         self.table.release_ref(abs);
       }
-      self.recycle_refs(sec.refs);
+      Some(sec.refs)
+    } else {
+      None
+    };
+    let queue_empty = queue.is_empty();
+    if let Some(refs) = removed_refs {
+      recycle_refs(&mut self.free_refs, refs);
     }
-    if queue.is_empty() {
+    if queue_empty {
       let _ = self.unacked.swap_remove(pos);
     }
   }
@@ -1435,15 +1435,8 @@ impl QpackEncoder {
     }
   }
 
-  /// Encodes a pre-validated slice of [`OwnedHeaderField`]s into `out` using
-  /// the dynamic table when active and stream-safe, returning bytes written.
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-  pub(crate) fn encode_pairs(
-    &mut self,
-    stream_id: Option<StreamId>,
-    pairs: &[OwnedHeaderField],
-    out: &mut [u8],
-  ) -> Result<usize, EncodeError> {
+  fn stage_pairs(&mut self, pairs: &[OwnedHeaderField]) {
     self.staged_names.clear();
     self.staged_values.clear();
     self.staged_fields.clear();
@@ -1462,8 +1455,33 @@ impl QpackEncoder {
         never_index: f.never_index,
       });
     }
+  }
+
+  /// Encodes a pre-validated slice of [`OwnedHeaderField`]s into `out` using
+  /// the dynamic table when active and stream-safe, returning bytes written.
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  pub(crate) fn encode_pairs(
+    &mut self,
+    stream_id: Option<StreamId>,
+    pairs: &[OwnedHeaderField],
+    out: &mut [u8],
+  ) -> Result<usize, EncodeError> {
+    self.stage_pairs(pairs);
     let (written, _) = self.encode_staged_inner(stream_id, out, true)?;
     Ok(written)
+  }
+
+  /// Tracked test twin of [`encode_pairs`](Self::encode_pairs) returning
+  /// `(bytes_written, rollback_token)`.
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  pub(crate) fn encode_pairs_tracked(
+    &mut self,
+    stream_id: Option<StreamId>,
+    pairs: &[OwnedHeaderField],
+    out: &mut [u8],
+  ) -> Result<(usize, u16), EncodeError> {
+    self.stage_pairs(pairs);
+    self.encode_staged_inner(stream_id, out, false)
   }
 
   /// Internal tracked twin encoding headers previously staged via
@@ -1869,7 +1887,7 @@ impl QpackEncoder {
         self.table.rollback_staged(journal);
         self.out.rollback_to(out_snap);
         self.pending_insert_ends.truncate(pending_ends_before);
-        self.recycle_refs(final_refs);
+        recycle_refs(&mut self.free_refs, final_refs);
         return Err(err);
       }
     };
@@ -1898,10 +1916,17 @@ impl QpackEncoder {
       }
       tok
     } else {
-      self.recycle_refs(final_refs);
+      recycle_refs(&mut self.free_refs, final_refs);
       0
     };
     Ok((at, token))
+  }
+}
+
+fn recycle_refs(slot: &mut Vec<u64>, mut refs: Vec<u64>) {
+  if slot.capacity() == 0 && refs.capacity() <= MAX_RECYCLED_REFS_CAP {
+    refs.clear();
+    *slot = refs;
   }
 }
 
