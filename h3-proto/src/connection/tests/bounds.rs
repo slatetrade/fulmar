@@ -1099,8 +1099,10 @@ mod held {
       2 => (one.clone(), octets.clone()).prop_map(|(n, len)| Step::Peek(n, len)),
       1 => (one.clone(), octets).prop_map(|(n, len)| Step::Ignore(n, len)),
       1 => one.clone().prop_map(Step::End),
-      1 => one.clone().prop_map(Step::Answer),
-      1 => one.clone().prop_map(Step::Reset),
+      2 => prop_oneof![
+        one.clone().prop_map(Step::Answer),
+        one.clone().prop_map(Step::Reset),
+      ],
       1 => (one.clone(), code).prop_map(|(n, code)| Step::PeerReset(n, code)),
       1 => one.clone().prop_map(Step::Stop),
       1 => one.prop_map(Step::PeerStops),
