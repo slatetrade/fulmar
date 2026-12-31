@@ -87,11 +87,11 @@ pub(super) enum Party {
 
 impl Party {
   #[inline]
-  pub(super) const fn idx(self) -> usize {
+  pub(super) const fn bit(self) -> u8 {
     match self {
-      Party::Loop => 0,
-      Party::Reader => 1,
-      Party::Writer => 2,
+      Party::Loop => 1 << 0,
+      Party::Reader => 1 << 1,
+      Party::Writer => 1 << 2,
     }
   }
 }
@@ -272,13 +272,13 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     if mask == 0 {
       return;
     }
-    if mask & (1 << Party::Loop.idx()) != 0 {
+    if mask & Party::Loop.bit() != 0 {
       self.fan().slot(Party::Loop).wake();
     }
-    if mask & (1 << Party::Reader.idx()) != 0 {
+    if mask & Party::Reader.bit() != 0 {
       self.fan().slot(Party::Reader).wake();
     }
-    if mask & (1 << Party::Writer.idx()) != 0 {
+    if mask & Party::Writer.bit() != 0 {
       self.fan().slot(Party::Writer).wake();
     }
   }
@@ -319,11 +319,11 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     #[cfg(not(fulmar_loom))]
     let late_take = false;
 
-    let idx = party.idx();
+    let bit = party.bit();
     let (ready, wake_mask, taken_waker, drop_io, wake_self) = {
       let mut core = sync::lock(&self.core);
       if !late_waker {
-        core.has_waker[idx] = true;
+        core.has_waker |= bit;
       }
       let before = if core.any_other_waiting(party) {
         Some(core.levels())
@@ -332,20 +332,20 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       };
       let (ready, drop_io, wake_self) = f(&mut core, io_waker);
       let taken_waker = if ready.is_some() {
-        core.waiting[idx] = false;
-        if !late_take && core.has_waker[idx] {
-          core.has_waker[idx] = false;
+        core.waiting &= !bit;
+        if !late_take && (core.has_waker & bit) != 0 {
+          core.has_waker &= !bit;
           self.fan().slot(party).take()
         } else {
           None
         }
       } else if wake_self {
-        core.waiting[idx] = false;
+        core.waiting &= !bit;
         None
       } else {
-        core.waiting[idx] = true;
+        core.waiting |= bit;
         if late_waker {
-          core.has_waker[idx] = true;
+          core.has_waker |= bit;
         }
         None
       };
@@ -409,7 +409,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     #[cfg(not(fulmar_loom))]
     let io_waker = &self.fan_waker;
 
-    let idx = party.idx();
+    let bit = party.bit();
     let (ready, wake_mask, taken_waker, drop_io, wake_self) = {
       let mut core = sync::lock(&self.core);
       let before = if core.any_other_waiting(party) {
@@ -418,9 +418,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
         None
       };
       let (ready, drop_io, wake_self) = f(&mut core, io_waker);
-      core.waiting[idx] = false;
-      let taken_waker = if ready.is_some() && core.has_waker[idx] {
-        core.has_waker[idx] = false;
+      core.waiting &= !bit;
+      let taken_waker = if ready.is_some() && (core.has_waker & bit) != 0 {
+        core.has_waker &= !bit;
         self.fan().slot(party).take()
       } else {
         None
@@ -473,7 +473,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     #[cfg(not(fulmar_loom))]
     let early_turn = false;
 
-    let idx = party.idx();
+    let bit = party.bit();
     let (active, wake_mask, taken_waker, drop_io) = {
       let mut core = sync::lock(&self.core);
       let before = if core.any_other_waiting(party) {
@@ -491,9 +491,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
         drop_io = core.take_and_abort();
       }
       let taken_waker = if clear_slot {
-        core.waiting[idx] = false;
-        if core.has_waker[idx] {
-          core.has_waker[idx] = false;
+        core.waiting &= !bit;
+        if (core.has_waker & bit) != 0 {
+          core.has_waker &= !bit;
           self.fan().slot(party).take()
         } else {
           None
@@ -514,9 +514,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       } else {
         0
       };
-      if party == Party::Writer && core.waiting[Party::Loop.idx()] {
-        core.waiting[Party::Loop.idx()] = false;
-        wake_mask |= 1 << Party::Loop.idx();
+      let loop_bit = Party::Loop.bit();
+      if party == Party::Writer && (core.waiting & loop_bit) != 0 {
+        core.waiting &= !loop_bit;
+        wake_mask |= loop_bit;
       }
       (true, wake_mask, taken_waker, drop_io)
     };
@@ -689,8 +690,8 @@ pub(super) struct Core<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) head_bytes_seen: bool,
   pub(super) conn_error_taken: bool,
   pub(super) last_drive_idle: bool,
-  pub(super) waiting: [bool; 3],
-  pub(super) has_waker: [bool; 3],
+  pub(super) waiting: u8,
+  pub(super) has_waker: u8,
 }
 
 impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
@@ -743,19 +744,15 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
       head_bytes_seen: false,
       conn_error_taken: false,
       last_drive_idle: true,
-      waiting: [false; 3],
-      has_waker: [false; 3],
+      waiting: 0,
+      has_waker: 0,
     }
   }
 
   /// Whether any party other than `me` is currently waiting for a wakeup.
   #[inline]
   pub(super) fn any_other_waiting(&self, me: Party) -> bool {
-    match me {
-      Party::Loop => self.waiting[1] || self.waiting[2],
-      Party::Reader => self.waiting[0] || self.waiting[2],
-      Party::Writer => self.waiting[0] || self.waiting[1],
-    }
+    (self.waiting & !me.bit()) != 0
   }
 
   /// Computes which waiting parties other than `me` must be woken after
@@ -790,25 +787,22 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
       || last_byte
       || body_gone;
 
-    let mut mask = 0u8;
     if rare_changed {
-      for other in [Party::Loop, Party::Reader, Party::Writer] {
-        let idx = other.idx();
-        if other != me && self.waiting[idx] {
-          self.waiting[idx] = false;
-          mask |= 1 << idx;
-        }
-      }
+      let mask = self.waiting & !me.bit();
+      self.waiting &= !mask;
       return mask;
     }
+
+    let mut mask = 0u8;
 
     // Frequent wakeup 1: `peer_closed` read body bytes into the window.
     let window_grew = after.came != before.came && after.body_comes && me != Party::Reader;
     #[cfg(fulmar_loom)]
     let window_grew = window_grew && !faults.no_window_wake;
-    if window_grew && self.waiting[Party::Reader.idx()] {
-      self.waiting[Party::Reader.idx()] = false;
-      mask |= 1 << Party::Reader.idx();
+    let reader = Party::Reader.bit();
+    if window_grew && (self.waiting & reader) != 0 {
+      self.waiting &= !reader;
+      mask |= reader;
     }
 
     // Frequent wakeup 2: output fell below the high-water mark.
@@ -819,9 +813,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     let ahead_again = !before.ahead_can_read && after.ahead_can_read && me != Party::Writer;
     #[cfg(fulmar_loom)]
     let ahead_again = ahead_again && !faults.no_ahead_wake;
-    if (below_mark || ahead_again) && self.waiting[Party::Writer.idx()] {
-      self.waiting[Party::Writer.idx()] = false;
-      mask |= 1 << Party::Writer.idx();
+    let writer = Party::Writer.bit();
+    if (below_mark || ahead_again) && (self.waiting & writer) != 0 {
+      self.waiting &= !writer;
+      mask |= writer;
     }
 
     mask
