@@ -318,6 +318,15 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
   }
 
   #[inline]
+  pub(super) fn update_drive_idle(&self, core: &mut Core<T, C>) {
+    let idle = core.is_drive_idle();
+    if core.last_drive_idle != idle {
+      core.last_drive_idle = idle;
+      self.drive_idle.store(idle, Ordering::Release);
+    }
+  }
+
+  #[inline]
   pub(super) fn is_drive_idle(&self) -> bool {
     self.drive_idle.load(Ordering::Acquire)
   }
@@ -436,9 +445,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       } else {
         None
       };
-      self
-        .drive_idle
-        .store(core.is_drive_idle(), Ordering::Release);
+      self.update_drive_idle(&mut core);
       let after = if track_levels {
         Some(core.levels())
       } else {
@@ -507,9 +514,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       } else {
         None
       };
-      self
-        .drive_idle
-        .store(core.is_drive_idle(), Ordering::Release);
+      self.update_drive_idle(&mut core);
       let after = if track_levels {
         Some(core.levels())
       } else {
@@ -574,9 +579,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       } else {
         None
       };
-      self
-        .drive_idle
-        .store(core.is_drive_idle(), Ordering::Release);
+      self.update_drive_idle(&mut core);
       let after = if track_levels {
         Some(core.levels())
       } else {
@@ -757,6 +760,7 @@ pub(super) struct Core<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) now_shutting_down: bool,
   pub(super) head_bytes_seen: bool,
   pub(super) conn_error_taken: bool,
+  pub(super) last_drive_idle: bool,
 }
 
 impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
@@ -808,6 +812,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
       now_shutting_down: false,
       head_bytes_seen: false,
       conn_error_taken: false,
+      last_drive_idle: true,
     }
   }
 

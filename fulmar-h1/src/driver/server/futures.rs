@@ -311,7 +311,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
 
     let outcome = poll_fn(|cx| {
       guard.armed = true;
-      let poll = if woken_once {
+      let poll = if woken_once && self.link.is_drive_idle() {
         self
           .link
           .poll_party_try_first(Party::Loop, cx, |core, waker| {
@@ -589,63 +589,47 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
     let early_turn = false;
 
     poll_fn(|cx| {
-      self
-        .link
-        .poll_party_try_first(Party::Writer, cx, |core, waker| {
-          if let Some((head, data, trailers)) = staged.take() {
-            if core.closed
-              || core.io_failed
-              || core.turn == Turn::Gone
-              || core.exchange_no != self.exchange_no
-            {
-              self.armed = false;
-              core.writer_done = true;
-              let now = core.now_monotonic();
-              core.settle_turn(now, early_turn);
-              return (Some(Err(core.write_error_or_closed())), None, false);
-            }
-
+      let try_first = staged.is_some();
+      let step = |core: &mut Core<T, C>, waker: &Waker| {
+        if let Some((head, data, trailers)) = staged.take() {
+          if core.closed
+            || core.io_failed
+            || core.turn == Turn::Gone
+            || core.exchange_no != self.exchange_no
+          {
+            self.armed = false;
+            core.writer_done = true;
             let now = core.now_monotonic();
-            let body_len = BodyLength::Exact(u64::try_from(data.len()).unwrap_or(u64::MAX));
-            let has_trailers = trailers.as_ref().is_some_and(|t| !t.is_empty());
-            let start = ResponseStart::new(head.status())
-              .with_fields(FieldList::from(head.fields()))
-              .with_body(body_len)
-              .with_trailers(has_trailers);
+            core.settle_turn(now, early_turn);
+            return (Some(Err(core.write_error_or_closed())), None, false);
+          }
 
-            let head_res = date::with_date(|d| {
-              core
-                .output
-                .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))
-            });
+          let now = core.now_monotonic();
+          let body_len = BodyLength::Exact(u64::try_from(data.len()).unwrap_or(u64::MAX));
+          let has_trailers = trailers.as_ref().is_some_and(|t| !t.is_empty());
+          let start = ResponseStart::new(head.status())
+            .with_fields(FieldList::from(head.fields()))
+            .with_body(body_len)
+            .with_trailers(has_trailers);
 
-            if let Err(err) = head_res {
-              let error = stage_to_error(err, core);
-              return (Some(Err(error)), None, false);
-            }
+          let head_res = date::with_date(|d| {
+            core
+              .output
+              .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))
+          });
 
-            if core.engine.takes_body() {
-              let coalesce = core.io.as_ref().is_none_or(|io| !io.is_write_vectored());
-              if !data.is_empty() {
-                let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
-                if let Err(err) = core
-                  .output
-                  .frame_and_push(data, coalesce, |buf| core.engine.frame_data(len, buf))
-                {
-                  self.armed = false;
-                  core.engine.give_up(now);
-                  core.writer_done = true;
-                  let drop_io = core.take_and_abort();
-                  core.settle_turn(now, early_turn);
-                  return (Some(Err(stage_to_error(err, core))), drop_io, false);
-                }
-              }
-              let list = trailers
-                .as_ref()
-                .map_or(FieldList::default(), FieldList::from);
+          if let Err(err) = head_res {
+            let error = stage_to_error(err, core);
+            return (Some(Err(error)), None, false);
+          }
+
+          if core.engine.takes_body() {
+            let coalesce = core.io.as_ref().is_none_or(|io| !io.is_write_vectored());
+            if !data.is_empty() {
+              let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
               if let Err(err) = core
                 .output
-                .write_with(|buf| core.engine.finish(now, list, buf))
+                .frame_and_push(data, coalesce, |buf| core.engine.frame_data(len, buf))
               {
                 self.armed = false;
                 core.engine.give_up(now);
@@ -655,49 +639,69 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
                 return (Some(Err(stage_to_error(err, core))), drop_io, false);
               }
             }
-
-            self.armed = false;
-            guard.mode = WriterDropMode::CompleteQueued;
-            core.writer_state = WriterState::Complete;
-            core.detach_unread_body(now);
-          }
-
-          let (out, drop_io, wake_self) = core.pump(
-            Party::Writer,
-            waker,
-            PumpGoal::WriteFlush,
-            #[cfg(fulmar_loom)]
-            faults,
-          );
-          match out {
-            PumpOutcome::Pending => (None, drop_io, wake_self),
-            PumpOutcome::WriteReady => {
-              guard.mode = WriterDropMode::Done;
+            let list = trailers
+              .as_ref()
+              .map_or(FieldList::default(), FieldList::from);
+            if let Err(err) = core
+              .output
+              .write_with(|buf| core.engine.finish(now, list, buf))
+            {
+              self.armed = false;
+              core.engine.give_up(now);
               core.writer_done = true;
-              let now = core.now_monotonic();
+              let drop_io = core.take_and_abort();
               core.settle_turn(now, early_turn);
-              (Some(Ok(())), drop_io, wake_self)
-            }
-            PumpOutcome::WriteErr(err) => {
-              guard.mode = WriterDropMode::Done;
-              core.writer_done = true;
-              let now = core.now_monotonic();
-              core.settle_turn(now, early_turn);
-              (Some(Err(err)), drop_io, wake_self)
-            }
-            _ => {
-              guard.mode = WriterDropMode::Done;
-              core.writer_done = true;
-              let now = core.now_monotonic();
-              core.settle_turn(now, early_turn);
-              (
-                Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
-                drop_io,
-                wake_self,
-              )
+              return (Some(Err(stage_to_error(err, core))), drop_io, false);
             }
           }
-        })
+
+          self.armed = false;
+          guard.mode = WriterDropMode::CompleteQueued;
+          core.writer_state = WriterState::Complete;
+          core.detach_unread_body(now);
+        }
+
+        let (out, drop_io, wake_self) = core.pump(
+          Party::Writer,
+          waker,
+          PumpGoal::WriteFlush,
+          #[cfg(fulmar_loom)]
+          faults,
+        );
+        match out {
+          PumpOutcome::Pending => (None, drop_io, wake_self),
+          PumpOutcome::WriteReady => {
+            guard.mode = WriterDropMode::Done;
+            core.writer_done = true;
+            let now = core.now_monotonic();
+            core.settle_turn(now, early_turn);
+            (Some(Ok(())), drop_io, wake_self)
+          }
+          PumpOutcome::WriteErr(err) => {
+            guard.mode = WriterDropMode::Done;
+            core.writer_done = true;
+            let now = core.now_monotonic();
+            core.settle_turn(now, early_turn);
+            (Some(Err(err)), drop_io, wake_self)
+          }
+          _ => {
+            guard.mode = WriterDropMode::Done;
+            core.writer_done = true;
+            let now = core.now_monotonic();
+            core.settle_turn(now, early_turn);
+            (
+              Some(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown))),
+              drop_io,
+              wake_self,
+            )
+          }
+        }
+      };
+      if try_first {
+        self.link.poll_party_try_first(Party::Writer, cx, step)
+      } else {
+        self.link.poll_party(Party::Writer, cx, step)
+      }
     })
     .await
   }
