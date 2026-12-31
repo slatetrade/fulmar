@@ -626,6 +626,26 @@ impl Engine<Client> {
     self.get(conn).is_some_and(|c| c.is_open())
   }
 
+  /// Reports that the operating system signalled a network change.
+  ///
+  /// On an open client connection, puts the path in doubt at once (returning waiting requests as
+  /// `Unprocessed`) and queues a `PING`; any already-in-flight packets do not end the doubt until
+  /// something arrives behind that `PING`. Does nothing during a handshake or once the connection
+  /// no longer takes requests.
+  pub fn network_changed(&mut self, now: Instant, conn: ConnId) {
+    self.now = now;
+    let _ = self.with_conn_wall(conn, "network_changed", true, |c, sc| {
+      if c.stage != Stage::Open || c.lost.is_some() || c.ended_local || c.drained_from_quic {
+        return;
+      }
+      c.begin_doubt(None, true, sc);
+      if let Some(d) = c.doubt.as_mut() {
+        d.given = None;
+      }
+      c.quic.ping();
+    });
+  }
+
   /// Reports that the client UDP socket was read empty (`WouldBlock` / `Poll::Pending`).
   ///
   /// After [`handle_unreachable`](Self::handle_unreachable) is called on an open connection (with

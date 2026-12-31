@@ -107,6 +107,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Datagrams(StreamKey),
   /// Graceful connection shutdown requested by a client handle.
   Shutdown,
+  /// Operating system signalled a network change on a client connection.
+  NetworkChanged,
   /// Interop-only request to initiate a QUIC 1-RTT key update on the client connection.
   #[cfg(feature = "__interop")]
   ForceKeyUpdate,
@@ -1861,6 +1863,9 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       },
       Command::Shutdown => {
         self.engine.shutdown(now, self.conn);
+      }
+      Command::NetworkChanged => {
+        self.engine.network_changed(now, self.conn);
       }
       #[cfg(feature = "__interop")]
       Command::ForceKeyUpdate => {

@@ -4,9 +4,10 @@ use crate::{
   ClientOptions,
   driver::{
     client::{ClientConnection, Connecting},
+    owner::{Command, Hub},
     udp::{Udp, sealed::Udp as SealedUdp},
   },
-  engine::ClientConfig,
+  engine::{Client, ClientConfig},
 };
 use agnostic_lite::RuntimeLite;
 use core::{
@@ -21,12 +22,14 @@ use fulmar_net::{
   DialOptions, Dialer, Established, Exclusive, Eyeballs, Family, LazyTimer, Next, Protocol,
   Resolve, SystemResolver, TlsClient,
 };
-use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, Version};
+use fulmar_proto::{
+  Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, Version, mux::Threads,
+};
 use fulmar_tls::rustls::pki_types::ServerName;
 use std::{
   io,
   net::{IpAddr, SocketAddr},
-  sync::Arc,
+  sync::{Arc, Mutex, PoisonError, Weak},
   time::Instant,
 };
 
@@ -58,6 +61,7 @@ struct H3Inner<U: Udp> {
   connect_timeout: Option<Duration>,
   peer_certificates: bool,
   config: Arc<ClientConfig>,
+  hubs: Mutex<Vec<Weak<Hub<Client, Threads>>>>,
   #[cfg(test)]
   socket_factory: Option<SocketFactory<U>>,
 }
@@ -126,6 +130,7 @@ impl<U: Udp> H3<U> {
         connect_timeout: dial.timeouts().connect(),
         peer_certificates: dial.peer_certificates(),
         config,
+        hubs: Mutex::new(Vec::new()),
         #[cfg(test)]
         socket_factory: None,
       }),
@@ -144,6 +149,32 @@ impl<U: Udp> H3<U> {
     }
   }
 
+  /// The same as [`ClientConnection::network_changed`] for every connection that was dialled here.
+  pub fn network_changed(&self) {
+    let live: Vec<Arc<Hub<Client, Threads>>> = {
+      let mut guard = self
+        .inner
+        .hubs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+      guard.retain(|w| w.strong_count() > 0);
+      guard.iter().filter_map(Weak::upgrade).collect()
+    };
+    for hub in live {
+      let _ = hub.inbox.push(Command::NetworkChanged, None);
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn test_hubs_len(&self) -> usize {
+    self
+      .inner
+      .hubs
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .len()
+  }
+
   #[cfg(test)]
   pub(crate) fn with_socket_factory(
     self,
@@ -158,6 +189,7 @@ impl<U: Udp> H3<U> {
       connect_timeout: self.inner.connect_timeout,
       peer_certificates: self.inner.peer_certificates,
       config: Arc::clone(&self.inner.config),
+      hubs: Mutex::new(Vec::new()),
       socket_factory: Some(Arc::new(factory)),
     };
     Self {
@@ -429,6 +461,11 @@ impl<U: Udp> Future for Dialing<U> {
             }
             match polled {
               Poll::Ready(Ok((connection, driver))) => {
+                {
+                  let mut guard = inner.hubs.lock().unwrap_or_else(PoisonError::into_inner);
+                  guard.retain(|w| w.strong_count() > 0);
+                  guard.push(Arc::downgrade(connection.hub()));
+                }
                 <U as SealedUdp>::Runtime::spawn_detach(async move {
                   match driver.await {
                     Ok(()) => {

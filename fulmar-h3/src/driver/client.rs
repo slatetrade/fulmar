@@ -497,6 +497,10 @@ impl<S: Sharing> Handle<S> {
     let _ = self.hub.inbox.push(Command::Shutdown, None);
   }
 
+  pub(crate) fn network_changed(&self) {
+    let _ = self.hub.inbox.push(Command::NetworkChanged, None);
+  }
+
   #[cfg(feature = "__interop")]
   pub(crate) fn force_key_update(&self) {
     let _ = self.hub.inbox.push(Command::ForceKeyUpdate, None);
@@ -1158,6 +1162,14 @@ impl ClientConnection {
     }
   }
 
+  /// The operating system says that the network has changed. New requests go to another connection
+  /// until something has come over this one again. Those that are open go on.
+  ///
+  /// It never waits. Say it once too often rather than once too seldom.
+  pub fn network_changed(&self) {
+    self.inner.network_changed();
+  }
+
   /// Returns connection metadata: peer address, local address, HTTP/3 version, and TLS details
   /// including peer certificates.
   pub fn info(&self) -> &Arc<ConnectInfo> {
@@ -1187,6 +1199,10 @@ impl ClientConnection {
   /// Returns connection statistics as last published by the owner before parking.
   pub fn stats(&self) -> engine::Stats {
     self.inner.stats()
+  }
+
+  pub(crate) fn hub(&self) -> &Arc<Hub<Client, Threads>> {
+    &self.inner.hub
   }
 
   #[cfg(test)]
