@@ -3993,7 +3993,7 @@ async fn a_421_returns_421_when_retry_has_no_permit() {
     });
     let pool = PoolLimits::default()
       .with_max_connections(1)
-      .with_max_idle_per_origin(1);
+      .with_max_idle(1);
     let timeouts = clocks().with_pool_wait(Some(ms(150)));
     let opts = world
       .alt_svc_options()
@@ -4039,7 +4039,7 @@ async fn beside_dial_requires_free_pool_permit() {
   });
   let pool = PoolLimits::default()
     .with_max_connections(1)
-    .with_max_idle_per_origin(1);
+    .with_max_idle(1);
   let client = ClientHandle::new(world.alt_svc_options().with_pool(pool)).unwrap();
 
   // Request 1 establishes the single permitted HTTP/2 connection and learns Alt-Svc.
@@ -4092,7 +4092,8 @@ async fn channel_body_retry_still_drains_without_response_poll() {
     let err = client.send_request(req).await.unwrap_err();
     assert_eq!(world.book.heads(n), 1, "H3 must have seen the request head");
     let returned = err
-      .into_request()
+      .into_parts()
+      .1
       .expect("unprocessed H3 reset must return request");
     assert!(
       matches!(returned.into_body().into_parts(), BodyParts::Channel(_)),
