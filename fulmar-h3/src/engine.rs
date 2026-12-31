@@ -165,8 +165,6 @@ pub(crate) struct Conn<Ro> {
   pub(crate) was_connected: bool,
   /// Server: whether a request may be given out before the handshake is over.
   pub(crate) takes_early: bool,
-  /// Server: whether one was.
-  has_given_early: bool,
   #[cfg(feature = "net")]
   accepted_by_driver: bool,
   pub(crate) lost: Option<(Error, End)>,
@@ -1006,7 +1004,6 @@ impl Engine<Server> {
     // Asked now, and not when the head came: whoever has recorded a first flight cannot end its
     // handshake.
     let is_early = !conn.setup;
-    conn.has_given_early |= is_early;
     conn.look(key.index, now, timeouts);
     self.rearm(key.conn);
     Some(InboundRequest::new(head, expects_continue, is_end).with_early(is_early))
@@ -1876,7 +1873,7 @@ impl<Ro: Role> Engine<Ro> {
 
   fn retire_unaccepted(&mut self, id: ConnId, conn: &Conn<Ro>) {
     #[cfg(feature = "net")]
-    if (conn.was_connected || conn.has_given_early)
+    if conn.was_connected
       && !conn.accepted_by_driver
       && let RoleState::Server {
         track_unaccepted: true,
@@ -2273,7 +2270,6 @@ impl<Ro: Role> Engine<Ro> {
       setup: false,
       was_connected: false,
       takes_early: self.state.takes_early(),
-      has_given_early: false,
       #[cfg(feature = "net")]
       accepted_by_driver: false,
       lost: None,
