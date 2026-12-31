@@ -777,13 +777,22 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
           let mut tcx = Context::from_waker(&waker);
           match Pin::new(&mut self.stream).poll_close(&mut tcx) {
             Poll::Ready(Ok(())) => self.shutdown_done = true,
-            // POSIX `shutdown(SHUT_WR)` returns `ENOTCONN` (`NotConnected`) when
-            // the peer has already closed the socket (surfaced by `smol` /
-            // `async-net`, unlike `tokio` and `futures-rustls`; RFC 6455 §7.1.1
-            // expects the server to close TCP first). Once the WebSocket close
-            // handshake is done, an already-disconnected socket is shut down;
-            // every other transport shutdown error still surfaces below.
-            Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::NotConnected => {
+            // Once the WebSocket close handshake is done, RFC 6455 §7.1.1
+            // expects the server to close TCP first. Shutting our side down can
+            // then meet an already-disconnected peer (`NotConnected` on plain
+            // TCP `shutdown(SHUT_WR)`, or `ConnectionReset` / `BrokenPipe` /
+            // `ConnectionAborted` when writing a TLS `close_notify` alert).
+            // Treat those peer-gone errors as shut down; every other transport
+            // shutdown error still surfaces below.
+            Poll::Ready(Err(e))
+              if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotConnected
+                  | std::io::ErrorKind::ConnectionReset
+                  | std::io::ErrorKind::BrokenPipe
+                  | std::io::ErrorKind::ConnectionAborted
+              ) =>
+            {
               self.shutdown_done = true;
             }
             // A failed transport shutdown is surfaced once (not swallowed as a clean
