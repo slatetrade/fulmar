@@ -24,6 +24,10 @@
 //! - `h3_streams` opens `n` request streams on a server, reads the head of each, and only then
 //!   resets them all, so `n` of them are there at once.
 //!
+//! The store of the streams is a hash map whose keys are new in each process. So the instructions
+//! of `h3_exchange_table` and `h3_streams` differ a little between two runs of one binary, and
+//! `icount.py` does not compare them. What they allocate is exact.
+//!
 //! # Two interfaces
 //!
 //! `ci/perf/sides.py` lays this file over the merge-base, so the rows can be compared across a

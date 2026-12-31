@@ -254,9 +254,8 @@ With `start_data` and the calls of the second kind nothing is queued, so nothing
 for `poll_transmit`; the driver owes the stream these octets in the order of the calls.
 On one stream the two kinds can follow each other, but not overtake: `start_data` and the
 second kind are `Error::WouldBlock` while something of their stream waits for
-`poll_transmit`. What the
-connection sends by itself (SETTINGS, GOAWAY, QPACK, aborts) always comes from
-`poll_transmit`.
+`poll_transmit`. What the connection sends by itself (SETTINGS, GOAWAY, QPACK, aborts)
+always comes from `poll_transmit`.
 
 ### Stream IDs
 

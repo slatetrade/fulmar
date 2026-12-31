@@ -1,5 +1,45 @@
 # UNRELEASED
 
+## `h3-proto` — a bound for everything that a connection keeps
+
+### Added
+
+- **`Limits::with_max_streams`:** how many requests may be open at once, 100 if nothing else is asked for. A server turns
+  one more away with `H3_REQUEST_REJECTED` (`Provided::Rejected`), and for a client it is `Error::TooManyStreams`. HTTP/3
+  has no setting that tells the peer, so the driver must not allow it more with QUIC's `MAX_STREAMS`.
+- **`Limits::with_max_held_heads`:** how many heads, trailers and promises can be held at once, 16 if nothing else is asked
+  for. One is held if it comes in pieces, or waits for the peer's QPACK encoder stream. The next one waits until it is its
+  turn, and nothing is refused.
+- **`Limits::with_max_pushes`:** how many server pushes may be under way at once, up to 64.
+- **`start_data` on a `Tunnel` connection:** the header of a DATA frame, whose payload the driver sends itself.
+
+### Changed
+
+- **The payload of a body never enters a connection.** `start_data` is the one way for it, on a `General` connection and on
+  a tunnel. What waits for `poll_transmit` is one slice, `Transmit::bytes`.
+- **`Error::Blocked`, `is_stream_blocked` and `Event::StreamUnblocked` speak of a head that waits for its turn, too.** Of
+  such a section `Frames::taken` counts the header of its frame, and the driver gives the rest again.
+- **Every driver has to call `Frames::next` to the end,** and not only one with a dynamic table. If it drops the frames
+  before, a section that would have to wait ends its stream: with `H3_REQUEST_REJECTED` if it is the head of a request, and
+  else with `H3_REQUEST_CANCELLED`. The connection of a tunnel fails with `H3_INTERNAL_ERROR`.
+- **There is no server push without a number for it:** unless `with_max_pushes` is given one, `set_max_push_id` and
+  `send_push_promise` answer `H3_EXCESSIVE_LOAD`.
+- **`Provided::Rejected` says that the abort may be missing.** As before, none comes while too many others wait. Then the
+  driver ends both halves of the stream itself.
+
+### Removed
+
+- `send_data`, `send_data_on`, and the module `backend` with `DataBuf` and `copy_from_slice`: `start_data` takes their place.
+- `Transmit::segments` and `Transmit::with_segments`: `Transmit::bytes` is all of it.
+- `qpack::decode_field_section`: `qpack::decode_field_section_into` takes the scratch from its caller.
+- `MAX_TRACKED_PUSHES`: `Limits::max_pushes` says how many there are.
+
+### Fixed
+
+- A server could make a client queue a `STOP_SENDING` for any number of push streams that came after their push had been
+  cancelled. Now one waits for each push that may be under way, and further streams are only absorbed.
+- What had come of a request's trailers was kept until the answer was out, when the client had reset its half in between.
+
 ## `fulmar-http` — HTTP/3 beside HTTP/2 and HTTP/1.1, for a client
 
 ### Added
