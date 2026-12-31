@@ -1277,20 +1277,22 @@ fn a_copy_that_is_faster() {
 }
 
 /// The first flight comes from two addresses: somebody's copy of one datagram overtakes it, or the
-/// client's own address changes behind one. An early packet turns the server to the new address
-/// while the handshake goes on. That ends all the same, and the application sees each request once.
+/// client's own address changes behind one. While the handshake goes on the address of the first
+/// packet counts alone. So nothing comes out of the other datagrams, and nobody slips in between.
+/// If the client is not at that address its handshake never ends, and its requests fail as ones
+/// that may have been done.
 #[test]
 fn a_flight_from_two_addresses() {
   let mut place = Place::new();
   let mut server = place.server(EarlyData::SafeOnly);
   let mut rounds = 0;
-  for (is_copy, is_said) in [(true, false), (true, true), (false, false), (false, true)] {
+  for is_copy in [true, false] {
     for at in 0.. {
       place.get_tickets(&mut server);
       let (mut client, conn, ca) = place.dial();
       let mut now = place.now;
       // Enough of them for several datagrams.
-      let keys: Vec<(usize, StreamKey)> = (0..200)
+      let keys: Vec<(usize, StreamKey)> = (0..120)
         .map(|name| (name, start(&mut client, conn, now, ("GET", name), marked())))
         .collect();
       let flight = client.say(now);
@@ -1298,7 +1300,7 @@ fn a_flight_from_two_addresses() {
         break;
       }
       rounds += 1;
-      let label = format!("copy: {is_copy}, said: {is_said}, datagram {at}");
+      let label = format!("copy: {is_copy}, datagram {at}");
       let other = place.address();
       let mut heard = Vec::new();
       for (i, (_, datagram)) in flight.iter().enumerate() {
@@ -1309,35 +1311,42 @@ fn a_flight_from_two_addresses() {
         heard.push((if is_moved { ca } else { other }, datagram));
       }
 
+      let first = heard[0].0;
       let mut app = App::default();
       for (from, datagram) in heard {
+        let had = app.got.len();
         server.hear(now, from, datagram);
         app.run(&mut server, now);
-        if is_said && from == other {
-          // It answers at once, and that is lost.
-          let _ = server.say(now);
-        }
+        assert!(from == first || app.got.len() == had, "{label}");
       }
+      let had = app.got.len();
       let each = |server: &mut Engine<Server>, now| app.run(server, now);
-      talk((&mut client, ca), &mut server, &mut now, 10 * SECOND, each);
-      assert!(client.is_open(conn), "{label}");
+      talk((&mut client, ca), &mut server, &mut now, 11 * SECOND, each);
+      assert_eq!(client.is_open(conn), first == ca, "{label}");
       for (name, key) in keys {
         let once = Got {
           name,
           is_early: true,
           is_before: true,
         };
-        assert_eq!(app.of(name), Some(once), "{label}");
-        let answer = client.take_response(key).expect(&label);
-        assert_eq!(answer.head().status(), answer_of(name), "{label}");
+        let got = app.of(name);
+        if first == ca {
+          assert_eq!(got, Some(once), "{label}");
+          let answer = client.take_response(key).expect(&label);
+          assert_eq!(answer.head().status(), answer_of(name), "{label}");
+        } else {
+          assert!(got.is_none_or(|got| got == once), "{label}");
+          let gave_up = (ErrorKind::Timeout(Phase::Connect), RetryClass::Unknown);
+          assert_eq!(failure(&mut client, key), gave_up, "{label}");
+        }
       }
+      assert!(first == ca || app.got.len() == had, "{label}");
       client.abort(now, conn, Code::NO_ERROR);
-      let each = |server: &mut Engine<Server>, now| app.run(server, now);
-      talk((&mut client, ca), &mut server, &mut now, SECOND, each);
+      talk((&mut client, ca), &mut server, &mut now, SECOND, |_, _| {});
       place.now = now;
     }
   }
-  assert!(rounds >= 16, "{rounds}");
+  assert!(rounds >= 8, "{rounds}");
   App::default().run_out(&mut server, &mut place.now);
   assert_eq!(server.stats().panics(), 0);
 }
