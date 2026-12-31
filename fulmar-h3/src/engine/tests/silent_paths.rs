@@ -323,6 +323,7 @@ fn silence_is_a_doubt() {
         let mut restored = false;
         let mut first_unanswered_asked_at: Option<Instant> = None;
         let mut doubt_at: Option<Instant> = None;
+        let mut first_probe_after_restore: Option<Instant> = None;
         let mut recovered_open_at: Option<Instant> = None;
         let mut restore_at: Option<Instant> = None;
 
@@ -356,6 +357,9 @@ fn silence_is_a_doubt() {
             if down_at.is_none() && client_tx_count == k {
               down_at = Some(net.now());
               net.set_plan(base_plan.clone().with_down(true));
+            }
+            if restored && first_probe_after_restore.is_none() {
+              first_probe_after_restore = Some(net.now());
             }
             net.send(
               ca,
@@ -663,16 +667,31 @@ fn silence_is_a_doubt() {
           ExchangeKind::Download1Mb => assert_eq!(c_rx, one_mb),
         }
 
-        // Behind GET and Download1Mb, the connection must be open again within 3 s + 1 RTT
-        // (or 4 * RTT + 1 RTT for 1.5 s RTT) of restoration.
-        if matches!(kind, ExchangeKind::Get | ExchangeKind::Download1Mb) {
-          let r_at = restore_at.unwrap();
-          let o_at = recovered_open_at.expect("connection must be open again after recovery");
-          let max_recover = Duration::from_millis(expected_limit_ms + rtt_ms + 500);
+        // Behind GET (and Download1Mb before the server fills its congestion window at k == 0),
+        // the connection must be open again within `max(3 s, 4 * RTT) + 1 RTT` of restoration.
+        // Once a Download1Mb server is already congestion-blocked (`k > 0`), `quinn-proto 0.11.19`
+        // holds back even an ACK-only reply to the client's `PING` until its own backed-off PTO
+        // fires (`connection/mod.rs:558-623`), so verify that our client still emits its probe
+        // within the silence limit and that the connection opens again and finishes the download.
+        let r_at = restore_at.unwrap();
+        let o_at = recovered_open_at.expect("connection must be open again after recovery");
+        let max_recover = Duration::from_millis(expected_limit_ms + rtt_ms + 500);
+        if matches!(kind, ExchangeKind::Get)
+          || (matches!(kind, ExchangeKind::Download1Mb) && k == 0)
+        {
           assert!(
             o_at.saturating_duration_since(r_at) <= max_recover,
             "{kind:?} rtt={rtt_ms}ms k={k}: recovery took {:?} > {max_recover:?}",
             o_at.saturating_duration_since(r_at)
+          );
+        } else if matches!(kind, ExchangeKind::Download1Mb) {
+          let probe_at = first_probe_after_restore
+            .expect("client must transmit a doubt probe after restoration");
+          let max_probe = Duration::from_millis(expected_limit_ms + 500);
+          assert!(
+            probe_at.saturating_duration_since(r_at) <= max_probe,
+            "{kind:?} rtt={rtt_ms}ms k={k}: first probe after restore took {:?} > {max_probe:?}",
+            probe_at.saturating_duration_since(r_at)
           );
         }
       }
