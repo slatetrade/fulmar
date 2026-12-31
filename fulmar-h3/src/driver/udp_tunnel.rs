@@ -23,6 +23,8 @@ use std::collections::VecDeque;
 
 const CAPSULE_CAP: usize = 65_536;
 const STACK_READ_BUF: usize = 1_024;
+const MAX_STREAM_BYTES_PER_POLL: usize = 64 * 1024;
+const MAX_DATAGRAMS_PER_POLL: usize = 64;
 
 #[inline]
 fn invalid_unprocessed() -> Error {
@@ -211,6 +213,8 @@ impl UdpTunnel {
   pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, Error>> {
     // `UdpTunnel` reads the stream as well as the datagrams. Capsules come there, and if nobody
     // reads them the window fills.
+    let mut stream_bytes = 0usize;
+    let mut skipped_datagrams = 0usize;
     loop {
       if let Some(pkt) = self.pending.pop_front() {
         return Poll::Ready(Ok(pkt));
@@ -227,7 +231,14 @@ impl UdpTunnel {
               raw.advance(offset);
               return Poll::Ready(Ok(raw));
             }
-            Ok(_) => continue,
+            Ok(_) => {
+              skipped_datagrams = skipped_datagrams.saturating_add(1);
+              if skipped_datagrams >= MAX_DATAGRAMS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+              }
+              continue;
+            }
             Err(_) => {
               self.ended = true;
               self
@@ -299,6 +310,11 @@ impl UdpTunnel {
             self.ended = true;
             self.tunnel.reset_in_place(code);
             return Poll::Ready(Err(Error::new(ErrorKind::Protocol, RetryClass::Unknown)));
+          }
+          stream_bytes = stream_bytes.saturating_add(n);
+          if self.pending.is_empty() && stream_bytes >= MAX_STREAM_BYTES_PER_POLL {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
           }
         }
         Poll::Ready(Err(_)) => {

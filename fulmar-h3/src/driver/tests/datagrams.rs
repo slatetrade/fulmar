@@ -1875,3 +1875,81 @@ async fn send_then_close_flushes_datagrams() {
     env.stop().await;
   }
 }
+
+#[test]
+fn udp_tunnel_yields_under_unknown_traffic() {
+  use std::{collections::VecDeque, sync::atomic::AtomicUsize, task::Wake};
+
+  struct CountWaker(AtomicUsize);
+  impl Wake for CountWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  // 1. After 64 unknown-context datagrams without a UDP payload, poll_recv wakes itself and
+  // returns Pending rather than starving the task.
+  {
+    let (mut udp, _inbound, dg) = make_manual_udp_tunnel(64 * 1024, 256 * 1024);
+    let mut items = VecDeque::new();
+    for _ in 0..100 {
+      items.push_back(Bytes::from_static(b"\x01skip"));
+    }
+    items.push_back(Bytes::from_static(b"\x00good"));
+    let (dropped, _) = dg.inbound.push_in(&mut items);
+    assert_eq!(dropped, 0);
+
+    let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
+    assert_eq!(
+      wakes.0.load(Ordering::Acquire),
+      1,
+      "must self-wake after 64 skipped datagrams"
+    );
+
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"good"),
+      other => panic!("second poll must deliver the valid datagram, got {other:?}"),
+    }
+  }
+
+  // 2. After 64 KiB of unknown stream capsules without a UDP payload, poll_recv wakes itself and
+  // returns Pending rather than starving the task.
+  {
+    let (mut udp, inbound, _dg) = make_manual_udp_tunnel(128 * 1024, 64 * 1024);
+    // 40,000 empty unknown capsules (type 0x42, length 0) = 80,000 octets (> 64 KiB), followed by
+    // one valid DATAGRAM capsule carrying Context ID 0 + "ok".
+    let mut raw = Vec::with_capacity(80_064);
+    for _ in 0..40_000 {
+      raw.extend_from_slice(&[0x42, 0x00]);
+    }
+    let mut tail = [0u8; 32];
+    let tail_len = encode_datagram_capsule(b"\x00after-64k", &mut tail).unwrap();
+    raw.extend_from_slice(&tail[..tail_len]);
+    let held = raw.len();
+    let mut chunks = VecDeque::from([Bytes::from(raw)]);
+    assert!(inbound.push(&mut chunks, held).is_some());
+
+    let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
+    assert_eq!(
+      wakes.0.load(Ordering::Acquire),
+      1,
+      "must self-wake after 64 KiB of unknown capsules"
+    );
+
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"after-64k"),
+      other => panic!("second poll must deliver the valid capsule, got {other:?}"),
+    }
+  }
+}
