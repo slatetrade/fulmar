@@ -3,7 +3,7 @@
 use crate::{
   driver::{
     output::{Output, StageError},
-    sync::{self, AtomicBool, AtomicWaker, Mutex, Ordering},
+    sync::{self, AtomicBool, Mutex, Ordering},
   },
   engine::{self, Close, FieldList, InputFor, OutError, RequestView, ResponseStart, ServerEvent},
 };
@@ -85,18 +85,19 @@ pub(super) enum Party {
   Writer,
 }
 
-/// Per-party waker slot paired with a parked flag so unparked parties pay no
-/// `AtomicWaker` RMWs on wakeup or completion.
+/// Per-party waker slot paired with a parked flag updated under the slot's
+/// mutex so `parked` and the stored waker stay strictly synchronized while
+/// unparked checks and wakes pay only a single `Acquire` load.
 pub(super) struct PartySlot {
   parked: AtomicBool,
-  waker: AtomicWaker,
+  waker: Mutex<Option<Waker>>,
 }
 
 impl PartySlot {
   fn new() -> Self {
     Self {
       parked: AtomicBool::new(false),
-      waker: AtomicWaker::new(),
+      waker: Mutex::new(None),
     }
   }
 
@@ -105,38 +106,53 @@ impl PartySlot {
     self.parked.load(Ordering::Acquire)
   }
 
-  /// Registers `waker` and marks this party parked before acquiring `core`.
+  /// Stores `waker` and marks this party parked before acquiring `core`.
+  /// Clones and drops wakers outside the slot lock.
   #[inline]
   pub(super) fn park(&self, waker: &Waker) {
-    self.waker.register_by_ref(waker);
-    self.parked.store(true, Ordering::Release);
+    let cloned = waker.clone();
+    let old = {
+      let mut slot = sync::lock(&self.waker);
+      self.parked.store(true, Ordering::Release);
+      slot.replace(cloned)
+    };
+    drop(old);
   }
 
   /// Clears the parked flag and removes any registered waker under `core`'s
   /// lock so the caller can drop it after unlocking.
   #[inline]
   pub(super) fn unpark_and_take(&self) -> Option<Waker> {
+    let mut slot = sync::lock(&self.waker);
     self.parked.store(false, Ordering::Release);
-    self.waker.take()
+    slot.take()
   }
 
   /// Clears the parked flag and removes any registered waker only if this
   /// party is currently marked parked.
   #[inline]
   pub(super) fn take_if_parked(&self) -> Option<Waker> {
-    if self.parked.load(Ordering::Acquire) {
-      self.parked.store(false, Ordering::Release);
-      self.waker.take()
-    } else {
-      None
+    if !self.parked.load(Ordering::Acquire) {
+      return None;
     }
+    let mut slot = sync::lock(&self.waker);
+    self.parked.store(false, Ordering::Release);
+    slot.take()
   }
 
-  /// Wakes this party if parked, avoiding `AtomicWaker` RMWs when unparked.
+  /// Wakes this party if parked, avoiding any lock or RMW when unparked.
   #[inline]
   pub(super) fn wake(&self) {
-    if self.parked.load(Ordering::Acquire) && self.parked.swap(false, Ordering::AcqRel) {
-      self.waker.wake();
+    if !self.parked.load(Ordering::Acquire) {
+      return;
+    }
+    let waker = {
+      let mut slot = sync::lock(&self.waker);
+      self.parked.store(false, Ordering::Release);
+      slot.take()
+    };
+    if let Some(w) = waker {
+      w.wake();
     }
   }
 }
@@ -423,7 +439,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       self
         .drive_idle
         .store(core.is_drive_idle(), Ordering::Release);
-      let after = if track_levels && self.fan.any_other_parked(party) {
+      let after = if track_levels {
         Some(core.levels())
       } else {
         None
@@ -494,7 +510,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       self
         .drive_idle
         .store(core.is_drive_idle(), Ordering::Release);
-      let after = if track_levels && self.fan.any_other_parked(party) {
+      let after = if track_levels {
         Some(core.levels())
       } else {
         None
@@ -561,7 +577,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       self
         .drive_idle
         .store(core.is_drive_idle(), Ordering::Release);
-      let after = if track_levels && self.fan.any_other_parked(party) {
+      let after = if track_levels {
         Some(core.levels())
       } else {
         None
