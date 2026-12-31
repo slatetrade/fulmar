@@ -143,6 +143,7 @@ fn run_server_seam_seed(
     ServerOptions::new(Arc::new(certs.server.clone()))
       .with_limits(s_limits)
       .with_timeouts(s_timeouts)
+      .with_extended_connect(true)
       .isolate_panics(false),
   )
   .unwrap();
@@ -156,9 +157,9 @@ fn run_server_seam_seed(
   let (mut peer, sid) =
     connect_peer_to_server(&mut net, certs, peer_transport, &mut server, sa, ca);
   let (_ctrl, enc, _dec) = if use_qpack {
-    peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4)])
+    peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4), (0x08, 1)])
   } else {
-    peer.open_h3_critical(&[])
+    peer.open_h3_critical(&[(0x08, 1)])
   };
 
   let mut qpack_inserted = false;
@@ -183,43 +184,84 @@ fn run_server_seam_seed(
     finished: bool,
     reset_sent: bool,
     stop_sent: bool,
+    is_connect: bool,
+    tunnel_2xx: bool,
   }
 
   let num_streams = 2 + rng.range(4);
   let mut scripts: Vec<Script> = Vec::new();
-  let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
   for i in 0..num_streams {
     let Some(id) = peer.open_bi() else {
       break;
     };
+    let is_connect = rng.chance(1, 8);
+    let tunnel_2xx = is_connect && rng.chance(1, 2);
     let path = format!("/s{i}");
     let body_len = rng.range(4_096);
     let body: Vec<u8> = (0..body_len)
       .map(|k| ((seed as usize).wrapping_add(i * 31 + k) & 0xff) as u8)
       .collect();
-    let mode = rng.range(6);
-    let use_dyn = use_qpack && rng.chance(1, 2);
-    let cl_for_head = if mode == 1 {
-      Some((body.len() + 1) as u64)
+    let mode = if is_connect {
+      let m = rng.range(5);
+      if m >= 1 { m + 1 } else { 0 }
     } else {
-      Some(body.len() as u64)
+      rng.range(6)
     };
-    let hdr = if use_dyn {
-      let cl_s = cl_for_head.unwrap().to_string();
-      encode_headers_frame(&encode_qpack_blocked_section(
-        4_096,
-        1,
-        &[
-          (b":method", b"POST"),
-          (b":scheme", b"https"),
-          (b":authority", b"localhost"),
-          (b":path", path.as_bytes()),
-          (b"content-length", cl_s.as_bytes()),
-        ],
-        &[0],
-      ))
+    let use_dyn = use_qpack && rng.chance(1, 2);
+    let hdr = if is_connect {
+      let extended = rng.chance(1, 2);
+      if extended {
+        if use_dyn {
+          encode_headers_frame(&encode_qpack_blocked_section(
+            4_096,
+            1,
+            &[
+              (b":method", b"CONNECT"),
+              (b":scheme", b"https"),
+              (b":authority", b"localhost"),
+              (b":path", path.as_bytes()),
+              (b":protocol", b"chat"),
+            ],
+            &[0],
+          ))
+        } else {
+          encode_headers_frame(&super::peer::encode_qpack_literal_section(&[
+            (b":method", b"CONNECT"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", path.as_bytes()),
+            (b":protocol", b"chat"),
+          ]))
+        }
+      } else {
+        encode_headers_frame(&super::peer::encode_qpack_literal_section(&[
+          (b":method", b"CONNECT"),
+          (b":authority", b"tunnel.example:443"),
+        ]))
+      }
     } else {
-      encode_post_headers(path.as_bytes(), cl_for_head)
+      let cl_for_head = if mode == 1 {
+        Some((body.len() + 1) as u64)
+      } else {
+        Some(body.len() as u64)
+      };
+      if use_dyn {
+        let cl_s = cl_for_head.unwrap().to_string();
+        encode_headers_frame(&encode_qpack_blocked_section(
+          4_096,
+          1,
+          &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", path.as_bytes()),
+            (b"content-length", cl_s.as_bytes()),
+          ],
+          &[0],
+        ))
+      } else {
+        encode_post_headers(path.as_bytes(), cl_for_head)
+      }
     };
 
     let mut wire = hdr;
@@ -270,7 +312,6 @@ fn run_server_seam_seed(
       _ => {}
     }
 
-    by_path.insert(path, scripts.len());
     scripts.push(Script {
       id,
       wire,
@@ -284,11 +325,15 @@ fn run_server_seam_seed(
       finished: false,
       reset_sent: false,
       stop_sent: false,
+      is_connect,
+      tunnel_2xx,
     });
   }
 
   let mut active: BTreeMap<StreamKey, (crate::quic::StreamId, usize)> = BTreeMap::new();
   let mut bodies: BTreeMap<StreamKey, Vec<u8>> = BTreeMap::new();
+  let mut tunnel_answered: std::collections::BTreeSet<StreamKey> =
+    std::collections::BTreeSet::new();
   let mut ended_ok: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
   let mut failed_or_dropped: BTreeMap<usize, bool> = BTreeMap::new();
   let mut evs = Vec::new();
@@ -367,17 +412,54 @@ fn run_server_seam_seed(
     for ev in &evs {
       match *ev {
         Event::Head(key) => {
-          if let Some(req) = server.take_request(key) {
-            let sidx = by_path[req.head().path()];
+          if let Some(_req) = server.take_request(key) {
+            let sidx = server
+              .get(sid)
+              .and_then(|c| c.streams.get(key.index))
+              .and_then(|s| s.id)
+              .and_then(|id| scripts.iter().position(|sc| sc.id == id))
+              .unwrap();
             active.insert(key, (scripts[sidx].id, sidx));
             bodies.insert(key, Vec::new());
             // Immediately check invariants BEFORE releasing.
             check_server_invariants(&server, sid, max_req as usize, &peer, &active)?;
+            if scripts[sidx].is_connect {
+              if scripts[sidx].tunnel_2xx {
+                let _ = server.respond(
+                  net.now(),
+                  key,
+                  &ResponseHead::new(StatusCode::OK),
+                  BodyLength::Unknown,
+                  false,
+                );
+                tunnel_answered.insert(key);
+                if rng.chance(1, 2) {
+                  let _ = server.send(net.now(), key, Bytes::from(b"tun".to_vec()));
+                }
+                if rng.chance(1, 3) {
+                  let _ = server.finish(net.now(), key, None);
+                }
+              } else {
+                let _ = server.respond(
+                  net.now(),
+                  key,
+                  &ResponseHead::new(StatusCode::FORBIDDEN),
+                  BodyLength::Exact(0),
+                  true,
+                );
+                failed_or_dropped.insert(sidx, true);
+                active.remove(&key);
+                bodies.remove(&key);
+                server.release(net.now(), key);
+                continue;
+              }
+            }
             // Occasionally let go early.
             if rng.chance(1, 10) {
               failed_or_dropped.insert(sidx, true);
               active.remove(&key);
               bodies.remove(&key);
+              tunnel_answered.remove(&key);
               server.release(net.now(), key);
             }
           }
@@ -416,13 +498,17 @@ fn run_server_seam_seed(
             )));
           }
           ended_ok.insert(sidx, got);
-          let _ = server.respond(
-            net.now(),
-            key,
-            &ResponseHead::new(StatusCode::OK),
-            BodyLength::Exact(0),
-            true,
-          );
+          if tunnel_answered.remove(&key) {
+            let _ = server.finish(net.now(), key, None);
+          } else {
+            let _ = server.respond(
+              net.now(),
+              key,
+              &ResponseHead::new(StatusCode::OK),
+              BodyLength::Exact(0),
+              true,
+            );
+          }
           server.release(net.now(), key);
         }
         Ok(BodyRead::More | BodyRead::Wait) => {}
@@ -516,10 +602,25 @@ fn run_server_seam_seed(
     while let Some(ev) = server.poll_event() {
       match ev {
         Event::Head(key) => {
-          if let Some(req) = server.take_request(key) {
-            let sidx = by_path[req.head().path()];
+          if let Some(_req) = server.take_request(key) {
+            let sidx = server
+              .get(sid)
+              .and_then(|c| c.streams.get(key.index))
+              .and_then(|s| s.id)
+              .and_then(|id| scripts.iter().position(|sc| sc.id == id))
+              .unwrap();
             active.insert(key, (scripts[sidx].id, sidx));
             bodies.insert(key, Vec::new());
+            if scripts[sidx].is_connect && scripts[sidx].tunnel_2xx {
+              let _ = server.respond(
+                net.now(),
+                key,
+                &ResponseHead::new(StatusCode::OK),
+                BodyLength::Unknown,
+                false,
+              );
+              tunnel_answered.insert(key);
+            }
           }
         }
         Event::Failed(key) => {
@@ -547,13 +648,17 @@ fn run_server_seam_seed(
             )));
           }
           ended_ok.insert(sidx, got);
-          let _ = server.respond(
-            net.now(),
-            key,
-            &ResponseHead::new(StatusCode::OK),
-            BodyLength::Exact(0),
-            true,
-          );
+          if tunnel_answered.remove(&key) {
+            let _ = server.finish(net.now(), key, None);
+          } else {
+            let _ = server.respond(
+              net.now(),
+              key,
+              &ResponseHead::new(StatusCode::OK),
+              BodyLength::Exact(0),
+              true,
+            );
+          }
           server.release(net.now(), key);
         }
         Ok(BodyRead::More | BodyRead::Wait) => {}
@@ -591,7 +696,7 @@ fn run_server_seam_seed(
     server.release(net.now(), key);
   }
   let mut final_evs = Vec::new();
-  let drive_until = net.now() + Duration::from_millis(500);
+  let drive_until = net.now() + Duration::from_secs(6);
   drive_with_peer(
     &mut net,
     (&mut server, sa),
@@ -684,9 +789,9 @@ fn run_client_seam_seed(
   let (mut peer, cid) =
     connect_client_to_peer(&mut net, certs, peer_transport, &mut client, ca, sa);
   let (_ctrl, enc, _dec) = if use_qpack {
-    peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4)])
+    peer.open_h3_critical(&[(0x01, 4_096), (0x07, 4), (0x08, 1)])
   } else {
-    peer.open_h3_critical(&[])
+    peer.open_h3_critical(&[(0x08, 1)])
   };
 
   let mut ins_bytes: Vec<u8> = if use_qpack {
@@ -705,6 +810,9 @@ fn run_client_seam_seed(
     send_stop: bool,
     send_100: bool,
     drop_early: bool,
+    is_connect: bool,
+    answer_2xx: bool,
+    tx_finished: bool,
     resp_wire: Vec<u8>,
     resp_pos: usize,
     resp_fin: bool,
@@ -719,32 +827,51 @@ fn run_client_seam_seed(
   let n_reqs = 2 + rng.range(4);
   let mut reqs: Vec<ClientReq> = Vec::new();
   for i in 0..n_reqs {
-    let expects_100 = rng.chance(1, 3);
-    let req_body = if expects_100 || rng.chance(1, 2) {
+    let is_connect = rng.chance(1, 8);
+    let answer_2xx = !is_connect || rng.chance(1, 2);
+    let expects_100 = !is_connect && rng.chance(1, 3);
+    let req_body = if is_connect {
+      Vec::new()
+    } else if expects_100 || rng.chance(1, 2) {
       vec![b'r'; 16 + rng.range(512)]
     } else {
       Vec::new()
     };
-    let head = make_req(
-      if req_body.is_empty() {
-        Method::GET
+    let (head, length, end) = if is_connect {
+      if rng.chance(1, 2) {
+        let mut hb = fulmar_proto::HeadBuilder::new(fulmar_proto::Version::H3);
+        hb.method(b"CONNECT");
+        hb.scheme(b"https");
+        hb.authority(b"localhost");
+        hb.path(format!("/ct{i}").as_bytes());
+        hb.protocol(b"chat");
+        (hb.take_request().unwrap(), BodyLength::Unknown, false)
       } else {
-        Method::POST
-      },
-      &format!("https://localhost/c{i}"),
-    );
-    let settings = RequestSettings::default().with_expects_continue(expects_100);
-    let key = client
-      .request(
-        net.now(),
-        cid,
-        head,
+        let mut hb = fulmar_proto::HeadBuilder::new(fulmar_proto::Version::H3);
+        hb.method(b"CONNECT");
+        hb.scheme(b"https");
+        hb.authority(b"tunnel.example:443");
+        (hb.take_request().unwrap(), BodyLength::Unknown, false)
+      }
+    } else {
+      (
+        make_req(
+          if req_body.is_empty() {
+            Method::GET
+          } else {
+            Method::POST
+          },
+          &format!("https://localhost/c{i}"),
+        ),
         BodyLength::Exact(req_body.len() as u64),
         req_body.is_empty(),
-        settings,
       )
+    };
+    let settings = RequestSettings::default().with_expects_continue(expects_100);
+    let key = client
+      .request(net.now(), cid, head, length, end, settings)
       .unwrap();
-    if !req_body.is_empty() {
+    if !is_connect && !req_body.is_empty() {
       let _ = client.send(net.now(), key, Bytes::from(req_body));
       let _ = client.finish(net.now(), key, None);
     }
@@ -753,7 +880,12 @@ fn run_client_seam_seed(
     let resp_body: Vec<u8> = (0..resp_len)
       .map(|k| ((seed as usize).wrapping_add(i * 19 + k) & 0xff) as u8)
       .collect();
-    let mode = rng.range(5);
+    let mode = if is_connect && answer_2xx {
+      let m = rng.range(4);
+      if m >= 1 { m + 1 } else { 0 }
+    } else {
+      rng.range(5)
+    };
     let send_100 = expects_100 && rng.chance(1, 2);
     let send_stop = rng.chance(1, 3);
     let drop_early = rng.chance(1, 8);
@@ -763,21 +895,28 @@ fn run_client_seam_seed(
       wire.extend_from_slice(&encode_response_headers(b"100", None));
     }
     let use_dyn = use_qpack && rng.chance(1, 2);
-    let cl_for_resp = if mode == 1 {
+    let status_bytes: &[u8] = if answer_2xx { b"200" } else { b"403" };
+    let cl_for_resp = if is_connect && answer_2xx {
+      None
+    } else if mode == 1 {
       Some((resp_body.len() + 1) as u64)
     } else {
       Some(resp_body.len() as u64)
     };
     if use_dyn {
-      let cl_s = cl_for_resp.unwrap().to_string();
+      let cl_s = cl_for_resp.map(|n| n.to_string());
+      let mut pairs: Vec<(&[u8], &[u8])> = vec![(b":status", status_bytes)];
+      if let Some(ref s) = cl_s {
+        pairs.push((b"content-length", s.as_bytes()));
+      }
       wire.extend_from_slice(&encode_headers_frame(&encode_qpack_blocked_section(
         4_096,
         1,
-        &[(b":status", b"200"), (b"content-length", cl_s.as_bytes())],
+        &pairs,
         &[0],
       )));
     } else {
-      wire.extend_from_slice(&encode_response_headers(b"200", cl_for_resp));
+      wire.extend_from_slice(&encode_response_headers(status_bytes, cl_for_resp));
     }
     if !resp_body.is_empty() {
       wire.extend_from_slice(&encode_data(&resp_body));
@@ -801,6 +940,9 @@ fn run_client_seam_seed(
       send_stop,
       send_100,
       drop_early,
+      is_connect,
+      answer_2xx,
+      tx_finished: !is_connect,
       resp_wire: wire,
       resp_pos: 0,
       resp_fin: false,
@@ -911,16 +1053,33 @@ fn run_client_seam_seed(
         continue;
       }
       if r.drop_early && step > 10 && rng.chance(1, 5) {
+        if r.is_connect && r.answer_2xx && r.got_head && !r.tx_finished && rng.chance(1, 2) {
+          let _ = client.finish(net.now(), r.key, None);
+          r.tx_finished = true;
+        }
         r.done = true;
         client.release(net.now(), r.key);
         continue;
       }
       if r.got_head {
+        if r.is_connect && !r.tx_finished {
+          if r.answer_2xx && rng.chance(1, 2) {
+            let _ = client.send(net.now(), r.key, Bytes::from(b"hi".to_vec()));
+          }
+          if !r.answer_2xx || rng.chance(1, 2) {
+            let _ = client.finish(net.now(), r.key, None);
+            r.tx_finished = true;
+          }
+        }
         let room = 1 + rng.range(2048);
         match client.read_body_into(net.now(), r.key, room, &mut r.got_body) {
           Ok(BodyRead::End) => {
             if r.cut_resp {
               return Err(SeamFinding("cut response returned BodyRead::End".into()));
+            }
+            if r.is_connect && !r.tx_finished {
+              let _ = client.finish(net.now(), r.key, None);
+              r.tx_finished = true;
             }
             r.ended_clean = true;
             r.done = true;
@@ -970,7 +1129,7 @@ fn run_client_seam_seed(
   }
 
   let mut final_evs = Vec::new();
-  let drive_until = net.now() + Duration::from_millis(500);
+  let drive_until = net.now() + Duration::from_secs(6);
   drive_with_peer(
     &mut net,
     (&mut client, ca),
@@ -2975,6 +3134,7 @@ fn run_hq_server_seam_seed(certs: &Ed25519Certs, seed: u64) -> Result<(), SeamFi
     ServerOptions::new(Arc::new(certs.server.clone()))
       .with_limits(s_limits)
       .with_timeouts(s_timeouts)
+      .with_extended_connect(true)
       .isolate_panics(false),
   )
   .unwrap();

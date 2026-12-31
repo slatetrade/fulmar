@@ -12,6 +12,7 @@ use crate::{
       FillOutcome, Open, OpenBody, OwnerAnswer, Port, PortBody, Ports, carry_collect, cut_port,
       fill_port, finish_ports_with, settle_port,
     },
+    tunnel::{OUTBOUND_CAP, OutboundCell},
   },
   engine::{BodyRead, Client, ClientConfig, ConnId, Stats, StreamKey},
 };
@@ -19,7 +20,7 @@ use fulmar_net::Change;
 use fulmar_proto::{
   BodyLength, BodySource, Bytes, ConnectInfo, Error, ErrorKind, Fields, Request, RequestHead,
   RequestOptions, RetryClass, SendError,
-  mux::{Flag, InboundCell, Reply, Threads},
+  mux::{Flag, InboundCell, Inbox, Reply, Threads},
 };
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, crypto::kx::NamedGroup,
@@ -271,7 +272,7 @@ fn run_finish_loom(
             HowRead::Whole => {
               let _ = settle_port(ports, k, reader);
             }
-            HowRead::Cut => {
+            HowRead::Cut | HowRead::Closed => {
               let _ = cut_port(ports, k, reader);
             }
           }
@@ -392,7 +393,7 @@ fn run_nobody_sleeps_case(mode: ReaderMode, arrival_burst: usize, read_max: usiz
               HowRead::Whole => {
                 let _ = settle_port(&mut ports, k, &mut fake);
               }
-              HowRead::Cut => {
+              HowRead::Cut | HowRead::Closed => {
                 let _ = cut_port(&mut ports, k, &mut fake);
               }
             }
@@ -586,7 +587,7 @@ fn run_owner_goes_case(kind: OwnerGoKind, stop_after_step: usize, bound: usize) 
               HowRead::Whole => {
                 let _ = settle_port(&mut ports, k, &mut fake);
               }
-              HowRead::Cut => {
+              HowRead::Cut | HowRead::Closed => {
                 let _ = cut_port(&mut ports, k, &mut fake);
               }
             }
@@ -1460,5 +1461,132 @@ fn loom_first_read() {
   eprintln!(
     "loom_first_read ok in {:.3}s",
     total_start.elapsed().as_secs_f64()
+  );
+}
+
+#[test]
+fn loom_a_writer_never_sleeps_on_room() {
+  let start = Instant::now();
+  for start_hungry in [true, false] {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(2);
+    builder.check(move || {
+      let inbox = Arc::new(Inbox::<StreamKey, Threads>::new());
+      let cell = OutboundCell::<Threads>::new();
+      let key = loom_key(0);
+
+      let w_inbox = Arc::clone(&inbox);
+      let w_cell = Arc::clone(&cell);
+      let writer = thread::spawn(move || {
+        let first = vec![0xABu8; OUTBOUND_CAP];
+        let mut off = 0usize;
+        while off < first.len() {
+          let n = block_on(poll_fn(|cx| {
+            let (poll, tell) = w_cell.poll_write(cx, &first[off..]);
+            if tell {
+              let _ = w_inbox.push(key, None);
+            }
+            poll
+          }))
+          .expect("first write");
+          off += n;
+        }
+
+        let second = vec![0xCDu8; 4 * 1024];
+        let mut off2 = 0usize;
+        while off2 < second.len() {
+          let n = block_on(poll_fn(|cx| {
+            let (poll, tell) = w_cell.poll_write(cx, &second[off2..]);
+            if tell {
+              let _ = w_inbox.push(key, None);
+            }
+            poll
+          }))
+          .expect("second write");
+          off2 += n;
+        }
+
+        let (close_poll, tell) = w_cell.poll_close();
+        assert!(matches!(close_poll, Poll::Ready(Ok(()))));
+        if tell {
+          let _ = w_inbox.push(key, None);
+        }
+      });
+
+      let mut taken_cmds = Vec::new();
+      let mut got = 0usize;
+      let mut wants = start_hungry;
+      let mut hungry_flips = 0usize;
+      let mut ended = false;
+
+      loop {
+        let mut did_work = false;
+        inbox.take(&mut taken_cmds);
+        for _k in taken_cmds.drain(..) {
+          did_work = true;
+          if let Some(taken) = cell.take(wants) {
+            if let Some(waker) = taken.waker {
+              waker.wake();
+            }
+            got += taken.data.len();
+            if taken.ended {
+              ended = true;
+            }
+            if !taken.data.is_empty() && wants {
+              wants = false;
+            }
+          }
+        }
+
+        if ended {
+          break;
+        }
+
+        if !wants && hungry_flips < 3 {
+          hungry_flips += 1;
+          wants = true;
+          if let Some(taken) = cell.take(true) {
+            did_work = true;
+            if let Some(waker) = taken.waker {
+              waker.wake();
+            }
+            got += taken.data.len();
+            if taken.ended {
+              ended = true;
+              break;
+            }
+            if !taken.data.is_empty() {
+              wants = false;
+            }
+          }
+        }
+
+        if !did_work {
+          let mut parked = false;
+          block_on(poll_fn(|cx| {
+            if !parked {
+              inbox.take(&mut taken_cmds);
+              if !taken_cmds.is_empty() {
+                return Poll::Ready(());
+              }
+              parked = true;
+              if inbox.poll_park(cx).is_ready() {
+                return Poll::Ready(());
+              }
+              return Poll::Pending;
+            }
+            Poll::Ready(())
+          }));
+        }
+      }
+
+      writer.join().expect("writer thread panicked");
+      assert_eq!(got, OUTBOUND_CAP + 4 * 1024);
+      assert!(ended);
+    });
+  }
+  eprintln!(
+    "loom_a_writer_never_sleeps_on_room ok in {:.3}s",
+    start.elapsed().as_secs_f64()
   );
 }

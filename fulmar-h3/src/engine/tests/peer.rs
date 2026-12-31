@@ -25,14 +25,14 @@ use std::{
 };
 
 /// Encodes a QUIC variable-length integer (RFC 9000 §16) into `out`.
-pub(in crate::engine) fn push_varint(out: &mut Vec<u8>, value: u64) {
+pub(crate) fn push_varint(out: &mut Vec<u8>, value: u64) {
   let mut tmp = [0u8; 8];
   let n = h3_proto::varint::encode(value, &mut tmp).expect("varint fits 62 bits");
   out.extend_from_slice(&tmp[..n]);
 }
 
 /// Encodes one HTTP/3 frame (`type`, `length`, `payload`).
-pub(in crate::engine) fn encode_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(16 + payload.len());
   push_varint(&mut out, frame_type);
   push_varint(&mut out, payload.len() as u64);
@@ -46,12 +46,12 @@ pub(crate) fn encode_data(payload: &[u8]) -> Vec<u8> {
 }
 
 /// Encodes an HTTP/3 `HEADERS` frame (type `0x01`).
-pub(in crate::engine) fn encode_headers_frame(qpack_block: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_headers_frame(qpack_block: &[u8]) -> Vec<u8> {
   encode_frame(0x01, qpack_block)
 }
 
 /// Encodes an HTTP/3 `SETTINGS` frame (type `0x04`) from `(id, value)` pairs.
-pub(in crate::engine) fn encode_settings(settings: &[(u64, u64)]) -> Vec<u8> {
+pub(crate) fn encode_settings(settings: &[(u64, u64)]) -> Vec<u8> {
   let mut payload = Vec::new();
   for &(id, val) in settings {
     push_varint(&mut payload, id);
@@ -61,7 +61,7 @@ pub(in crate::engine) fn encode_settings(settings: &[(u64, u64)]) -> Vec<u8> {
 }
 
 /// Encodes a unidirectional control stream opening (`type = 0x00`) plus a `SETTINGS` frame.
-pub(in crate::engine) fn encode_control_stream(settings: &[(u64, u64)]) -> Vec<u8> {
+pub(crate) fn encode_control_stream(settings: &[(u64, u64)]) -> Vec<u8> {
   let mut out = Vec::new();
   push_varint(&mut out, 0x00);
   out.extend_from_slice(&encode_settings(settings));
@@ -116,7 +116,7 @@ pub(in crate::engine) fn encode_qpack_insert_literal(name: &[u8], value: &[u8]) 
 }
 
 /// Encodes a literal-only QPACK field section (RFC 9204 §4.5, RIC = 0, DeltaBase = 0).
-pub(in crate::engine) fn encode_qpack_literal_section(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+pub(crate) fn encode_qpack_literal_section(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
   let mut out = Vec::new();
   out.push(0x00); // Required Insert Count = 0
   out.push(0x00); // Sign = 0, Delta Base = 0
@@ -205,8 +205,8 @@ pub(crate) fn encode_response_headers(status: &[u8], content_length: Option<u64>
 pub(crate) struct PeerStream {
   pub(crate) recv: Vec<u8>,
   pub(crate) fin: bool,
-  pub(in crate::engine) reset_code: Option<u64>,
-  pub(in crate::engine) stopped_code: Option<u64>,
+  pub(crate) reset_code: Option<u64>,
+  pub(crate) stopped_code: Option<u64>,
 }
 
 /// Bare `quinn-proto` endpoint + single connection used as a controllable test peer.
@@ -214,14 +214,14 @@ pub(crate) struct BarePeer {
   pub(in crate::engine) endpoint: Endpoint,
   pub(in crate::engine) handle: Option<ConnectionHandle>,
   pub(crate) conn: Option<Connection>,
-  pub(in crate::engine) local: SocketAddr,
+  pub(crate) local: SocketAddr,
   pub(crate) connected: bool,
   pub(in crate::engine) lost: Option<ConnectionError>,
   pub(in crate::engine) drained: bool,
   pub(crate) opened_bi: VecDeque<StreamId>,
   pub(in crate::engine) opened_uni: VecDeque<StreamId>,
   pub(crate) streams: BTreeMap<StreamId, PeerStream>,
-  pub(in crate::engine) auto_read: bool,
+  pub(crate) auto_read: bool,
   buf: Vec<u8>,
 }
 
@@ -264,6 +264,39 @@ impl BarePeer {
       .expect("bare peer connect");
     self.handle = Some(handle);
     self.conn = Some(conn);
+  }
+
+  /// Builds a bare client peer and starts connecting using an explicit rustls `ClientConfig`.
+  #[cfg(feature = "tokio")]
+  pub(crate) fn client_with_tls(
+    now: Instant,
+    client_tls: Arc<fulmar_tls::rustls::ClientConfig>,
+    local: SocketAddr,
+    transport: TransportConfig,
+    remote: SocketAddr,
+  ) -> Self {
+    let ep_cfg = EndpointConfig::default();
+    let mut endpoint = Endpoint::new(Arc::new(ep_cfg), None, true, None);
+    let tls = ClientTls::new(client_tls).unwrap();
+    let mut qcfg = QuicClientConfig::new(tls.attempt());
+    qcfg.transport_config(Arc::new(transport));
+    let (handle, conn) = endpoint
+      .connect(now, qcfg, remote, SERVER_NAME)
+      .expect("bare peer connect");
+    Self {
+      endpoint,
+      handle: Some(handle),
+      conn: Some(conn),
+      local,
+      connected: false,
+      lost: None,
+      drained: false,
+      opened_bi: VecDeque::new(),
+      opened_uni: VecDeque::new(),
+      streams: BTreeMap::new(),
+      auto_read: true,
+      buf: Vec::new(),
+    }
   }
 
   /// Builds a bare server peer using `certs.server` and custom `transport`.
@@ -457,7 +490,12 @@ impl BarePeer {
   }
 
   /// Reads all currently available bytes/FIN/Reset on `id` into `self.streams[id]`.
-  pub(in crate::engine) fn drain_stream(&mut self, id: StreamId) {
+  pub(crate) fn drain_stream(&mut self, id: StreamId) {
+    self.drain_stream_at_most(id, usize::MAX);
+  }
+
+  /// Reads up to `budget` bytes (or FIN/Reset) from `id` into `self.streams[id]`.
+  pub(crate) fn drain_stream_at_most(&mut self, id: StreamId, mut budget: usize) {
     let Some(conn) = self.conn.as_mut() else {
       return;
     };
@@ -466,16 +504,20 @@ impl BarePeer {
       entry.reset_code = Some(code.into_inner());
       return;
     }
-    loop {
+    while budget > 0 {
+      let step = budget.min(65_536);
       let mut recv = conn.recv_stream(id);
       let mut chunks = match recv.read(true) {
         Ok(c) => c,
         Err(ReadableError::ClosedStream | ReadableError::IllegalOrderedRead) => break,
       };
-      let res = chunks.next(65_536);
+      let res = chunks.next(step);
       let _ = chunks.finalize();
       match res {
-        Ok(Some(c)) => entry.recv.extend_from_slice(&c.bytes),
+        Ok(Some(c)) => {
+          budget = budget.saturating_sub(c.bytes.len());
+          entry.recv.extend_from_slice(&c.bytes);
+        }
         Ok(None) => {
           entry.fin = true;
           break;
@@ -489,7 +531,7 @@ impl BarePeer {
     }
   }
 
-  pub(in crate::engine) fn open_bi(&mut self) -> Option<StreamId> {
+  pub(crate) fn open_bi(&mut self) -> Option<StreamId> {
     let id = self.conn.as_mut()?.streams().open(Dir::Bi)?;
     self.streams.entry(id).or_default();
     Some(id)
@@ -529,7 +571,7 @@ impl BarePeer {
     }
   }
 
-  pub(in crate::engine) fn reset(&mut self, id: StreamId, code: u64) {
+  pub(crate) fn reset(&mut self, id: StreamId, code: u64) {
     if let Some(conn) = self.conn.as_mut() {
       let _ = conn
         .send_stream(id)
@@ -537,7 +579,7 @@ impl BarePeer {
     }
   }
 
-  pub(in crate::engine) fn stop(&mut self, id: StreamId, code: u64) {
+  pub(crate) fn stop(&mut self, id: StreamId, code: u64) {
     if let Some(conn) = self.conn.as_mut() {
       let _ = conn
         .recv_stream(id)
@@ -545,7 +587,7 @@ impl BarePeer {
     }
   }
 
-  pub(in crate::engine) fn close_app(&mut self, now: Instant, code: u64) {
+  pub(crate) fn close_app(&mut self, now: Instant, code: u64) {
     if let Some(conn) = self.conn.as_mut() {
       conn.close(
         now,
