@@ -59,7 +59,7 @@ impl Streams {
 
   /// The stream `id` for a call that reads what has come on it: its slot, its entry, and
   /// the buffers for heads.
-  pub(super) fn to_read(
+  pub(super) fn get_with_heads(
     &mut self,
     id: StreamId,
   ) -> Option<(Slot, &mut StreamEntry, &mut HeadBuffers)> {
@@ -111,6 +111,11 @@ impl Streams {
     if let Some(buffer) = fsm.map(crate::stream::Stream::release) {
       self.take_back(buffer);
     }
+  }
+
+  /// Whether the next field section of the stream `id` waits for a buffer.
+  pub(super) fn waits_for_buffer(&self, id: StreamId) -> bool {
+    !self.heads.nobody_waits() && self.get(id).is_some_and(StreamEntry::waits_for_buffer)
   }
 
   /// Hands a buffer that is free to the first stream in the line, and says which it is.

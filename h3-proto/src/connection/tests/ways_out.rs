@@ -669,6 +669,36 @@ fn the_ring_goes_first() {
 }
 
 #[test]
+fn a_tunnel_gives_the_header_alone() {
+  let mut h = Harness::<Tunnel>::new();
+  h.run_until_established();
+  let id = h.request_id.expect("the tunnel's stream");
+  let c = &mut h.client.conn;
+  let headers: [(usize, &[u8]); 3] = [
+    (0, &[]),
+    (5, &[0x00, 0x05]),
+    (70_000, &[0x00, 0x80, 0x01, 0x11, 0x70]),
+  ];
+  for (len, header) in headers {
+    let start = c.start_data(len).expect("an open tunnel");
+    assert_eq!(
+      (start.header(), start.len(), start.end_stream()),
+      (header, len, false)
+    );
+    assert!(c.poll_transmit().is_none(), "the caller sends it");
+  }
+  // What waits in the ring goes first, to the last octet.
+  fill_ring(c, id);
+  for len in [0, 5] {
+    assert_eq!(c.start_data(len), Err(Error::WouldBlock));
+  }
+  drain_transmits(c);
+  assert!(c.start_data(5).is_ok());
+  c.close();
+  assert_eq!(c.start_data(5), Err(Error::Closed));
+}
+
+#[test]
 fn a_section_handed_out_is_sent() {
   // A table for two of these entries: 32 octets and 18 for each.
   let limits = Limits::new().with_qpack(0, 0, 100);

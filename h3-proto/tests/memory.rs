@@ -309,7 +309,7 @@ fn what_waits_for_a_buffer_is_not_copied() {
     (0, 0)
   );
   let request = request_head();
-  let id = |n| StreamId::new(4 * n);
+  let id = |n: u64| StreamId::new(4 * n);
   for n in 0..2 {
     let _ = s.provide_stream(StreamRole::Request, id(n));
     assert_eq!(read(&mut s, id(n), &request[..8], &mut scratch), (0, 0));

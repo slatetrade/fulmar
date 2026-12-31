@@ -62,6 +62,16 @@ fn a_request_without_a_slot_is_turned_away() {
   assert_eq!(s.send_response(at(0), &RESPONSE[..], true), Ok(()));
   assert_eq!(s.send_response(at(1), &RESPONSE[..], true), Ok(()));
   assert_eq!((s.poll_event(), s.is_failed()), (None, false));
+  // With a table the peer's encoder has to know that nobody reads the head (RFC 9204
+  // §2.2.2.2): a Stream Cancellation.
+  let limits = Limits::new().with_max_streams(1).with_qpack(4096, 0, 0);
+  let mut s = started::<Server>(limits, &[]);
+  assert_eq!(provide(&mut s, 0), Provided::Registered);
+  assert_eq!(provide(&mut s, 1), Provided::Rejected);
+  let mut out = aborts(at(1), H3Error::RequestRejected).to_vec();
+  let decoder = StreamKind::Existing(our_decoder::<Server>());
+  out.push((decoder, std::vec![0x44]));
+  assert_eq!(sent(&mut s), out);
 }
 
 #[test]
@@ -1133,11 +1143,15 @@ mod held {
           Step::Peek(n, len) => {
             let octets = come(&from, n, len);
             let mut scratch = [0; 256];
-            if let Ok(mut frames) = s.handle_stream(ids[n], &stream[octets.clone()], &mut scratch) {
-              // With a frame in hand it does not learn whether something behind it waits.
-              let more = matches!(frames.next(), Ok(Some(_)));
-              from[n] = if more { octets.end } else { octets.start + frames.taken() };
-              drop(frames);
+            // With a frame in hand it does not learn whether something behind it waits.
+            let looked = s
+              .handle_stream(ids[n], &stream[octets.clone()], &mut scratch)
+              .map(|mut frames| {
+                let more = matches!(frames.next(), Ok(Some(_)));
+                (more, frames.taken())
+              });
+            if let Ok((more, taken)) = looked {
+              from[n] = if more { octets.end } else { octets.start + taken };
               prop_assert!(!more || !s.is_stream_blocked(ids[n]));
             }
           }

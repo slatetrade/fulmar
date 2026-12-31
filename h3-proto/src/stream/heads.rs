@@ -70,13 +70,18 @@ impl HeadBuffers {
     self.away < self.most
   }
 
+  /// Whether every stream that needs a buffer has one.
+  pub(crate) const fn nobody_waits(&self) -> bool {
+    self.first.is_none() && self.newcomer.is_none()
+  }
+
   /// Gives the stream that has `buffer` one to put octets in, if it has none yet. Returns
   /// whether it has one now.
   pub(crate) fn take(&mut self, buffer: &mut HeadBuffer) -> bool {
     match buffer {
       HeadBuffer::Held => return true,
       HeadBuffer::SetAside => {}
-      HeadBuffer::None if self.first.is_none() && self.newcomer.is_none() && self.is_one_free() => {
+      HeadBuffer::None if self.nobody_waits() && self.is_one_free() => {
         self.away = self.away.saturating_add(1);
       }
       HeadBuffer::None | HeadBuffer::Waits { .. } => return false,

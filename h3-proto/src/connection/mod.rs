@@ -1246,18 +1246,18 @@ impl<Ro: Role> Frames<'_, Ro> {
   /// All of them, but for three cases. What is not taken has had no effect and is not kept:
   /// the driver gives it again, in front of what comes behind it.
   ///
-  /// - **A field section waits** for the peer's QPACK encoder stream (RFC 9204 §2.1.2).
-  ///   The octets up to its end are taken.
+  /// - **A field section waits for the peer's QPACK encoder stream** (RFC 9204 §2.1.2). The
+  ///   octets up to its end are taken.
   /// - **A field section waits for a buffer** ([`Limits::with_max_held_heads`]), since it
   ///   has not come whole, or has to wait for the encoder stream. The octets in front of it
   ///   are taken, and the header of its frame.
-  ///
-  ///   In both cases [`is_stream_blocked`](Connection::is_stream_blocked) says yes. The
-  ///   stream goes on after [`Event::StreamUnblocked`], with a call that has what was left,
-  ///   or nothing; the section that waited comes out first.
   /// - **An event would find no place** ([`Limits::with_max_events`]), on the peer's
   ///   control stream. What lies in front of its frame is taken. The stream goes on as soon
   ///   as [`poll_event`](Connection::poll_event) has made a place, without a further sign.
+  ///
+  /// When a section waits, [`is_stream_blocked`](Connection::is_stream_blocked) says yes.
+  /// The stream goes on after [`Event::StreamUnblocked`], with a call that has what was
+  /// left, or nothing, and the section that waited comes out first.
   ///
   /// **So every driver has to call [`next`](Self::next) to the end.** One that drops the
   /// iterator before does not learn that a field section waits. One that waits for a buffer
@@ -5432,7 +5432,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// unseen, without a frame and without an error, and the peer's reset changes nothing.
   /// [`handle_stream_fin`](Self::handle_stream_fin) is [`Error::Closed`]: nobody has
   /// looked at the rest, so nobody can say that the message was whole. A field section
-  /// that waits for the peer's QPACK encoder stream is given up, and no
+  /// that waits, for the peer's QPACK encoder stream or for a buffer, is given up, and no
   /// [`Event::StreamUnblocked`] comes for it. If our half was over already, the
   /// connection forgets the stream.
   ///
@@ -6026,7 +6026,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       None => (None, None),
     };
     let local_goaway = *local_goaway;
-    let (slot, entry, heads) = streams.to_read(id)?;
+    let (slot, entry, heads) = streams.get_with_heads(id)?;
     let first_headers_seen = entry.fsm.as_ref()?.headers_seen();
     let is_tunnel = Mo::IS_TUNNEL;
     let is_push = entry.is_push;
@@ -6465,8 +6465,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// section has to wait or an event finds no place.
   ///
   /// Returns:
-  /// - [`Err`]`(`[`Error::Blocked`]`)` when `id` is currently blocked awaiting
-  ///   RFC 9204 QPACK encoder-stream inserts; **no bytes from `bytes` are
+  /// - [`Err`]`(`[`Error::Blocked`]`)` when a field section on `id` waits, for the peer's
+  ///   QPACK encoder stream or for a buffer
+  ///   ([`is_stream_blocked`](Self::is_stream_blocked)); **no bytes from `bytes` are
   ///   taken** (leave them in QUIC's receive buffer and call again once
   ///   [`Event::StreamUnblocked`] arrives for `id`).
   /// - [`Err`]`(`[`Error::Protocol`]`(h3))` on a connection-fatal protocol
@@ -6493,9 +6494,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// detect a protocol error (discarding any unread tunnel DATA in that call), and
   /// routes any such error through the same fail transition. So a peer cannot smuggle
   /// a forbidden frame (a second HEADERS, PUSH_PROMISE, DATA before HEADERS, …) past
-  /// an early-stopping driver and leave the connection non-terminal — but a driver
-  /// that wants the tunnel DATA must drain, and so must one that has a dynamic table (see
-  /// [`Frames::taken`]).
+  /// an early-stopping driver and leave the connection non-terminal. Every driver should
+  /// drain it all the same: DATA that nobody pulls is lost, and a field section that would
+  /// have to wait for a buffer ends its stream (see [`Frames::taken`]).
   ///
   /// Validation is NOT observation: dropping [`Frames`] checks the bytes but advances
   /// no readiness, so the driver must pull the request / response via [`Frames::next`]
@@ -6587,13 +6588,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     let fails = self
       .qpack_ref()
       .is_some_and(|q| q.encoder.decoder_stream_error().is_some());
-    let waits = || {
-      self
-        .streams
-        .get(id)
-        .is_some_and(StreamEntry::waits_for_buffer)
-    };
-    !self.phase.is_failed() && !fails && (self.waits_for_inserts(id) || waits())
+    !self.phase.is_failed()
+      && !fails
+      && (self.waits_for_inserts(id) || self.streams.waits_for_buffer(id))
   }
 
   /// Whether a field section on `id` waits for inserts of the peer's QPACK encoder that have
@@ -7454,13 +7451,13 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   ///   was whole (its leading message completed and its body matched any
   ///   `Content-Length`), or the stream carries no message (a GREASE / extension or
   ///   still-unclassified uni stream, an outbound server push stream).
-  /// - [`Err`]`(`[`Error::Blocked`]`)` when `id` is blocked awaiting RFC 9204 QPACK
-  ///   encoder-stream inserts. **Nothing is taken**: the FIN is not recorded. Once
-  ///   [`Event::StreamUnblocked`] arrives for `id`, call
+  /// - [`Err`]`(`[`Error::Blocked`]`)` when a field section on `id` waits, for the peer's
+  ///   QPACK encoder stream or for a buffer. **Nothing is taken**: the FIN is not recorded.
+  ///   Once [`Event::StreamUnblocked`] arrives for `id`, call
   ///   [`handle_stream`](Self::handle_stream) for it with the octets that were not taken, or
-  ///   none, then call this again; the stream may block
-  ///   once more. If the stream is reset or cancelled meanwhile no unblock event
-  ///   comes, and calling this again releases what the core still holds for it.
+  ///   none, then call this again; the stream may block once more. If the stream is reset or
+  ///   cancelled meanwhile no unblock event comes, and calling this again releases what the
+  ///   core still holds for it.
   /// - [`Err`]`(`[`Error::Protocol`]`(h3))` when the core refuses the end or the
   ///   close is a protocol violation. `h3` is the code the core acted on: the
   ///   stream-scoped reset of a general request stream or the `STOP_SENDING`-free
