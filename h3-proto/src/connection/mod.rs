@@ -866,8 +866,8 @@ struct RequestFrames<'a, Ro: Role> {
   /// `pending_resets` channel (see [`fail_or_reset`](Self::fail_or_reset)); on the
   /// tunnel it is unused (a tunnel error fails the connection instead).
   id: StreamId,
-  /// Where the stream lies among the streams, for the line of those that wait for a buffer.
-  slot: Slot,
+  /// The slot of the stream, for the line of those that wait for a buffer.
+  index: usize,
   /// A disjoint borrow of the connection's lifecycle phase (see the struct docs).
   phase: &'a mut Phase,
   /// A disjoint borrow of the connection's event queue (see the struct docs).
@@ -1494,7 +1494,7 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
   /// on stays with the driver.
   fn wait_for_buffer(&mut self) {
     self.over = true;
-    self.items.wait(self.slot);
+    self.items.wait(Slot::new(self.index));
   }
 
   /// Yields a [`HeaderSet`] from either the octets of the section or the
@@ -5951,20 +5951,20 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     Ok(fed.taken)
   }
 
-  /// Drives the inbound request stream FSM with `bytes`, returning a lending
+  /// Drives the inbound request stream FSM in slot `index` with `bytes`, returning a lending
   /// frame iterator. The client tunnel is established (phase `Handshaking → Open`,
   /// with [`Event::Established`] enqueued) when the iterator actually yields its
   /// first response HEADERS — not on entry — so a split or partial response cannot
   /// flip it a round early; see [`RequestFrames::establish_on_response`]. A lazy
   /// fatal error surfaced while draining the iterator routes through
-  /// [`Phase::fail_into`] (see [`Frames::next`]). `observed` is the entry's `observed`
-  /// marker, read by the caller's routing lookup so this path does not search again. The
+  /// [`Phase::fail_into`] (see [`Frames::next`]). The slot and the entry's `observed`
+  /// marker come from the caller's routing lookup, so this path does not search again. The
   /// stream's own octets begin `at` into `bytes`, and `replay_prefix` is that of its
   /// section that waited.
   #[inline]
   fn handle_request<'a>(
     &'a mut self,
-    id: StreamId,
+    index: usize,
     bytes: &'a [u8],
     at: usize,
     scratch: &'a mut [u8],
@@ -5979,20 +5979,20 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       replay_prefix,
     };
     Frames {
-      inner: self.build_request_frames(id, bytes, scratch, flags),
+      inner: self.build_request_frames(index, bytes, scratch, flags),
       taken: bytes.len(),
     }
   }
 
-  /// Builds the [`RequestFrames`] carrier for the tunnel stream `id`, shared by the
+  /// Builds the [`RequestFrames`] carrier for the stream in slot `index`, shared by the
   /// live drain ([`handle_request`](Self::handle_request)) and the abandoned
   /// validation-only drain ([`drain_request_abandoned`](Self::drain_request_abandoned)).
-  /// Returns `None` if `id` has no [`StreamEntry`] (the caller then hands the driver
+  /// Returns `None` if there is no [`StreamEntry`] (the caller then hands the driver
   /// an empty [`Frames`]).
   #[inline]
   fn build_request_frames<'a>(
     &'a mut self,
-    id: StreamId,
+    index: usize,
     bytes: &'a [u8],
     scratch: &'a mut [u8],
     flags: RequestFrameFlags,
@@ -6026,7 +6026,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       None => (None, None),
     };
     let local_goaway = *local_goaway;
-    let (slot, entry, heads) = streams.get_with_heads(id)?;
+    let (id, entry, heads) = streams.get_with_heads(index)?;
     let first_headers_seen = entry.fsm.as_ref()?.headers_seen();
     let is_tunnel = Mo::IS_TUNNEL;
     let is_push = entry.is_push;
@@ -6053,7 +6053,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       _ro: PhantomData,
       items,
       id,
-      slot,
+      index,
       phase,
       events,
       close_pending,
@@ -6090,7 +6090,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// many octets were taken.
   fn drain_request_abandoned(
     &mut self,
-    id: StreamId,
+    index: usize,
     bytes: &[u8],
     scratch: &mut [u8],
     replay_prefix: Option<qpack::DynamicPrefix>,
@@ -6101,7 +6101,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       at: 0,
       replay_prefix,
     };
-    match self.build_request_frames(id, bytes, scratch, flags) {
+    match self.build_request_frames(index, bytes, scratch, flags) {
       Some(mut rf) => {
         rf.drain_for_errors();
         rf.items.taken()
@@ -6530,23 +6530,27 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     // not a single `tunnel_id` — selects the frame-stream path. ONE lookup decides it
     // and reads every flag the path needs. An id with no entry is routed by its QUIC
     // type alone (RFC 9000 §2.1).
-    let Some((unseen, waits, abandoned, observed)) = self.streams.get(id).map(|e| {
-      (
-        e.unseen || e.is_cancel_pending(),
-        e.waits_for_buffer(),
-        e.abandoned,
-        e.observed,
-      )
-    }) else {
+    let Some((index, unseen, waits, abandoned, observed)) =
+      self.streams.get_indexed(id).map(|(index, e)| {
+        (
+          index,
+          e.unseen || e.is_cancel_pending(),
+          e.waits_for_buffer(),
+          e.abandoned,
+          e.observed,
+        )
+      })
+    else {
       return match absent_stream(Ro::IS_CLIENT, id.get()) {
         // A unidirectional stream (control, QPACK, GREASE, or a new inbound push
         // stream). If a brand-new push stream completes its Push ID varint here, its
         // frames are yielded immediately in the same call.
         AbsentStream::Uni => match self.handle_non_request(id, bytes) {
           Ok(NonRequest::Taken(taken)) => Ok(Frames::empty(taken)),
-          Ok(NonRequest::PushOpened(at)) => {
-            Ok(self.handle_request(id, bytes, at, scratch, false, None))
-          }
+          Ok(NonRequest::PushOpened(at)) => match self.streams.get_indexed(id) {
+            Some((index, _)) => Ok(self.handle_request(index, bytes, at, scratch, false, None)),
+            None => Ok(Frames::empty(bytes.len())),
+          },
           Err(e) => {
             self.fail(e);
             Err(Error::Protocol(e))
@@ -6569,10 +6573,10 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     }
     let prefix = self.qpack_mut().and_then(|q| q.decoder.take_ready(id));
     if abandoned {
-      let taken = self.drain_request_abandoned(id, bytes, scratch, prefix);
+      let taken = self.drain_request_abandoned(index, bytes, scratch, prefix);
       return Ok(Frames::empty(taken));
     }
-    Ok(self.handle_request(id, bytes, 0, scratch, observed, prefix))
+    Ok(self.handle_request(index, bytes, 0, scratch, observed, prefix))
   }
 
   /// Whether [`handle_stream`](Self::handle_stream) would answer [`Error::Blocked`] for

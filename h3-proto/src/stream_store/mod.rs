@@ -32,11 +32,13 @@ impl<S> SlabStore<S> {
 
   /// A shared reference to the stream stored under `id`, if any.
   pub(crate) fn get(&self, id: StreamId) -> Option<&S> {
-    self
-      .index
-      .get(&id)
-      .and_then(|&k| self.slab.get(k))
-      .map(|(_, s)| s)
+    self.get_indexed(id).map(|(_, s)| s)
+  }
+
+  /// The slot index of the stream stored under `id`, and the stream.
+  pub(crate) fn get_indexed(&self, id: StreamId) -> Option<(usize, &S)> {
+    let k = *self.index.get(&id)?;
+    self.slab.get(k).map(|(_, s)| (k, s))
   }
 
   /// A mutable reference to the stream stored under `id`, if any.
@@ -57,12 +59,9 @@ impl<S> SlabStore<S> {
 
   /// Stores `s` under `id`, and returns the stream that was there.
   pub(crate) fn insert(&mut self, id: StreamId, s: S) -> Option<S> {
-    if let Some(slot) = self.get_mut(id) {
-      return Some(core::mem::replace(slot, s));
-    }
     let k = self.slab.insert((id, s));
-    self.index.insert(id, k);
-    None
+    let before = self.index.insert(id, k)?;
+    self.slab.try_remove(before).map(|(_, s)| s)
   }
 
   /// Removes and returns the stream stored under `id`, freeing its slot.
