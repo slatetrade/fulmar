@@ -3145,24 +3145,33 @@ async fn slow_and_hostile() {
       )
   };
 
-  // 1. Non-reader GET flood: client sends GETs without ever reading -> write timeout or ENHANCE_YOUR_CALM.
+  // 1. Non-reader GET flood: client opens the connection send window and keeps sending GETs
+  // without ever reading -> write timeout or ENHANCE_YOUR_CALM.
   {
     let res = run_hostile_case("non_reader_get_flood", fast_opts(), |addr| {
       let mut tcp = connect_raw_attacker(addr);
       write_preface_and_settings(&mut tcp, true);
-      let mut batch = Vec::new();
-      for i in 0..2_000u32 {
-        let sid = 1 + i * 2;
-        batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
-        if batch.len() >= 16 * 1024 {
-          if tcp.write_all(&batch).is_err() {
-            return;
-          }
-          batch.clear();
+      // Open the peer's connection send window so 4 KiB responses saturate the TCP buffers
+      // instead of stopping at the 65,535-octet initial HTTP/2 window.
+      if tcp
+        .write_all(&raw_frame(0x08, 0x00, 0, &0x4000_0000u32.to_be_bytes()))
+        .is_err()
+      {
+        return;
+      }
+      let start = std::time::Instant::now();
+      let mut batch = Vec::with_capacity(32 * 1024);
+      let mut sid: u32 = 1;
+      while start.elapsed() < Duration::from_secs(5) && sid <= 0x7fff_fffd {
+        batch.clear();
+        while batch.len() < 16 * 1024 && sid <= 0x7fff_fffd {
+          batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
+          sid = sid.saturating_add(2);
+        }
+        if tcp.write_all(&batch).is_err() {
+          return;
         }
       }
-      let _ = tcp.write_all(&batch);
-      std::thread::sleep(Duration::from_secs(2));
     })
     .await;
     assert!(
@@ -3252,19 +3261,18 @@ async fn slow_and_hostile() {
       if tcp.write_all(&batch).is_err() {
         return;
       }
-      batch.clear();
-      for i in 256..4_000u32 {
-        let sid = 1 + i * 2;
-        batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
-        if batch.len() >= 16 * 1024 {
-          if tcp.write_all(&batch).is_err() {
-            return;
-          }
-          batch.clear();
+      let start = std::time::Instant::now();
+      let mut sid: u32 = 1 + 256 * 2;
+      while start.elapsed() < Duration::from_secs(5) && sid <= 0x7fff_fffd {
+        batch.clear();
+        while batch.len() < 32 * 1024 && sid <= 0x7fff_fffd {
+          batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
+          sid = sid.saturating_add(2);
+        }
+        if tcp.write_all(&batch).is_err() {
+          return;
         }
       }
-      let _ = tcp.write_all(&batch);
-      std::thread::sleep(Duration::from_secs(1));
     });
 
     let (tcp, _) = listener.accept().await.expect("accept rapid reset");
