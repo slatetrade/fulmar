@@ -3608,15 +3608,15 @@ async fn connect_websocket_error_paths_and_bad_200_reset() {
       head.fields().get("sec-websocket-protocol"),
       Some(b"rogue".as_slice())
     );
-    assert_eq!(conn.stats().open(), 0);
 
-    // Connection remains healthy after both failures.
+    // Connection remains healthy after both failures and resets the rejected tunnel cleanly.
     let resp = conn
       .send_request(Request::get("http://sim.test/alive").unwrap())
       .await
       .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.into_body().collect(64).await.unwrap(), b"still-ok");
+    assert_eq!(conn.stats().open(), 0);
 
     conn.shutdown();
     drop(conn);

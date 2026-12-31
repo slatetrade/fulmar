@@ -561,7 +561,7 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
     let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
       .await
       .unwrap();
-    let mut conn = H1ClientConnection::new(
+    let mut conn = H1ClientConnection::<TokioNet>::new(
       NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
       &H1ClientOptions::new(),
     );
@@ -580,7 +580,7 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
     let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
       .await
       .unwrap();
-    let mut conn = H1ClientConnection::new(
+    let mut conn = H1ClientConnection::<TokioNet>::new(
       NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
       &H1ClientOptions::new(),
     );
@@ -603,7 +603,7 @@ async fn body_writer_exact_length_empty_send_trailers_and_drop_cut_http1() {
     let tcp = <TokioNet as agnostic_net::Net>::TcpStream::connect(addr)
       .await
       .unwrap();
-    let mut conn = H1ClientConnection::new(
+    let mut conn = H1ClientConnection::<TokioNet>::new(
       NetStream::plain(tcp, ConnectInfo::new(Some(addr))),
       &H1ClientOptions::new(),
     );

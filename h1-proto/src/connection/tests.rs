@@ -8249,25 +8249,17 @@ fn zero_body_and_chunk_framing_limits_follow_documented_contracts() {
   //    close-delimited response is refused with `limit: 0`.
   {
     fn drain_client(c: &mut Connection<Client, General>, input: &[u8]) -> usize {
-      let mut pos = 0;
-      while pos < input.len() {
-        let n = c
-          .handle_bytes(&input[pos..], |_| {})
-          .expect("client handle_bytes");
-        if n == 0 {
-          break;
-        }
-        pos += n;
-      }
-      pos
+      let mut it = c.handle(input);
+      while it.next().unwrap().is_some() {}
+      it.consumed()
     }
 
     fn drain_client_until_error(c: &mut Connection<Client, General>, input: &[u8]) -> Error {
-      let mut pos = 0;
+      let mut it = c.handle(input);
       loop {
-        match c.handle_bytes(&input[pos..], |_| {}) {
-          Ok(0) => panic!("expected client error, stalled at {pos}"),
-          Ok(n) => pos += n,
+        match it.next() {
+          Ok(Some(_)) => {}
+          Ok(None) => panic!("the offer was exhausted without an error"),
           Err(err) => return err,
         }
       }
