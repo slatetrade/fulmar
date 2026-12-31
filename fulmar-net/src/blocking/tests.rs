@@ -909,10 +909,8 @@ fn blocking_net_stream_window_progress_and_abort_contracts() {
     // Fill 5 bytes, inspect `filled`, consume 3, compact via `settle`, then drain remainder + EOF.
     let mut received = Vec::new();
     while stream.filled().len() < 5 {
-      let n = stream
-        .fill(5 - stream.filled().len(), deadline)
-        .unwrap()
-        .unwrap();
+      let need = 5 - stream.filled().len();
+      let n = stream.fill(need, deadline).unwrap().unwrap();
       assert!(n > 0);
     }
     assert_eq!(stream.filled(), b"hello");

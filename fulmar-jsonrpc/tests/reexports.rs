@@ -21,7 +21,7 @@ fn root_and_proto_reexports_round_trip() {
   assert_eq!(ErrorCode::new(-32602).kind(), ErrorCodeKind::InvalidParams);
   assert_eq!(ErrorCode::new(-32050).kind(), ErrorCodeKind::Server);
   assert_eq!(Ping::METHOD, "ping");
-  assert!(Ping::IS_IDEMPOTENT);
+  const { assert!(Ping::IS_IDEMPOTENT) };
 
   let mut out = Vec::new();
   encode_call::<Ping, SerdeJson>(id, &(), &mut out).expect("encodes call");
