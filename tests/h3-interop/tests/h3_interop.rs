@@ -10,7 +10,6 @@ fn every_case_has_an_answer() {
   let unsupported = [
     "v2",
     "connectionmigration",
-    "zerortt",
     "versionnegotiation",
     "totally-unknown-case",
     "",
@@ -46,6 +45,7 @@ fn every_case_has_an_answer() {
       "transfer",
       "retry",
       "resumption",
+      "zerortt",
       "chacha20",
       "keyupdate",
       "http3",

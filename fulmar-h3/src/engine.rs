@@ -429,7 +429,10 @@ impl Engine<Client> {
       ep_cfg.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(8)));
     }
 
-    let endpoint = Endpoint::new(Arc::new(ep_cfg), None, !may_fragment, None);
+    let may_probe = !may_fragment;
+    #[cfg(feature = "__interop")]
+    let may_probe = may_probe && !config.no_mtu_probes;
+    let endpoint = Endpoint::new(Arc::new(ep_cfg), None, may_probe, None);
     Ok(Self {
       endpoint,
       conns: Vec::new(),

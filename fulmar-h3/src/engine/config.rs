@@ -27,6 +27,8 @@ pub struct ClientConfig {
   pub(crate) isolate_panics: bool,
   #[cfg(feature = "__interop")]
   pub(crate) use_hq: bool,
+  #[cfg(feature = "__interop")]
+  pub(crate) no_mtu_probes: bool,
   #[cfg(test)]
   pub(crate) max_core_events: Option<usize>,
 }
@@ -62,6 +64,8 @@ impl ClientConfig {
       isolate_panics: options.isolate_panics,
       #[cfg(feature = "__interop")]
       use_hq,
+      #[cfg(feature = "__interop")]
+      no_mtu_probes: options.no_mtu_probes,
       #[cfg(test)]
       max_core_events: options.max_core_events,
     }))

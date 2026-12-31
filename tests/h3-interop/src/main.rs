@@ -13,8 +13,8 @@ use core::{
   time::Duration,
 };
 use fulmar_h3::{
-  Admit, Attempt, ClientOptions, Connecting, EndpointHandle, Exchange, Limits, ServerEndpoint,
-  ServerOptions, Udp, engine::ClientConfig, smol::SmolUdp, tokio::TokioUdp,
+  Admit, Attempt, ClientOptions, Connecting, EarlyData, EndpointHandle, Exchange, Limits,
+  ServerEndpoint, ServerOptions, Udp, engine::ClientConfig, smol::SmolUdp, tokio::TokioUdp,
 };
 use fulmar_proto::{BodyLength, Bytes, Fields, Method, Request, Response, StatusCode, Timeouts};
 use fulmar_tls::rustls::{
@@ -361,6 +361,7 @@ enum TestCase {
   Transfer,
   Retry,
   Resumption,
+  ZeroRtt,
   ChaCha20,
   KeyUpdate,
   Http3,
@@ -375,6 +376,7 @@ impl TestCase {
       "transfer" => Some(Self::Transfer),
       "retry" => Some(Self::Retry),
       "resumption" => Some(Self::Resumption),
+      "zerortt" => Some(Self::ZeroRtt),
       "chacha20" => Some(Self::ChaCha20),
       "keyupdate" => Some(Self::KeyUpdate),
       "http3" => Some(Self::Http3),
@@ -391,6 +393,7 @@ impl TestCase {
       | Self::Transfer
       | Self::Retry
       | Self::Resumption
+      | Self::ZeroRtt
       | Self::ChaCha20
       | Self::KeyUpdate
       | Self::Multiconnect
@@ -778,6 +781,9 @@ async fn run_server<R: InteropRuntime>(case: TestCase) -> Result<(), String> {
   let mut options = ServerOptions::new(tls)
     .with_limits(Limits::server())
     .with_timeouts(timeouts);
+  if case == TestCase::ZeroRtt {
+    options = options.with_early_data(EarlyData::SafeOnly);
+  }
   if case == TestCase::Retry {
     options = options.with_admission(|attempt: &Attempt<'_>| {
       if attempt.is_validated() {
@@ -826,10 +832,12 @@ async fn download_one<R: InteropRuntime>(
   url: ParsedUrl,
   downloads_dir: Arc<PathBuf>,
   key_update: Option<Arc<AtomicBool>>,
+  is_early: bool,
 ) -> Result<(), String> {
   let rel = sanitize_rel_path(&url.path)?;
   let req = Request::new(Method::GET, &url.raw)
-    .map_err(|e| format!("build request for {}: {e}", url.raw))?;
+    .map_err(|e| format!("build request for {}: {e}", url.raw))?
+    .with_early_data(is_early);
   let resp = conn
     .send_request(req)
     .await
@@ -888,6 +896,7 @@ async fn download_batch<R: InteropRuntime>(
   downloads_dir: Arc<PathBuf>,
   transfer_timeout: Duration,
   key_update: Option<Arc<AtomicBool>>,
+  is_early: bool,
 ) -> Result<(), String> {
   let sem = Arc::new(smol::lock::Semaphore::new(MAX_CONCURRENT_REQUESTS));
   let mut handles = Vec::with_capacity(urls.len());
@@ -898,7 +907,7 @@ async fn download_batch<R: InteropRuntime>(
     let ku = key_update.clone();
     handles.push(R::spawn(async move {
       let _permit = sem.acquire_arc().await;
-      download_one::<R>(conn, url, dir, ku).await
+      download_one::<R>(conn, url, dir, ku, is_early).await
     }));
   }
 
@@ -964,6 +973,7 @@ async fn run_client_single_conn<R: InteropRuntime>(
     downloads_dir,
     case.transfer_timeout(),
     key_update,
+    false,
   )
   .await;
   if res.is_ok() {
@@ -980,6 +990,60 @@ async fn run_client_single_conn<R: InteropRuntime>(
     R::sleep(grace).await;
   }
 
+  conn.shutdown();
+  drop(conn);
+  let _ = R::timeout(Duration::from_secs(5), driver_task).await;
+  res
+}
+
+/// Sends every request before the handshake is over. What has no answer then is sent once more
+/// behind it.
+async fn run_client_early<R: InteropRuntime>(
+  addr: SocketAddr,
+  server_name: &str,
+  client_cfg: Arc<ClientConfig>,
+  urls: Vec<ParsedUrl>,
+  downloads_dir: Arc<PathBuf>,
+  case: TestCase,
+) -> Result<(), String> {
+  let mut attempt = Connecting::<R::Udp>::new(addr, server_name, client_cfg);
+  // Its first poll sends the first packet.
+  let first = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut attempt).poll(cx))).await;
+  if let Poll::Ready(ended) = first {
+    let error = ended.err().map(|e| e.to_string()).unwrap_or_default();
+    return Err(format!("connect to {addr} ended at once: {error}"));
+  }
+  let early = attempt
+    .early()
+    .ok_or_else(|| format!("no ticket of {addr} allows early data"))?;
+  let downloads = R::spawn(download_batch::<R>(
+    early,
+    urls.clone(),
+    Arc::clone(&downloads_dir),
+    case.transfer_timeout(),
+    None,
+    true,
+  ));
+  let connect_timeout = case.connect_timeout();
+  let (conn, driver) = R::timeout(connect_timeout, attempt)
+    .await
+    .ok_or_else(|| format!("connect to {addr} timed out after {connect_timeout:?}"))?
+    .map_err(|e| format!("connect to {addr} failed: {e}"))?;
+  let driver_task = R::spawn(driver);
+
+  let mut res = downloads
+    .await
+    .unwrap_or_else(|err| Err(format!("download {err}")));
+  if let Err(err) = res {
+    eprintln!("client: early data brought no answer: {err}");
+    let timeout = case.transfer_timeout();
+    res = download_batch::<R>(conn.clone(), urls, downloads_dir, timeout, None, false).await;
+  } else {
+    eprintln!(
+      "client: completed testcase {case:?} (runtime={}) in early data",
+      R::NAME
+    );
+  }
   conn.shutdown();
   drop(conn);
   let _ = R::timeout(Duration::from_secs(5), driver_task).await;
@@ -1020,7 +1084,7 @@ async fn run_client_multiconnect<R: InteropRuntime>(
       })?
       .map_err(|e| format!("connect to {addr} for {} failed: {e}", url.raw))?;
       let driver_task = R::spawn(driver);
-      let res = download_one::<R>(conn.clone(), url, dir, None).await;
+      let res = download_one::<R>(conn.clone(), url, dir, None, false).await;
       conn.shutdown();
       drop(conn);
       let _ = R::timeout(Duration::from_secs(2), driver_task).await;
@@ -1082,12 +1146,15 @@ async fn run_client<R: InteropRuntime>(case: TestCase) -> Result<(), String> {
       .with_connection_window(TRANSFER_CONN_WINDOW);
   }
   let timeouts = Timeouts::client().with_connect(Some(case.connect_timeout()));
-  let client_cfg = ClientConfig::new(
-    ClientOptions::new(tls)
-      .with_limits(limits)
-      .with_timeouts(timeouts),
-  )
-  .map_err(|e| format!("build ClientConfig: {e}"))?;
+  let mut options = ClientOptions::new(tls)
+    .with_limits(limits)
+    .with_timeouts(timeouts);
+  if case == TestCase::ZeroRtt {
+    // The runner counts every octet behind a handshake, and takes the padding of a probe for a
+    // request that did not go early.
+    options = options.with_early_data(true).without_mtu_probes();
+  }
+  let client_cfg = ClientConfig::new(options).map_err(|e| format!("build ClientConfig: {e}"))?;
   let addr = resolve_url::<R>(&first).await?;
   eprintln!(
     "client: connecting to {addr} (sni={}) for testcase {case:?} (runtime={}), {} request(s)",
@@ -1108,7 +1175,7 @@ async fn run_client<R: InteropRuntime>(case: TestCase) -> Result<(), String> {
       )
       .await
     }
-    TestCase::Resumption => {
+    TestCase::Resumption | TestCase::ZeroRtt => {
       let mut iter = urls.into_iter();
       let Some(first_url) = iter.next() else {
         return Ok(());
@@ -1124,7 +1191,9 @@ async fn run_client<R: InteropRuntime>(case: TestCase) -> Result<(), String> {
         Some(RESUMPTION_TICKET_GRACE),
       )
       .await?;
-      if !rest.is_empty() {
+      if case == TestCase::ZeroRtt && !rest.is_empty() {
+        run_client_early::<R>(addr, &first.host, client_cfg, rest, downloads_dir, case).await?;
+      } else if !rest.is_empty() {
         run_client_single_conn::<R>(
           addr,
           &first.host,
@@ -1430,7 +1499,8 @@ async fn run_h3_suite_server<R: InteropRuntime>(bind_addr: &str) -> Result<(), S
   let timeouts = Timeouts::server().with_connect(Some(DEFAULT_CONNECT_TIMEOUT));
   let options = ServerOptions::new(tls)
     .with_limits(limits)
-    .with_timeouts(timeouts);
+    .with_timeouts(timeouts)
+    .with_early_data(EarlyData::SafeOnly);
   let (mut endpoint, drivers) = ServerEndpoint::new::<R::Udp>(vec![socket], options)
     .map_err(|e| format!("create ServerEndpoint: {e}"))?;
   let local_addr = endpoint.local_addr();
@@ -1722,6 +1792,7 @@ mod tests {
     assert_eq!(TestCase::parse("transfer"), Some(TestCase::Transfer));
     assert_eq!(TestCase::parse("retry"), Some(TestCase::Retry));
     assert_eq!(TestCase::parse("resumption"), Some(TestCase::Resumption));
+    assert_eq!(TestCase::parse("zerortt"), Some(TestCase::ZeroRtt));
     assert_eq!(TestCase::parse("chacha20"), Some(TestCase::ChaCha20));
     assert_eq!(TestCase::parse("keyupdate"), Some(TestCase::KeyUpdate));
     assert_eq!(TestCase::parse("http3"), Some(TestCase::Http3));
@@ -1732,7 +1803,6 @@ mod tests {
     assert_eq!(TestCase::parse("ecn"), Some(TestCase::Ecn));
     assert_eq!(TestCase::parse("v2"), None);
     assert_eq!(TestCase::parse("connectionmigration"), None);
-    assert_eq!(TestCase::parse("zerortt"), None);
     assert_eq!(TestCase::parse("versionnegotiation"), None);
     assert_eq!(TestCase::parse("unknown-slug"), None);
   }

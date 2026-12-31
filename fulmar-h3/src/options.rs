@@ -30,6 +30,8 @@ pub struct ClientOptions {
   pub(crate) early_data: bool,
   pub(crate) rng_seed: Option<[u8; 32]>,
   pub(crate) isolate_panics: bool,
+  #[cfg(feature = "__interop")]
+  pub(crate) no_mtu_probes: bool,
   #[cfg(test)]
   pub(crate) max_core_events: Option<usize>,
 }
@@ -47,6 +49,8 @@ impl Default for ClientOptions {
       early_data: false,
       rng_seed: None,
       isolate_panics: true,
+      #[cfg(feature = "__interop")]
+      no_mtu_probes: false,
       #[cfg(test)]
       max_core_events: None,
     }
@@ -125,6 +129,15 @@ impl ClientOptions {
   /// Returns whether marked requests may go out in early data.
   pub const fn early_data(&self) -> bool {
     self.early_data
+  }
+
+  /// Sends no probes for the path's MTU. For interop testing only.
+  #[cfg(feature = "__interop")]
+  #[doc(hidden)]
+  #[must_use]
+  pub fn without_mtu_probes(mut self) -> Self {
+    self.no_mtu_probes = true;
+    self
   }
 
   /// Returns the TLS client configuration, if explicitly set.
