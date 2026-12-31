@@ -2751,7 +2751,7 @@ async fn bring_unanswered_h3(world: &World, client: &ClientHandle) {
     answer(200, Version::H2)
   );
   eventually("alternative H3 connection is offered", || {
-    client.stats().shared() == 2
+    client.stats().shared() == 2 && world.book.connected() >= 1
   })
   .await;
 }
@@ -4118,7 +4118,10 @@ async fn channel_body_retry_still_drains_without_response_poll() {
 
     let n = world.number();
     let (mut tx, body) = Body::channel(2 * 1024);
-    let req = Request::post(&world.url(n)).unwrap().with_body(body);
+    let req = Request::post(&world.url(n))
+      .unwrap()
+      .with_idempotent(true)
+      .with_body(body);
     let resp = tokio::time::timeout(Duration::from_secs(5), client.send_request(req))
       .await
       .expect("response head must arrive after retry onto H2")
