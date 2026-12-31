@@ -17,11 +17,15 @@ use std::{
     atomic::{AtomicBool, Ordering},
   },
   task::{Context, Poll, ready},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 /// How long a dial goes on behind TCP if the client has no limit for a connection.
 const LATE: Duration = Duration::from_secs(10);
+
+/// How long an attempt takes marked requests along. Behind that there is no round trip to save: its
+/// handshake is over soon, or not at all.
+const EARLY: Duration = Duration::from_millis(100);
 
 /// A dial over HTTP/3 that has an entry in [`Attempts`].
 type Attempted = Pin<Box<dyn QuicDial<ClientConnection>>>;
@@ -40,6 +44,8 @@ pub(crate) struct Http3 {
   late: Duration,
   /// Where a late connection goes. Set once, when the pool is there.
   offer: OnceLock<Offer>,
+  /// The clock of the client's runtime.
+  now: fn() -> Instant,
 }
 
 impl Http3 {
@@ -62,11 +68,12 @@ impl Http3 {
     }
     let dialer = dialer::<N>(dial, options)?.ok_or(OptionsError::new("http3_at"))?;
     let connect = dial.timeouts().connect();
-    Ok(Some(Arc::new(Self::over(dialer, origins, connect))))
+    let h3 = Self::over::<N::Runtime>(dialer, origins, connect);
+    Ok(Some(Arc::new(h3)))
   }
 
   /// Over any dialer. `connect` is the client's limit for a connection.
-  pub(crate) fn over(
+  pub(crate) fn over<R: RuntimeLite>(
     dialer: Arc<dyn QuicDialer>,
     origins: Vec<Origin>,
     connect: Option<Duration>,
@@ -78,6 +85,7 @@ impl Http3 {
       attempts: Attempts::default(),
       late: connect.unwrap_or(LATE),
       offer: OnceLock::new(),
+      now: LazyTimer::<R>::now,
     }
   }
 
@@ -94,8 +102,18 @@ impl Http3 {
     }
     let (attempt, has_start) = self.attempts.begin(to)?;
     let dial = self.dialer.dial(to);
-    let attempted: Attempted = Box::pin(WithAttempt { dial, attempt });
+    let attempted: Attempted = Box::pin(WithAttempt {
+      dial,
+      attempt,
+      has_early: false,
+      now: self.now,
+    });
     Some((attempted, has_start))
+  }
+
+  /// The connection of an attempt that has just begun, for marked requests, whoever runs it.
+  pub(crate) fn early(&self, to: &Origin) -> Option<ClientConnection> {
+    self.attempts.early(to, (self.now)())
   }
 
   /// HTTP/3 has failed at this origin. It is not tried there again.
@@ -155,6 +173,10 @@ impl<U: Udp> QuicDial<ClientConnection> for Dialing<U> {
   fn heard(&self) -> bool {
     Dialing::heard(self)
   }
+
+  fn early(&self) -> Option<ClientConnection> {
+    Dialing::early(self)
+  }
 }
 
 /// The driver on the network `N`. `None` if there is none.
@@ -203,9 +225,9 @@ impl Known {
 struct Attempts(Arc<Mutex<HashMap<Origin, Unended>>>);
 
 /// What became of an attempt that has not brought one.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Unended {
-  UnderWay,
+  /// With its connection if it takes marked requests, and since when that is here.
+  UnderWay(Option<(ClientConnection, Instant)>),
   /// Its caller has given up, and the pool could not go on with the dial: on another runtime of
   /// tokio than that of its task, or without a permit or a place for another dial. Or it has
   /// failed. The start of HTTP/3 belongs to the origin and not to the dial: until an attempt has
@@ -217,16 +239,30 @@ enum Unended {
 impl Attempts {
   /// Also says whether HTTP/3 has a start. `None` if an attempt is under way.
   fn begin(&self, to: &Origin) -> Option<(Attempt, bool)> {
-    let last = self.lock().insert(to.clone(), Unended::UnderWay);
-    if last == Some(Unended::UnderWay) {
-      return None;
-    }
+    let mut attempts = self.lock();
+    let has_start = match attempts.get(to) {
+      Some(Unended::UnderWay(_)) => return None,
+      Some(Unended::Dropped) => false,
+      None => true,
+    };
+    attempts.insert(to.clone(), Unended::UnderWay(None));
     let attempt = Attempt {
       attempts: self.clone(),
       to: to.clone(),
       is_ready: false,
     };
-    Some((attempt, last.is_none()))
+    Some((attempt, has_start))
+  }
+
+  fn early(&self, to: &Origin, now: Instant) -> Option<ClientConnection> {
+    match self.lock().get(to)? {
+      Unended::UnderWay(Some((connection, since)))
+        if now.saturating_duration_since(*since) <= EARLY =>
+      {
+        Some(connection.clone())
+      }
+      _ => None,
+    }
   }
 
   fn lock(&self) -> MutexGuard<'_, HashMap<Origin, Unended>> {
@@ -241,14 +277,25 @@ struct Attempt {
   is_ready: bool,
 }
 
+impl Attempt {
+  /// Marked requests may go out over `connection` from now on.
+  fn takes_early(&self, connection: ClientConnection, now: Instant) {
+    let under_way = Unended::UnderWay(Some((connection, now)));
+    self.attempts.lock().insert(self.to.clone(), under_way);
+  }
+}
+
 impl Drop for Attempt {
   fn drop(&mut self) {
     let mut attempts = self.attempts.lock();
-    if self.is_ready {
-      attempts.remove(&self.to);
-    } else if let Some(attempt) = attempts.get_mut(&self.to) {
-      *attempt = Unended::Dropped;
-    }
+    let last = if self.is_ready {
+      attempts.remove(&self.to)
+    } else {
+      attempts.insert(self.to.clone(), Unended::Dropped)
+    };
+    // The drop of a connection wakes its owner, which must not happen under the lock.
+    drop(attempts);
+    drop(last);
   }
 }
 
@@ -256,6 +303,9 @@ impl Drop for Attempt {
 struct WithAttempt {
   dial: Pin<Box<dyn QuicDial<ClientConnection>>>,
   attempt: Attempt,
+  /// Its entry has the connection that takes marked requests.
+  has_early: bool,
+  now: fn() -> Instant,
 }
 
 impl Future for WithAttempt {
@@ -264,6 +314,13 @@ impl Future for WithAttempt {
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let end = self.dial.as_mut().poll(cx);
     self.attempt.is_ready = matches!(end, Poll::Ready(Ok(_)));
+    if end.is_pending()
+      && !self.has_early
+      && let Some(connection) = self.dial.early()
+    {
+      self.attempt.takes_early(connection, (self.now)());
+      self.has_early = true;
+    }
     end
   }
 }
@@ -271,5 +328,9 @@ impl Future for WithAttempt {
 impl QuicDial<ClientConnection> for WithAttempt {
   fn heard(&self) -> bool {
     self.dial.heard()
+  }
+
+  fn early(&self) -> Option<ClientConnection> {
+    self.dial.early()
   }
 }

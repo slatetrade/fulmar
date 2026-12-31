@@ -474,7 +474,7 @@ async fn one_attempt() {
   let two = Origin::parse("https://two.example").unwrap();
   let unknown = Origin::parse("https://one.example:8443").unwrap();
   let at = || vec![one.clone(), two.clone()];
-  let h3 = Http3::over(StuckDialer::new(End::Never), at(), None);
+  let h3 = Http3::over::<TokioRuntime>(StuckDialer::new(End::Never), at(), None);
 
   let first = h3.dial(&one).unwrap();
   assert!(h3.dial(&one).is_none(), "one is under way");
@@ -500,7 +500,7 @@ async fn one_attempt() {
 
   // One that has failed ends its entry when the race drops it, and TCP goes on.
   let fails = StuckDialer::new(End::Fails(0, ErrorKind::Tls));
-  let h3 = Arc::new(Http3::over(fails, at(), None));
+  let h3 = Arc::new(Http3::over::<TokioRuntime>(fails, at(), None));
   let (quic, _) = h3.dial(&one).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
@@ -523,7 +523,7 @@ async fn one_start() {
   let one = Origin::parse("https://one.example").unwrap();
   let two = Origin::parse("https://two.example").unwrap();
   let quic = StuckDialer::new(End::Never);
-  let h3 = Http3::over(quic.clone(), vec![one.clone(), two.clone()], None);
+  let h3 = Http3::over::<TokioRuntime>(quic.clone(), vec![one.clone(), two.clone()], None);
   let h3 = Arc::new(h3);
 
   // The first one is never polled.
@@ -586,7 +586,7 @@ fn client_over(
   quic: &Arc<StuckDialer>,
 ) -> (SimClient, Arc<Http3>) {
   let origins = vec![Origin::parse(URL).unwrap()];
-  let h3 = Http3::over(quic.clone(), origins, options.timeouts().connect());
+  let h3 = Http3::over::<TokioRuntime>(quic.clone(), origins, options.timeouts().connect());
   let h3 = Arc::new(h3);
   let (client, _) = make_client_with(connector, options, |http| http.with_h3(Some(h3.clone())));
   (client, h3)
@@ -793,7 +793,7 @@ async fn who_may_race() {
             split.h2_prior_knowledge,
           );
           let quic = StuckDialer::new(End::Never);
-          let h3 = Http3::over(quic.clone(), vec![named.clone()], None);
+          let h3 = Http3::over::<TokioRuntime>(quic.clone(), vec![named.clone()], None);
           let http = http.with_h3(Some(Arc::new(h3)));
 
           let mut connect = http.connect(to, at_most);

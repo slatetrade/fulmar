@@ -3,6 +3,7 @@
 #[cfg(feature = "decompress")]
 use crate::decode;
 use crate::{
+  early::{self, Went},
   options::ClientConfig,
   prepare::{self, PreparedRequest},
   redirect::{self, RedirectDecision},
@@ -134,15 +135,40 @@ impl<P: Wire> Client<P> {
       None
     };
 
-    // Check out a connection bounded by `total`.
-    let lease = match checkout_with_total(
-      &self.pool,
-      &prepared.origin,
-      Want::new().with_lane(lane),
-      total,
-    )
-    .await
-    {
+    // Check out a connection bounded by `total`. A request that may arrive twice goes ahead of it.
+    let want = Want::new().with_lane(lane);
+    let said = if early::may_go(&request) && prepared.origin.is_tls() {
+      let versions = self.config.versions.as_slice();
+      let send = early::send(&self.pool, versions, &prepared.origin, want, total, request);
+      match Box::pin(send).await {
+        Went::Nowhere(said, back) => {
+          request = back;
+          said
+        }
+        Went::Over(Ok(response)) => {
+          #[cfg(feature = "decompress")]
+          let response = if prepared.asked_decompress {
+            decode::maybe_decode(
+              response,
+              method_kind.as_str(),
+              &self.config.limits,
+              total,
+              LazyTimer::<P::Runtime>::now,
+            )
+          } else {
+            response
+          };
+          return Ok(response);
+        }
+        Went::Over(Err(send_err)) => {
+          let (err, returned) = send_err.into_parts();
+          return Err(finish_send_err(err, returned, prepared.asked_decompress));
+        }
+      }
+    } else {
+      checkout_with_total(&self.pool, &prepared.origin, want, total).await
+    };
+    let lease = match said {
       Ok(lease) => lease,
       Err(err) => {
         return Err(finish_send_err(

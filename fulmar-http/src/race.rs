@@ -35,6 +35,11 @@ pub(crate) type Dial<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send>>
 pub(crate) trait QuicDial<Q>: Future<Output = Result<Q, Error>> + Send {
   /// Whether anything has come back, as of its last poll.
   fn heard(&self) -> bool;
+
+  /// The connection while its handshake goes on, if it takes early data. The race does not ask.
+  fn early(&self) -> Option<Q> {
+    None
+  }
 }
 
 /// Two dials for one connection. It knows no origin and no request.
