@@ -26,7 +26,7 @@
 //! `redirect::method_after`, `redirect::keeps_field`,
 //! `grammar::comment_end`, `range::AcceptRanges`,
 //! `forwarding::is_connection_specific`, `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
-//! `forwarding::via`, `te::SenderTe`, `grammar::validate_field_value`,
+//! `forwarding::via`, `alt_svc::alt_svc`, `te::SenderTe`, `grammar::validate_field_value`,
 //! `grammar::is_valid_authority`,
 //! `grammar::is_valid_path_and_query`, `grammar::is_valid_query`,
 //! `priority::Priority::parse`, and `priority::Priority::format_into` are each
@@ -245,6 +245,7 @@ use http_semantics::{
     gzip_header_parse, gzip_trailer_parse, is_valid_zlib_header, parse_qvalue, token68_end,
     zlib_trailer_parse,
   },
+  alt_svc::{AltSvc, alt_svc},
   auth::{auth_info, challenges, credentials},
   coding::{
     DecompressLimits, PartialContentPolicy, ResponseAction, ResponseCodingPlan,
@@ -3265,6 +3266,63 @@ fn via_is_panic_free() {
     (&[], 0),
   ] {
     assert_eq!(shim_via(black_box(lines)), want, "{lines:?}");
+  }
+}
+
+// ── RFC 7838 §3's `Alt-Svc` ───────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `alt_svc::alt_svc` — the member walk across the field's lines,
+  /// `clear`, quoted-authority unescaping and port parsing, `ma` saturation,
+  /// `persist=1`, unknown quoted parameters, and `Alternative::is_at`.
+  fn shim_alt_svc(lines: &[&[u8]], host: &str) -> usize {
+    let mut seen = 0usize;
+    for member in alt_svc(lines.iter().copied()) {
+      match member {
+        Ok(AltSvc::Clear) => seen = seen.wrapping_add(1),
+        Ok(AltSvc::Service(alt)) => {
+          seen = seen
+            .wrapping_add(alt.protocol().len())
+            .wrapping_add(usize::from(alt.is_at(host)))
+            .wrapping_add(usize::from(alt.port()))
+            .wrapping_add(alt.max_age() as usize)
+            .wrapping_add(usize::from(alt.persist()));
+        }
+        Err(_) => break,
+      }
+    }
+    seen
+  }
+}
+
+#[test]
+fn alt_svc_is_panic_free() {
+  assert!(
+    shim_alt_svc(
+      black_box(
+        &[
+          b"h3=\":443\"; ma=3600; persist=1, h2=\"alt.example.com:8000\"; x=\"a, b\"".as_slice(),
+          b"h3=\"\\[2001\\:db8\\:\\:1\\]\\:8443\"; ma=999999999999999999999999, clear",
+        ][..]
+      ),
+      black_box("2001:db8::1"),
+    ) > 0
+  );
+  for lines in [
+    &[b"Clear".as_slice()][..],
+    &[b"h3=\":0\""],
+    &[b"h3=\":65536\""],
+    &[b"h3=\"[::1\""],
+    &[b"h3=\":443\"; ma=bad"],
+    &[b"h3=\":443"],
+    &[b"h3=\":443\x00\""],
+    &[],
+  ] {
+    assert_eq!(
+      shim_alt_svc(black_box(lines), black_box("example.com")),
+      0,
+      "{lines:?}"
+    );
   }
 }
 

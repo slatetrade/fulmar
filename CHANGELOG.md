@@ -39,6 +39,11 @@
 ### Fixed
 
 - **Post-handshake transport shutdown errors:** once the WebSocket closing handshake has completed, `poll_close` errors indicating the peer already closed the socket (`ConnectionReset`, `BrokenPipe`, and `ConnectionAborted`, alongside `NotConnected`) are treated as a clean close instead of failing `WebSocket::close` over TLS. Reset errors before the closing handshake finishes and all other shutdown errors continue to surface.
+## `http-semantics` — `alt_svc`, RFC 7838
+
+### Added
+
+- **`http_semantics::alt_svc`:** zero-allocation, all-tier reader for RFC 7838 §3 `Alt-Svc` response header lines (`alt_svc`, `AltSvc`, `Alternative`, `AltSvcError`), handling `clear`, quoted-string authority unescaping, IPv6 host matching, `ma` saturation, `persist=1`, empty list elements, and unknown parameters.
 
 ## `fulmar-h2` — tunnel timeouts, expect-continue, omit drain bound, and hub publication
 
