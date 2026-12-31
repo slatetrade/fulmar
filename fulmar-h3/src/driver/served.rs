@@ -655,16 +655,14 @@ pub(crate) fn upgrade<S: Sharing, E: ServerEngine>(
       port.role.begun = true;
       port.tunnel = true;
       port.body_limit = None;
+      port.datagrams = datagrams;
       if let Some(w) = out.fail() {
         wake.push(w);
       }
-      if let Some(dg) = datagrams {
-        drain_datagrams(key, &dg, engine, wake);
-        let (dropped, w) = dg.end_both();
-        engine.note_datagrams_dropped_out(dropped);
-        if let Some(w) = w {
-          wake.push(w);
-        }
+      if let Some(dg) = port.datagrams.as_deref() {
+        drain_datagrams(key, dg, engine, wake);
+        dg.set_max(MaySend::Closed);
+        engine.note_datagrams_dropped_out(dg.end_out());
       }
       ports.mark_news(key);
     }
@@ -739,13 +737,9 @@ pub(crate) fn feed<S: Sharing, E: ServerEngine>(
             {
               wake.push(w);
             }
-            if let Some(dg) = port.datagrams.take() {
-              drain_datagrams(key, &dg, engine, wake);
-              let (dropped, w) = dg.end_both();
-              engine.note_datagrams_dropped_out(dropped);
-              if let Some(w) = w {
-                wake.push(w);
-              }
+            if let Some(dg) = port.datagrams.as_deref() {
+              dg.set_max(MaySend::Closed);
+              engine.note_datagrams_dropped_out(dg.end_out());
             }
           }
           return true;
@@ -758,6 +752,7 @@ pub(crate) fn feed<S: Sharing, E: ServerEngine>(
         port.out = None;
         if let Some(dg) = port.datagrams.as_deref() {
           flush_outbound_server_datagrams(key, dg, engine);
+          dg.set_max(MaySend::Closed);
           engine.note_datagrams_dropped_out(dg.end_out());
         }
       }
@@ -1116,13 +1111,10 @@ pub(crate) fn failed<S: Sharing, E: ServerEngine>(
     {
       wake.push(w);
     }
-    if let Some(dg) = port.datagrams.take() {
-      drain_datagrams(key, &dg, engine, wake);
-      let (dropped, w) = dg.end_both();
-      engine.note_datagrams_dropped_out(dropped);
-      if let Some(w) = w {
-        wake.push(w);
-      }
+    if let Some(dg) = port.datagrams.as_deref() {
+      drain_datagrams(key, dg, engine, wake);
+      dg.set_max(MaySend::Closed);
+      engine.note_datagrams_dropped_out(dg.end_out());
     }
   }
   ports.drop_receiver(key);

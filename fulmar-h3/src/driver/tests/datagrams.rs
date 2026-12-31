@@ -15,8 +15,8 @@ use crate::{
   engine::{
     Code, DatagramError,
     tests::peer::{
-      BarePeer, encode_control_stream, encode_headers_frame, encode_qpack_literal_section,
-      push_varint,
+      BarePeer, encode_control_stream, encode_data, encode_headers_frame,
+      encode_qpack_literal_section, push_varint,
     },
   },
 };
@@ -1950,5 +1950,525 @@ fn udp_tunnel_yields_under_unknown_traffic() {
       Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"after-64k"),
       other => panic!("second poll must deliver the valid capsule, got {other:?}"),
     }
+  }
+}
+
+fn pump_bare_peer(peer: &mut BarePeer, sock: &SimSocket) {
+  let now = LazyTimer::<TokioRuntime>::now();
+  let mut rx_buf = vec![0u8; 4096];
+  let mut metas = [quinn_udp::RecvMeta::default()];
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    let n = {
+      let mut slices = [IoSliceMut::new(&mut rx_buf)];
+      match sock.poll_recv(&mut cx, &mut slices, &mut metas) {
+        Poll::Ready(Ok(n)) => n,
+        _ => break,
+      }
+    };
+    if n == 0 {
+      break;
+    }
+    peer.handle_datagram(now, metas[0].addr, &rx_buf[..metas[0].len]);
+  }
+  if peer.poll_timeout().is_some_and(|t| t <= now) {
+    peer.handle_timeout(now);
+  }
+  let mut tx_buf = Vec::with_capacity(4096);
+  while let Some(conn) = peer.conn.as_mut() {
+    tx_buf.clear();
+    let Some(tx) = conn.poll_transmit(now, 1, &mut tx_buf) else {
+      break;
+    };
+    let udp_tx = quinn_udp::Transmit {
+      destination: tx.destination,
+      ecn: None,
+      contents: &tx_buf,
+      segment_size: tx.segment_size,
+      src_ip: tx.src_ip,
+    };
+    let _ = sock.try_send(&udp_tx);
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn peer_stops_send_half_and_sends_ten_datagrams() {
+  // 1. Server stops the client's send half (STOP_SENDING) and then sends ten datagrams: the
+  // client must still read all ten until the server ends its half.
+  {
+    let env = SimEnv::new(201);
+    let mut tcfg = BarePeer::transport_from_limits(Limits::server());
+    tcfg.datagram_receive_buffer_size(Some(65_536));
+    let mut peer = BarePeer::server_with_tls(env.certs.server.clone(), env.server_addr, tcfg);
+    let peer_sock = SimSocket::bind(env.world.clone(), env.server_addr);
+
+    let c_sock = SimSocket::bind(env.world.clone(), env.client_addr);
+    let c_cfg = make_client_config(
+      &env.certs,
+      Limits::client().with_datagram_buffer(64 * 1024),
+      Timeouts::client(),
+      None,
+    );
+    let connect_task = ::tokio::spawn(Connecting::<SimUdp>::with_socket(
+      env.server_addr,
+      SERVER_NAME,
+      c_cfg,
+      c_sock,
+    ));
+    let mut cli_pair = None;
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if connect_task.is_finished() {
+        cli_pair = Some(connect_task.await.unwrap().unwrap());
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (cli, cli_drv) = cli_pair.expect("client must connect to bare server");
+    let cli_drv_task = ::tokio::spawn(cli_drv);
+
+    // Advertise Extended CONNECT + H3_DATAGRAM on server control stream.
+    let ctrl = peer.open_uni().unwrap();
+    let _ = peer.write(ctrl, &encode_control_stream(&[(0x08, 1), (0x33, 1)]));
+    pump_bare_peer(&mut peer, &peer_sock);
+    ::tokio::time::sleep(Duration::from_millis(20)).await;
+    pump_bare_peer(&mut peer, &peer_sock);
+
+    let req = Request::get("https://localhost/.well-known/masque/udp/127.0.0.1/443/")
+      .unwrap()
+      .with_upgrade("connect-udp")
+      .unwrap()
+      .with_field("capsule-protocol", "?1")
+      .unwrap();
+    let open_task = ::tokio::spawn({
+      let cli = cli.clone();
+      async move { cli.open_tunnel(req).await }
+    });
+
+    let mut req_sid = None;
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if let Some(sid) = peer.opened_bi.pop_front() {
+        let resp = encode_headers_frame(&encode_qpack_literal_section(&[
+          (b":status", b"200"),
+          (b"capsule-protocol", b"?1"),
+        ]));
+        let _ = peer.write(sid, &resp);
+        req_sid = Some(sid);
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let req_sid = req_sid.expect("bare server must accept CONNECT stream");
+
+    let mut ctun = None;
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if open_task.is_finished() {
+        let Switch::Switched(head, tun) = open_task.await.unwrap().unwrap() else {
+          panic!("expected Switched");
+        };
+        assert_eq!(head.status(), StatusCode::OK);
+        ctun = Some(tun);
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut ctun = ctun.expect("client must receive 200 tunnel");
+
+    // Server stops the client's send half with STOP_SENDING.
+    peer.stop(req_sid, Code::NO_ERROR.get());
+    for _ in 0..20 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+      ctun.send_datagram(Bytes::from(b"blocked".to_vec())),
+      Err(DatagramError::Closed),
+      "client outbound datagrams must end after STOP_SENDING"
+    );
+
+    // Server now sends 10 HTTP datagrams on the same stream (Quarter Stream ID = sid / 4).
+    let qsid = u64::from(req_sid) / 4;
+    for i in 0..10u8 {
+      let mut frame = Vec::new();
+      push_varint(&mut frame, qsid);
+      frame.extend_from_slice(&[b'c', i]);
+      peer
+        .conn
+        .as_mut()
+        .unwrap()
+        .datagrams()
+        .send(crate::quic::QuicBytes::from(frame), false)
+        .unwrap();
+    }
+    for _ in 0..20 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut got = Vec::new();
+    for _ in 0..10 {
+      let d = bounded(ctun.recv_datagram()).await.unwrap();
+      got.push(d.to_vec());
+    }
+    for (i, d) in got.iter().enumerate() {
+      assert_eq!(d.as_slice(), &[b'c', i as u8]);
+    }
+
+    // Ending the server's send half now ends the client's inbound datagram list.
+    peer.finish(req_sid);
+    for _ in 0..20 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+      bounded(ctun.recv_datagram()).await.unwrap_err().kind(),
+      ErrorKind::Closed
+    );
+
+    drop(ctun);
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv_task).await;
+    env.stop().await;
+  }
+
+  // 2. Client stops the server's send half (STOP_SENDING) and then sends ten datagrams: the
+  // server must still read all ten until the client ends its half.
+  {
+    let env = SimEnv::new(202);
+    let s_sock = SimSocket::bind(env.world.clone(), env.server_addr);
+    let s_opts = ServerOptions::new(env.certs.server.clone())
+      .with_extended_connect(true)
+      .with_limits(Limits::server().with_datagram_buffer(64 * 1024))
+      .with_timeouts(Timeouts::server())
+      .isolate_panics(false);
+    let (mut ep, drv) = ServerEndpoint::with_socket::<SimUdp>(s_sock, s_opts).unwrap();
+    let handle = ep.handle();
+    let srv_drv = ::tokio::spawn(drv);
+
+    let now = LazyTimer::<TokioRuntime>::now();
+    let mut tcfg = BarePeer::transport_from_limits(Limits::client());
+    tcfg.datagram_receive_buffer_size(Some(65_536));
+    let mut peer = BarePeer::client_with_tls(
+      now,
+      env.certs.client.clone(),
+      env.client_addr,
+      tcfg,
+      env.server_addr,
+    );
+    let peer_sock = SimSocket::bind(env.world.clone(), env.client_addr);
+
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if peer.connected {
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(peer.connected);
+
+    let ctrl = peer.open_uni().unwrap();
+    let _ = peer.write(ctrl, &encode_control_stream(&[(0x33, 1)]));
+    let s0 = peer.open_bi().unwrap();
+    let hdr = encode_headers_frame(&encode_qpack_literal_section(&[
+      (b":method", b"CONNECT"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", b"/.well-known/masque/udp/127.0.0.1/443/"),
+      (b":protocol", b"connect-udp"),
+      (b"capsule-protocol", b"?1"),
+    ]));
+    let _ = peer.write(s0, &hdr);
+    pump_bare_peer(&mut peer, &peer_sock);
+
+    let accept_task = ::tokio::spawn(async move {
+      let mut conn = ep.accept().await.unwrap();
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, responder) = ex.into_parts();
+      let resp = Response::new(StatusCode::OK)
+        .with_field("capsule-protocol", "?1")
+        .unwrap()
+        .map_body(|_| ());
+      let tun = responder.upgrade(resp).await.unwrap();
+      (ep, conn, tun)
+    });
+
+    let mut srv_parts = None;
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if accept_task.is_finished() {
+        srv_parts = Some(accept_task.await.unwrap());
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (ep, conn, mut stun) = srv_parts.expect("server must accept and upgrade tunnel");
+
+    // Client stops the server's send half with STOP_SENDING.
+    peer.stop(s0, Code::NO_ERROR.get());
+    for _ in 0..20 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+      stun.send_datagram(Bytes::from(b"blocked".to_vec())),
+      Err(DatagramError::Closed),
+      "server outbound datagrams must end after STOP_SENDING"
+    );
+
+    // Client now sends 10 HTTP datagrams on stream 0 (Quarter Stream ID 0).
+    let qsid = u64::from(s0) / 4;
+    for i in 0..10u8 {
+      let mut frame = Vec::new();
+      push_varint(&mut frame, qsid);
+      frame.extend_from_slice(&[b's', i]);
+      peer
+        .conn
+        .as_mut()
+        .unwrap()
+        .datagrams()
+        .send(crate::quic::QuicBytes::from(frame), false)
+        .unwrap();
+    }
+    for _ in 0..20 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut got = Vec::new();
+    for _ in 0..10 {
+      let d = bounded(stun.recv_datagram()).await.unwrap();
+      got.push(d.to_vec());
+    }
+    for (i, d) in got.iter().enumerate() {
+      assert_eq!(d.as_slice(), &[b's', i as u8]);
+    }
+
+    // Ending the client's send half now ends the server's inbound datagram list.
+    peer.finish(s0);
+    for _ in 0..20 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+      bounded(stun.recv_datagram()).await.unwrap_err().kind(),
+      ErrorKind::Closed
+    );
+
+    drop((stun, conn, ep));
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn udp_tunnel_reads_stream_under_datagram_flood() {
+  use std::collections::VecDeque;
+
+  // 1. After 16 consecutive datagrams handed out, the 17th poll asks the stream first and delivers
+  // a stream DATAGRAM capsule even while datagrams remain queued.
+  {
+    let (mut udp, inbound, dg) = make_manual_udp_tunnel(64 * 1024, 64 * 1024);
+    let mut items = VecDeque::new();
+    for i in 0..32u8 {
+      items.push_back(Bytes::copy_from_slice(&[0x00, b'd', i]));
+    }
+    let (dropped, _) = dg.inbound.push_in(&mut items);
+    assert_eq!(dropped, 0);
+
+    let mut cap_buf = [0u8; 32];
+    let cap_len = encode_datagram_capsule(b"\x00from-stream", &mut cap_buf).unwrap();
+    let mut chunks = VecDeque::from([Bytes::copy_from_slice(&cap_buf[..cap_len])]);
+    assert!(inbound.push(&mut chunks, cap_len).is_some());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    for i in 0..16u8 {
+      match udp.poll_recv(&mut cx) {
+        Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), &[b'd', i]),
+        other => panic!("expected datagram {i}, got {other:?}"),
+      }
+    }
+    match udp.poll_recv(&mut cx) {
+      Poll::Ready(Ok(pkt)) => assert_eq!(pkt.as_ref(), b"from-stream"),
+      other => panic!("17th poll must read the stream first, got {other:?}"),
+    }
+  }
+
+  // 2. Live flood: bare server continuously sends datagrams while filling the tunnel stream past
+  // `body_buffer` with capsules and ending the stream with FIN in the middle of the flood; the
+  // client `UdpTunnel` must still hear both the stream capsule and the stream end while the flood
+  // keeps going.
+  {
+    let env = SimEnv::new(203);
+    let mut tcfg = BarePeer::transport_from_limits(Limits::server());
+    tcfg.datagram_receive_buffer_size(Some(65_536));
+    let mut peer = BarePeer::server_with_tls(env.certs.server.clone(), env.server_addr, tcfg);
+    let peer_sock = SimSocket::bind(env.world.clone(), env.server_addr);
+
+    let c_sock = SimSocket::bind(env.world.clone(), env.client_addr);
+    let c_cfg = make_client_config(
+      &env.certs,
+      Limits::client()
+        .with_body_buffer(2 * 1024)
+        .with_datagram_buffer(64 * 1024),
+      Timeouts::client(),
+      None,
+    );
+    let connect_task = ::tokio::spawn(Connecting::<SimUdp>::with_socket(
+      env.server_addr,
+      SERVER_NAME,
+      c_cfg,
+      c_sock,
+    ));
+    let mut cli_pair = None;
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if connect_task.is_finished() {
+        cli_pair = Some(connect_task.await.unwrap().unwrap());
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (cli, cli_drv) = cli_pair.expect("client must connect to bare server");
+    let cli_drv_task = ::tokio::spawn(cli_drv);
+
+    let ctrl = peer.open_uni().unwrap();
+    let _ = peer.write(ctrl, &encode_control_stream(&[(0x08, 1), (0x33, 1)]));
+    pump_bare_peer(&mut peer, &peer_sock);
+    ::tokio::time::sleep(Duration::from_millis(20)).await;
+    pump_bare_peer(&mut peer, &peer_sock);
+
+    let open_task = ::tokio::spawn({
+      let cli = cli.clone();
+      async move {
+        cli
+          .connect_udp("localhost", "127.0.0.1", 443, Fields::new())
+          .await
+      }
+    });
+
+    let mut req_sid = None;
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if let Some(sid) = peer.opened_bi.pop_front() {
+        let resp = encode_headers_frame(&encode_qpack_literal_section(&[
+          (b":status", b"200"),
+          (b"capsule-protocol", b"?1"),
+        ]));
+        let _ = peer.write(sid, &resp);
+        req_sid = Some(sid);
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let req_sid = req_sid.expect("bare server must accept CONNECT-UDP");
+
+    let mut udp = None;
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if open_task.is_finished() {
+        udp = Some(open_task.await.unwrap().unwrap());
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut udp = udp.expect("client must get UdpTunnel");
+
+    // Fill the tunnel stream past `body_buffer` (4 KiB of unknown capsules + 1 DATAGRAM capsule)
+    // and close the stream with FIN while continuously flooding HTTP datagrams.
+    let mut capsule_payload = Vec::with_capacity(4 * 1024 + 32);
+    for _ in 0..2_048 {
+      capsule_payload.extend_from_slice(&[0x3e, 0x00]);
+    }
+    let mut cap_buf = [0u8; 32];
+    let cap_len = encode_datagram_capsule(b"\x00stream-cap", &mut cap_buf).unwrap();
+    capsule_payload.extend_from_slice(&cap_buf[..cap_len]);
+    let stream_data = encode_data(&capsule_payload);
+    let mut stream_off = 0usize;
+    let mut stream_finished = false;
+    let qsid = u64::from(req_sid) / 4;
+
+    let mut saw_capsule = false;
+    let mut saw_closed = false;
+    let mut dgram_count = 0usize;
+
+    for round in 0..400 {
+      // Write stream bytes + FIN as flow control opens, starting in the middle of the flood.
+      if round >= 5 && !stream_finished {
+        while stream_off < stream_data.len() {
+          match peer.write(req_sid, &stream_data[stream_off..]) {
+            Ok(0) => break,
+            Ok(n) => stream_off += n,
+            Err(_) => break,
+          }
+        }
+        if stream_off == stream_data.len() {
+          peer.finish(req_sid);
+          stream_finished = true;
+        }
+      }
+
+      // Keep flooding UDP datagrams on every round, including after FIN.
+      for _ in 0..4 {
+        let mut frame = Vec::new();
+        push_varint(&mut frame, qsid);
+        frame.extend_from_slice(b"\x00flood");
+        if peer
+          .conn
+          .as_mut()
+          .unwrap()
+          .datagrams()
+          .send(crate::quic::QuicBytes::from(frame), false)
+          .is_err()
+        {
+          break;
+        }
+      }
+      pump_bare_peer(&mut peer, &peer_sock);
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      pump_bare_peer(&mut peer, &peer_sock);
+
+      // Drain ready items from `UdpTunnel` without blocking.
+      let mut cx = Context::from_waker(Waker::noop());
+      for _ in 0..32 {
+        match udp.poll_recv(&mut cx) {
+          Poll::Ready(Ok(pkt)) => {
+            if pkt.as_ref() == b"stream-cap" {
+              saw_capsule = true;
+            } else {
+              dgram_count += 1;
+            }
+          }
+          Poll::Ready(Err(err)) => {
+            assert_eq!(err.kind(), ErrorKind::Closed);
+            saw_closed = true;
+            break;
+          }
+          Poll::Pending => break,
+        }
+      }
+      if saw_closed {
+        break;
+      }
+    }
+
+    assert!(dgram_count >= 16, "must have received flooded datagrams");
+    assert!(
+      saw_capsule,
+      "must hear stream capsule during datagram flood"
+    );
+    assert!(
+      saw_closed,
+      "must hear stream end while datagram flood goes on (stream_finished={stream_finished}, dgram_count={dgram_count})"
+    );
+
+    udp.close();
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv_task).await;
+    env.stop().await;
   }
 }

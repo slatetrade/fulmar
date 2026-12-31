@@ -11,7 +11,7 @@ use crate::{
   Limits,
   engine::{
     Conn, Doubt, PathTrack, class, closed_error,
-    datagrams::is_datagram_protocol,
+    datagrams::{MaySend, is_datagram_protocol},
     facts::{End, Facts},
     headers::{
       AutoResponseHeaders, DecodeHeadError, RequestHeaders, ResponseHeaders, TrailerHeaders,
@@ -658,6 +658,7 @@ impl<Ro: Role> Conn<Ro> {
       self.told.push_back(slot);
     }
     self.note_next_opt(earliest);
+    self.note_next_opt(self.datagram_finish_deadline());
 
     // Server place accounting: QUIC releases a bidi stream slot as soon as both QUIC halves close,
     // even while an application handler still holds the stream. Lower QUIC's max concurrent bidi
@@ -1288,6 +1289,10 @@ impl<Ro: Role> Conn<Ro> {
       }
     }
 
+    if self.datagram_finish_ready(sc.now) {
+      self.fresh = true;
+    }
+
     self.reclaim_freed();
     self.sync_keep_alive(sc.now, sc.timeouts, sc.keep_alive);
     self.recompute_next(sc.timeouts, sc.keep_alive);
@@ -1344,6 +1349,7 @@ impl<Ro: Role> Conn<Ro> {
         .zip(self.quiet_limit(timeouts.idle()))
         .and_then(|(s, d)| s.checked_add(d)),
     );
+    note(self.datagram_finish_deadline());
 
     for s in self.streams.iter() {
       if !s.total_ended() {
@@ -3383,7 +3389,7 @@ impl<Ro: Role> Conn<Ro> {
       .get(slot)
       .is_some_and(|s| s.tx == TxState::Ending)
     {
-      if self.datagram_finish_blocked(slot) {
+      if self.datagram_finish_blocked(slot, sc.now) {
         self.look(slot, sc.now, sc.timeouts);
         return Offer::Held { wrote: false };
       }
@@ -4059,17 +4065,22 @@ impl<Ro: Role> Conn<Ro> {
         Ok(()) => {
           self.wait_queue.remove_slot(slot);
           self.streams.bind_id(slot, id);
-          let (waits_100, pending_prio) = if let Some(s) = self.streams.get_mut(slot) {
-            s.id = Some(id);
-            s.tx = TxState::Open;
-            s.in_wait_queue = false;
-            (
-              s.req_settings.expects_continue() && !s.req_end,
-              s.pending_priority_update.take(),
-            )
-          } else {
-            (false, None)
-          };
+          let (waits_100, pending_prio, takes_datagrams) =
+            if let Some(s) = self.streams.get_mut(slot) {
+              s.id = Some(id);
+              s.tx = TxState::Open;
+              s.in_wait_queue = false;
+              (
+                s.req_settings.expects_continue() && !s.req_end,
+                s.pending_priority_update.take(),
+                s.takes_datagrams,
+              )
+            } else {
+              (false, None, false)
+            };
+          if takes_datagrams && matches!(self.may_send_datagram(slot), MaySend::Max(_)) {
+            self.mark_stream(slot, EV_DATAGRAM);
+          }
           let bytes = mem::take(sc.out_buf);
           self.queue_piece(slot, Piece::from_owned(bytes, true), sc);
           if let Some(prio) = pending_prio {
@@ -4526,6 +4537,12 @@ impl<Ro: Role> Conn<Ro> {
     self.queue_piece(slot, Piece::from_owned(bytes, true), sc);
     if is_tunnel && let Some(prio) = prio {
       self.apply_stream_priority(slot, prio);
+    }
+    if is_tunnel
+      && self.streams.get(slot).is_some_and(|s| s.takes_datagrams)
+      && matches!(self.may_send_datagram(slot), MaySend::Max(_))
+    {
+      self.mark_stream(slot, EV_DATAGRAM);
     }
     if end || omit {
       let _ = self.finish(slot, None, sc);

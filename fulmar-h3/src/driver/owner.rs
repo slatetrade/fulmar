@@ -27,7 +27,7 @@ use crate::{
     udp::sealed::{Udp, UdpIo},
   },
   engine::{
-    BodyRead, Client, ClientConfig, Code, ConnId, ConnView, Ecn, Engine, Event, RecvMeta,
+    BodyRead, Client, ClientConfig, Code, ConnId, ConnView, Ecn, Engine, Event, MaySend, RecvMeta,
     RequestSettings, Role, SendRefused, Server, Stage, Stats, StreamKey, Transmit, Unreachable,
   },
 };
@@ -1981,12 +1981,17 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         self.handle_client_body_late(*key, now, lease);
       }
       Event::Stopped(key) => {
-        let mut end_dg = None;
         if let Some(ports) = self.ports.as_mut() {
           if let Some(port) = ports.get_mut(*key) {
             if let Some(out) = port.out.take() {
               push_or_wake(lease, out.fail());
-              end_dg = port.datagrams.take();
+              // RFC 9297 §2.1 ties datagrams to the sender's half: stopping our send half ends
+              // outbound datagrams only while inbound datagrams continue until the peer's half ends.
+              if let Some(dg) = port.datagrams.as_deref() {
+                dg.set_max(MaySend::Closed);
+                let dropped = dg.end_out();
+                self.engine.note_datagrams_dropped_out(dropped);
+              }
             } else if matches!(port.role.body, PortBody::Tunnel { .. }) {
               // Peer stopped our send half before the 2xx arrived; remember so the tunnel's
               // outbound cell starts failed once created.
@@ -1994,11 +1999,6 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
             }
           }
           ports.drop_receiver(*key);
-        }
-        if let Some(dg) = end_dg {
-          with_wake(lease, |wake| {
-            end_engine_datagrams(*key, &dg, &mut self.engine, wake);
-          });
         }
         self.settle_client_port(*key, now);
       }
@@ -2522,17 +2522,15 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
             }
           }
           Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
-            let mut end_dg = None;
             if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
               if let Some(out) = port.out.take() {
                 push_or_wake(lease, out.fail());
               }
-              end_dg = port.datagrams.take();
-            }
-            if let Some(dg) = end_dg {
-              with_wake(lease, |wake| {
-                end_engine_datagrams(key, &dg, &mut self.engine, wake);
-              });
+              if let Some(dg) = port.datagrams.as_deref() {
+                dg.set_max(MaySend::Closed);
+                let dropped = dg.end_out();
+                self.engine.note_datagrams_dropped_out(dropped);
+              }
             }
             return true;
           }
@@ -2550,6 +2548,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
           });
         if let Some(dg) = out_dg {
           flush_outbound_datagrams(key, &dg, &mut self.engine, now);
+          dg.set_max(MaySend::Closed);
           self.engine.note_datagrams_dropped_out(dg.end_out());
         }
         let _ = self.engine.finish(now, key, None);
@@ -2993,9 +2992,9 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
           let mut stopped_early = false;
           if let Some(ports) = self.ports.as_mut() {
             if let Some(port) = ports.get_mut(key) {
+              port.datagrams = datagrams.clone();
               if port.wants {
                 port.out = Some(outbound.clone());
-                port.datagrams = datagrams.clone();
               } else {
                 stopped_early = true;
                 push_or_wake(lease, outbound.fail());
@@ -3013,11 +3012,9 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
             with_wake(lease, |wake| {
               drain_engine_datagrams(key, dg, &mut self.engine, wake);
               if stopped_early {
-                let (dropped, w) = dg.end_both();
+                dg.set_max(MaySend::Closed);
+                let dropped = dg.end_out();
                 self.engine.note_datagrams_dropped_out(dropped);
-                if let Some(w) = w {
-                  wake.push(w);
-                }
               }
             });
           }

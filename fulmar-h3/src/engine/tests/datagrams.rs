@@ -1172,3 +1172,474 @@ fn datagrams_for_nobody() {
   let err = closed.expect("malformed datagram must end connection");
   assert_eq!(err.code(), Some(h3_proto::H3Error::DatagramError.code()));
 }
+
+#[test]
+fn datagrams_do_not_starve_a_stream() {
+  fn upload_100k(flood: bool) -> (Duration, u64) {
+    let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+    net.set_plan(Plan::new().with_delay(Duration::from_millis(10)..Duration::from_millis(10)));
+
+    let tunnel = if flood {
+      Some(open_tunnel_pair(
+        &mut client,
+        &mut server,
+        &mut net,
+        cid,
+        ca,
+        sa,
+        "connect-udp",
+      ))
+    } else {
+      None
+    };
+
+    let t0 = net.now();
+    let total = 100 * 1024usize;
+    let payload = vec![0x5au8; total];
+    let head = Request::new(Method::POST, "https://localhost/upload-100k")
+      .unwrap()
+      .into_parts()
+      .0;
+    let req_ck = client
+      .request(
+        net.now(),
+        cid,
+        head,
+        BodyLength::Exact(total as u64),
+        false,
+        RequestSettings::default(),
+      )
+      .unwrap();
+
+    let mut off = 0usize;
+    let mut writable = true;
+    let mut req_sk: Option<StreamKey> = None;
+    let mut rx_bytes = 0usize;
+    let mut dg_rx = 0u64;
+    let mut done = false;
+    let mut read_buf = Vec::new();
+    let mut tx_buf = Vec::with_capacity(2_048);
+    let deadline = t0 + Duration::from_secs(30);
+
+    while !done && net.now() < deadline {
+      if let Some((tk, _)) = tunnel
+        && let Some(max) = client.max_datagram(tk)
+      {
+        let dg = Bytes::from(vec![0x77u8; max]);
+        for _ in 0..8 {
+          let _ = client.send_datagram(net.now(), tk, dg.clone());
+        }
+      }
+      while writable && off < total {
+        let end = (off + 16 * 1024).min(total);
+        writable = client
+          .send(
+            net.now(),
+            req_ck,
+            Bytes::copy_from_slice(&payload[off..end]),
+          )
+          .unwrap();
+        off = end;
+        if off == total {
+          client.finish(net.now(), req_ck, None).unwrap();
+        }
+      }
+
+      // Single-segment transmits exercise the worst case where QUIC would otherwise refill its
+      // datagram queue after every single UDP packet.
+      flush_engine(&mut client, ca, &mut net, 1, &mut tx_buf);
+      flush_engine(&mut server, sa, &mut net, 1, &mut tx_buf);
+
+      while let Some(ev) = server.poll_event() {
+        match ev {
+          Event::Head(sk) if server.take_request(sk).is_some() => {
+            req_sk = Some(sk);
+          }
+          Event::Datagram(sk) => {
+            if tunnel.is_some_and(|(_, t_sk)| t_sk == sk) {
+              while server.take_datagram(sk).is_some() {
+                dg_rx = dg_rx.saturating_add(1);
+              }
+            }
+          }
+          Event::Readable(_) => {}
+          _ => {}
+        }
+      }
+      if let Some(sk) = req_sk {
+        loop {
+          read_buf.clear();
+          match server.read_body_into(net.now(), sk, 64 * 1024, &mut read_buf) {
+            Ok(BodyRead::More) => rx_bytes += read_buf.len(),
+            Ok(BodyRead::Wait) => {
+              rx_bytes += read_buf.len();
+              break;
+            }
+            Ok(BodyRead::End) => {
+              rx_bytes += read_buf.len();
+              let _ = server.respond(
+                net.now(),
+                sk,
+                &ResponseHead::new(StatusCode::OK),
+                BodyLength::Exact(0),
+                true,
+              );
+              server.release(net.now(), sk);
+              req_sk = None;
+              break;
+            }
+            Err(e) => panic!("server read error: {e:?}"),
+          }
+        }
+      }
+      if let Some((_, t_sk)) = tunnel {
+        while server.take_datagram(t_sk).is_some() {
+          dg_rx = dg_rx.saturating_add(1);
+        }
+      }
+
+      while let Some(ev) = client.poll_event() {
+        match ev {
+          Event::Writable(k) if k == req_ck => writable = true,
+          Event::Head(k) if k == req_ck => {
+            let r = client.take_response(k).unwrap();
+            assert_eq!(r.head().status(), StatusCode::OK);
+            done = true;
+          }
+          Event::Failed(k) if k == req_ck => {
+            panic!("upload stream failed: {:?}", client.failure(k))
+          }
+          _ => {}
+        }
+      }
+      if done {
+        break;
+      }
+
+      let Some(at) = [net.next(), client.poll_timeout(), server.poll_timeout()]
+        .into_iter()
+        .flatten()
+        .min()
+      else {
+        break;
+      };
+      if at > deadline {
+        break;
+      }
+      for a in net.advance(at) {
+        if a.to() == ca {
+          deliver_arrival(&mut client, at, &a);
+        } else {
+          deliver_arrival(&mut server, at, &a);
+        }
+      }
+      if client.poll_timeout().is_some_and(|t| t <= at) {
+        client.handle_timeout(at);
+      }
+      if server.poll_timeout().is_some_and(|t| t <= at) {
+        server.handle_timeout(at);
+      }
+    }
+
+    assert!(
+      done,
+      "100 KiB upload must finish (flood={flood}, rx_bytes={rx_bytes})"
+    );
+    assert_eq!(rx_bytes, total);
+    (net.now().saturating_duration_since(t0), dg_rx)
+  }
+
+  let (alone, _) = upload_100k(false);
+  let (with_flood, dg_rx) = upload_100k(true);
+  assert!(
+    dg_rx > 0,
+    "flooding tunnel must actually transmit datagrams"
+  );
+  assert!(
+    with_flood <= alone.saturating_mul(4),
+    "100 KiB beside a max-size datagram flood took {with_flood:?}, over 4x alone ({alone:?}); dg_rx={dg_rx}"
+  );
+}
+
+#[test]
+fn datagram_finish_timeout_sends_fin_when_queue_never_empties() {
+  let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+  let (ck, sk) = open_tunnel_pair(
+    &mut client,
+    &mut server,
+    &mut net,
+    cid,
+    ca,
+    sa,
+    "connect-udp",
+  );
+  let max = client.max_datagram(ck).expect("tunnel max_datagram");
+
+  // Drop server->client ACKs so CWND fills and QUIC's outgoing datagram queue cannot drain.
+  net.set_plan_between(sa, ca, Plan::new().with_down(true));
+  let fill = Bytes::from(vec![0x33u8; max]);
+  for _ in 0..16 {
+    client.send_datagram(net.now(), ck, fill.clone()).unwrap();
+  }
+  flush(&mut client, ca, &mut net);
+
+  // Queue more datagrams behind full CWND and finish the tunnel send half.
+  let t0 = net.now();
+  for _ in 0..12 {
+    client.send_datagram(t0, ck, fill.clone()).unwrap();
+  }
+  client.finish(t0, ck, None).unwrap();
+  flush(&mut client, ca, &mut net);
+
+  assert!(
+    !client.get_mut(cid).unwrap().datagram_queue_empty(),
+    "QUIC outgoing datagram queue must remain non-empty"
+  );
+  assert_eq!(
+    client.get(cid).unwrap().streams.get(ck.index).unwrap().tx,
+    crate::engine::stream::TxState::Ending,
+    "FIN must initially wait behind queued datagrams"
+  );
+  assert!(
+    client
+      .poll_timeout()
+      .is_some_and(|t| t <= t0 + Duration::from_secs(2)),
+    "engine timeout must arm at or before the 2-second finish deadline"
+  );
+
+  // Just before 2 seconds, FIN is still held while QUIC's queue has not emptied.
+  let _ = step_both(
+    &mut client,
+    &mut server,
+    &mut net,
+    ca,
+    sa,
+    t0 + Duration::from_millis(1_900),
+  );
+  assert!(
+    !client.get_mut(cid).unwrap().datagram_queue_empty(),
+    "QUIC outgoing datagram queue must still be non-empty before 2 s"
+  );
+  assert_eq!(
+    client.get(cid).unwrap().streams.get(ck.index).unwrap().tx,
+    crate::engine::stream::TxState::Ending,
+    "FIN must still wait at 1.9 s"
+  );
+
+  // Past 2 seconds, the wait times out and FIN is handed to QUIC even though the queue never emptied.
+  let _ = step_both(
+    &mut client,
+    &mut server,
+    &mut net,
+    ca,
+    sa,
+    t0 + Duration::from_millis(2_050),
+  );
+  assert!(
+    !client.get_mut(cid).unwrap().datagram_queue_empty(),
+    "QUIC outgoing datagram queue still did not empty"
+  );
+  assert_eq!(
+    client.get(cid).unwrap().streams.get(ck.index).unwrap().tx,
+    crate::engine::stream::TxState::Sent,
+    "FIN must go out once the 2-second deadline expires"
+  );
+
+  // Restoring the return path delivers that FIN to the server.
+  net.set_plan(Plan::new());
+  let until = net.now() + Duration::from_secs(2);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+  let mut buf = Vec::new();
+  let mut saw_end = false;
+  loop {
+    buf.clear();
+    match server.read_body_into(net.now(), sk, 16 * 1024, &mut buf) {
+      Ok(BodyRead::More) => {}
+      Ok(BodyRead::Wait) => break,
+      Ok(BodyRead::End) => {
+        saw_end = true;
+        break;
+      }
+      Err(e) => panic!("unexpected server read error: {e:?}"),
+    }
+  }
+  assert!(
+    saw_end,
+    "server must receive the tunnel FIN once path returns"
+  );
+}
+
+#[test]
+fn queued_connect_hears_datagram_size_and_sends() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let c_cfg = ClientConfig::new(
+    ClientOptions::new(Arc::new(certs.client))
+      .with_limits(Limits::client().with_datagram_buffer(64 * 1024))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server))
+      .with_extended_connect(true)
+      .with_limits(
+        Limits::server()
+          .with_datagram_buffer(64 * 1024)
+          .with_max_request_streams(1),
+      )
+      .isolate_panics(false),
+  )
+  .unwrap();
+
+  let mut client = Engine::<Client>::new(c_cfg, false, start).unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(19, start);
+  let ca = addr(CA);
+  let sa = addr(SA);
+  let cid = client.connect(start, sa, SERVER_NAME).unwrap();
+
+  // Finish handshake and SETTINGS exchange so datagrams are agreed long before CONNECT #2.
+  let mut s_sid: Option<ConnId> = None;
+  let mut c_ok = false;
+  for _ in 0..40 {
+    let until = net.now() + Duration::from_millis(25);
+    let (ce, se) = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+    for ev in ce {
+      if matches!(ev, Event::Connected(_)) {
+        c_ok = true;
+      }
+    }
+    for ev in se {
+      if let Event::Connected(sid) = ev {
+        s_sid = Some(sid);
+      }
+    }
+    if c_ok
+      && client
+        .get(cid)
+        .is_some_and(|c| c.core.peer_settings_received())
+      && s_sid.is_some_and(|sid| {
+        server
+          .get(sid)
+          .is_some_and(|s| s.core.peer_settings_received())
+      })
+    {
+      break;
+    }
+  }
+  assert!(c_ok && s_sid.is_some());
+
+  // First CONNECT occupies the single stream slot.
+  let (ck1, sk1) = open_tunnel_pair(
+    &mut client,
+    &mut server,
+    &mut net,
+    cid,
+    ca,
+    sa,
+    "connect-udp",
+  );
+  assert!(client.max_datagram(ck1).is_some());
+
+  // Second CONNECT must wait in the client's wait_queue with no datagram size yet.
+  let ck2 = client
+    .request(
+      net.now(),
+      cid,
+      connect_head("connect-udp"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let until = net.now() + Duration::from_millis(100);
+  let (ce, _) = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+  assert!(
+    client.max_datagram(ck2).is_none(),
+    "second CONNECT must still be waiting without a stream ID"
+  );
+  assert!(
+    !ce
+      .iter()
+      .any(|e| matches!(e, Event::Datagram(k) if *k == ck2)),
+    "waiting CONNECT must not report EV_DATAGRAM before it has a stream ID"
+  );
+
+  // Release the first tunnel so the server grants another bidi stream credit.
+  // Also advance past any PMTUD probe first so `ck2`'s `Event::Datagram` comes strictly from
+  // gaining its stream ID rather than from a simultaneous MTU change.
+  let settle_until = net.now() + Duration::from_secs(1);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, settle_until);
+  client.reset(net.now(), ck1, Code::NO_ERROR);
+  client.release(net.now(), ck1);
+  server.reset(net.now(), sk1, Code::NO_ERROR);
+  server.release(net.now(), sk1);
+
+  let mut saw_c_datagram_ev = false;
+  let mut saw_s_datagram_ev = false;
+  let mut sk2_opt = None;
+  let mut c2_got_200 = false;
+  for _ in 0..30 {
+    let until = net.now() + Duration::from_millis(25);
+    let (ce, se) = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+    for ev in ce {
+      match ev {
+        Event::Datagram(k) if k == ck2 => saw_c_datagram_ev = true,
+        Event::Head(k) if k == ck2 => {
+          if let Some(r) = client.take_response(k)
+            && r.head().status() == StatusCode::OK
+          {
+            c2_got_200 = true;
+          }
+        }
+        _ => {}
+      }
+    }
+    for ev in se {
+      match ev {
+        Event::Head(sk) if server.take_request(sk).is_some() => {
+          let mut resp = ResponseHead::new(StatusCode::OK);
+          resp.fields_mut().append("capsule-protocol", "?1").unwrap();
+          server
+            .respond(net.now(), sk, &resp, BodyLength::Unknown, false)
+            .unwrap();
+          sk2_opt = Some(sk);
+        }
+        Event::Datagram(sk) if sk2_opt == Some(sk) => saw_s_datagram_ev = true,
+        _ => {}
+      }
+    }
+    if saw_c_datagram_ev && saw_s_datagram_ev && c2_got_200 && sk2_opt.is_some() {
+      break;
+    }
+  }
+
+  let sk2 = sk2_opt.expect("server must accept second CONNECT");
+  assert!(
+    saw_c_datagram_ev,
+    "queued CONNECT must emit Event::Datagram when it receives its stream ID"
+  );
+  assert!(
+    saw_s_datagram_ev,
+    "server tunnel must emit Event::Datagram when upgraded on a datagram-agreed connection"
+  );
+  assert!(
+    client.max_datagram(ck2).is_some_and(|n| n >= 1_000),
+    "second CONNECT must now know its max datagram size"
+  );
+
+  // Send a datagram on the second CONNECT and verify delivery.
+  client
+    .send_datagram(net.now(), ck2, Bytes::copy_from_slice(b"after-wait"))
+    .unwrap();
+  let mut delivered = None;
+  for _ in 0..20 {
+    let until = net.now() + Duration::from_millis(25);
+    let _ = step_both(&mut client, &mut server, &mut net, ca, sa, until);
+    if let Some(d) = server.take_datagram(sk2) {
+      delivered = Some(d);
+      break;
+    }
+  }
+  assert_eq!(delivered.as_deref(), Some(b"after-wait".as_slice()));
+}
