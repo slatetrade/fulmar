@@ -1705,3 +1705,173 @@ fn udp_tunnel_waits_for_datagram_list_end() {
     }
   }
 }
+
+#[::tokio::test(start_paused = true)]
+async fn send_then_close_flushes_datagrams() {
+  // Part 1: 10 datagrams of 1,000 octets followed by `close()` in the same poll -> all 10 arrive,
+  // then Closed (verified in both client->server and server->client directions).
+  {
+    let env = SimEnv::new(192);
+    let (cli, cli_drv, mut ep, handle, srv_drv) =
+      env.connect_pair(256 * 1024, 256 * 1024, true).await;
+    let (ctun, stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+    let c_udp = UdpTunnel::new(ctun);
+    let mut s_udp = UdpTunnel::new(stun);
+
+    while c_udp.max_payload().is_none_or(|m| m < 1_000) {
+      ::tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    for i in 0u8..10 {
+      let pkt = vec![i; 1_000];
+      c_udp.send(&pkt).unwrap();
+    }
+    c_udp.close();
+
+    let mut received = Vec::new();
+    loop {
+      match bounded(s_udp.recv()).await {
+        Ok(pkt) => received.push(pkt),
+        Err(err) => {
+          assert_eq!(err.kind(), ErrorKind::Closed);
+          break;
+        }
+      }
+    }
+    assert_eq!(
+      received.len(),
+      10,
+      "all 10 datagrams must arrive before Closed"
+    );
+    for (i, pkt) in received.iter().enumerate() {
+      assert_eq!(pkt.len(), 1_000);
+      assert_eq!(pkt[0], i as u8);
+    }
+
+    s_udp.close();
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    drop(ep);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+
+  // Server->client direction: 10 datagrams of 1,000 octets + `close()` in the same poll.
+  {
+    let env = SimEnv::new(193);
+    let (cli, cli_drv, mut ep, handle, srv_drv) =
+      env.connect_pair(256 * 1024, 256 * 1024, true).await;
+    let (ctun, stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+    let mut c_udp = UdpTunnel::new(ctun);
+    let s_udp = UdpTunnel::new(stun);
+
+    while s_udp.max_payload().is_none_or(|m| m < 1_000) {
+      ::tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    for i in 0u8..10 {
+      let pkt = vec![i.wrapping_add(100); 1_000];
+      s_udp.send(&pkt).unwrap();
+    }
+    s_udp.close();
+
+    let mut received = Vec::new();
+    loop {
+      match bounded(c_udp.recv()).await {
+        Ok(pkt) => received.push(pkt),
+        Err(err) => {
+          assert_eq!(err.kind(), ErrorKind::Closed);
+          break;
+        }
+      }
+    }
+    assert_eq!(
+      received.len(),
+      10,
+      "all 10 server datagrams must arrive before Closed"
+    );
+    for (i, pkt) in received.iter().enumerate() {
+      assert_eq!(pkt.len(), 1_000);
+      assert_eq!(pkt[0], (i as u8).wrapping_add(100));
+    }
+
+    c_udp.close();
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    drop(ep);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+
+  // Part 2: 200 KB (200 datagrams of 1,000 octets) + `close()` in the same poll -> some arrive,
+  // then Closed, and handed_over == received + dropped.
+  {
+    let env = SimEnv::new(194);
+    let (cli, cli_drv, mut ep, handle, srv_drv) =
+      env.connect_pair(256 * 1024, 256 * 1024, true).await;
+    let (ctun, stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+    let c_udp = UdpTunnel::new(ctun);
+    let mut s_udp = UdpTunnel::new(stun);
+
+    while c_udp.max_payload().is_none_or(|m| m < 1_000) {
+      ::tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let handed_over = 200u64;
+    for i in 0..handed_over {
+      let pkt = vec![(i & 0xff) as u8; 1_000];
+      c_udp.send(&pkt).unwrap();
+    }
+    c_udp.close();
+
+    let mut received = 0u64;
+    loop {
+      match bounded(s_udp.recv()).await {
+        Ok(pkt) => {
+          assert_eq!(pkt.len(), 1_000);
+          received = received.saturating_add(1);
+        }
+        Err(err) => {
+          assert_eq!(err.kind(), ErrorKind::Closed);
+          break;
+        }
+      }
+    }
+    assert!(received > 0, "some datagrams from 200 KB burst must arrive");
+    assert!(
+      received < handed_over,
+      "200 KB burst exceeds QUIC 16 KiB datagram queue so some must drop"
+    );
+
+    // Allow both drivers to publish final stats.
+    ::tokio::time::sleep(Duration::from_millis(20)).await;
+    let cs = cli.stats();
+    let ss = handle.stats();
+    let dropped = cs
+      .http_datagrams_dropped_out()
+      .saturating_add(ss.http_datagrams_dropped_in());
+    assert_eq!(
+      received.saturating_add(dropped),
+      handed_over,
+      "handed_over ({handed_over}) must equal received ({received}) + dropped_out ({}) + dropped_in ({})",
+      cs.http_datagrams_dropped_out(),
+      ss.http_datagrams_dropped_in()
+    );
+
+    s_udp.close();
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    drop(ep);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(2)))).await;
+    let _ = bounded(conn_task).await;
+    let _ = bounded(srv_drv).await;
+    env.stop().await;
+  }
+}

@@ -3273,6 +3273,12 @@ impl<Ro: Role> Conn<Ro> {
             s.tx = TxState::Sent;
             s.given = true;
           }
+          self.drop_out_datagrams(slot, sc);
+          if let Some(s) = self.streams.get_mut(slot)
+            && s.released
+          {
+            s.datagrams = None;
+          }
           self.look(slot, sc.now, sc.timeouts);
           return Offer::Empty { wrote: true };
         }
@@ -3282,8 +3288,12 @@ impl<Ro: Role> Conn<Ro> {
         }
         Err(FinishError::ClosedStream) => {
           self.surprise(slot, sc);
+          self.drop_out_datagrams(slot, sc);
           if let Some(s) = self.streams.get_mut(slot) {
             s.tx = TxState::Done;
+            if s.released {
+              s.datagrams = None;
+            }
           }
           self.look(slot, sc.now, sc.timeouts);
           return Offer::Gone { wrote: true };
@@ -3614,9 +3624,18 @@ impl<Ro: Role> Conn<Ro> {
       return;
     };
     self.drop_in_datagrams(slot, sc);
-    self.drop_out_datagrams(slot, sc);
-    if let Some(s) = self.streams.get_mut(slot) {
-      s.datagrams = None;
+    // Keep queued outbound datagrams across a clean close (`TxState::Ending`) so `serve_datagrams`
+    // can hand QUIC what fits before `offer` finishes the stream and drops any remainder.
+    let keep_out_datagrams = tunnel
+      && tx == TxState::Ending
+      && self.lost.is_none()
+      && !self.ended_local
+      && !self.drained_from_quic;
+    if !keep_out_datagrams {
+      self.drop_out_datagrams(slot, sc);
+      if let Some(s) = self.streams.get_mut(slot) {
+        s.datagrams = None;
+      }
     }
 
     if self.lost.is_some() || self.ended_local || self.drained_from_quic {
@@ -4227,7 +4246,6 @@ impl<Ro: Role> Conn<Ro> {
         s.raw.end = true;
         s.raw.trailers = trailers;
       }
-      self.drop_out_datagrams(slot, sc);
       return Ok(());
     }
 
@@ -4267,7 +4285,6 @@ impl<Ro: Role> Conn<Ro> {
         if let Some(s) = self.streams.get_mut(slot) {
           s.tx = TxState::Ending;
         }
-        self.drop_out_datagrams(slot, sc);
         self.ensure_listed(slot);
         self.look(slot, sc.now, sc.timeouts);
         self.fresh = true;

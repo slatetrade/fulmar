@@ -271,6 +271,7 @@ impl<Ro: Role> Conn<Ro> {
           let payload = Bytes::from(d.payload().to_vec());
           if let Some(slot) = self.streams.slot_of_id(sid)
             && let Some(s) = self.streams.get_mut(slot)
+            && !s.released
           {
             let sdg = s
               .datagrams

@@ -1839,6 +1839,12 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         }
         HowRead::Closed => {
           if let Some(mut port) = self.ports.as_mut().and_then(|p| p.remove(key)) {
+            if let Some(dg) = port.datagrams.take() {
+              flush_outbound_datagrams(key, &dg, &mut self.engine, now);
+              let (dropped, w) = dg.end_both();
+              self.engine.note_datagrams_dropped_out(dropped);
+              push_or_wake(lease, w);
+            }
             if let Some(out) = port.out.take() {
               let taken = out.drain_for_close();
               push_or_wake(lease, taken.waker);
@@ -1846,11 +1852,6 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
                 let _ = self.engine.send(now, key, Bytes::from(taken.data));
               }
               let _ = self.engine.finish(now, key, None);
-            }
-            if let Some(dg) = port.datagrams.take() {
-              let (dropped, w) = dg.end_both();
-              self.engine.note_datagrams_dropped_out(dropped);
-              push_or_wake(lease, w);
             }
             port.reads = false;
             self.engine.release(now, key);
@@ -2542,6 +2543,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
             port.datagrams.clone()
           });
         if let Some(dg) = out_dg {
+          flush_outbound_datagrams(key, &dg, &mut self.engine, now);
           self.engine.note_datagrams_dropped_out(dg.end_out());
         }
         let _ = self.engine.finish(now, key, None);
