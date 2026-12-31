@@ -256,6 +256,23 @@ impl FrameHeader {
     })
   }
 
+  /// Constructs a frame header from already-validated wire fields (a 24-bit
+  /// length and a canonical [`FrameType::from_code`] value).
+  #[inline(always)]
+  pub(crate) const fn from_wire(
+    length: u32,
+    frame_type: FrameType,
+    flags: Flags,
+    stream_id: StreamId,
+  ) -> Self {
+    Self {
+      length,
+      frame_type,
+      flags,
+      stream_id,
+    }
+  }
+
   /// Returns the 24-bit payload length in octets.
   #[inline]
   pub const fn length(&self) -> u32 {

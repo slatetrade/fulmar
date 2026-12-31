@@ -31,7 +31,7 @@ pub fn decode_header(input: &[u8]) -> Result<FrameHeader, FrameError> {
   let frame_type = FrameType::from_code(ty);
   let flags = Flags::from_bits(fl);
   let stream_id = StreamId::from_wire(u32::from_be_bytes([s0, s1, s2, s3]));
-  FrameHeader::new(length, frame_type, flags, stream_id)
+  Ok(FrameHeader::from_wire(length, frame_type, flags, stream_id))
 }
 
 /// Decodes one complete frame (header + payload) from the front of `input`,
@@ -55,15 +55,12 @@ pub fn decode_frame(
   let total = FRAME_HEADER_LEN
     .checked_add(payload_usize)
     .ok_or(FrameError::PayloadTooLarge(payload_len))?;
-  if input.len() < total {
+  let Some(payload) = input.get(FRAME_HEADER_LEN..total) else {
     return Err(FrameError::Truncated(TruncatedDetail::new(
       total.saturating_sub(input.len()),
     )));
-  }
-  let payload = input
-    .get(FRAME_HEADER_LEN..total)
-    .ok_or(FrameError::FrameSizeError)?;
-  let frame = decode_payload(header, payload)?;
+  };
+  let frame = decode_payload_exact(header, payload)?;
   Ok((total, frame))
 }
 
@@ -85,7 +82,18 @@ pub fn decode_payload(header: FrameHeader, payload: &[u8]) -> Result<RawFrame<'_
   if payload.len() > expected {
     return Err(FrameError::FrameSizeError);
   }
+  if let FrameType::Unknown(code) = header.frame_type()
+    && !FrameType::from_code(code).is_unknown()
+  {
+    return Err(FrameError::ProtocolError);
+  }
+  decode_payload_exact(header, payload)
+}
 
+/// Dispatches a payload whose length already matches `header.length()` and
+/// whose `header.frame_type()` is canonical.
+#[inline(always)]
+fn decode_payload_exact(header: FrameHeader, payload: &[u8]) -> Result<RawFrame<'_>, FrameError> {
   match header.frame_type() {
     FrameType::Data => decode_data(header, payload).map(RawFrame::Data),
     FrameType::Headers => decode_headers(header, payload).map(RawFrame::Headers),
@@ -100,17 +108,12 @@ pub fn decode_payload(header: FrameHeader, payload: &[u8]) -> Result<RawFrame<'_
     FrameType::PriorityUpdate => {
       decode_priority_update(header, payload).map(RawFrame::PriorityUpdate)
     }
-    FrameType::Unknown(code) => {
-      if !FrameType::from_code(code).is_unknown() {
-        return Err(FrameError::ProtocolError);
-      }
-      Ok(RawFrame::Unknown(UnknownFrame::from_decoded(
-        code,
-        header.flags(),
-        header.stream_id(),
-        payload,
-      )))
-    }
+    FrameType::Unknown(code) => Ok(RawFrame::Unknown(UnknownFrame::from_decoded(
+      code,
+      header.flags(),
+      header.stream_id(),
+      payload,
+    ))),
   }
 }
 
