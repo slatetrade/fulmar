@@ -4738,7 +4738,7 @@ async fn refused_connect_with_streamed_body_releases_stream() {
     let Switch::Refused(resp) = bounded(cli.open_tunnel(req)).await.unwrap() else {
       panic!("expected 403 refusal (use_start={use_start}, lose_connection={lose_connection})");
     };
-    let (head, body) = resp.into_parts();
+    let (head, body, _) = resp.into_parts();
     assert_eq!(head.status(), StatusCode::FORBIDDEN);
     bounded(started_rx).await.unwrap();
 
