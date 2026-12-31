@@ -67,6 +67,6 @@ pub(crate) fn is_stream_refusal(error: &Error) -> bool {
 }
 
 /// Next lower HTTP version in the client's configured list, or `None` when none exists.
-fn lower_version(version: Version, versions: &[Version]) -> Option<Version> {
+pub(crate) fn lower_version(version: Version, versions: &[Version]) -> Option<Version> {
   versions.iter().copied().filter(|&v| v < version).max()
 }

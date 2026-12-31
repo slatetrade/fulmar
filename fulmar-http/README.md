@@ -51,13 +51,18 @@ unified [`ServerConnection`] / [`serve`] server API over every enabled HTTP vers
   `tcp_options`). Without the `h2` feature, neither `fulmar-h2` nor `h2-proto` enters the
   dependency graph.
 - **HTTP/3 beside both, for a client (`h3` feature, opt-in, with one of the TLS features):**
-  `ClientOptions::with_http3_at` names the `https` origins that speak HTTP/3. A connection to one of
-  them is made over QUIC first, and over TCP beside it when that has failed, after 100 ms without a
-  packet, or after 200 ms, and at once if the dial before ended with its request. The request goes
-  over the one that is ready first. An origin where HTTP/3 has failed, or whose server says
-  `H3_VERSION_FALLBACK`, is spoken to over TCP from then on, but a closed UDP port is asked again by
-  each dial. Nothing goes over UDP to an origin behind a proxy. HTTP/3-only tuning lives under the
-  `h3` module (`ClientOptions`, `Limits`).
+  `ClientOptions::with_http3(true)` discovers HTTP/3 from `Alt-Svc` response headers (RFC 7838,
+  same-host `h3` alternatives on any port, up to 256 learned origins, bounded to 7 days), sending
+  `Alt-Used` on discovered alternatives and retrying a first-answer `421` once over TCP for
+  idempotent requests. `ClientOptions::with_http3_at` names `https` origins that speak HTTP/3
+  without waiting for a first TCP answer. A connection to a known HTTP/3 origin is made over QUIC
+  first, and over TCP beside it when that has failed, after 100 ms without a packet, or after
+  200 ms (at once if the previous dial ended with its request), while TCP requests to a newly
+  learned origin start at most one background QUIC attempt per minute. Transport failures back off
+  exponentially from 300 s up to 2 days (`ClientHandle::network_changed` clears failures and
+  non-persistent alternatives); explicit server refusals (`H3_VERSION_FALLBACK` or `421` on an
+  alternative) hold for 2 days. Nothing goes over UDP to plain `http` origins or past a proxy.
+  HTTP/3-only tuning lives under the `h3` module (`ClientOptions`, `Limits`).
 - **HTTP/3 server beside HTTP/2 and HTTP/1.1 (`h3` + TLS features, opt-in):** serves all three
   versions through the same `ServerConnection`, `Exchange`, `Responder`, `BodyWriter`, and
   `Upgraded` types via `serve_with_http3` (or `ServerConnection::from(fulmar_h3::ServerConnection)`

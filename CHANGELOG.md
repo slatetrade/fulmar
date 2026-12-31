@@ -1,5 +1,14 @@
 # UNRELEASED
 
+## `fulmar-http` and `fulmar-h3` — client `Alt-Svc` discovery and failure memory
+
+### Added
+
+- `ClientOptions::with_http3` / `http3` for automatic HTTP/3 discovery from RFC 7838 `Alt-Svc` response headers (same-host `h3` alternatives on any port, `ma - Age` capped at 7 days, LRU-bounded to 256 origins beside `with_http3_at`), with `Alt-Used` injection and cleanup on discovered alternatives.
+- `ClientHandle::network_changed` to clear failure backoffs and non-`persist=1` alternatives while preserving explicit server refusals (`H3_VERSION_FALLBACK` and `421` on alternatives) and `with_http3_at` origins.
+- `fulmar_h3::H3::dial_at` to dial an alternative UDP port of the same host while keeping the origin's TLS server name and certificate verification.
+- Exponential per-origin failure backoff (`300 s` doubling up to `2 days`, reset on the first non-`421` answer) including connections that die without answering, `2 day` server refusal memory, once-per-minute background HTTP/3 dials beside TCP requests, a single TCP retry on a first-answer `421` over an alternative for idempotent requests, and single TCP retries for unanswered dead HTTP/3 connections on `Unprocessed` (and marked `IdleClosed`).
+
 ## `fulmar-http` — HTTP/3 beside HTTP/2 and HTTP/1.1, for a client
 
 ### Added
