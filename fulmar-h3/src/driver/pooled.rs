@@ -4,10 +4,14 @@ use crate::{
   ClientOptions,
   driver::{
     client::{ClientConnection, Connecting},
-    owner::{Command, Hub},
     udp::{Udp, sealed::Udp as SealedUdp},
   },
-  engine::{Client, ClientConfig},
+  engine::ClientConfig,
+};
+#[cfg(not(fulmar_loom))]
+use crate::{
+  driver::owner::{Command, Hub},
+  engine::Client,
 };
 use agnostic_lite::RuntimeLite;
 use core::{
@@ -22,14 +26,16 @@ use fulmar_net::{
   DialOptions, Dialer, Established, Exclusive, Eyeballs, Family, LazyTimer, Next, Protocol,
   Resolve, SystemResolver, TlsClient,
 };
-use fulmar_proto::{
-  Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, Version, mux::Threads,
-};
+#[cfg(not(fulmar_loom))]
+use fulmar_proto::mux::Threads;
+use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, Version};
 use fulmar_tls::rustls::pki_types::ServerName;
+#[cfg(not(fulmar_loom))]
+use std::sync::{Mutex, PoisonError, Weak};
 use std::{
   io,
   net::{IpAddr, SocketAddr},
-  sync::{Arc, Mutex, PoisonError, Weak},
+  sync::Arc,
   time::Instant,
 };
 
@@ -61,6 +67,7 @@ struct H3Inner<U: Udp> {
   connect_timeout: Option<Duration>,
   peer_certificates: bool,
   config: Arc<ClientConfig>,
+  #[cfg(not(fulmar_loom))]
   hubs: Mutex<Vec<Weak<Hub<Client, Threads>>>>,
   #[cfg(test)]
   socket_factory: Option<SocketFactory<U>>,
@@ -130,6 +137,7 @@ impl<U: Udp> H3<U> {
         connect_timeout: dial.timeouts().connect(),
         peer_certificates: dial.peer_certificates(),
         config,
+        #[cfg(not(fulmar_loom))]
         hubs: Mutex::new(Vec::new()),
         #[cfg(test)]
         socket_factory: None,
@@ -151,28 +159,38 @@ impl<U: Udp> H3<U> {
 
   /// The same as [`ClientConnection::network_changed`] for every connection that was dialled here.
   pub fn network_changed(&self) {
-    let live: Vec<Arc<Hub<Client, Threads>>> = {
-      let mut guard = self
-        .inner
-        .hubs
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-      guard.retain(|w| w.strong_count() > 0);
-      guard.iter().filter_map(Weak::upgrade).collect()
-    };
-    for hub in live {
-      let _ = hub.inbox.push(Command::NetworkChanged, None);
+    #[cfg(not(fulmar_loom))]
+    {
+      let live: Vec<Arc<Hub<Client, Threads>>> = {
+        let mut guard = self
+          .inner
+          .hubs
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|w| w.strong_count() > 0);
+        guard.iter().filter_map(Weak::upgrade).collect()
+      };
+      for hub in live {
+        let _ = hub.inbox.push(Command::NetworkChanged, None);
+      }
     }
   }
 
   #[cfg(test)]
   pub(crate) fn test_hubs_len(&self) -> usize {
-    self
-      .inner
-      .hubs
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .len()
+    #[cfg(not(fulmar_loom))]
+    {
+      self
+        .inner
+        .hubs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len()
+    }
+    #[cfg(fulmar_loom)]
+    {
+      0
+    }
   }
 
   #[cfg(test)]
@@ -189,6 +207,7 @@ impl<U: Udp> H3<U> {
       connect_timeout: self.inner.connect_timeout,
       peer_certificates: self.inner.peer_certificates,
       config: Arc::clone(&self.inner.config),
+      #[cfg(not(fulmar_loom))]
       hubs: Mutex::new(Vec::new()),
       socket_factory: Some(Arc::new(factory)),
     };
@@ -461,6 +480,7 @@ impl<U: Udp> Future for Dialing<U> {
             }
             match polled {
               Poll::Ready(Ok((connection, driver))) => {
+                #[cfg(not(fulmar_loom))]
                 {
                   let mut guard = inner.hubs.lock().unwrap_or_else(PoisonError::into_inner);
                   guard.retain(|w| w.strong_count() > 0);

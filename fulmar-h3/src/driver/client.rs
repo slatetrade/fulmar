@@ -1201,6 +1201,7 @@ impl ClientConnection {
     self.inner.stats()
   }
 
+  #[cfg(not(fulmar_loom))]
   pub(crate) fn hub(&self) -> &Arc<Hub<Client, Threads>> {
     &self.inner.hub
   }

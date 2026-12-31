@@ -1044,7 +1044,9 @@ fn with_and_without_offload() {
 #[test]
 fn a_closed_port() {
   use crate::{ClientOptions, H3, Never};
-  use fulmar_net::{ClientPool, DialOptions, Lease, Protocol, Resolve, TlsClient};
+  use fulmar_net::{
+    ClientPool, DialOptions, Lease, Protocol, Resolve, SharedConnection, TlsClient,
+  };
   use fulmar_proto::{
     Origin,
     pool::{PoolLimits, Want},
@@ -1099,9 +1101,9 @@ fn a_closed_port() {
       fallback: s2_addr,
     });
     let dial = DialOptions::new()
-      .with_tls(TlsClient::custom(certs.client.clone()))
+      .with_tls(TlsClient::from_config(certs.client.clone()))
       .with_resolver(resolver);
-    let h3 = H3::<crate::tokio::TokioUdp>::new(ClientOptions::default(), dial).unwrap();
+    let h3 = H3::<crate::tokio::TokioUdp>::new(dial, ClientOptions::default()).unwrap();
     let pool = ClientPool::<agnostic_lite::tokio::TokioRuntime, H3<crate::tokio::TokioUdp>>::new(
       h3,
       PoolLimits::default(),

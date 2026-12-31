@@ -20,7 +20,7 @@ use fulmar_net::Change;
 use fulmar_proto::{
   BodyLength, BodySource, Bytes, ConnectInfo, Error, ErrorKind, Fields, Request, RequestHead,
   RequestOptions, RetryClass, SendError,
-  mux::{Flag, InboundCell, Inbox, Reply, Threads},
+  mux::{Flag, InboundCell, Inbox, Lock, Reply, Threads},
 };
 use fulmar_tls::rustls::{
   ClientConfig as RustlsClientConfig, RootCertStore, crypto::kx::NamedGroup,
