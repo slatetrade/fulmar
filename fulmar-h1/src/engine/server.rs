@@ -1616,8 +1616,8 @@ impl ServerConnection {
   ) -> RequestView<'b> {
     let mut expects_continue = false;
     let mut rx_ended = false;
+    let mut more = self.core.handle(&[]);
     loop {
-      let mut more = self.core.handle(&[]);
       match more.next() {
         Ok(Some(Item::ExpectContinue { .. })) => {
           expects_continue = true;
@@ -1625,6 +1625,7 @@ impl ServerConnection {
         Ok(Some(Item::ExpectOther { .. })) => {}
         Ok(Some(Item::ExchangeComplete { .. })) => {
           rx_ended = true;
+          break;
         }
         Ok(Some(_)) => {}
         Ok(None) | Err(_) => break,
