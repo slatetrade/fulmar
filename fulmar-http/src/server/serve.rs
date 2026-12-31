@@ -665,7 +665,7 @@ enum StoppedAction {
 }
 
 enum H1Next<N: Net> {
-  Ready(Result<Option<fulmar_h1::Exchange<N>>, Error>),
+  Ready(Result<Option<fulmar_h1::Exchange<N>>, fulmar_proto::Error>),
   Signal(Phase),
 }
 
