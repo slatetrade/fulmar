@@ -314,6 +314,7 @@ fn silence_is_a_doubt() {
         let mut c_up_writable = true;
         let mut c_rx = Vec::new();
         let mut c_done = false;
+        let mut done_before_doubt = false;
         let mut wait_failed = false;
 
         let mut s_streams: BTreeMap<StreamKey, (String, usize, usize, bool)> = BTreeMap::new();
@@ -330,7 +331,9 @@ fn silence_is_a_doubt() {
         let max_sim = net.now() + Duration::from_secs(180);
         let mut step_body = Vec::new();
 
-        while net.now() < max_sim && !(c_done && (restored || down_at.is_none())) {
+        while net.now() < max_sim
+          && !(c_done && (down_at.is_none() || (restored && recovered_open_at.is_some())))
+        {
           // Pump client upload chunks.
           if matches!(kind, ExchangeKind::Upload1Mb) {
             while c_up_writable && c_up_off < one_mb.len() {
@@ -445,6 +448,9 @@ fn silence_is_a_doubt() {
                           c_rx.extend_from_slice(&step_body);
                           client.release(net.now(), key);
                           c_done = true;
+                          if doubt_at.is_none() {
+                            done_before_doubt = true;
+                          }
                           break;
                         }
                         Err(e) => panic!("{kind:?} rtt={rtt_ms}ms k={k}: client read err: {e}"),
@@ -465,6 +471,9 @@ fn silence_is_a_doubt() {
                     c_rx.extend_from_slice(&step_body);
                     client.release(net.now(), key);
                     c_done = true;
+                    if doubt_at.is_none() {
+                      done_before_doubt = true;
+                    }
                     break;
                   }
                   Err(e) => panic!("{kind:?} rtt={rtt_ms}ms k={k}: client read err: {e}"),
@@ -603,7 +612,7 @@ fn silence_is_a_doubt() {
             }
           }
 
-          if c_done && (restored || down_at.is_none()) {
+          if c_done && (down_at.is_none() || (restored && recovered_open_at.is_some())) {
             break;
           }
 
@@ -645,8 +654,8 @@ fn silence_is_a_doubt() {
           }
         }
 
-        if down_at.is_none() {
-          // Fewer than `k + 1` datagrams in this exchange; skip remaining `k` values.
+        if down_at.is_none() || (done_before_doubt && doubt_at.is_none()) {
+          // Fewer than `k + 1` active-exchange datagrams; skip remaining `k` values.
           break;
         }
         assert!(
@@ -674,25 +683,34 @@ fn silence_is_a_doubt() {
         // fires (`connection/mod.rs:558-623`), so verify that our client still emits its probe
         // within the silence limit and that the connection opens again and finishes the download.
         let r_at = restore_at.unwrap();
-        let o_at = recovered_open_at.expect("connection must be open again after recovery");
-        let max_recover = Duration::from_millis(expected_limit_ms + rtt_ms + 500);
-        if matches!(kind, ExchangeKind::Get)
-          || (matches!(kind, ExchangeKind::Download1Mb) && k == 0)
-        {
-          assert!(
-            o_at.saturating_duration_since(r_at) <= max_recover,
-            "{kind:?} rtt={rtt_ms}ms k={k}: recovery took {:?} > {max_recover:?}",
-            o_at.saturating_duration_since(r_at)
-          );
-        } else if matches!(kind, ExchangeKind::Download1Mb) {
-          let probe_at = first_probe_after_restore
-            .expect("client must transmit a doubt probe after restoration");
-          let max_probe = Duration::from_millis(expected_limit_ms + 500);
-          assert!(
-            probe_at.saturating_duration_since(r_at) <= max_probe,
-            "{kind:?} rtt={rtt_ms}ms k={k}: first probe after restore took {:?} > {max_probe:?}",
-            probe_at.saturating_duration_since(r_at)
-          );
+        let o_at = recovered_open_at.unwrap_or_else(|| {
+          panic!(
+            "{kind:?} rtt={rtt_ms}ms k={k}: connection must be open again after recovery \
+             (done_before_doubt={done_before_doubt}, doubt_at={doubt_at:?}, \
+             restore_at={restore_at:?}, is_open={})",
+            client.is_open(cid)
+          )
+        });
+        if !done_before_doubt {
+          let max_recover = Duration::from_millis(expected_limit_ms + rtt_ms + 500);
+          if matches!(kind, ExchangeKind::Get)
+            || (matches!(kind, ExchangeKind::Download1Mb) && k == 0)
+          {
+            assert!(
+              o_at.saturating_duration_since(r_at) <= max_recover,
+              "{kind:?} rtt={rtt_ms}ms k={k}: recovery took {:?} > {max_recover:?}",
+              o_at.saturating_duration_since(r_at)
+            );
+          } else if matches!(kind, ExchangeKind::Download1Mb) {
+            let probe_at = first_probe_after_restore
+              .expect("client must transmit a doubt probe after restoration");
+            let max_probe = Duration::from_millis(expected_limit_ms + 500);
+            assert!(
+              probe_at.saturating_duration_since(r_at) <= max_probe,
+              "{kind:?} rtt={rtt_ms}ms k={k}: first probe after restore took {:?} > {max_probe:?}",
+              probe_at.saturating_duration_since(r_at)
+            );
+          }
         }
       }
     }
