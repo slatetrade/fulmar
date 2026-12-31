@@ -1447,14 +1447,8 @@ fn datagram_finish_timeout_sends_fin_when_queue_never_empties() {
 
   // Restoring the return path delivers that FIN to the server.
   net.set_plan(Plan::new());
-  let _ = step_both(
-    &mut client,
-    &mut server,
-    &mut net,
-    ca,
-    sa,
-    net.now() + Duration::from_secs(2),
-  );
+  let until = net.now() + Duration::from_secs(2);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, until);
   let mut buf = Vec::new();
   let mut saw_end = false;
   loop {
@@ -1558,14 +1552,8 @@ fn queued_connect_hears_datagram_size_and_sends() {
       RequestSettings::default(),
     )
     .unwrap();
-  let (ce, _) = step_both(
-    &mut client,
-    &mut server,
-    &mut net,
-    ca,
-    sa,
-    net.now() + Duration::from_millis(100),
-  );
+  let until = net.now() + Duration::from_millis(100);
+  let (ce, _) = step_both(&mut client, &mut server, &mut net, ca, sa, until);
   assert!(
     client.max_datagram(ck2).is_none(),
     "second CONNECT must still be waiting without a stream ID"
@@ -1638,7 +1626,7 @@ fn queued_connect_hears_datagram_size_and_sends() {
 
   // Send a datagram on the second CONNECT and verify delivery.
   client
-    .send_datagram(net.now(), ck2, Bytes::from_static(b"after-wait"))
+    .send_datagram(net.now(), ck2, Bytes::copy_from_slice(b"after-wait"))
     .unwrap();
   let mut delivered = None;
   for _ in 0..20 {

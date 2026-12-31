@@ -508,13 +508,10 @@ impl<Ro: Role> Conn<Ro> {
       .datagrams
       .as_deref()
       .map_or(0, |cdg| cdg.empty_send_space);
-    loop {
-      let Some((id, payload_len)) = self.streams.get(slot).and_then(|s| {
-        let len = s.datagrams.as_deref()?.out.front()?.len();
-        Some((s.id?, len))
-      }) else {
-        break;
-      };
+    while let Some((id, payload_len)) = self.streams.get(slot).and_then(|s| {
+      let len = s.datagrams.as_deref()?.out.front()?.len();
+      Some((s.id?, len))
+    }) {
       match self.core.start_datagram(h3_stream_id(id), payload_len) {
         Ok(start) => {
           let hdr = start.header();
