@@ -659,6 +659,154 @@ async fn close_treats_not_connected_shutdown_as_clean() {
   srv.abort();
 }
 
+#[tokio::test]
+async fn close_treats_peer_gone_shutdown_as_clean() {
+  use futures_util::{AsyncRead, AsyncWrite};
+  use std::io;
+
+  struct ErrorOnClose {
+    pipe: Pipe,
+    kind: io::ErrorKind,
+  }
+
+  impl AsyncRead for ErrorOnClose {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.pipe).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for ErrorOnClose {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.pipe).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Err(io::Error::from(self.kind)))
+    }
+  }
+
+  for kind in [
+    io::ErrorKind::ConnectionReset,
+    io::ErrorKind::BrokenPipe,
+    io::ErrorKind::ConnectionAborted,
+  ] {
+    let (c, s) = duplex();
+    let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      ErrorOnClose { pipe: c, kind },
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+    let mut server = server_over(s);
+    let srv = tokio::spawn(async move { while server.next().await.is_some() {} });
+    let closed = client.close(CloseCode::Normal, "bye").await.unwrap();
+    assert!(closed.clean(), "shutdown kind {kind:?} must close cleanly");
+    assert_eq!(closed.code(), CloseCode::Normal);
+    srv.abort();
+  }
+}
+
+#[tokio::test]
+async fn reset_before_closing_handshake_surfaces_as_error() {
+  use futures_util::{AsyncRead, AsyncWrite};
+  use std::io;
+
+  struct ResetOnRead(Pipe);
+
+  impl AsyncRead for ResetOnRead {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      _: &mut Context<'_>,
+      _: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)))
+    }
+  }
+
+  impl AsyncWrite for ResetOnRead {
+    fn poll_write(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_close(cx)
+    }
+  }
+
+  struct ResetOnWrite(Pipe);
+
+  impl AsyncRead for ResetOnWrite {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+  }
+
+  impl AsyncWrite for ResetOnWrite {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+      Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Pin::new(&mut self.0).poll_close(cx)
+    }
+  }
+
+  // 1. Reset while awaiting the peer's Close echo (closing handshake incomplete).
+  let (c, _s) = duplex();
+  let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+    ResetOnRead(c),
+    &Negotiated::none(),
+    &ClientOptions::new(),
+  );
+  let err = client.close(CloseCode::Normal, "bye").await.unwrap_err();
+  assert!(
+    matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::ConnectionReset),
+    "reset before peer Close echo must surface as ConnectionReset, got {err:?}"
+  );
+  assert!(client.closed().is_none());
+
+  // 2. Reset while flushing our Close frame (closing handshake incomplete).
+  let (c, _s) = duplex();
+  let mut client = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+    ResetOnWrite(c),
+    &Negotiated::none(),
+    &ClientOptions::new(),
+  );
+  let err = client.close(CloseCode::Normal, "bye").await.unwrap_err();
+  assert!(
+    matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::ConnectionReset),
+    "reset while sending Close must surface as ConnectionReset, got {err:?}"
+  );
+  assert!(client.closed().is_none());
+}
+
 #[test]
 fn backpressured_send_fails_when_peer_close_arrives() {
   // A send parked at the soft-cap gate must observe a peer-initiated
