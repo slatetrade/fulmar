@@ -4611,7 +4611,12 @@ fn request_settings_with_limit_for_overrides_per_wait_timeouts() {
 
     // Shrink peer's initial stream window to 16 bytes so each 32-byte upload stalls on its own
     // stream window while the connection window remains wide open.
-    let small_win = raw_settings(&[Setting::new(SETTING_INITIAL_WINDOW_SIZE, 16)]);
+    peer.update_settings(
+      SettingsUpdate::new()
+        .with_initial_window_size(16)
+        .expect("initial window"),
+    );
+    let small_win = peer.take_tx();
     eng.receive(t0, &small_win, |_| {}).expect("recv small win");
     let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
 

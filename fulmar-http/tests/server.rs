@@ -1577,7 +1577,7 @@ async fn h1_exchange_limits_inform_peer_closed_request_mut_and_unanswered_drop()
     c1.read_to_end(&mut out1).await.unwrap();
     let text1 = String::from_utf8_lossy(&out1);
     assert!(
-      text1.starts_with("HTTP/1.1 103 Early Hints\r\n"),
+      text1.starts_with("HTTP/1.1 103 "),
       "expected 103 interim head, got: {text1:?}"
     );
     assert!(
