@@ -4142,6 +4142,6 @@ async fn channel_body_retry_still_drains_without_response_poll() {
     .expect("channel upload must drain independently of response body polling after retry");
 
     let body = resp.into_body().collect(1 << 20).await.unwrap();
-    assert_eq!(body.as_ref(), n.to_string().as_bytes());
+    assert_eq!(body.as_slice(), n.to_string().as_bytes());
   }
 }
