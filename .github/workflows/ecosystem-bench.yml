@@ -746,10 +746,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ecosystem-bench/bench-sockets/${{ matrix.program }}
-          key: sockets-pilot-${{ matrix.program }}
+      # Manual suite-8 builds upload 30-day binary artifacts reusable via
+      # `sockets_build_run`; caching 24 per-program workspaces here consumed
+      # >3 GiB of the 10 GiB repository cache budget and evicted CI caches.
       - name: Build and record dependencies
         env:
           PROGRAM: ${{ matrix.program }}
@@ -820,11 +819,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            ecosystem-bench/bench-sockets/${{ matrix.program }} -> target
-          key: sockets-${{ matrix.os }}-${{ matrix.program }}
+      # Manual suite-8 builds upload 30-day binary artifacts reusable via
+      # `sockets_build_run`; caching 24 per-program workspaces here consumed
+      # >3 GiB of the 10 GiB repository cache budget and evicted CI caches.
       - name: Install native dependencies
         run: |
           sudo apt-get update

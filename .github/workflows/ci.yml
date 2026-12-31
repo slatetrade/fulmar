@@ -1173,7 +1173,8 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: miri
+          save-if: false
       - run: cargo miri setup
       # One script that loops, rather than a step per crate, because the crates
       # come from `gate-crates`. A loop inside a script is also outside what
@@ -1916,6 +1917,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: loom
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
@@ -1946,7 +1948,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: loom
+          save-if: false
       - name: loom-h1 — exchange
         if: ${{ !cancelled() }}
         run: ci/loom_h1.sh exchange
