@@ -14,6 +14,43 @@ pub(crate) const ENTRY_OVERHEAD: usize = 32;
 /// limit.
 pub const MAX_DYNAMIC_TABLE_CAPACITY: usize = 65_536;
 
+const HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
+const HASH_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
+const MIN_INDEX_BUCKETS: usize = 64;
+const MAX_INDEX_BUCKETS: usize = 2_048;
+
+#[inline]
+fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+  let (chunks, tail) = bytes.as_chunks::<8>();
+  for chunk in chunks {
+    h = (h ^ u64::from_le_bytes(*chunk)).wrapping_mul(HASH_PRIME);
+    h ^= h.wrapping_shr(32);
+  }
+  for &b in tail {
+    h = (h ^ u64::from(b)).wrapping_mul(HASH_PRIME);
+  }
+  h ^ h.wrapping_shr(32)
+}
+
+#[inline]
+fn hash_name(name: &[u8]) -> u64 {
+  let len = u64::try_from(name.len()).unwrap_or(u64::MAX);
+  hash_bytes(HASH_SEED ^ len, name)
+}
+
+#[inline]
+fn hash_name_value(name_hash: u64, value: &[u8]) -> u64 {
+  let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+  hash_bytes(name_hash.rotate_left(17) ^ len, value)
+}
+
+#[inline]
+fn bucket_of(hash: u64, mask: usize) -> usize {
+  // `mask < MAX_INDEX_BUCKETS <= 2_048`, so the low 16 bits always cover it on
+  // 16-, 32-, and 64-bit targets without truncation or panic.
+  usize::from(u16::try_from(hash & 0xffff).unwrap_or(0)) & mask
+}
+
 /// One entry in the QPACK dynamic table: its name and its value, each held in a
 /// tier-selected refcounted byte buffer, so RFC 9204 §4.3.4 `Duplicate` clones both
 /// and §4.3.2 Insert with Name Reference clones the referenced name, in O(1) without
@@ -24,6 +61,14 @@ struct DynamicEntry {
   /// Number of unacknowledged encoded field sections currently referencing this
   /// entry (encoder side only; always 0 on the decoder).
   refs: usize,
+  /// Cumulative inserted bytes strictly preceding this entry (`older_bytes + evicted_bytes`).
+  cum_bytes_before: u64,
+  /// Cached hashes and newest-to-oldest intrusive bucket links (`abs + 1`, `0` = none)
+  /// populated on encoder tables when the bucket index is active.
+  name_hash: u64,
+  nv_hash: u64,
+  prev_name: u64,
+  prev_nv: u64,
 }
 
 impl DynamicEntry {
@@ -45,6 +90,11 @@ impl DynamicEntry {
       name,
       value: backend::copy_from_slice(value),
       refs: 0,
+      cum_bytes_before: 0,
+      name_hash: 0,
+      nv_hash: 0,
+      prev_name: 0,
+      prev_nv: 0,
     }
   }
 
@@ -55,6 +105,11 @@ impl DynamicEntry {
       name: self.name.clone(),
       value: self.value.clone(),
       refs: 0,
+      cum_bytes_before: 0,
+      name_hash: 0,
+      nv_hash: 0,
+      prev_name: 0,
+      prev_nv: 0,
     }
   }
 
@@ -120,6 +175,12 @@ pub(crate) struct DynamicTable {
   dropped_count: u64,
   known_received_count: u64,
   enforce_known_received: bool,
+  inserted_bytes: u64,
+  evicted_bytes: u64,
+  /// Encoder-only power-of-2 bucket heads storing `abs + 1` (`0` = empty) in
+  /// newest-to-oldest order. Always empty on decoder tables.
+  name_heads: Vec<u64>,
+  nv_heads: Vec<u64>,
 }
 
 impl DynamicTable {
@@ -140,6 +201,10 @@ impl DynamicTable {
       dropped_count: 0,
       known_received_count: 0,
       enforce_known_received: false,
+      inserted_bytes: 0,
+      evicted_bytes: 0,
+      name_heads: Vec::new(),
+      nv_heads: Vec::new(),
     }
   }
 
@@ -292,16 +357,120 @@ impl DynamicTable {
     rem <= target_size
   }
 
+  fn ensure_encoder_index(&mut self, new_cap: usize) {
+    if !self.enforce_known_received || new_cap == 0 {
+      return;
+    }
+    let desired = new_cap
+      .wrapping_shr(4)
+      .clamp(MIN_INDEX_BUCKETS, MAX_INDEX_BUCKETS)
+      .next_power_of_two();
+    if self.nv_heads.len() >= desired {
+      return;
+    }
+    self.name_heads.clear();
+    self.name_heads.resize(desired, 0);
+    self.nv_heads.clear();
+    self.nv_heads.resize(desired, 0);
+    let mask = desired.saturating_sub(1);
+    let mut abs = self.dropped_count;
+    for entry in &mut self.entries {
+      let nh = hash_name(entry.name());
+      let nvh = hash_name_value(nh, entry.value());
+      entry.name_hash = nh;
+      entry.nv_hash = nvh;
+      let tag = abs.wrapping_add(1);
+      let nb = bucket_of(nh, mask);
+      if let Some(head) = self.name_heads.get_mut(nb) {
+        entry.prev_name = *head;
+        *head = tag;
+      }
+      let nvb = bucket_of(nvh, mask);
+      if let Some(head) = self.nv_heads.get_mut(nvb) {
+        entry.prev_nv = *head;
+        *head = tag;
+      }
+      abs = abs.saturating_add(1);
+    }
+  }
+
+  fn link_inserted(&mut self, entry: &mut DynamicEntry, abs: u64) {
+    if self.nv_heads.is_empty() {
+      return;
+    }
+    let mask = self.nv_heads.len().saturating_sub(1);
+    let nh = hash_name(entry.name());
+    let nvh = hash_name_value(nh, entry.value());
+    entry.name_hash = nh;
+    entry.nv_hash = nvh;
+    let tag = abs.wrapping_add(1);
+    let nb = bucket_of(nh, mask);
+    if let Some(head) = self.name_heads.get_mut(nb) {
+      entry.prev_name = *head;
+      *head = tag;
+    }
+    let nvb = bucket_of(nvh, mask);
+    if let Some(head) = self.nv_heads.get_mut(nvb) {
+      entry.prev_nv = *head;
+      *head = tag;
+    }
+  }
+
+  fn unlink_evicted(&mut self, old: &DynamicEntry, old_abs: u64) {
+    if self.nv_heads.is_empty() {
+      return;
+    }
+    let mask = self.nv_heads.len().saturating_sub(1);
+    let old_tag = old_abs.wrapping_add(1);
+    let nb = bucket_of(old.name_hash, mask);
+    if let Some(head) = self.name_heads.get_mut(nb)
+      && *head == old_tag
+    {
+      *head = 0;
+    }
+    let nvb = bucket_of(old.nv_hash, mask);
+    if let Some(head) = self.nv_heads.get_mut(nvb)
+      && *head == old_tag
+    {
+      *head = 0;
+    }
+  }
+
+  fn evict_one(&mut self) -> Option<DynamicEntry> {
+    let old = self.entries.pop_front()?;
+    let old_abs = self.dropped_count;
+    let old_sz = old.entry_size();
+    self.size = self.size.saturating_sub(old_sz);
+    self.evicted_bytes = self
+      .evicted_bytes
+      .saturating_add(u64::try_from(old_sz).unwrap_or(u64::MAX));
+    self.unlink_evicted(&old, old_abs);
+    self.dropped_count = self.dropped_count.saturating_add(1);
+    Some(old)
+  }
+
+  fn push_inserted(&mut self, mut entry: DynamicEntry, next_ic: u64) -> u64 {
+    let abs = self.insert_count;
+    let need = entry.entry_size();
+    entry.cum_bytes_before = self.inserted_bytes;
+    self.inserted_bytes = self
+      .inserted_bytes
+      .saturating_add(u64::try_from(need).unwrap_or(u64::MAX));
+    self.link_inserted(&mut entry, abs);
+    self.size = self.size.saturating_add(need);
+    self.entries.push_back(entry);
+    self.insert_count = next_ic;
+    abs
+  }
+
   /// Evicts oldest entries until `self.size <= target_size`. Caller must have
   /// checked [`can_evict_to`](Self::can_evict_to) first.
   fn evict_to(&mut self, target_size: usize) {
     while self.size > target_size {
-      let Some(old) = self.entries.pop_front() else {
+      if self.evict_one().is_none() {
         self.size = 0;
         break;
-      };
-      self.size = self.size.saturating_sub(old.entry_size());
-      self.dropped_count = self.dropped_count.saturating_add(1);
+      }
     }
   }
 
@@ -317,6 +486,7 @@ impl DynamicTable {
     }
     self.evict_to(new_cap);
     self.capacity = new_cap;
+    self.ensure_encoder_index(new_cap);
     Ok(())
   }
 
@@ -334,11 +504,7 @@ impl DynamicTable {
       return Err(QpackError::EvictionBlocked);
     }
     self.evict_to(target);
-    let abs = self.insert_count;
-    self.size = self.size.saturating_add(need);
-    self.entries.push_back(entry);
-    self.insert_count = next_ic;
-    Ok(abs)
+    Ok(self.push_inserted(entry, next_ic))
   }
 
   fn insert_entry_staged(
@@ -359,18 +525,13 @@ impl DynamicTable {
       return Err(QpackError::EvictionBlocked);
     }
     while self.size > target {
-      let Some(old) = self.entries.pop_front() else {
+      let Some(old) = self.evict_one() else {
         self.size = 0;
         break;
       };
-      self.size = self.size.saturating_sub(old.entry_size());
-      self.dropped_count = self.dropped_count.saturating_add(1);
       journal.ops.push(TableOp::Evicted(old));
     }
-    let abs = self.insert_count;
-    self.size = self.size.saturating_add(need);
-    self.entries.push_back(entry);
-    self.insert_count = next_ic;
+    let abs = self.push_inserted(entry, next_ic);
     journal.ops.push(TableOp::Inserted);
     Ok(abs)
   }
@@ -405,19 +566,55 @@ impl DynamicTable {
   }
 
   /// Reverts every mutation recorded in `journal` in strict LIFO order,
-  /// restoring `entries`, `size`, `insert_count`, and `dropped_count` exactly.
+  /// restoring `entries`, `size`, `insert_count`, `dropped_count`, cumulative
+  /// byte counters, and the encoder bucket index exactly.
   pub(crate) fn rollback_staged(&mut self, mut journal: InsertJournal) {
+    let has_index = !self.nv_heads.is_empty();
+    let mask = self.nv_heads.len().saturating_sub(1);
     while let Some(op) = journal.ops.pop() {
       match op {
         TableOp::Inserted => {
           if let Some(entry) = self.entries.pop_back() {
-            self.size = self.size.saturating_sub(entry.entry_size());
+            let sz = entry.entry_size();
+            self.size = self.size.saturating_sub(sz);
+            self.inserted_bytes = self
+              .inserted_bytes
+              .saturating_sub(u64::try_from(sz).unwrap_or(u64::MAX));
             self.insert_count = self.insert_count.saturating_sub(1);
+            if has_index {
+              let nb = bucket_of(entry.name_hash, mask);
+              if let Some(head) = self.name_heads.get_mut(nb) {
+                *head = entry.prev_name;
+              }
+              let nvb = bucket_of(entry.nv_hash, mask);
+              if let Some(head) = self.nv_heads.get_mut(nvb) {
+                *head = entry.prev_nv;
+              }
+            }
           }
         }
         TableOp::Evicted(old) => {
-          self.size = self.size.saturating_add(old.entry_size());
+          let sz = old.entry_size();
+          self.size = self.size.saturating_add(sz);
+          self.evicted_bytes = self
+            .evicted_bytes
+            .saturating_sub(u64::try_from(sz).unwrap_or(u64::MAX));
           self.dropped_count = self.dropped_count.saturating_sub(1);
+          if has_index {
+            let tag = self.dropped_count.wrapping_add(1);
+            let nb = bucket_of(old.name_hash, mask);
+            if let Some(head) = self.name_heads.get_mut(nb)
+              && *head == 0
+            {
+              *head = tag;
+            }
+            let nvb = bucket_of(old.nv_hash, mask);
+            if let Some(head) = self.nv_heads.get_mut(nvb)
+              && *head == 0
+            {
+              *head = tag;
+            }
+          }
           self.entries.push_front(old);
         }
       }
@@ -495,6 +692,7 @@ impl DynamicTable {
   /// Returns `true` when live entry `abs` sits in the oldest quarter of active
   /// dynamic-table capacity (RFC 9204 §2.1.1.1 draining region) so the encoder
   /// should duplicate it instead of extending references that stall eviction.
+  #[inline]
   pub(crate) fn is_draining(&self, abs: u64) -> bool {
     let keep = self.capacity.saturating_sub(self.capacity.wrapping_shr(2));
     let drain_limit = self.size.saturating_sub(keep);
@@ -504,17 +702,11 @@ impl DynamicTable {
     let Ok(offset) = usize::try_from(abs.saturating_sub(self.dropped_count)) else {
       return false;
     };
-    let mut older = 0usize;
-    for (idx, entry) in self.entries.iter().enumerate() {
-      if idx == offset {
-        return older < drain_limit;
-      }
-      older = older.saturating_add(entry.entry_size());
-      if older >= drain_limit {
-        return false;
-      }
-    }
-    false
+    let Some(entry) = self.entries.get(offset) else {
+      return false;
+    };
+    let older = entry.cum_bytes_before.saturating_sub(self.evicted_bytes);
+    older < u64::try_from(drain_limit).unwrap_or(u64::MAX)
   }
 
   /// Returns the RFC 9204 §3.2.1 byte size of live entry `abs`, if present.
@@ -617,6 +809,30 @@ impl DynamicTable {
     if upper <= self.dropped_count {
       return None;
     }
+    if !self.nv_heads.is_empty() {
+      let mask = self.nv_heads.len().saturating_sub(1);
+      let nh = hash_name(name);
+      let nvh = hash_name_value(nh, value);
+      let bucket = bucket_of(nvh, mask);
+      let mut cur = self.nv_heads.get(bucket).copied().unwrap_or(0);
+      while cur > 0 {
+        let abs = cur.saturating_sub(1);
+        if abs < self.dropped_count {
+          break;
+        }
+        let Ok(offset) = usize::try_from(abs.saturating_sub(self.dropped_count)) else {
+          break;
+        };
+        let Some(entry) = self.entries.get(offset) else {
+          break;
+        };
+        if abs < upper && entry.nv_hash == nvh && entry.name() == name && entry.value() == value {
+          return Some(abs);
+        }
+        cur = entry.prev_nv;
+      }
+      return None;
+    }
     let count = usize::try_from(upper.saturating_sub(self.dropped_count)).ok()?;
     let mut i = count;
     while i > 0 {
@@ -636,6 +852,29 @@ impl DynamicTable {
   pub fn find_name(&self, name: &[u8], max_abs_exclusive: u64) -> Option<u64> {
     let upper = self.insert_count.min(max_abs_exclusive);
     if upper <= self.dropped_count {
+      return None;
+    }
+    if !self.name_heads.is_empty() {
+      let mask = self.name_heads.len().saturating_sub(1);
+      let nh = hash_name(name);
+      let bucket = bucket_of(nh, mask);
+      let mut cur = self.name_heads.get(bucket).copied().unwrap_or(0);
+      while cur > 0 {
+        let abs = cur.saturating_sub(1);
+        if abs < self.dropped_count {
+          break;
+        }
+        let Ok(offset) = usize::try_from(abs.saturating_sub(self.dropped_count)) else {
+          break;
+        };
+        let Some(entry) = self.entries.get(offset) else {
+          break;
+        };
+        if abs < upper && entry.name_hash == nh && entry.name() == name {
+          return Some(abs);
+        }
+        cur = entry.prev_name;
+      }
       return None;
     }
     let count = usize::try_from(upper.saturating_sub(self.dropped_count)).ok()?;
