@@ -1648,7 +1648,7 @@ fn udp_tunnel_waits_for_datagram_list_end() {
     let mut cx = Context::from_waker(&waker);
     assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
 
-    let mut arriving = VecDeque::from([Bytes::from_static(b"\x00after-fin")]);
+    let mut arriving = VecDeque::from([Bytes::copy_from_slice(b"\x00after-fin")]);
     let (dropped, w1) = dg.inbound.push_in(&mut arriving);
     assert_eq!(dropped, 0);
     if let Some(w) = w1 {
@@ -1677,7 +1677,7 @@ fn udp_tunnel_waits_for_datagram_list_end() {
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(udp.poll_recv(&mut cx), Poll::Pending));
 
-    let mut arriving = VecDeque::from([Bytes::from_static(b"\x00after-err")]);
+    let mut arriving = VecDeque::from([Bytes::copy_from_slice(b"\x00after-err")]);
     let _ = dg.inbound.push_in(&mut arriving);
     let _ = dg.end_in();
 
@@ -1694,7 +1694,7 @@ fn udp_tunnel_waits_for_datagram_list_end() {
   // 3. Stream end mid-capsule still returns Protocol immediately even if the datagram list is open.
   {
     let (mut udp, inbound, _dg) = make_manual_udp_tunnel(64 * 1024, 64 * 1024);
-    let mut chunks = VecDeque::from([Bytes::from_static(b"\x00\x0a\x00ab")]);
+    let mut chunks = VecDeque::from([Bytes::copy_from_slice(b"\x00\x0a\x00ab")]);
     let _ = inbound.push(&mut chunks, 5);
     let _ = inbound.end(Ok(None));
 
@@ -1896,9 +1896,9 @@ fn udp_tunnel_yields_under_unknown_traffic() {
     let (mut udp, _inbound, dg) = make_manual_udp_tunnel(64 * 1024, 256 * 1024);
     let mut items = VecDeque::new();
     for _ in 0..100 {
-      items.push_back(Bytes::from_static(b"\x01skip"));
+      items.push_back(Bytes::copy_from_slice(b"\x01skip"));
     }
-    items.push_back(Bytes::from_static(b"\x00good"));
+    items.push_back(Bytes::copy_from_slice(b"\x00good"));
     let (dropped, _) = dg.inbound.push_in(&mut items);
     assert_eq!(dropped, 0);
 
