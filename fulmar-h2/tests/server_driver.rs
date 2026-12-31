@@ -4643,3 +4643,166 @@ async fn endless_head_writer_on_other_thread_does_not_starve_other_requests() {
   drv.await.unwrap().unwrap();
   srv_task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn set_max_body_rejects_inlined_body_and_honors_exact_and_wider_limits() {
+  let (c_end, s_end) = link(1803, Plan::new());
+  let mut cli = H2Client::new(c_end);
+  let mut server = ServerConnection::<TokioNet>::new(
+    NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None)),
+    &Options::server().with_limits(Limits::server().with_max_body_bytes(Some(64))),
+  )
+  .unwrap();
+
+  let srv_task = tokio::spawn(async move {
+    while let Some(mut ex) = server.next_request().await.unwrap() {
+      let path = ex.request().head().path().to_owned();
+      tokio::spawn(async move {
+        match path.as_str() {
+          "/tighten-data" => {
+            ex.set_max_body(Some(4));
+            let (mut req, resp) = ex.into_parts();
+            let err = req
+              .body_mut()
+              .data()
+              .await
+              .expect("must yield error")
+              .expect_err("5-byte inlined body must fail under set_max_body(Some(4))");
+            assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
+            assert!(
+              req.body_mut().trailers().is_none(),
+              "trailers must be dropped immediately when set_max_body rejects an inlined body"
+            );
+            let err2 = req
+              .body_mut()
+              .data()
+              .await
+              .expect("error must persist")
+              .expect_err("second read must also return Refused(Limit::Body)");
+            assert_eq!(err2.kind(), ErrorKind::Refused(Limit::Body));
+            resp
+              .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
+              .await
+              .unwrap();
+          }
+          "/tighten-collect" => {
+            ex.set_max_body(Some(4));
+            // Widening after an inlined body was already dropped must not resurrect it.
+            ex.set_max_body(Some(10));
+            let (req, resp) = ex.into_parts();
+            let err = req
+              .into_body()
+              .collect(64)
+              .await
+              .expect_err("collect must fail with Refused(Limit::Body)");
+            assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
+            resp
+              .respond(Response::new(StatusCode::CONTENT_TOO_LARGE))
+              .await
+              .unwrap();
+          }
+          "/exact-limit" => {
+            ex.set_max_body(Some(5));
+            let (req, resp) = ex.into_parts();
+            let mut body = req.into_body();
+            let mut out = Vec::new();
+            while let Some(chunk) = body.data().await {
+              out.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(out, b"hello");
+            let trailers = body.trailers().expect("trailers preserved at exact limit");
+            assert_eq!(trailers.get("x-tr"), Some(b"1".as_slice()));
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("exact-ok"))
+              .await
+              .unwrap();
+          }
+          "/wider-limit" => {
+            ex.set_max_body(Some(10));
+            let (req, resp) = ex.into_parts();
+            assert_eq!(req.into_body().collect(64).await.unwrap(), b"hello");
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("wider-ok"))
+              .await
+              .unwrap();
+          }
+          "/none-limit" => {
+            ex.set_max_body(None);
+            let (req, resp) = ex.into_parts();
+            assert_eq!(req.into_body().collect(64).await.unwrap(), b"hello");
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("none-ok"))
+              .await
+              .unwrap();
+          }
+          "/no-body" => {
+            ex.set_max_body(Some(0));
+            let (req, resp) = ex.into_parts();
+            assert!(req.into_body().collect(64).await.unwrap().is_empty());
+            resp
+              .respond(Response::new(StatusCode::OK).with_body("empty-ok"))
+              .await
+              .unwrap();
+          }
+          other => panic!("unexpected path {other}"),
+        }
+      });
+    }
+  });
+
+  // Queue all 6 requests with complete bodies + trailers in one shot so the server reads HEADERS,
+  // DATA, and trailers together and takes the `inline_ok` path.
+  let mut sent = Vec::new();
+  let trailers = || Some(vec![("x-tr".to_owned(), "1".to_owned())]);
+  for (path, expected_status, expected_body, with_body) in [
+    ("/tighten-data", "413", b"" as &[u8], true),
+    ("/tighten-collect", "413", b"", true),
+    ("/exact-limit", "200", b"exact-ok", true),
+    ("/wider-limit", "200", b"wider-ok", true),
+    ("/none-limit", "200", b"none-ok", true),
+    ("/no-body", "200", b"empty-ok", false),
+  ] {
+    let sid = if with_body {
+      cli
+        .send_request(
+          "POST",
+          "http",
+          "sim.test",
+          path,
+          &[],
+          b"hello".to_vec(),
+          trailers(),
+        )
+        .unwrap()
+    } else {
+      cli
+        .send_request("GET", "http", "sim.test", path, &[], Vec::new(), None)
+        .unwrap()
+    };
+    sent.push((sid, path, expected_status, expected_body));
+  }
+
+  let mut ended = 0usize;
+  let expected_total = sent.len();
+  cli
+    .run_script(|peer, ev| {
+      if let PeerEvent::StreamEnded(sid) = ev {
+        let st = peer.stream(sid).expect("stream");
+        let (_, path, want_status, want_body) = sent
+          .iter()
+          .find(|(s, ..)| *s == sid)
+          .copied()
+          .expect("known stream");
+        assert_eq!(st.status(), Some(want_status), "path {path}");
+        assert_eq!(st.data.as_slice(), want_body, "path {path}");
+        ended += 1;
+        if ended == expected_total {
+          return ScriptControl::FlushAndClose;
+        }
+      }
+      ScriptControl::Continue
+    })
+    .await;
+  assert_eq!(ended, expected_total);
+  srv_task.await.unwrap();
+}

@@ -18,9 +18,9 @@ use crate::{
 use agnostic_net::Net;
 use fulmar_net::{LazyTimer, NetStream};
 use fulmar_proto::{
-  Body, BodyLength, BodyParts, BodyReceiver, BodySender, Bytes, ConnectInfo, Error, ErrorKind,
-  Fields, Limit, Method, OptionsError, Phase, Request, RequestHead, RequestOptions, Response,
-  ResponseHead, RetryClass, Scheme, StatusCode, Version, Wait, date,
+  Body, BodyLength, BodyParts, BodyReceiver, BodySender, BodySource, Bytes, ConnectInfo, Error,
+  ErrorKind, Fields, Limit, Method, OptionsError, Phase, Request, RequestHead, RequestOptions,
+  Response, ResponseHead, RetryClass, Scheme, StatusCode, Version, Wait, date,
   mux::{InboundCell, Reply, Sharing, Threads},
 };
 use std::{
@@ -637,7 +637,11 @@ impl<S: Sharing> ServerPorts<S> {
           #[cfg(feature = "websocket")]
           connect_head,
         );
-        return Some(ServerExchange { request, responder });
+        return Some(ServerExchange {
+          request,
+          responder,
+          inlined: false,
+        });
       }
 
       let inline_ok = matches!(port.end, Some(Ok(_)))
@@ -681,7 +685,11 @@ impl<S: Sharing> ServerPorts<S> {
       let is_head = head.method() == &Method::HEAD;
       let request = Request::from_parts(head, body, RequestOptions::default());
       let responder = ServerResponder::new(hub.clone(), key, max_interim, is_head);
-      return Some(ServerExchange { request, responder });
+      return Some(ServerExchange {
+        request,
+        responder,
+        inlined: inline_ok,
+      });
     }
     None
   }
@@ -2697,10 +2705,24 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
   }
 }
 
+/// One-shot body source used when [`ServerExchange::set_max_body`] tightens the limit below an
+/// already-inlined request body. `Body` caches the returned error on first poll.
+struct BodyTooLarge;
+
+impl BodySource for BodyTooLarge {
+  fn poll_data(&mut self, _cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    Poll::Ready(Some(Err(Error::new(
+      ErrorKind::Refused(Limit::Body),
+      RetryClass::Unknown,
+    ))))
+  }
+}
+
 /// Generic internal exchange carrying the request and its responder.
 pub(crate) struct ServerExchange<S: Sharing> {
   pub(crate) request: Request,
   pub(crate) responder: ServerResponder<S>,
+  inlined: bool,
 }
 
 impl<S: Sharing> ServerExchange<S> {
@@ -2739,6 +2761,14 @@ impl<S: Sharing> ServerExchange<S> {
   }
 
   pub(crate) fn set_max_body(&mut self, octets: Option<u64>) {
+    if self.inlined
+      && let Some(limit) = octets
+      && let BodyLength::Exact(len) = self.request.body().length()
+      && len > limit
+    {
+      *self.request.body_mut() = Body::from_source(Box::new(BodyTooLarge));
+      self.inlined = false;
+    }
     let _ = self.responder.hub.inbox.push(
       ServerCommand::SetMaxBody(Box::new(SetMaxBodyCmd {
         key: self.responder.key,
