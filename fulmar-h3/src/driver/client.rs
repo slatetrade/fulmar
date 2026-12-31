@@ -105,8 +105,7 @@ fn prepare_extended_connect(
       return Err(refuse(restored));
     }
     other => {
-      let restored =
-        Request::from_parts(orig_head, Body::from_source(other.into_source()), options);
+      let restored = Request::from_parts(orig_head, Body::from(other), options);
       return Err(refuse(restored));
     }
   }
@@ -710,13 +709,9 @@ where
                 } = *open;
                 let req_body = match (body, pending_pump) {
                   (OpenBody::Known { data, trailers }, _) => known_body(data, trailers),
-                  (OpenBody::Channel(rx), _) => {
-                    Body::from_source(BodyParts::Channel(rx).into_source())
-                  }
+                  (OpenBody::Channel(rx), _) => Body::from(BodyParts::Channel(rx)),
                   (OpenBody::Pumped(_), Some((_sender, source))) => Body::from_source(source),
-                  (OpenBody::Pumped(rx), None) => {
-                    Body::from_source(BodyParts::Channel(rx).into_source())
-                  }
+                  (OpenBody::Pumped(rx), None) => Body::from(BodyParts::Channel(rx)),
                   (OpenBody::Tunnel { .. }, _) => Body::empty(),
                 };
                 Some(Box::new(Request::from_parts(head, req_body, options)))

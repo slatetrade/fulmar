@@ -19,10 +19,10 @@ use fulmar_h3::{
   },
 };
 use fulmar_http::{
-  AcceptorOptions, Body, BodyLength, Bytes, ClientOptions, DialOptions, ErrorKind, Exchange,
-  Limits, Origin, Phase, PoolLimits, PoolStats, ProxyOptions, Request, Response, ResponseHead,
-  RetryClass, SendError, ServeOptions, ServerOptions, StatusCode, Timeouts, TlsClient, TlsServer,
-  Version, h3, serve, tokio::ClientHandle,
+  AcceptorOptions, Body, BodyLength, BodyParts, Bytes, ClientOptions, DialOptions, ErrorKind,
+  Exchange, Limits, Origin, Phase, PoolLimits, PoolStats, ProxyOptions, Request, Response,
+  ResponseHead, RetryClass, SendError, ServeOptions, ServerOptions, StatusCode, Timeouts,
+  TlsClient, TlsServer, Version, h3, serve, tokio::ClientHandle,
 };
 #[cfg(feature = "tls-aws-lc-rs")]
 use fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
@@ -105,7 +105,10 @@ enum Step {
   End,
   /// Answers that the other request is meant.
   MovedTo(u64),
+  /// Resets the stream once the whole request has arrived.
   Reset(Code),
+  /// Resets the stream as soon as the request head arrives, before the body ends.
+  ResetNow(Code),
   /// Closes the connection.
   Close(Code),
   /// Takes no new request on the connection.
@@ -587,7 +590,7 @@ impl QuicPeer {
     let Some((step, rest)) = open.steps.split_first() else {
       return false;
     };
-    let begins = open.is_whole || open.expects_continue;
+    let begins = open.is_whole || open.expects_continue || matches!(*step, Step::ResetNow(_));
     let is_held = *step == Step::Hold && !self.book.let_go.load(Ordering::Acquire);
     if !begins || now < open.at || is_held {
       return false;
@@ -661,7 +664,7 @@ impl QuicPeer {
           .respond(now, key, &head, BodyLength::Exact(0), true);
         true
       }
-      Step::Reset(code) => {
+      Step::Reset(code) | Step::ResetNow(code) => {
         self.engine.reset(now, key, code);
         true
       }
@@ -736,6 +739,7 @@ impl Tcp {
     let dynamic_alt_svc = setup.dynamic_alt_svc.clone();
     let alt_svc_once = setup.alt_svc_once;
     let hold_tcp = setup.hold_tcp.clone();
+    let early_tcp_head = setup.early_tcp_head;
     let alt_svc_sent = Arc::new(AtomicBool::new(false));
     let handler = {
       let dead = Arc::new(Notify::new());
@@ -758,6 +762,18 @@ impl Tcp {
             .map(|v| String::from_utf8_lossy(v).into_owned())
             .collect();
           book.alt_used.lock().unwrap().push((number, over, alt_used));
+          if early_tcp_head && request.head().method() == &fulmar_http::Method::POST {
+            let head = Response::new(StatusCode::OK).map_body(|_| ());
+            let mut writer = responder.start(head, BodyLength::Unknown).await.unwrap();
+            let body = request.into_body().collect(1 << 20).await.unwrap();
+            assert_eq!(body.len(), 32 * 1024);
+            writer
+              .send(Bytes::from(number.to_string().into_bytes()))
+              .await
+              .unwrap();
+            let _ = writer.finish(None).await;
+            return;
+          }
           if request.into_body().collect(1 << 20).await.is_err() {
             return;
           }
@@ -972,6 +988,8 @@ struct Setup {
   alt_svc_once: bool,
   /// Hold the body of this request number open on TCP until notified.
   hold_tcp: Option<(u64, Arc<Notify>)>,
+  /// Send response headers for POST requests on TCP before draining the request body.
+  early_tcp_head: bool,
   /// QUIC server sends GOAWAY immediately when a connection completes handshake.
   goaway_on_connect: bool,
   /// How many requests may be open at once over HTTP/3.
@@ -994,6 +1012,7 @@ impl Default for Setup {
       dynamic_alt_svc: None,
       alt_svc_once: false,
       hold_tcp: None,
+      early_tcp_head: false,
       goaway_on_connect: false,
       streams: 100,
       script: Arc::new(|_| ANSWER),
@@ -4044,4 +4063,84 @@ async fn beside_dial_requires_free_pool_permit() {
     0,
     "no UDP packet may be sent when no pool permit is free for a beside dial"
   );
+}
+
+/// A `Body::channel` upload whose first attempt fails before sending (e.g. `H3_REQUEST_REJECTED`
+/// or `H3_VERSION_FALLBACK` on a fresh H3 connection, retried over HTTP/2) must stay a
+/// `BodyParts::Channel` so the HTTP/2 driver drains it on its own task even when the caller
+/// finishes sending before reading the response body.
+#[tokio::test]
+async fn channel_body_retry_still_drains_without_response_poll() {
+  // Direct check on the H3 returned request: `BodyParts::Channel` must be preserved rather than
+  // downgraded to `BodyParts::Source`.
+  {
+    let world = World::new(Setup {
+      alt_port: true,
+      advertise_alt_svc: true,
+      script: Arc::new(|_| &[Step::ResetNow(REJECTED)]),
+      ..Setup::default()
+    });
+    let client = ClientHandle::new(world.alt_svc_options()).unwrap();
+    bring_unanswered_h3(&world, &client).await;
+
+    let n = world.number();
+    let (_tx, body) = Body::channel(2 * 1024);
+    let req = Request::post(&world.url(n))
+      .unwrap()
+      .with_retry(false)
+      .with_body(body);
+    let err = client.send_request(req).await.unwrap_err();
+    assert_eq!(world.book.heads(n), 1, "H3 must have seen the request head");
+    let returned = err
+      .into_request()
+      .expect("unprocessed H3 reset must return request");
+    assert!(
+      matches!(returned.into_body().into_parts(), BodyParts::Channel(_)),
+      "returned H3 request must stay BodyParts::Channel, not BodyParts::Source"
+    );
+  }
+
+  // End-to-end channel upload over a fresh H3 connection that asks for version fallback
+  // (`H3_VERSION_FALLBACK`) and retries onto an HTTP/2 server. The HTTP/2 server sends its
+  // response head immediately before draining the upload; the caller receives the response head,
+  // then finishes sending 32 KiB into the 2 KiB channel before reading the response body.
+  {
+    let world = World::new(Setup {
+      alt_port: true,
+      advertise_alt_svc: true,
+      early_tcp_head: true,
+      script: Arc::new(|_| &[Step::ResetNow(FALLBACK)]),
+      ..Setup::default()
+    });
+    let client = ClientHandle::new(world.alt_svc_options()).unwrap();
+    bring_unanswered_h3(&world, &client).await;
+
+    let n = world.number();
+    let (mut tx, body) = Body::channel(2 * 1024);
+    let req = Request::post(&world.url(n)).unwrap().with_body(body);
+    let resp = tokio::time::timeout(Duration::from_secs(5), client.send_request(req))
+      .await
+      .expect("response head must arrive after retry onto H2")
+      .expect("retry onto H2 must succeed");
+    assert_eq!(
+      world.book.heads(n),
+      1,
+      "H3 must have seen the first attempt"
+    );
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.info().and_then(|i| i.version()), Some(Version::H2));
+
+    // Finish sending 32 KiB through the 2 KiB channel without polling `resp` yet.
+    tokio::time::timeout(Duration::from_secs(5), async {
+      for _ in 0..32 {
+        tx.send(Bytes::from(vec![b'x'; 1024])).await.unwrap();
+      }
+      tx.finish(None);
+    })
+    .await
+    .expect("channel upload must drain independently of response body polling after retry");
+
+    let body = resp.into_body().collect(1 << 20).await.unwrap();
+    assert_eq!(body.as_ref(), n.to_string().as_bytes());
+  }
 }
