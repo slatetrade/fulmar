@@ -284,3 +284,21 @@ fn priority_override_preserves_explicit_response_defaults_and_merges() {
     .unwrap();
   assert_eq!(&buf[..n], b"i=?0");
 }
+
+#[test]
+fn priority_override_apply_to_matches_apply_override_for_all_combinations() {
+  for base_u in 0..=7u8 {
+    for base_i in [false, true] {
+      let base = Priority::new(base_u, base_i).unwrap();
+      for ov_u in [None, Some(0), Some(3), Some(7)] {
+        for ov_i in [None, Some(false), Some(true)] {
+          let ov = PriorityOverride::new(ov_u, ov_i).unwrap();
+          let merged = ov.apply_to(base);
+          assert_eq!(merged, base.apply_override(ov));
+          assert_eq!(merged.urgency(), ov_u.unwrap_or(base_u));
+          assert_eq!(merged.incremental(), ov_i.unwrap_or(base_i));
+        }
+      }
+    }
+  }
+}
