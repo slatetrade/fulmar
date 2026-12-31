@@ -594,7 +594,7 @@ const UNTRIAGED: &[(&str, usize)] = &[
   ("websocket-proto/src/handshake/h1/server.rs", 6),
   ("websocket-proto/src/negotiation.rs", 3),
   ("xtask/src/handshake_diff.rs", 1),
-  ("xtask/src/quote_check.rs", 3),
+  ("xtask/src/quote_check.rs", 2),
 ];
 
 /// The comment blocks whose quotation marks do not pair, per file, as they

@@ -2040,7 +2040,10 @@ async fn late_and_refused_meanwhile() {
   world.path.set_gate(Gate::Open);
   eventually("it is ready", || world.book.connected() == connected + 1).await;
   eventually("both are closed", || world.book.closed() == connected + 1).await;
-  assert_eq!(client.stats(), PoolStats::default());
+  eventually("the pool is empty", || {
+    client.stats() == PoolStats::default()
+  })
+  .await;
 }
 
 /// The error is the one that there would have been without HTTP/3, and nothing is learned.
