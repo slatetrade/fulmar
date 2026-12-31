@@ -922,7 +922,7 @@ jobs:
   # each step here: `xtask/src/miri_test.rs` carries both, what they are for,
   # and why a developer measuring locally has to be making the same choices this
   # job makes.
-  # The eight Miri jobs share one cache (`shared-key: miri`) to stay inside
+  # The eleven Miri jobs share one cache (`shared-key: miri`) to stay inside
   # GitHub's 10 GB repository cache limit, and only `miri-8` saves on `main`.
   # Each job is written out without a matrix because `xtask/src/miri_test.rs`
   # reads the jobs by their names and single-line `run:` steps.
@@ -1020,11 +1020,11 @@ jobs:
           shared-key: miri
           save-if: false
       - run: cargo miri setup
-      # http-semantics holds `grammar` and `media` now, so this step runs their
-      # unit suites through the interpreter — and, under `--all-features`, the
-      # `test-no-panic` shims too, which in debug are plain functions (the link
-      # guard is release-only).
-      - run: cargo run -p xtask -- miri-test http-semantics
+      # http-semantics holds `grammar` and `media` now, so this step and
+      # `miri-9` split its suite through the interpreter — and, under
+      # `--all-features`, the `test-no-panic` shims too, which in debug are
+      # plain functions (the link guard is release-only).
+      - run: cargo run -p xtask -- miri-test http-semantics and
 
   miri-6:
     runs-on: ubuntu-latest
@@ -1043,7 +1043,7 @@ jobs:
           shared-key: miri
           save-if: false
       - run: cargo miri setup
-      - run: cargo run -p xtask -- miri-test h3-proto
+      - run: cargo run -p xtask -- miri-test h3-proto connection
 
   miri-7:
     runs-on: ubuntu-latest
@@ -1062,7 +1062,7 @@ jobs:
           shared-key: miri
           save-if: false
       - run: cargo miri setup
-      - run: cargo run -p xtask -- miri-test h2-proto
+      - run: cargo run -p xtask -- miri-test h2-proto connection
 
   miri-8:
     runs-on: ubuntu-latest
@@ -1086,6 +1086,51 @@ jobs:
       # uri-proto runs LAST in this job, so that a budget kill on it cannot
       # leave an older crate unrun; the convention holds per job.
       - run: cargo run -p xtask -- miri-test uri-proto
+
+  miri-9:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: false
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test http-semantics --skip and
+
+  miri-10:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: false
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test h3-proto --skip connection
+
+  miri-11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: false
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test h2-proto --skip connection
 
   # The gates `unsafe` has to pass, in the three jobs below and in
   # `fuzz-smoke`. They run over the crates `xtask gate-crates` prints, read
