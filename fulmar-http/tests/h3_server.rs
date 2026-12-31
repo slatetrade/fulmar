@@ -2364,3 +2364,304 @@ fn a_flood_of_connections_tokio() {
 fn a_flood_of_connections_smol() {
   smol::block_on(shared::run_a_flood_of_connections::<shared::SmolRt>());
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h3_set_max_body_on_inlined_request_tokio() {
+  use agnostic_net::TcpListener as _;
+  use fulmar_h3::{
+    Limits as H3Limits, ServerEndpoint, ServerOptions as H3ServerOptions,
+    engine::ClientConfig as H3ClientConfig,
+  };
+  use fulmar_http::{
+    AcceptorOptions, ErrorKind, Exchange, Limit, Limits, Request, Response, ServeOptions,
+    ServerOptions, StatusCode, Version, serve_with_http3,
+  };
+  use fulmar_tls::{
+    SystemClock,
+    rustls::{
+      ClientConfig, RootCertStore, ServerConfig,
+      crypto::{CryptoProvider, Identity},
+      pki_types::{CertificateDer, PrivateKeyDer},
+    },
+  };
+  use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+  use std::{
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    sync::Arc,
+  };
+  use tokio::sync::oneshot;
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  #[cfg(feature = "tls-aws-lc-rs")]
+  let provider: CryptoProvider = fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
+  #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+  let provider: CryptoProvider = fulmar_tls::rustls_ring::DEFAULT_PROVIDER;
+
+  let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  ca_params
+    .distinguished_name
+    .push(DnType::CommonName, "fulmar-http-h3-gap-a-ca");
+  let ca_key = KeyPair::generate().unwrap();
+  let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+  let leaf_params =
+    CertificateParams::new(["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+  let leaf_key = KeyPair::generate().unwrap();
+  let leaf_cert: CertificateDer<'static> =
+    leaf_params.signed_by(&leaf_key, &issuer).unwrap().into();
+  let identity = Arc::new(Identity::from_cert_chain(vec![leaf_cert]).unwrap());
+  let mut roots = RootCertStore::empty();
+  roots.add(issuer.der().clone()).unwrap();
+  let provider = Arc::new(provider);
+  let client_cfg = ClientConfig::builder_with_details(Arc::clone(&provider), Arc::new(SystemClock))
+    .with_root_certificates(roots)
+    .with_no_client_auth()
+    .unwrap();
+  let server_cfg = ServerConfig::builder_with_details(provider, Arc::new(SystemClock))
+    .with_no_client_auth()
+    .with_single_cert(identity, PrivateKeyDer::from(leaf_key))
+    .unwrap();
+  let quic_server = Arc::new(fulmar_tls::quic_server_config(&server_cfg));
+  let tls_client = fulmar_http::TlsClient::from_config(Arc::new(client_cfg));
+  let quic_client = Arc::clone(tls_client.quic_config());
+  let tls_server =
+    fulmar_http::TlsServer::from_config(server_cfg, &[Version::H2, Version::Http11]).unwrap();
+
+  let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  let udp_addr = udp.local_addr().unwrap();
+  let h3_limits = H3Limits::server().with_common(Limits::server().with_max_body_bytes(Some(64)));
+  let (endpoint, drivers) = ServerEndpoint::new::<fulmar_h3::tokio::TokioUdp>(
+    vec![udp],
+    H3ServerOptions::new(quic_server).with_limits(h3_limits),
+  )
+  .unwrap();
+  for driver in drivers {
+    tokio::spawn(driver);
+  }
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .await
+      .unwrap();
+  let server_opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new().with_tls(tls_server))
+    .unwrap()
+    .with_limits(Limits::server().with_max_body_bytes(Some(64)));
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  let srv = tokio::spawn(serve_with_http3::<TokioNet, _, _, _>(
+    listener,
+    endpoint,
+    ServeOptions::new(server_opts),
+    |mut exchange: Exchange<TokioNet>| async move {
+      exchange.set_max_body(Some(4));
+      let (req, resp) = exchange.into_parts();
+      let status = match req.into_body().collect(64).await {
+        Err(err) if err.kind() == ErrorKind::Refused(Limit::Body) => StatusCode::CONTENT_TOO_LARGE,
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::BAD_REQUEST,
+      };
+      let _ = resp.respond(Response::new(status)).await;
+    },
+    async move {
+      let _ = stop_rx.await;
+    },
+  ));
+
+  let h3_cfg = Arc::new(H3ClientConfig::new(quic_client));
+  let (h3_client, h3_drv) =
+    fulmar_h3::Connecting::<fulmar_h3::tokio::TokioUdp>::new(udp_addr, "localhost", h3_cfg)
+      .await
+      .unwrap();
+  tokio::spawn(h3_drv);
+
+  let resp = h3_client
+    .send_request(
+      Request::post(&format!(
+        "https://127.0.0.1:{}/h3-tighten-inlined",
+        udp_addr.port()
+      ))
+      .unwrap()
+      .with_body("hello"),
+    )
+    .await
+    .unwrap();
+  let _ = stop_tx.send(());
+  let _ = srv.await;
+  assert_eq!(
+    resp.status(),
+    StatusCode::CONTENT_TOO_LARGE,
+    "H3 Exchange::set_max_body(Some(4)) must reject a 5-byte inlined body"
+  );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h3_body_writer_exact_length_tokio() {
+  use agnostic_net::TcpListener as _;
+  use fulmar_h3::{
+    ServerEndpoint, ServerOptions as H3ServerOptions, engine::ClientConfig as H3ClientConfig,
+  };
+  use fulmar_http::{
+    AcceptorOptions, BodyLength, Bytes, ErrorKind, Exchange, Request, Response, ServeOptions,
+    ServerOptions, StatusCode, Version, serve_with_http3,
+  };
+  use fulmar_tls::{
+    SystemClock,
+    rustls::{
+      ClientConfig, RootCertStore, ServerConfig,
+      crypto::{CryptoProvider, Identity},
+      pki_types::{CertificateDer, PrivateKeyDer},
+    },
+  };
+  use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+  use std::{
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    sync::{Arc, Mutex},
+  };
+  use tokio::sync::oneshot;
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  #[cfg(feature = "tls-aws-lc-rs")]
+  let provider: CryptoProvider = fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
+  #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+  let provider: CryptoProvider = fulmar_tls::rustls_ring::DEFAULT_PROVIDER;
+
+  let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  ca_params
+    .distinguished_name
+    .push(DnType::CommonName, "fulmar-http-h3-gap-b-ca");
+  let ca_key = KeyPair::generate().unwrap();
+  let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+  let leaf_params =
+    CertificateParams::new(["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+  let leaf_key = KeyPair::generate().unwrap();
+  let leaf_cert: CertificateDer<'static> =
+    leaf_params.signed_by(&leaf_key, &issuer).unwrap().into();
+  let identity = Arc::new(Identity::from_cert_chain(vec![leaf_cert]).unwrap());
+  let mut roots = RootCertStore::empty();
+  roots.add(issuer.der().clone()).unwrap();
+  let provider = Arc::new(provider);
+  let client_cfg = ClientConfig::builder_with_details(Arc::clone(&provider), Arc::new(SystemClock))
+    .with_root_certificates(roots)
+    .with_no_client_auth()
+    .unwrap();
+  let server_cfg = ServerConfig::builder_with_details(provider, Arc::new(SystemClock))
+    .with_no_client_auth()
+    .with_single_cert(identity, PrivateKeyDer::from(leaf_key))
+    .unwrap();
+  let quic_server = Arc::new(fulmar_tls::quic_server_config(&server_cfg));
+  let tls_client = fulmar_http::TlsClient::from_config(Arc::new(client_cfg));
+  let quic_client = Arc::clone(tls_client.quic_config());
+  let tls_server =
+    fulmar_http::TlsServer::from_config(server_cfg, &[Version::H2, Version::Http11]).unwrap();
+
+  let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  let udp_addr = udp.local_addr().unwrap();
+  let (endpoint, drivers) =
+    ServerEndpoint::new::<fulmar_h3::tokio::TokioUdp>(vec![udp], H3ServerOptions::new(quic_server))
+      .unwrap();
+  for driver in drivers {
+    tokio::spawn(driver);
+  }
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .await
+      .unwrap();
+  let server_opts =
+    ServerOptions::<TokioNet>::new(AcceptorOptions::new().with_tls(tls_server)).unwrap();
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+  let (over_tx, over_rx) = oneshot::channel::<Result<(), ErrorKind>>();
+  let (under_tx, under_rx) = oneshot::channel::<Result<(), ErrorKind>>();
+  let over_tx = Arc::new(Mutex::new(Some(over_tx)));
+  let under_tx = Arc::new(Mutex::new(Some(under_tx)));
+
+  let srv = tokio::spawn(serve_with_http3::<TokioNet, _, _, _>(
+    listener,
+    endpoint,
+    ServeOptions::new(server_opts),
+    move |exchange: Exchange<TokioNet>| {
+      let over_tx = Arc::clone(&over_tx);
+      let under_tx = Arc::clone(&under_tx);
+      async move {
+        let path = exchange.request().head().path().to_owned();
+        let (_req, resp) = exchange.into_parts();
+        match path.as_str() {
+          "/overrun" => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Exact(5),
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::from(b"abc".to_vec())).await.unwrap();
+            let res = w
+              .send(Bytes::from(b"def".to_vec()))
+              .await
+              .map_err(|e| e.kind());
+            if let Some(tx) = over_tx.lock().unwrap().take() {
+              let _ = tx.send(res);
+            }
+          }
+          "/underrun" => {
+            let mut w = resp
+              .start(
+                Response::new(StatusCode::OK).map_body(|_| ()),
+                BodyLength::Exact(5),
+              )
+              .await
+              .unwrap();
+            w.send(Bytes::from(b"ab".to_vec())).await.unwrap();
+            let res = w.finish(None).await.map_err(|e| e.kind());
+            if let Some(tx) = under_tx.lock().unwrap().take() {
+              let _ = tx.send(res);
+            }
+          }
+          other => panic!("unexpected path {other}"),
+        }
+      }
+    },
+    async move {
+      let _ = stop_rx.await;
+    },
+  ));
+
+  let h3_cfg = Arc::new(H3ClientConfig::new(quic_client));
+  let (h3_client, h3_drv) =
+    fulmar_h3::Connecting::<fulmar_h3::tokio::TokioUdp>::new(udp_addr, "localhost", h3_cfg)
+      .await
+      .unwrap();
+  tokio::spawn(h3_drv);
+
+  for path in ["/overrun", "/underrun"] {
+    match h3_client
+      .send_request(Request::get(&format!("https://127.0.0.1:{}{path}", udp_addr.port())).unwrap())
+      .await
+    {
+      Err(_) => {}
+      Ok(r) => {
+        let _ = r.into_body().collect(64).await;
+      }
+    }
+  }
+
+  let over_res = over_rx.await.unwrap();
+  let under_res = under_rx.await.unwrap();
+  let _ = stop_tx.send(());
+  let _ = srv.await;
+  assert_eq!(
+    over_res,
+    Err(ErrorKind::InvalidMessage),
+    "H3 BodyWriter::send overrun must return InvalidMessage"
+  );
+  assert_eq!(
+    under_res,
+    Err(ErrorKind::InvalidMessage),
+    "H3 BodyWriter::finish underrun must return InvalidMessage"
+  );
+}
