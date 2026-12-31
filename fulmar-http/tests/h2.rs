@@ -833,6 +833,15 @@ mod shared {
               .respond(Response::new(StatusCode::UNAUTHORIZED).with_body("early-reject"))
               .await;
           }
+          "/read-body" => {
+            // Consume the request body before answering so a failing client `BodySource` cannot
+            // race against an early `200 OK` response.
+            if req.into_body().collect(1024).await.is_ok() {
+              let _ = resp
+                .respond(Response::new(StatusCode::OK).with_body("body-read"))
+                .await;
+            }
+          }
           "/fail-resp-source" => {
             let src = DelayedFailSource::<N> {
               first: Some(Bytes::from(b"before-fail".to_vec())),
@@ -984,7 +993,7 @@ mod shared {
       };
       let err = client
         .send_request(
-          Request::post(&format!("{base}/known"))
+          Request::post(&format!("{base}/read-body"))
             .unwrap()
             .with_body(Body::from_source(Box::new(src))),
         )
