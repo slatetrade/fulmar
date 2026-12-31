@@ -295,7 +295,8 @@ proptest! {
             prop_assert!(!alt.is_at("unrelated-host.invalid"));
           }
           if let HostSpec::Ipv6(addr) = host {
-            prop_assert!(!alt.is_at(&format!("[{addr}]")));
+            let bracketed = format!("[{addr}]");
+            prop_assert!(!alt.is_at(&bracketed));
           }
         }
         (got, want) => prop_assert!(false, "mismatch: got {got:?}, want {want:?}"),
