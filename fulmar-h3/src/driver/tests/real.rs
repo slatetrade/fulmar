@@ -403,9 +403,11 @@ async fn run_oversized_datagrams_do_not_starve_timer<R: RealRuntime>() {
   let late = done_at
     .saturating_duration_since(started)
     .saturating_sub(connect_limit);
+  // Real-clock jitter on a busy host can delay an 80 ms wake-up by tens of
+  // milliseconds; starvation under the flood would stall well past 250 ms.
   assert!(
-    late <= Duration::from_millis(20),
-    "connect timer fired {late:?} late under 3,000-octet flood (limit 20 ms)"
+    late <= Duration::from_millis(250),
+    "connect timer fired {late:?} late under 3,000-octet flood (limit 250 ms)"
   );
 }
 

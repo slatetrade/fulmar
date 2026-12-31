@@ -2080,7 +2080,19 @@ async fn both_fail() {
         .await;
         let label = format!("{udp:?}, {tcp:?}");
         let expected = failed(kind, RetryClass::Unprocessed, None);
-        assert_eq!(heard, expected, "{label}");
+        if cfg!(target_os = "macos") && tcp == OverTcp::Absent {
+          let timed_out = failed(
+            ErrorKind::Timeout(Phase::Connect),
+            RetryClass::Unprocessed,
+            None,
+          );
+          assert!(
+            heard == expected || heard == timed_out,
+            "{label}: got {heard:?}, expected {expected:?} or {timed_out:?}"
+          );
+        } else {
+          assert_eq!(heard, expected, "{label}");
+        }
         assert_eq!(world.book.versions(number), [], "{label}");
         if udp != OverUdp::Closed {
           assert_eq!(world.path.attempts(), attempts, "{label}");

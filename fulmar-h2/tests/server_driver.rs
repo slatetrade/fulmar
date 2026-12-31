@@ -3168,10 +3168,22 @@ async fn slow_and_hostile() {
           batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
           sid = sid.saturating_add(2);
         }
-        if tcp.write_all(&batch).is_err() {
-          return;
+        match tcp.write_all(&batch) {
+          Ok(()) => {}
+          Err(err)
+            if matches!(
+              err.kind(),
+              std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+          {
+            // Keep the socket open without reading while buffers are saturated so
+            // the server's write timeout fires instead of observing a clean FIN.
+            std::thread::sleep(Duration::from_millis(50));
+          }
+          Err(_) => return,
         }
       }
+      std::thread::sleep(Duration::from_secs(1));
     })
     .await;
     assert!(
@@ -3269,10 +3281,22 @@ async fn slow_and_hostile() {
           batch.extend_from_slice(&raw_frame(0x01, 0x05, sid, hpack_get_root()));
           sid = sid.saturating_add(2);
         }
-        if tcp.write_all(&batch).is_err() {
-          return;
+        match tcp.write_all(&batch) {
+          Ok(()) => {}
+          Err(err)
+            if matches!(
+              err.kind(),
+              std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+          {
+            // Keep the socket open without reading while buffers are saturated so
+            // the server's write timeout fires instead of observing a clean FIN.
+            std::thread::sleep(Duration::from_millis(50));
+          }
+          Err(_) => return,
         }
       }
+      std::thread::sleep(Duration::from_secs(1));
     });
 
     let (tcp, _) = listener.accept().await.expect("accept rapid reset");

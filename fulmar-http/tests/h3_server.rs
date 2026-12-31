@@ -2110,6 +2110,7 @@ mod shared {
   /// answered before the last of the HTTP/3 connections finishes.
   pub async fn run_a_flood_of_connections<R: TestRt>() {
     const H3_FLOOD: usize = 200;
+    const CONNECT_WAVE: usize = 20;
 
     let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
     let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -2131,31 +2132,43 @@ mod shared {
       .with_connection_window(128 * 1024)
       .with_send_window(128 * 1024);
     let h3_cfg = H3ClientConfig::new(
-      H3ClientOptions::new(Arc::clone(&tls.quic_client)).with_limits(client_h3_limits),
+      H3ClientOptions::new(Arc::clone(&tls.quic_client))
+        .with_limits(client_h3_limits)
+        .with_timeouts(Timeouts::client().with_connect(Some(Duration::from_secs(30)))),
     )
     .unwrap();
 
     // Establish all 200 HTTP/3 connections BEFORE `serve_with_http3` begins so all 200 wait in
-    // `endpoint`'s accept inbox.
+    // `endpoint`'s accept inbox. Connect in bounded waves so a single loopback UDP receive buffer
+    // does not drop Initial bursts on Windows.
     let connected = Arc::new(AtomicUsize::new(0));
     let h3_answered = Arc::new(AtomicUsize::new(0));
     let h3_url = format!("https://127.0.0.1:{}/h3", udp_addr.port());
-    for _ in 0..H3_FLOOD {
-      let cfg = Arc::clone(&h3_cfg);
-      let connected = Arc::clone(&connected);
-      let h3_answered = Arc::clone(&h3_answered);
-      let url = h3_url.clone();
-      R::spawn_detached(Box::pin(async move {
-        let conn = connect_h3_raw::<R>(udp_addr, cfg).await.unwrap();
-        connected.fetch_add(1, Ordering::SeqCst);
-        let resp = conn
-          .send_request(Request::get(&url).unwrap())
-          .await
-          .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let _ = resp.into_body().collect(64).await.unwrap();
-        h3_answered.fetch_add(1, Ordering::SeqCst);
-      }));
+    for wave_start in (0..H3_FLOOD).step_by(CONNECT_WAVE) {
+      let wave_end = (wave_start + CONNECT_WAVE).min(H3_FLOOD);
+      for _ in wave_start..wave_end {
+        let cfg = Arc::clone(&h3_cfg);
+        let connected = Arc::clone(&connected);
+        let h3_answered = Arc::clone(&h3_answered);
+        let url = h3_url.clone();
+        R::spawn_detached(Box::pin(async move {
+          let conn = connect_h3_raw::<R>(udp_addr, cfg).await.unwrap();
+          connected.fetch_add(1, Ordering::SeqCst);
+          let resp = conn
+            .send_request(Request::get(&url).unwrap())
+            .await
+            .unwrap();
+          assert_eq!(resp.status(), StatusCode::OK);
+          let _ = resp.into_body().collect(64).await.unwrap();
+          h3_answered.fetch_add(1, Ordering::SeqCst);
+        }));
+      }
+      wait_until::<R>(
+        Duration::from_secs(30),
+        || connected.load(Ordering::SeqCst) >= wave_end,
+        "HTTP/3 connection wave established",
+      )
+      .await;
     }
     wait_until::<R>(
       Duration::from_secs(30),
