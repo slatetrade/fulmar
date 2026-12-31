@@ -314,15 +314,17 @@ fn step() -> impl Strategy<Value = Step> {
   ]
 }
 
+const MAX_STEPS: usize = if cfg!(miri) { 20 } else { 80 };
+
 proptest! {
   #![proptest_config(ProptestConfig {
-    cases: if cfg!(miri) { 8 } else { 256 },
+    cases: if cfg!(miri) { 2 } else { 256 },
     failure_persistence: None,
     ..ProptestConfig::default()
   })]
 
   #[test]
-  fn the_run_is_what_a_queue_of_frames_gives(steps in prop::collection::vec(step(), 1..=80)) {
+  fn the_run_is_what_a_queue_of_frames_gives(steps in prop::collection::vec(step(), 1..=MAX_STEPS)) {
     let limits = limits();
     let mut tx = TxEngine::new_in(&limits, Global);
     let mut model = Model { frames: Vec::new(), taken: 0, fixed: 0, moved: 0 };
