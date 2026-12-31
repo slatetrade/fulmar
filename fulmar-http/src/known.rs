@@ -344,12 +344,11 @@ impl Known {
     self.lock().map.get(to).is_some_and(|e| e.is_blocked(now))
   }
 
+  #[cfg(test)]
   pub(crate) fn network(&self) -> u32 {
     self.lock().network
   }
 
-  /// Clears failure backoffs, beside-request throttles, and non-persistent alternatives; preserves
-  /// server refusals and `with_http3_at` origins (RFC 7838 §2.2).
   pub(crate) fn has_start(&self, to: &Origin) -> bool {
     !self.lock().map.get(to).is_some_and(|entry| entry.dropped)
   }
@@ -361,6 +360,8 @@ impl Known {
     }
   }
 
+  /// Clears failure backoffs, beside-request throttles, and non-persistent alternatives; preserves
+  /// server refusals and `with_http3_at` origins (RFC 7838 §2.2).
   pub(crate) fn network_changed(&self) {
     let mut entries = self.lock();
     entries.network = entries.network.wrapping_add(1);

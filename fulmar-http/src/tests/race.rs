@@ -581,7 +581,7 @@ async fn one_start() {
 async fn dropped_marks_stay_bounded_with_known() {
   let quic = StuckDialer::new(End::Never);
   let h3 = Http3::over(quic, Vec::new(), None);
-  let now = LazyTimer::<TokioRuntime>::now();
+  let now = std::time::Instant::now();
   let mut alt = fulmar_proto::Fields::new();
   alt.append("alt-svc", r#"h3=":8443"; ma=604800"#).unwrap();
 

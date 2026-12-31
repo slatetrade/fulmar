@@ -3936,7 +3936,7 @@ async fn in_flight_dial_dropped_after_clear_or_new_place() {
 
     // 2. Pause QUIC handshakes in the relay, then make request 2 start a background dial to
     // `udp_port` while switching the TCP answer to `clear` (or a newer port).
-    world.path.set_gate(Gate::Hold);
+    world.path.set_gate(Gate::Shut);
     *dynamic_alt_svc.lock().unwrap() = None;
     let n2 = world.number();
     assert_eq!(
