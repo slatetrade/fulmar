@@ -8,7 +8,7 @@
 use core::num::NonZeroUsize;
 
 use super::{
-  FIELD_LINE_OVERHEAD, QpackError, SectionLimits, huffman, int::decode_int, static_table,
+  FIELD_LINE_OVERHEAD, FieldTag, QpackError, SectionLimits, huffman, int::decode_int, static_table,
 };
 use crate::error::TruncatedDetail;
 
@@ -149,6 +149,7 @@ pub(crate) struct CachedLine {
   name: CachedStr,
   value: CachedStr,
   never_index: bool,
+  tag: FieldTag,
 }
 
 impl CachedLine {
@@ -156,6 +157,7 @@ impl CachedLine {
     name: CachedStr::EMPTY,
     value: CachedStr::EMPTY,
     never_index: false,
+    tag: FieldTag::UNKNOWN,
   };
 }
 
@@ -296,6 +298,7 @@ pub struct Pair<'b> {
   name: &'b str,
   value: &'b [u8],
   never_index: bool,
+  tag: FieldTag,
 }
 
 impl<'b> Pair<'b> {
@@ -323,6 +326,12 @@ impl<'b> Pair<'b> {
   #[inline]
   pub const fn never_index(&self) -> bool {
     self.never_index
+  }
+
+  /// Internal pre-validated field metadata for HTTP/3 section validation.
+  #[inline]
+  pub(crate) const fn tag(&self) -> FieldTag {
+    self.tag
   }
 }
 
@@ -407,6 +416,7 @@ fn next_dynamic<'a>(
     name: field.name.as_str(),
     value: field.value.as_slice(),
     never_index: field.never_index,
+    tag: field.tag,
   }))
 }
 
@@ -422,7 +432,7 @@ fn next_stream<'a>(
   if *pos >= input.len() {
     return Ok(None);
   }
-  let (name_src, value_src, never_index) = match parse_line(input, pos) {
+  let (name_src, value_src, never_index, tag) = match parse_line(input, pos) {
     Ok(parts) => parts,
     Err(err) => {
       *failed = Some(err);
@@ -442,6 +452,7 @@ fn next_stream<'a>(
     name,
     value,
     never_index,
+    tag,
   }))
 }
 
@@ -461,14 +472,15 @@ fn next_cached<'a>(
     name,
     value,
     never_index: line.never_index,
+    tag: line.tag,
   }))
 }
 
 /// Parses ONE field line starting at `*pos`, advancing `*pos` past it and
-/// returning index-based descriptors for the name, value, and RFC 9204 §7.1.3
-/// never-indexed (`N`) flag. This phase only reads `input` and writes `*pos`
-/// (it materializes no borrows).
-fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackError> {
+/// returning index-based descriptors for the name, value, RFC 9204 §7.1.3
+/// never-indexed (`N`) flag, and pre-validated [`FieldTag`]. This phase only
+/// reads `input` and writes `*pos` (it materializes no borrows).
+fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool, FieldTag), QpackError> {
   let &b = input
     .get(*pos)
     .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -482,8 +494,14 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackEr
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
     let (consumed, index) = decode_int(rest, 6)?;
     *pos = pos.saturating_add(consumed);
-    let (name, value) = static_pair(index)?;
-    Ok((Src::Static(name), Src::Static(value), false))
+    let idx = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
+    let (name, value) = static_table::entry(idx).ok_or(QpackError::BadStaticIndex)?;
+    Ok((
+      Src::Static(name),
+      Src::Static(value),
+      false,
+      static_table::tag(idx),
+    ))
   } else if b & 0x40 != 0 {
     // Literal With Name Reference: 0 1 N T nameidx(4+) ; value.
     if b & 0x10 == 0 {
@@ -495,9 +513,15 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackEr
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
     let (consumed, nameidx) = decode_int(rest, 4)?;
     *pos = pos.saturating_add(consumed);
-    let (name, _) = static_pair(nameidx)?;
+    let idx = usize::try_from(nameidx).map_err(|_| QpackError::BadStaticIndex)?;
+    let (name, _) = static_table::entry(idx).ok_or(QpackError::BadStaticIndex)?;
     let value = parse_value(input, pos)?;
-    Ok((Src::Static(name), value, never_index))
+    Ok((
+      Src::Static(name),
+      value,
+      never_index,
+      static_table::name_tag(idx),
+    ))
   } else if b & 0x20 != 0 {
     // Literal With Literal Name: 0 0 1 N H namelen(3+) ; name ; value.
     let never_index = (b & 0x10) != 0;
@@ -511,7 +535,7 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackEr
     *pos = pos.saturating_add(consumed);
     let name = read_string(input, pos, namelen, huff_name)?;
     let value = parse_value(input, pos)?;
-    Ok((name, value, never_index))
+    Ok((name, value, never_index, FieldTag::UNKNOWN))
   } else {
     // 0001xxxx Indexed Post-Base or 0000xxxx Literal Post-Base Name Ref: both
     // are dynamic-table representations.
@@ -559,12 +583,6 @@ fn read_string(input: &[u8], pos: &mut usize, len: u64, huff: bool) -> Result<Sr
   }
 }
 
-/// Looks up a static-table entry, rejecting out-of-range indices.
-fn static_pair(index: u64) -> Result<(&'static str, &'static str), QpackError> {
-  let index = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
-  static_table::entry(index).ok_or(QpackError::BadStaticIndex)
-}
-
 /// Validates a static-table index for caching, returning its `u8` index.
 fn static_index(index: u64) -> Result<u8, QpackError> {
   let idx = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
@@ -573,11 +591,12 @@ fn static_index(index: u64) -> Result<u8, QpackError> {
 }
 
 /// Parses ONE field line starting at `*pos` into compact [`CachedSrc`]
-/// descriptors plus the RFC 9204 §7.1.3 never-indexed (`N`) flag.
+/// descriptors plus the RFC 9204 §7.1.3 never-indexed (`N`) flag and
+/// pre-validated [`FieldTag`].
 fn parse_line_cached(
   input: &[u8],
   pos: &mut usize,
-) -> Result<(CachedSrc, CachedSrc, bool), QpackError> {
+) -> Result<(CachedSrc, CachedSrc, bool, FieldTag), QpackError> {
   let &b = input
     .get(*pos)
     .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -595,6 +614,7 @@ fn parse_line_cached(
       CachedSrc::StaticName(idx),
       CachedSrc::StaticValue(idx),
       false,
+      static_table::tag(usize::from(idx)),
     ))
   } else if b & 0x40 != 0 {
     if b & 0x10 == 0 {
@@ -608,7 +628,12 @@ fn parse_line_cached(
     *pos = pos.saturating_add(consumed);
     let idx = static_index(nameidx)?;
     let value = parse_value_cached(input, pos)?;
-    Ok((CachedSrc::StaticName(idx), value, never_index))
+    Ok((
+      CachedSrc::StaticName(idx),
+      value,
+      never_index,
+      static_table::name_tag(usize::from(idx)),
+    ))
   } else if b & 0x20 != 0 {
     let never_index = (b & 0x10) != 0;
     let huff_name = (b & 0x08) != 0;
@@ -619,7 +644,7 @@ fn parse_line_cached(
     *pos = pos.saturating_add(consumed);
     let name = read_string_cached(input, pos, namelen, huff_name)?;
     let value = parse_value_cached(input, pos)?;
-    Ok((name, value, never_index))
+    Ok((name, value, never_index, FieldTag::UNKNOWN))
   } else {
     Err(QpackError::DynamicReference)
   }
@@ -802,6 +827,7 @@ fn materialize_cached(
   name_src: CachedSrc,
   value_src: CachedSrc,
   never_index: bool,
+  tag: FieldTag,
 ) -> Result<(Option<CachedLine>, usize, usize), QpackError> {
   match (name_src, value_src) {
     (CachedSrc::Huff { start: ns, len: nl }, CachedSrc::Huff { start: vs, len: vl }) => {
@@ -832,6 +858,7 @@ fn materialize_cached(
           name,
           value,
           never_index,
+          tag,
         }),
         _ => None,
       };
@@ -857,6 +884,7 @@ fn materialize_cached(
           name,
           value,
           never_index,
+          tag,
         }),
         _ => None,
       };
@@ -881,6 +909,7 @@ fn materialize_cached(
           name,
           value,
           never_index,
+          tag,
         }),
         _ => None,
       };
@@ -897,6 +926,7 @@ fn materialize_cached(
           name,
           value,
           never_index,
+          tag,
         }),
         _ => None,
       };
@@ -1003,7 +1033,7 @@ fn decode_into_slot(
   let mut stream_err: Option<DecodeSectionError> = None;
 
   while pos < input.len() {
-    let (name_src, value_src, never_index) =
+    let (name_src, value_src, never_index, tag) =
       parse_line_cached(input, &mut pos).map_err(DecodeSectionError::Protocol)?;
     total_lines = total_lines.saturating_add(1);
     if total_lines > limits.lines {
@@ -1020,6 +1050,7 @@ fn decode_into_slot(
           name_src,
           value_src,
           never_index,
+          tag,
         ) {
           Ok((cached_line, new_used, cost)) => {
             decoded_bytes = decoded_bytes.saturating_add(cost);
