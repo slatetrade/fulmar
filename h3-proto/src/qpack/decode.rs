@@ -432,7 +432,7 @@ fn next_stream<'a>(
   if *pos >= input.len() {
     return Ok(None);
   }
-  let (name_src, value_src, never_index, tag) = match parse_line(input, pos) {
+  let (name_src, value_src, never_index) = match parse_line(input, pos) {
     Ok(parts) => parts,
     Err(err) => {
       *failed = Some(err);
@@ -452,7 +452,7 @@ fn next_stream<'a>(
     name,
     value,
     never_index,
-    tag,
+    tag: FieldTag::UNKNOWN,
   }))
 }
 
@@ -477,10 +477,10 @@ fn next_cached<'a>(
 }
 
 /// Parses ONE field line starting at `*pos`, advancing `*pos` past it and
-/// returning index-based descriptors for the name, value, RFC 9204 §7.1.3
-/// never-indexed (`N`) flag, and pre-validated [`FieldTag`]. This phase only
-/// reads `input` and writes `*pos` (it materializes no borrows).
-fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool, FieldTag), QpackError> {
+/// returning index-based descriptors for the name, value, and RFC 9204 §7.1.3
+/// never-indexed (`N`) flag. This phase only reads `input` and writes `*pos`
+/// (it materializes no borrows).
+fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool), QpackError> {
   let &b = input
     .get(*pos)
     .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
@@ -494,14 +494,8 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool, FieldTag
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
     let (consumed, index) = decode_int(rest, 6)?;
     *pos = pos.saturating_add(consumed);
-    let idx = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
-    let (name, value) = static_table::entry(idx).ok_or(QpackError::BadStaticIndex)?;
-    Ok((
-      Src::Static(name),
-      Src::Static(value),
-      false,
-      static_table::tag(idx),
-    ))
+    let (name, value) = static_pair(index)?;
+    Ok((Src::Static(name), Src::Static(value), false))
   } else if b & 0x40 != 0 {
     // Literal With Name Reference: 0 1 N T nameidx(4+) ; value.
     if b & 0x10 == 0 {
@@ -513,15 +507,9 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool, FieldTag
       .ok_or(QpackError::Truncated(TruncatedDetail::new(1)))?;
     let (consumed, nameidx) = decode_int(rest, 4)?;
     *pos = pos.saturating_add(consumed);
-    let idx = usize::try_from(nameidx).map_err(|_| QpackError::BadStaticIndex)?;
-    let (name, _) = static_table::entry(idx).ok_or(QpackError::BadStaticIndex)?;
+    let (name, _) = static_pair(nameidx)?;
     let value = parse_value(input, pos)?;
-    Ok((
-      Src::Static(name),
-      value,
-      never_index,
-      static_table::name_tag(idx),
-    ))
+    Ok((Src::Static(name), value, never_index))
   } else if b & 0x20 != 0 {
     // Literal With Literal Name: 0 0 1 N H namelen(3+) ; name ; value.
     let never_index = (b & 0x10) != 0;
@@ -535,7 +523,7 @@ fn parse_line(input: &[u8], pos: &mut usize) -> Result<(Src, Src, bool, FieldTag
     *pos = pos.saturating_add(consumed);
     let name = read_string(input, pos, namelen, huff_name)?;
     let value = parse_value(input, pos)?;
-    Ok((name, value, never_index, FieldTag::UNKNOWN))
+    Ok((name, value, never_index))
   } else {
     // 0001xxxx Indexed Post-Base or 0000xxxx Literal Post-Base Name Ref: both
     // are dynamic-table representations.
@@ -581,6 +569,12 @@ fn read_string(input: &[u8], pos: &mut usize, len: u64, huff: bool) -> Result<Sr
   } else {
     Ok(Src::Raw { start, len })
   }
+}
+
+/// Looks up a static-table entry, rejecting out-of-range indices.
+fn static_pair(index: u64) -> Result<(&'static str, &'static str), QpackError> {
+  let index = usize::try_from(index).map_err(|_| QpackError::BadStaticIndex)?;
+  static_table::entry(index).ok_or(QpackError::BadStaticIndex)
 }
 
 /// Validates a static-table index for caching, returning its `u8` index.
