@@ -1059,6 +1059,8 @@ enum UpgradedInner<N: Net> {
 ///
 /// Implements [`fulmar_net::Duplex`] (`AsyncRead + AsyncWrite + Unpin + Send + 'static`). Any
 /// early bytes that arrived behind the upgrade head are preserved and read first.
+///
+/// Reading does not send what waits. Flush what you want answered.
 pub struct Upgraded<N: Net> {
   inner: UpgradedInner<N>,
   info: Arc<ConnectInfo>,

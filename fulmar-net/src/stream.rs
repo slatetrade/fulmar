@@ -223,6 +223,8 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   ///
   /// Performs at most one read that brought plaintext. With TLS, after 4 reads that brought no
   /// plaintext it wakes the task and returns `Poll::Pending`.
+  ///
+  /// Reading does not send what waits. Flush what you want answered.
   pub fn poll_fill(&mut self, cx: &mut Context<'_>, room: usize) -> Poll<Result<usize, Error>> {
     if self.aborted {
       return Poll::Ready(Err(closed_error()));
@@ -288,6 +290,8 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
   /// TLS), and otherwise straight from the underlying stream without touching the window.
   ///
   /// An empty `into` returns `Ok(0)` without asking the stream and does not mark the end.
+  ///
+  /// Reading does not send what waits. Flush what you want answered.
   pub fn poll_read(&mut self, cx: &mut Context<'_>, into: &mut [u8]) -> Poll<Result<usize, Error>> {
     if self.aborted {
       return Poll::Ready(Err(closed_error()));
