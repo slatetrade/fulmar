@@ -170,14 +170,9 @@
 //! forwarders exist to make that body one line long, so that reading is short —
 //! but it is a reading, not a gate.
 //!
-//! What a symbol DOES say, it is now made to say. The match was on the shim's
-//! name as a mangled path component, which any crate or module in the link
-//! could spell: an executable carries every dependency's symbols and every
-//! symbol it merely references, so `shim_decode` from some other crate, or an
-//! undefined entry of that name, satisfied it. No forgery was needed for that —
-//! an ordinary dependency collision does it — and this doc used to describe the
-//! narrow, deliberate case while the code admitted the wide, accidental one.
-//! The rule is now the whole path, the symbol's kind, and WHOSE crate it is:
+//! Matching only the shim's name as a mangled path component would let any
+//! dependency's symbol or undefined reference satisfy it. Instead, the rule
+//! checks the whole path, the symbol's kind, and WHOSE crate it is:
 //!
 //! - the path is PARSED rather than scanned for, down to the crate root it
 //!   hangs off and the item under it — `_RNvC3foo26xNvC8no_panic11shim_decode`
@@ -380,9 +375,6 @@ const PROOF_FEATURE: &str = "test-no-panic";
 /// It is the crate's NAME, and a name is not a crate: which `no_panic` the
 /// binary is comes from [`CRATE_ANCHOR`], and this constant is what that anchor
 /// is looked up under.
-///
-/// This paragraph used to describe a requirement the code did not enforce,
-/// which is the defect class this whole check exists to remove.
 const PROOF_TARGET: &str = "no_panic";
 
 /// The item at that crate's root this establishes the binary's IDENTITY from.
@@ -616,17 +608,14 @@ enum FileVerdict {
 /// THE SOURCE HALF. Checks how each shim in one `tests/no_panic.rs` is written,
 /// appending every problem to `problems`.
 ///
-/// Two rules and their floors, and NOT reachability — that moved to
-/// [`instantiation`] after four separate bypasses of four different corners of
-/// reading Rust as text. What is left here is what a symbol table cannot see:
+/// Two rules and their floors, and NOT reachability — that lives in
+/// [`instantiation`], which inspects the compiled binary rather than scanning
+/// Rust as text. What is left here is what a symbol table cannot see:
 /// every argument at every call site is a whole `black_box(…)`, and every
 /// call's answer is live.
 ///
-/// A FUNCTION, and the test module below calls this one rather than a second
-/// copy of it. That module used to re-implement this body over the same
-/// helpers, which made it blind in both directions: a rule ADDED here and not
-/// there was a rule no test exercised, and a rule REMOVED here left every test
-/// still passing on the copy.
+/// Kept as a standalone function so the unit tests below exercise this exact
+/// implementation rather than a duplicate helper.
 fn check_file(
   display: &str,
   text: &str,
@@ -1812,13 +1801,11 @@ fn shown_at(text: &str, at: usize, len: usize) -> String {
 ///
 /// # Every literal form, and a refusal for anything else
 ///
-/// Rust's literal forms are enumerated here rather than approximated, and the
-/// reason is the fourth bypass of this gate: this function used to know only
-/// ordinary `"…"`, so in `r#"assert!(shim_x(black_box(b"a")))"#` the quotes
-/// INSIDE the raw literal ended and restarted its blanking, and it handed the
-/// call scanner a fake call as code. Raw and raw-byte strings of any hash
-/// count, byte and C-string prefixes, character literals and the lifetimes that
-/// share their `'` are each read whole.
+/// Rust's literal forms are enumerated here rather than approximated: knowing
+/// only ordinary `"…"` would misparse quotes inside `r#"assert!(shim_x(black_box(b"a")))"#`
+/// and hand the call scanner a fake call as code. Raw and raw-byte strings of
+/// any hash count, byte and C-string prefixes, character literals and the
+/// lifetimes that share their `'` are each read whole.
 ///
 /// A form it cannot finish — an unterminated literal or block comment — is an
 /// [`Unlexable`], not a guess. Guessing where a literal ended is what let a
@@ -2271,15 +2258,10 @@ mod tests {
   /// A `tests/no_panic.rs` in miniature: the macro, one shim declared under
   /// `attributes`, and whatever `items` the caller writes below it.
   ///
-  /// The macro is the one all five live files define, expansion included —
-  /// `#[inline(never)]` and the `black_box` around the shim's ANSWER, which
-  /// this module's own doc calls load-bearing. It used to be a shortened
-  /// stand-in that dropped the `black_box` wrap, which made every test below
-  /// run against a macro no file has. What GUARDS those two is the artifact
-  /// half rather than a rule here — without `#[inline(never)]` there is no
-  /// symbol to find, and without the wrap a trivial shim is deleted whole —
-  /// so this fixture has to carry them or the tests describe a different
-  /// subject than the one the five files declare.
+  /// The macro matches the live files, expansion included — `#[inline(never)]`
+  /// and the `black_box` around the shim's ANSWER. Without `#[inline(never)]`
+  /// there is no symbol to find, and without the wrap a trivial shim is
+  /// optimized away, so this fixture carries both to match the real files.
   fn file_full(attributes: &str, shim: &str, items: &str) -> String {
     format!(
       "macro_rules! no_panic_shim {{\n  \
@@ -2309,16 +2291,9 @@ mod tests {
     file_with(shim, &format!("#[test]\nfn t() {{\n  {call}\n}}"))
   }
 
-  /// Runs the SOURCE half over one in-memory file, and answers the failures it
-  /// recorded.
-  ///
-  /// [`check_file`] ITSELF, not a second copy of it. The copy that used to live
-  /// here drove the same helpers in the same order, which is exactly as much
-  /// coverage as remembering to update it: a rule added to `run` and not here
-  /// was a rule no test could fail on, and a rule deleted from `run` left every
-  /// test below still green on the copy. The real `run` reads the workspace and
-  /// builds five crates, so this is the seam that lets a test hand it a file
-  /// the workspace does not contain.
+  /// Runs the SOURCE half over one in-memory file via [`check_file`] itself,
+  /// avoiding workspace filesystem reads while exercising the exact production
+  /// rule sequence.
   fn problems(text: &str) -> Vec<String> {
     let mut counts = Counts::default();
     let mut out = Vec::new();

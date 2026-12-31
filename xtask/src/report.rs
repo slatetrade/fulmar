@@ -40,9 +40,8 @@ use std::path::{MAIN_SEPARATOR, Path};
 /// here sits on a `strip_prefix(root)`, and a path that still names a
 /// filesystem location is the second kind and stays native.
 ///
-/// Both kinds were `.display()` until a Windows CI run printed a finding
-/// reading `h1-proto\src\outbound.rs:6` — one platform spelling an
-/// identifier its own way, which is the one thing an identifier may not do.
+/// Using `.display()` on the first kind would print `h1-proto\src\outbound.rs:6`
+/// on Windows instead of a platform-independent identifier.
 pub fn site(path: &Path) -> String {
   spelled(&path.to_string_lossy(), MAIN_SEPARATOR)
 }
