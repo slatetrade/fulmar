@@ -94,27 +94,9 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
-  codegen:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Fail if the committed QPACK or HPACK tables drift from xtask/src/*_data.rs.
-      - run: cargo run -p xtask -- qpack-codegen --check
-      - run: cargo run -p xtask -- hpack-codegen --check
-      # Where `unsafe` may be written: every library crate root at `forbid` or
-      # `deny` of `unsafe_code`, any `allow` of it only on a module
-      # `xtask/unsafe-allowlist.txt` names, and every crate that list names
-      # carrying the two `unsafe` lints and cargo-fuzz targets `fuzz-smoke`
-      # runs. `xtask/src/unsafe_check.rs` has the rules, and what it prints is
-      # its denominator.
-      - run: cargo run -p xtask -- unsafe-check
-
   clippy:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -206,6 +188,8 @@ jobs:
       - run: cargo clippy -p unsafe-canary --features canary-alias --tests -- -D warnings
 
   doc:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -734,6 +718,8 @@ jobs:
           test "$records" -gt 0
 
   no-std:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1156,6 +1142,8 @@ jobs:
   # least one test passed, so a crate whose suite ran nothing is a failure and
   # not a green.
   miri-gates:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     strategy:
       # Each model reports its own answer: a red under one must not cancel the
       # other, or the log would say nothing about it.
@@ -1322,6 +1310,8 @@ jobs:
           echo "$CANARY: $SANITIZER reported it, for the expected reason"
 
   valgrind:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     # The same first figure as `sanitizers`, for the same reason.
     timeout-minutes: 45
@@ -1552,6 +1542,8 @@ jobs:
   # is not a reason against reading one; it is the reason the link proof works
   # there in the first place.
   no-panic:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1813,37 +1805,15 @@ jobs:
           }
           echo "assert-contracts: the contract panic reached the linker, naming shim_assert_contracts"
 
-  # The index-first head reader at wasm's `simd128`. No other job runs that tier:
-  # `no-std` only checks that the crate builds for wasm.
-  # The loads that wait for stores in flight. No test and no instruction count shows
-  # them: `ci/blocked_reads.py` says what they are. It looks at the best tier of the
-  # runner's CPU and at AVX2, which every runner has.
-  blocked-reads:
+  # Short stable-toolchain checks grouped into one job so they do not occupy
+  # Wave-1 runner slots ahead of the long Miri, hack, test, sanitizer, and
+  # fuzz jobs. Every part runs in its own named step with `if: !cancelled()`
+  # so a failure in one part still reports every later part's answer.
+  fast-checks:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: python3 ci/blocked_reads.py --selftest
-      - name: The CPU's best tier
-        run: |
-          cargo build -p h1-proto --release --features memspan --example blocked_reads
-          python3 ci/blocked_reads.py target/release/examples/blocked_reads
-      - name: AVX2
-        if: always()
-        env:
-          RUSTFLAGS: -Dwarnings --cfg memspan_disable_avx512
-        run: |
-          cargo build -p h1-proto --release --features memspan --example blocked_reads \
-            --target-dir target/avx2
-          python3 ci/blocked_reads.py target/avx2/release/examples/blocked_reads
-
-  wasm-simd128:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -1852,12 +1822,54 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            tests/h3-tls-diff
+            tests/h3-oracle
       - uses: bytecodealliance/actions/wasmtime/setup@v1.1.3
         with:
           version: v48.0.10
+      # Fail if the committed QPACK or HPACK tables drift from xtask/src/*_data.rs.
+      - name: codegen — qpack-codegen --check
+        if: ${{ !cancelled() }}
+        run: cargo run -p xtask -- qpack-codegen --check
+      - name: codegen — hpack-codegen --check
+        if: ${{ !cancelled() }}
+        run: cargo run -p xtask -- hpack-codegen --check
+      # Where `unsafe` may be written: every library crate root at `forbid` or
+      # `deny` of `unsafe_code`, any `allow` of it only on a module
+      # `xtask/unsafe-allowlist.txt` names, and every crate that list names
+      # carrying the two `unsafe` lints and cargo-fuzz targets `fuzz-smoke`
+      # runs. `xtask/src/unsafe_check.rs` has the rules, and what it prints is
+      # its denominator.
+      - name: codegen — unsafe-check
+        if: ${{ !cancelled() }}
+        run: cargo run -p xtask -- unsafe-check
+      # The loads that wait for stores in flight. No test and no instruction count shows
+      # them: `ci/blocked_reads.py` says what they are. It looks at the best tier of the
+      # runner's CPU and at AVX2, which every runner has.
+      - name: blocked-reads — selftest
+        if: ${{ !cancelled() }}
+        run: python3 ci/blocked_reads.py --selftest
+      - name: blocked-reads — best CPU tier
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build -p h1-proto --release --features memspan --example blocked_reads
+          python3 ci/blocked_reads.py target/release/examples/blocked_reads
+      - name: blocked-reads — AVX2
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_disable_avx512
+        run: |
+          cargo build -p h1-proto --release --features memspan --example blocked_reads \
+            --target-dir target/avx2
+          python3 ci/blocked_reads.py target/avx2/release/examples/blocked_reads
+      # The index-first head reader at wasm's `simd128`. No other job runs that tier:
+      # `no-std` only checks that the crate builds for wasm.
       # Every test here passes in a build without the tier too, so one of them says
       # that this build has it.
-      - name: The index oracle under wasmtime
+      - name: wasm-simd128 — index oracle under wasmtime
+        if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings -C target-feature=+simd128
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --
@@ -1869,10 +1881,34 @@ jobs:
             echo "::error::the index has not run at simd128"
             exit 1
           }
+      - name: uri-corpus — ignored differential corpora (require 8 passed)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test -p uri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" || {
+            echo "::error::uri-corpus did not report 8 passed tests"
+            exit 1
+          }
+      # The TLS of fulmar-h3 against quinn-proto's own, over real endpoints of quinn-proto.
+      # The crate is a workspace of its own, since it holds the rustls of both.
+      - name: h3-tls-diff — fulmar-h3 vs quinn-proto TLS
+        if: ${{ !cancelled() }}
+        working-directory: tests/h3-tls-diff
+        run: cargo test --release
+      # Interoperability oracle: fulmar-h3 client against h3 + quinn over loopback UDP.
+      # Standalone crate because quinn uses rustls 0.23 alongside fulmar-tls's rustls 0.24.
+      - name: h3-oracle — fulmar-h3 client vs h3 + quinn
+        if: ${{ !cancelled() }}
+        working-directory: tests/h3-oracle
+        run: cargo test --release
 
   # What handles and the owner of a connection share, in every order in which their
   # threads can run. `loom` takes the place of the types of `std::sync` under this cfg.
   loom:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1897,13 +1933,12 @@ jobs:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
 
   # The three parties of one server connection, in every order in which their threads can run.
+  # Grouped into one job to share the compiled loom binary and free three runner slots; each
+  # group runs in its own named step with `if: !cancelled()` so later groups still run if one
+  # fails. `ci/loom_h1.sh` says which models are in each, and turns red if one is in none.
   loom-h1:
-    strategy:
-      # A group that hangs must not hide the answers of the others.
-      fail-fast: false
-      matrix:
-        # `ci/loom_h1.sh` says which models are in each, and turns red if one is in none.
-        group: [exchange, parties, next, rules]
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1912,56 +1947,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: ci/loom_h1.sh ${{ matrix.group }}
+      - name: loom-h1 — exchange
+        if: ${{ !cancelled() }}
+        run: ci/loom_h1.sh exchange
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
           LOOM_MAX_PREEMPTIONS: 2
-
-  # The TLS of fulmar-h3 against quinn-proto's own, over real endpoints of quinn-proto.
-  # The crate is a workspace of its own, since it holds the rustls of both.
-  h3-tls-diff:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: tests/h3-tls-diff
-      - run: cargo test --release
-        working-directory: tests/h3-tls-diff
-
-  # Interoperability oracle: fulmar-h3 client against h3 + quinn over loopback UDP.
-  # Standalone crate because quinn uses rustls 0.23 alongside fulmar-tls's rustls 0.24.
-  h3-oracle:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: tests/h3-oracle
-      - run: cargo test --release
-        working-directory: tests/h3-oracle
-
-  uri-corpus:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run ignored differential corpora and require 8 passed
-        run: |
-          set -euo pipefail
-          log="$(mktemp)"
-          cargo test -p uri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" || {
-            echo "::error::uri-corpus did not report 8 passed tests"
-            exit 1
-          }
+      - name: loom-h1 — parties
+        if: ${{ !cancelled() }}
+        run: ci/loom_h1.sh parties
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
+      - name: loom-h1 — next
+        if: ${{ !cancelled() }}
+        run: ci/loom_h1.sh next
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
+      - name: loom-h1 — rules
+        if: ${{ !cancelled() }}
+        run: ci/loom_h1.sh rules
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
