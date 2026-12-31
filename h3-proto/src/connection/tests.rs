@@ -9,6 +9,7 @@ use super::*;
 use crate::event::{StreamKind, StreamRole};
 
 mod before_settings;
+mod bounds;
 mod early_priorities;
 mod going_away;
 mod halves;
@@ -13408,14 +13409,15 @@ fn general_client_incomplete_response_fin_emits_message_error() {
 
 #[test]
 fn parked_peer_cancellations_are_bounded_independent_of_stream_credit() {
-  // The store itself has no bound, so parked peer-reset cancellations must stay bounded
+  // Where the limits allow more streams, parked peer-reset cancellations must stay bounded
   // by `MAX_PENDING_PEER_CANCELS` even if QUIC returns stream credit and new streams open
   // faster than `poll_transmit` drains cancellations.
+  let many = || heads::started::<Server>(Limits::new().with_max_streams(300), &[]);
   let cap = usize::from(MAX_PENDING_PEER_CANCELS);
   let cap_u64 = u64::from(MAX_PENDING_PEER_CANCELS);
 
   // Up to the exact bound: survives and drains every cancellation in strict FIFO order.
-  let mut s = general_server_handshaking_with_peer_settings();
+  let mut s = many();
   for i in 0..cap_u64 {
     let id = StreamId::new(i * 4);
     s.provide_stream(StreamRole::Request, id);
@@ -13442,7 +13444,7 @@ fn parked_peer_cancellations_are_bounded_independent_of_stream_credit() {
 
   // One past the bound: fails closed with `H3_EXCESSIVE_LOAD` without retaining the
   // overflowing slot.
-  let mut s = general_server_handshaking_with_peer_settings();
+  let mut s = many();
   for i in 0..=cap_u64 {
     let id = StreamId::new(i * 4);
     s.provide_stream(StreamRole::Request, id);

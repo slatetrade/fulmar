@@ -72,6 +72,8 @@ impl ClientConfig {
   pub(crate) fn h3_limits(&self) -> h3_proto::Limits {
     build_h3_limits(
       self.limits,
+      // How many the server allows is what QUIC tells the engine.
+      u32::MAX,
       #[cfg(test)]
       self.max_core_events,
     )
@@ -236,6 +238,7 @@ impl ServerConfig {
   pub(crate) fn h3_limits(&self) -> h3_proto::Limits {
     build_h3_limits(
       self.limits,
+      self.limits.max_request_streams(),
       #[cfg(test)]
       self.max_core_events,
     )
@@ -320,6 +323,7 @@ pub(crate) fn scratch_bytes(limits: Limits) -> usize {
 
 fn build_h3_limits(
   limits: Limits,
+  streams: u32,
   #[cfg(test)] max_core_events: Option<usize>,
 ) -> h3_proto::Limits {
   let common = limits.common();
@@ -328,7 +332,8 @@ fn build_h3_limits(
   let table = limits.qpack_table();
   let h3 = h3_proto::Limits::new()
     .with_max_field_section(bytes, lines)
-    .with_qpack(table, limits.qpack_blocked(), table);
+    .with_qpack(table, limits.qpack_blocked(), table)
+    .with_max_streams(streams);
   #[cfg(test)]
   let h3 = match max_core_events {
     Some(places) => h3.with_max_events(places),

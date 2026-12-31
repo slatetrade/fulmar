@@ -1,7 +1,6 @@
 //! The connection's request/response and push streams, keyed by [`StreamId`].
 //!
-//! HTTP/3 has no `SETTINGS_MAX_CONCURRENT_STREAMS`; the bound is QUIC's
-//! `MAX_STREAMS`, which the driver sets.
+//! It has no bound of its own: the connection asks for one before a stream comes.
 
 use crate::event::StreamId;
 
@@ -56,14 +55,14 @@ impl<S> SlabStore<S> {
     self.slab.get_mut(index).map(|(_, s)| s)
   }
 
-  /// Stores `s` under `id`, in place of a stream that is there already.
-  pub(crate) fn insert(&mut self, id: StreamId, s: S) {
+  /// Stores `s` under `id`, and returns the stream that was there.
+  pub(crate) fn insert(&mut self, id: StreamId, s: S) -> Option<S> {
     if let Some(slot) = self.get_mut(id) {
-      *slot = s;
-      return;
+      return Some(core::mem::replace(slot, s));
     }
     let k = self.slab.insert((id, s));
     self.index.insert(id, k);
+    None
   }
 
   /// Removes and returns the stream stored under `id`, freeing its slot.

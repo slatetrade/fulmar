@@ -85,8 +85,10 @@ has to hold, and the value itself holds the handles:
   small frames in it.
 - **Events and aborts** have as many places as the `Limits` say, and take memory when
   they are used.
-- **Streams** are kept in a store that grows as they come: HTTP/3 has no setting that
-  bounds their number, so the driver bounds it with QUIC's `MAX_STREAMS`.
+- **Streams** are kept in a store that grows as they come, with up to
+  `Limits::with_max_streams` requests in it (100). HTTP/3 has no setting that tells the
+  peer, so the driver must not allow it more with QUIC's `MAX_STREAMS`. One that comes
+  all the same is turned away.
 
 So an idle connection is about 2 KiB in all, on a 64-bit target.
 
@@ -284,9 +286,12 @@ QUIC ends each half of a request stream by itself, and so does the core:
 - **Both halves at once:** `reset_stream(id, code)`.
 
 `provide_stream` answers what became of a stream: `Provided::Registered`,
-`Provided::Rejected` (it came after our GOAWAY, or its abort is still pending), or
-`Provided::Failed` with the connection. `is_stream_blocked(id)` says whether
-`handle_stream` would answer `Error::Blocked` for it now.
+`Provided::Rejected` (it came after our GOAWAY, there are as many as the limits allow, or
+its abort is still pending), or `Provided::Failed` with the connection. The abort of a
+stream that is turned away comes from `poll_transmit`, but not when too many others wait
+there: if none comes, the driver ends both halves of the stream with
+`H3_REQUEST_REJECTED` itself. `is_stream_blocked(id)` says whether `handle_stream` would
+answer `Error::Blocked` for it now.
 
 ### Lifecycle
 

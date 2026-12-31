@@ -42,12 +42,14 @@
 //! HEADERS exchange completed, not that any particular status was seen.
 
 mod queue;
+mod streams;
 
 use core::marker::PhantomData;
 
 use derive_more::IsVariant;
 use queue::{EarlyPriorities, EventQueue, GoAwayTx, PendingResets, TX_CAP, TxError, TxRing};
 use std::{boxed::Box, vec::Vec};
+use streams::Streams;
 
 use crate::{
   Error, HeaderSet,
@@ -63,7 +65,6 @@ use crate::{
   qpack::{self, SectionLimits},
   settings::Settings,
   stream::{AdvanceError, Advanced, BodyPhase, HeadersKind, Section, Stream},
-  stream_store::SlabStore,
   validate::{self, MessageKind},
   varint,
 };
@@ -474,7 +475,7 @@ impl StreamSlotFsm {
 
 /// Per-stream connection-side state: the inbound recv FSM, the local send half-FSM
 /// (`SendState`), plus the per-stream lifecycle markers (one set PER stream, held
-/// in the [`SlabStore`]). The CONNECT tunnel uses exactly one entry, keyed by the
+/// in the [`Streams`]). The CONNECT tunnel uses exactly one entry, keyed by the
 /// tunnel's `tunnel_id`.
 struct StreamEntry {
   /// The inbound recv FSM for this stream (the read side of the request/response
@@ -3465,7 +3466,7 @@ enum SendGuard<T> {
 }
 
 /// Maximum consecutive stream-abort control signals (`RESET_STREAM` / `STOP_SENDING`
-/// from required resets, parked peer-reset cancellations, or best-effort GOAWAY
+/// from required resets, parked peer-reset cancellations, or best-effort
 /// rejections) emitted before yielding a turn to GOAWAY or the byte ring when either
 /// has work ready (one complete reset+stop pair).
 const RESET_SIGNAL_BURST: u8 = 2;
@@ -3473,9 +3474,8 @@ const RESET_SIGNAL_BURST: u8 = 2;
 /// Maximum parked peer-reset cancellations (`CancelPending` slots) retained in
 /// `streams` awaiting `poll_transmit`, independent of transport stream credit.
 /// Exceeding this bound fails the connection closed with [`H3Error::ExcessiveLoad`]
-/// (matching `PendingResets`), capping retained slot memory
-/// on dynamically-growing heap `SlabStore` builds even if transport closures return
-/// stream credit faster than the driver polls transmits.
+/// (matching `PendingResets`), even if transport closures return stream credit faster than
+/// the driver polls transmits.
 const MAX_PENDING_PEER_CANCELS: u16 = 256;
 
 /// Which transmit source the most recent [`Connection::poll_transmit`] lent, so
@@ -3702,8 +3702,8 @@ pub struct Connection<Ro: Role, Mo: Mode = Tunnel> {
   settings_peer: Option<Settings>,
   /// Per-stream state ([`StreamEntry`]) keyed by [`StreamId`]. A CONNECT tunnel
   /// ([`Tunnel`]) uses exactly one entry, pointed at by `tunnel_id`. See
-  /// [`SlabStore`].
-  streams: SlabStore<StreamEntry>,
+  /// [`Streams`].
+  streams: Streams,
   /// The CONNECT-tunnel stream slot's id, set ONLY on a [`Tunnel`] connection (the
   /// tunnel path: [`open_with`](Self::open_with) → [`provide_stream`](Self::provide_stream),
   /// [`accept_with`](Self::accept_with)). It is the tunnel-specialization pointer so
@@ -3924,7 +3924,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       settings_local,
       settings_peer: None,
       section_limits: limits.section(),
-      streams: SlabStore::new(),
+      streams: Streams::new(limits.max_streams()),
       tunnel_id: None,
       roles: [None; ROLE_COUNT],
       ctrl: ControlState::new(),
@@ -4762,11 +4762,11 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// connection is `fail`ed with [`Event::ConnError`]`(`[`H3Error::StreamCreation`]`)`
   /// and nothing is registered.
   /// Unlike the critical streams, a request stream is **not** write-once-singular: each
-  /// new request `id` is a stream of its own. HTTP/3 has no setting that bounds how many
-  /// there are at once, and neither has the core: the driver bounds them with QUIC's
-  /// `MAX_STREAMS`. On a [`Tunnel`] connection the FIRST request id also records
-  /// `tunnel_id`, the CONNECT tunnel-slot pointer the tunnel send paths use; a
-  /// [`General`] connection records no tunnel pointer.
+  /// new request `id` is a stream of its own, and there may be
+  /// [`Limits::with_max_streams`] of them at once. HTTP/3 has no setting that tells the
+  /// peer, so the driver sees to it with QUIC's `MAX_STREAMS`. On a [`Tunnel`] connection
+  /// the FIRST request id also records `tunnel_id`, the CONNECT tunnel-slot pointer the
+  /// tunnel send paths use; a [`General`] connection records no tunnel pointer.
   ///
   /// The driver provides each request stream ONCE per QUIC stream. Re-providing the SAME
   /// request `id` is an idempotent no-op while its entry is live or its abort is still
@@ -4795,8 +4795,10 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// The answer says what became of the stream. [`Provided::Registered`]: the connection
   /// knows it, from now on or already. [`Provided::Rejected`]: a request stream that is
   /// turned away, because it is at or above the identifier of our GOAWAY (see
-  /// [`goaway`](Self::goaway)), or because its abort is still pending. The driver need
-  /// not keep it: [`poll_transmit`](Self::poll_transmit) says how to abort it.
+  /// [`goaway`](Self::goaway)), because there are as many as the limits allow, or because
+  /// its abort is still pending. [`poll_transmit`](Self::poll_transmit) says how to abort
+  /// it, unless too many aborts wait already: then the driver ends both halves of the
+  /// stream itself, with [`H3Error::RequestRejected`].
   /// [`Provided::Failed`]: the connection has failed, now or before.
   pub fn provide_stream(&mut self, role: StreamRole, id: StreamId) -> Provided {
     // A `Failed` connection is terminal: registering a new stream id on it serves
@@ -4890,8 +4892,9 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     // Only a server's GOAWAY carries a stream ID (a client's carries a push ID), so a
     // client's own GOAWAY rejects none of its requests. This runs after the live
     // re-provide above, so a request accepted before the GOAWAY is never rejected by it.
-    if self.rejected_by_goaway(id) {
-      self.reject_after_goaway(id);
+    // One for which there is no place goes the same way.
+    if self.rejected_by_goaway(id) || !self.streams.has_room() {
+      self.turn_away(id);
       return Provided::Rejected;
     }
     self.register_request_stream(id);
@@ -5124,25 +5127,30 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
         .is_some_and(|limit| id.get() >= limit)
   }
 
-  /// Rejects the new request stream `id`, which arrived at or above this server's
-  /// GOAWAY identifier (RFC 9114 §5.2), with `H3_REQUEST_REJECTED`: the request was not
-  /// processed, which is what that code says (RFC 9114 §4.1.1), so the client may retry
-  /// it on another connection. Both directions are aborted — `RESET_STREAM`, then
+  /// Turns away the new request stream `id`: it arrived at or above this server's GOAWAY
+  /// identifier (RFC 9114 §5.2), or there is no place for it
+  /// ([`Limits::with_max_streams`]). `H3_REQUEST_REJECTED` says that the request was not
+  /// processed (RFC 9114 §4.1.1), so the client may send it again elsewhere. Only a server
+  /// may use that code, so a client gives up a stream of its own with
+  /// `H3_REQUEST_CANCELLED`. Both directions are aborted — `RESET_STREAM`, then
   /// `STOP_SENDING` so a request still sending its body stops — as RFC 9114 §4.1.1
   /// recommends for a cancelled request.
   ///
   /// The id is never registered, so it needs no per-stream state: its late bytes and
-  /// close are absorbed as a store-absent request id. The explicit abort is best effort:
-  /// RFC 9114 §5.2 asks for it with a SHOULD, "in order
-  /// to clean up transport state", and the GOAWAY has already told the peer that this
-  /// stream will not be processed. So a reset channel full of other aborts skips it
-  /// rather than failing a graceful shutdown with `H3_EXCESSIVE_LOAD` when a burst of
-  /// requests was in flight, and a required reset may later take its place.
-  fn reject_after_goaway(&mut self, id: StreamId) {
+  /// close are absorbed as a store-absent request id. The explicit abort is best effort: a
+  /// reset channel full of other aborts skips it, and a required reset may later take its
+  /// place, so that no number of such streams can fail the connection with
+  /// `H3_EXCESSIVE_LOAD`. The driver knows of each ([`Provided::Rejected`]) and ends what
+  /// the core does not. Behind a GOAWAY the peer knows of it too, and RFC 9114 §5.2 asks
+  /// for the abort with a SHOULD, "in order to clean up transport state".
+  fn turn_away(&mut self, id: StreamId) {
     if !self.phase.is_failed() {
-      let _ = self
-        .pending_resets
-        .record_rejection(id, H3Error::RequestRejected.code());
+      let code = if Ro::IS_CLIENT {
+        H3Error::RequestCancelled
+      } else {
+        H3Error::RequestRejected
+      };
+      let _ = self.pending_resets.record_rejection(id, code.code());
       self.qpack_cancel_inbound_stream(id);
     }
   }
@@ -5156,7 +5164,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// connection `phase` is unchanged (it stays `Open` / `Handshaking` / `Closing`) and
   /// no [`Event::ConnError`] is enqueued — unless the reset channel is full. It has
   /// [`Limits::with_max_aborts`] places for required aborts that
-  /// [`poll_transmit`](Self::poll_transmit) has not yet sent (a best-effort GOAWAY rejection
+  /// [`poll_transmit`](Self::poll_transmit) has not yet sent (a best-effort one
   /// gives up its place to one), and one more fails the connection with
   /// [`H3Error::ExcessiveLoad`] rather than drop the abort.
   ///
@@ -7854,7 +7862,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     let data_or_goaway_ready =
       goaway_elig || cancel_elig || qpack_enc_elig || qpack_dec_elig || ring_elig;
     // Stream-abort signals (required resets and peer cancellations first, then
-    // best-effort GOAWAY rejections) take priority over GOAWAY and byte-ring traffic in
+    // best-effort ones) take priority over GOAWAY and byte-ring traffic in
     // bounded bursts (`RESET_SIGNAL_BURST`) while either has work ready so sustained
     // resets cannot starve GOAWAY or writable streams. Required channels are strictly
     // FIFO internally and alternate 1:1 via `prefer_peer_cancel`.
@@ -8800,10 +8808,13 @@ impl Connection<Client, General> {
   ///      leading HEADERS are already enqueued and its send half-FSM is past `Idle`, so
   ///      opening it again would write a SECOND leading field section onto the same
   ///      QUIC stream (an invalid `HEADERS HEADERS DATA` sequence, RFC 9114 §4.1).
-  /// 5. [`Error::WouldBlock`] — the transmit ring is momentarily full: drain it with
+  /// 5. [`Error::TooManyStreams`] — as many requests are open as
+  ///    [`Limits::with_max_streams`] allows. `headers` has not been looked at; try again
+  ///    when one of them is over.
+  /// 6. [`Error::WouldBlock`] — the transmit ring is momentarily full: drain it with
   ///    [`poll_transmit`](Connection::poll_transmit) and retry. Nothing is registered,
   ///    so the retry is a clean re-open.
-  /// 6. [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
+  /// 7. [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
   ///    exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), or the
   ///    encoded section does not fit a transmit slot, which applies even when the peer
   ///    advertised no limit. At the same point a malformed request section is refused
@@ -8811,7 +8822,7 @@ impl Connection<Client, General> {
   ///    `headers` supplier itself is returned unchanged. The HEADERS are encoded and
   ///    validated BEFORE the stream is registered, so any of these failures leaves no
   ///    entry.
-  /// 7. For an Extended CONNECT request, [`Error::WouldBlock`] until the peer's SETTINGS
+  /// 8. For an Extended CONNECT request, [`Error::WouldBlock`] until the peer's SETTINGS
   ///    are here (pump more inbound bytes and retry), and
   ///    [`Error::ExtendedConnectUnsupported`] if they do not allow it.
   ///
@@ -8890,6 +8901,9 @@ impl Connection<Client, General> {
     // sequence (RFC 9114 §4.1). No transmit, no rollback, no state touched.
     if self.streams.get(id).is_some() {
       return Err(Error::Protocol(H3Error::StreamCreation));
+    }
+    if !self.streams.has_room() {
+      return Err(Error::TooManyStreams);
     }
     // Encode + validate the request HEADERS BEFORE registering the stream. An error (the
     // ring is full, the field section exceeds the peer's `MAX_FIELD_SECTION_SIZE`, or the

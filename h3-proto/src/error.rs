@@ -255,6 +255,10 @@ pub enum Error {
   /// connection. Not terminal, and not retriable on this connection.
   #[error("connection is going away (GOAWAY); open new requests on a new connection")]
   GoingAway,
+  /// This client has as many requests open as `Limits::with_max_streams` allows. Nothing
+  /// has changed; try again when one of them is over.
+  #[error("as many requests are open as the limits allow")]
+  TooManyStreams,
   /// HTTP datagrams (RFC 9297 / RFC 9221) are not negotiated for sending on this
   /// connection (the peer has not advertised both `SETTINGS_H3_DATAGRAM` enabled
   /// and a non-zero QUIC `max_datagram_frame_size`).

@@ -106,9 +106,8 @@ pub(crate) struct PendingReset {
   /// The peer's sending half still awaits a `STOP_SENDING` with this code, signalled
   /// after the reset.
   stop: Option<u64>,
-  /// A best-effort abort: a server's rejection of a request stream at or above its
-  /// GOAWAY, which the GOAWAY has already announced. A required abort that finds the
-  /// channel full takes its place.
+  /// A best-effort abort: a new request stream was turned away. A required abort that
+  /// finds the channel full takes its place.
   best_effort: bool,
   /// Whether store removal and transmit purge have already run for this entry. Deferred
   /// carrier resets start `false` and flip `true` on their single reconciliation pass,
@@ -120,9 +119,9 @@ pub(crate) struct PendingReset {
 /// channel, the SOLE source of `RESET_STREAM` and `STOP_SENDING`.
 ///
 /// It has a place for as many distinct streams as `Limits::with_max_aborts` says, and
-/// [`poll_transmit`] empties it, one signal per call. A best-effort GOAWAY rejection that
-/// finds it full is skipped, and a required abort that finds it full displaces one of
-/// those. Only a channel full of required aborts is pathological (a flood of distinct
+/// [`poll_transmit`] empties it, one signal per call. The best-effort abort of a stream that
+/// is turned away is skipped when it is full, and a required abort that finds it full
+/// displaces one of those. Only a channel full of required aborts is pathological (a flood of distinct
 /// streams reset without a single intervening `poll_transmit`): then the connection fails
 /// closed ([`H3Error::ExcessiveLoad`]) rather than silently dropping a reset.
 ///
@@ -134,8 +133,9 @@ pub(crate) struct PendingReset {
 /// stranded behind a held front transmit. Three sources feed it: the lending `Frames`
 /// carrier records a stream-scoped error it cannot reset in place, `reset_stream`,
 /// `stop_receiving` and the stream-scoped errors that the connection finds by itself
-/// record theirs, and a server that sent GOAWAY records a best-effort rejection — `RESET_STREAM` then
-/// `STOP_SENDING` — for each request stream at or above its identifier.
+/// record theirs, and a best-effort one — `RESET_STREAM` then `STOP_SENDING` — comes for
+/// each new request stream that is turned away: behind our GOAWAY, or beyond the bound for
+/// streams.
 ///
 /// Recording is DEDUPED by stream id ([`record`](Self::record)): at most one entry per
 /// stream, the FIRST code wins (exactly-once per RFC 9114 §4.1.2). Only the two halves
@@ -194,7 +194,7 @@ impl PendingResets {
   /// returning `true` if `id` is already recorded. Marked unreconciled so the next
   /// `&mut self` entry frees the stream slot and purges its transmits once (and suppresses
   /// `STOP_SENDING` if the peer's sending half has already ended via FIN or RESET). A
-  /// full channel gives up a best-effort GOAWAY rejection to make room. Returns `false`
+  /// full channel gives up a best-effort abort to make room. Returns `false`
   /// only when the channel is full of distinct required aborts.
   pub(crate) fn record(&mut self, id: StreamId, code: u64) -> bool {
     self.insert(PendingReset {
@@ -208,7 +208,7 @@ impl PendingResets {
 
   /// Records a REQUIRED abort whose store removal and transmit purge have already
   /// run synchronously (`reset_stream`). DEDUPED by id (FIRST code wins); displaces a
-  /// best-effort GOAWAY rejection when full.
+  /// best-effort abort when full.
   ///
   /// If the `STOP_SENDING` of a live stream (`stop_receiving`) still waits, the reset
   /// joins it in its place, and both go out, each with its own code. The caller knows
@@ -254,7 +254,7 @@ impl PendingResets {
     })
   }
 
-  /// Records a server's best-effort rejection of request stream `id` after its GOAWAY:
+  /// Records the best-effort abort of request stream `id`, which is turned away:
   /// `RESET_STREAM` then `STOP_SENDING`, both with `code`, so both directions of the
   /// unprocessed request are aborted (RFC 9114 §4.1.1). DEDUPED by id like
   /// [`record`](Self::record). Returns `false`, recording nothing, when the channel is
@@ -290,13 +290,13 @@ impl PendingResets {
   }
 
   /// The next REQUIRED abort signal (`RESET_STREAM`) to emit, or `None` if none is
-  /// queued. Required aborts always preempt best-effort GOAWAY rejections and byte
+  /// queued. Required aborts always preempt best-effort ones and byte
   /// transmits.
   pub(crate) fn pop_required(&mut self) -> Option<StreamKind> {
     self.pop_matching(false)
   }
 
-  /// The next best-effort GOAWAY rejection signal to emit (`RESET_STREAM`, then
+  /// The next best-effort signal to emit (`RESET_STREAM`, then
   /// `STOP_SENDING` on the next call), or `None` if none is queued.
   pub(crate) fn pop_best_effort(&mut self) -> Option<StreamKind> {
     self.pop_matching(true)

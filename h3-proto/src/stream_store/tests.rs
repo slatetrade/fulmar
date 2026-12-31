@@ -29,7 +29,7 @@ fn an_id_that_is_stored_keeps_its_slot() {
   store.insert(a, 10);
   store.insert(b, 20);
   let (slot, _) = store.get_mut_indexed(a).unwrap();
-  store.insert(a, 99);
+  assert_eq!(store.insert(a, 99), Some(10));
   assert_eq!(store.len(), 2);
   assert_eq!(store.get_at_mut(slot).copied(), Some(99));
   assert_eq!(store.get(b), Some(&20));

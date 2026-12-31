@@ -19,13 +19,14 @@ pub struct Limits {
   qpack_table: usize,
   qpack_blocked: u64,
   qpack_encoder: usize,
+  max_streams: u32,
   max_events: usize,
   max_aborts: usize,
 }
 
 impl Limits {
-  /// Field sections of up to 65,536 octets and 512 lines, no dynamic table, 8 events and
-  /// 4 aborts.
+  /// Field sections of up to 65,536 octets and 512 lines, no dynamic table, 100 streams,
+  /// 8 events and 4 aborts.
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -33,6 +34,7 @@ impl Limits {
       qpack_table: 0,
       qpack_blocked: 0,
       qpack_encoder: 0,
+      max_streams: 100,
       max_events: 8,
       max_aborts: 4,
     }
@@ -73,6 +75,25 @@ impl Limits {
       blocked
     };
     self.qpack_encoder = between(encoder, 0, MAX_DYNAMIC_TABLE_CAPACITY);
+    self
+  }
+
+  /// How many requests may be open at once, at least one: those of the peer on a server,
+  /// and our own on a client.
+  ///
+  /// **The transport must not allow the peer more than this.** HTTP/3 has no setting that
+  /// tells it; QUIC does, with the number of bidirectional streams that the peer may have
+  /// open (`MAX_STREAMS`). One that comes all the same is turned away with
+  /// `H3_REQUEST_REJECTED` ([`Provided::Rejected`](crate::event::Provided::Rejected)). A
+  /// client that opens one more of its own gets
+  /// [`Error::TooManyStreams`](crate::Error::TooManyStreams).
+  ///
+  /// A request counts until both halves of its stream are over, and an abort that waits for
+  /// [`poll_transmit`](crate::Connection::poll_transmit) since the peer gave the request up
+  /// counts too.
+  #[inline]
+  pub const fn with_max_streams(mut self, streams: u32) -> Self {
+    self.max_streams = if streams == 0 { 1 } else { streams };
     self
   }
 
@@ -125,6 +146,12 @@ impl Limits {
   #[inline]
   pub const fn qpack_encoder(&self) -> usize {
     self.qpack_encoder
+  }
+
+  /// How many requests may be open at once.
+  #[inline]
+  pub const fn max_streams(&self) -> u32 {
+    self.max_streams
   }
 
   /// How many events may wait.
