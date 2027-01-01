@@ -159,16 +159,23 @@ struct WriterGuard<S: Sharing> {
   hub: S::Ref<Hub<Server, S>>,
   key: StreamKey,
   clean: bool,
+  released: bool,
+}
+
+impl<S: Sharing> WriterGuard<S> {
+  fn release(&mut self, clean: bool) {
+    if !self.released {
+      self.released = true;
+      self.clean = clean;
+      let how = if clean { HowRead::Whole } else { HowRead::Cut };
+      let _ = tell(&self.hub, Command::WriterReleased(self.key, how));
+    }
+  }
 }
 
 impl<S: Sharing> Drop for WriterGuard<S> {
   fn drop(&mut self) {
-    let how = if self.clean {
-      HowRead::Whole
-    } else {
-      HowRead::Cut
-    };
-    let _ = tell(&self.hub, Command::WriterReleased(self.key, how));
+    self.release(self.clean);
   }
 }
 
@@ -735,6 +742,7 @@ impl<S: Sharing> Future for RespondFuture<S> {
             hub,
             key,
             clean: false,
+            released: false,
           };
           match pump.as_mut().poll(cx) {
             Poll::Ready(res) => {
@@ -822,6 +830,7 @@ impl<S: Sharing> Future for StartFuture<S> {
         hub,
         key,
         clean: false,
+        released: false,
       },
     }))
   }
@@ -887,6 +896,14 @@ impl<S: Sharing> ServerBodyWriter<S> {
     .await;
   }
 
+  fn release_now(&mut self, clean: bool) {
+    if let Some(reply) = self.watch.take() {
+      let _ = reply.give_up();
+    }
+    self.peer_gone = true;
+    self.guard.release(clean);
+  }
+
   fn fail_length(&mut self) -> Error {
     let err = invalid_err();
     if let Some(sender) = self.sender.take() {
@@ -894,7 +911,7 @@ impl<S: Sharing> ServerBodyWriter<S> {
       // the owner's `feed` to reset the stream with `Code::INTERNAL_ERROR`.
       sender.fail(err.clone());
     }
-    self.guard.clean = true;
+    self.release_now(true);
     err
   }
 
@@ -917,6 +934,7 @@ impl<S: Sharing> ServerBodyWriter<S> {
     let sender = self.sender.as_mut().ok_or_else(closed_err)?;
     if sender.send(data).await.is_err() {
       let _ = self.sender.take();
+      self.release_now(false);
       return Err(closed_err());
     }
     if let Some(next) = next {
@@ -937,12 +955,13 @@ impl<S: Sharing> ServerBodyWriter<S> {
     let sender = self.sender.as_mut().ok_or_else(closed_err)?;
     if sender.send(Bytes::new()).await.is_err() {
       let _ = self.sender.take();
+      self.release_now(false);
       return Err(closed_err());
     }
     if let Some(sender) = self.sender.take() {
       sender.finish(trailers.cloned());
     }
-    self.guard.clean = true;
+    self.release_now(true);
     Ok(())
   }
 }

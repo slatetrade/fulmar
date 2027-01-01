@@ -1050,7 +1050,11 @@ pub(crate) fn writer_released<S: Sharing, E: ServerEngine>(
     return;
   };
   port.role.ours = false;
-  port.role.watch = None;
+  if let Some(reply) = port.role.watch.take()
+    && let Some(w) = reply.put(())
+  {
+    wake.push(w);
+  }
   let (send_ended, failed) = (port.role.send_ended, port.role.failed);
   if send_ended {
     ports.drop_receiver(key);

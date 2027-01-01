@@ -3466,7 +3466,7 @@ where
       }
       Command::Watch(key, reply) => {
         let fire = match self.ports.as_mut().and_then(|p| p.get_mut(key)) {
-          Some(port) if !port.role.failed => {
+          Some(port) if !port.role.failed && port.role.ours => {
             port.role.watch = Some(reply);
             None
           }
