@@ -504,7 +504,7 @@ impl<P: Protocol> Inner<P> {
       return Arc::clone(slot);
     }
     let id = origins.next_slot_id;
-    origins.next_slot_id += 1;
+    origins.next_slot_id = origins.next_slot_id.wrapping_add(1);
     let slot = Slot::new(
       id,
       self.limits,
