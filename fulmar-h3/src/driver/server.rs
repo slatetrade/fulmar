@@ -5,6 +5,7 @@ use crate::{
   ServerOptions,
   driver::{
     body::pump_source_to_sender,
+    datagrams::TunnelDatagrams,
     owner::{Command, Hub, Owner, PollMode},
     served::{Next, RespondBody, RespondCmd, ServerHubExtra, ServerState, Shards, UpgradeCmd},
     socket::MAX_SERVER_SHARDS,
@@ -381,6 +382,7 @@ pub(crate) struct ServerResponder<S: Sharing> {
   is_connect: bool,
   is_head: bool,
   tunnel_inbound: Option<S::Ref<InboundCell<S>>>,
+  tunnel_datagrams: Option<S::Ref<TunnelDatagrams<S>>>,
   #[cfg(feature = "websocket")]
   connect_head: Option<Box<RequestHead>>,
 }
@@ -405,6 +407,7 @@ impl<S: Sharing> ServerResponder<S> {
       is_connect,
       is_head,
       tunnel_inbound: None,
+      tunnel_datagrams: None,
       #[cfg(feature = "websocket")]
       connect_head: None,
     }
@@ -415,6 +418,7 @@ impl<S: Sharing> ServerResponder<S> {
     key: StreamKey,
     max_interim: u32,
     inbound: S::Ref<InboundCell<S>>,
+    datagrams: Option<S::Ref<TunnelDatagrams<S>>>,
     #[cfg(feature = "websocket")] connect_head: Option<Box<RequestHead>>,
   ) -> Self {
     Self {
@@ -429,6 +433,7 @@ impl<S: Sharing> ServerResponder<S> {
       is_connect: true,
       is_head: false,
       tunnel_inbound: Some(inbound),
+      tunnel_datagrams: datagrams,
       #[cfg(feature = "websocket")]
       connect_head,
     }
@@ -466,6 +471,7 @@ impl<S: Sharing> ServerResponder<S> {
       self.answered = true;
       return Err(Box::new((closed_err(), None)));
     };
+    let datagrams = self.tunnel_datagrams.take();
     let (head, (), _info) = response.into_parts();
     let out = OutboundCell::<S>::new();
     self.answered = true;
@@ -476,6 +482,7 @@ impl<S: Sharing> ServerResponder<S> {
       key: self.key,
       head,
       out: out.clone(),
+      datagrams: datagrams.clone(),
     }));
     if tell(&self.hub, cmd).is_err() {
       return Err(Box::new((closed_err(), None)));
@@ -485,6 +492,7 @@ impl<S: Sharing> ServerResponder<S> {
       self.key,
       inbound,
       out,
+      datagrams,
     ))
   }
 
@@ -1125,6 +1133,11 @@ impl<U: Udp> Driver<U> {
           if let Some(w) = up.out.fail() {
             wake.push(w);
           }
+          if let Some(dg) = up.datagrams
+            && let (_, _, Some(w)) = dg.end_both()
+          {
+            wake.push(w);
+          }
         }
         _ => {}
       }
@@ -1180,7 +1193,8 @@ impl<U: Udp> Driver<U> {
       config.timeouts().body(),
       config.limits().body_buffer(),
       usize::try_from(config.limits().stream_window()).unwrap_or(usize::MAX),
-    );
+    )
+    .with_datagram_buffer(config.limits().datagram_buffer());
     self.state = DriverState::Running(Box::new(Owner::new_server(engine, io, hub, state)));
     true
   }

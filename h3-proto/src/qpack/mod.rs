@@ -54,10 +54,82 @@ pub(crate) fn is_sensitive_header(name: &str) -> bool {
   )
 }
 
-/// Owned `(name, value, never_index)` field used internally by the QPACK dynamic
-/// codec. Field values are raw bytes so RFC 9110 §5.5 `obs-text`
-/// (`0x80..=0xFF`) is preserved verbatim.
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+/// Compact validation metadata carried on decoded field lines so HTTP/3
+/// message validation can skip redundant byte scans on pre-validated
+/// static-table and dynamic-table entries.
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(crate) struct FieldTag(u8);
+
+impl FieldTag {
+  /// Unchecked or special field (pseudo-header, `host`, `content-length`,
+  /// `te`, forbidden connection-specific header, or invalid syntax):
+  /// validator runs the full check path.
+  pub(crate) const UNKNOWN: Self = Self(0);
+  /// Name is a valid lowercase RFC 9110 token, not a pseudo-header, not a
+  /// connection-specific header, not `te`, not `host`, and not
+  /// `content-length`.
+  const NAME_VALID_REGULAR: u8 = 0x01;
+  /// Value has no leading/trailing SP/HTAB and passes
+  /// `http_semantics::grammar::validate_field_value`.
+  const VALUE_VALID: u8 = 0x02;
+  /// Name is `content-type` (forbidden on Capsule Protocol messages per
+  /// RFC 9297 §3.2, otherwise a valid regular header name).
+  const FORBIDDEN_CAPSULE: u8 = 0x04;
+
+  /// Plain regular field name already validated; value still needs checking.
+  #[cfg(any(test, feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) const PLAIN_VALID_NAME: Self = Self(Self::NAME_VALID_REGULAR);
+  /// Plain regular field name and value both already validated.
+  pub(crate) const PLAIN_VALID_PAIR: Self = Self(Self::NAME_VALID_REGULAR | Self::VALUE_VALID);
+  /// `content-type` name already validated; value still needs checking.
+  #[cfg(any(test, feature = "std", feature = "alloc", feature = "no-atomic"))]
+  pub(crate) const CAPSULE_VALID_NAME: Self =
+    Self(Self::NAME_VALID_REGULAR | Self::FORBIDDEN_CAPSULE);
+  /// `content-type` name and value both already validated.
+  pub(crate) const CAPSULE_VALID_PAIR: Self =
+    Self(Self::NAME_VALID_REGULAR | Self::VALUE_VALID | Self::FORBIDDEN_CAPSULE);
+
+  /// Clears [`Self::VALUE_VALID`], keeping only name-level validation facts.
+  #[inline]
+  pub(crate) const fn name_only(self) -> Self {
+    Self(self.0 & !Self::VALUE_VALID)
+  }
+
+  /// Sets [`Self::VALUE_VALID`] when `self` already certifies the name.
+  #[cfg(any(test, feature = "std", feature = "alloc", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn with_valid_value(self) -> Self {
+    if self.has_valid_regular_name() {
+      Self(self.0 | Self::VALUE_VALID)
+    } else {
+      self
+    }
+  }
+
+  /// Whether the field name is certified valid, lowercase, non-pseudo, and not
+  /// connection-specific, `te`, `host`, or `content-length`.
+  #[inline]
+  pub(crate) const fn has_valid_regular_name(self) -> bool {
+    (self.0 & Self::NAME_VALID_REGULAR) != 0
+  }
+
+  /// Whether the field value is certified free of CTLs and leading/trailing OWS.
+  #[inline]
+  pub(crate) const fn has_valid_value(self) -> bool {
+    (self.0 & Self::VALUE_VALID) != 0
+  }
+
+  /// Whether the field name is `content-type` (forbidden on Capsule Protocol).
+  #[inline]
+  pub(crate) const fn is_forbidden_capsule(self) -> bool {
+    (self.0 & Self::FORBIDDEN_CAPSULE) != 0
+  }
+}
+
+/// Owned `(name, value, never_index)` field used by QPACK dynamic-table tests.
+/// Field values are raw bytes so RFC 9110 §5.5 `obs-text` (`0x80..=0xFF`) is
+/// preserved verbatim.
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct OwnedHeaderField {
   pub(crate) name: std::string::String,
@@ -65,7 +137,7 @@ pub(crate) struct OwnedHeaderField {
   pub(crate) never_index: bool,
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 impl core::fmt::Debug for OwnedHeaderField {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("OwnedHeaderField")
@@ -76,7 +148,7 @@ impl core::fmt::Debug for OwnedHeaderField {
   }
 }
 
-#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
 impl OwnedHeaderField {
   #[inline]
   pub(crate) fn new(name: &str, value: &[u8], never_index: bool) -> Self {
@@ -102,11 +174,13 @@ pub use decode::{FieldLines, Pair, decode_field_section_into};
 pub use dynamic::MAX_QPACK_BLOCKED_STREAMS;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) use dynamic::{
-  DynamicDecodeError, DynamicPrefix, DynamicQpack, MAX_SENT_FIELD_SECTION_BYTES, QpackDecoder,
-  QpackEncoder, collect_headers_with_limit,
+  DecodedSection, DynamicDecodeError, DynamicPrefix, DynamicQpack, EMPTY_DECODED,
+  MAX_SENT_FIELD_SECTION_BYTES, QpackDecoder, QpackEncoder,
 };
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
-pub(crate) use dynamic::{decode_field_section_dynamic, parse_dynamic_prefix};
+pub(crate) use dynamic::{
+  collect_headers_with_limit, decode_field_section_dynamic, parse_dynamic_prefix,
+};
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 pub(crate) use dynamic_table::DynamicTable;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

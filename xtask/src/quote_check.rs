@@ -504,7 +504,7 @@ pub const DEFAULT_DIR: &str = ".rfc-cache";
 /// fetched here for quotations of its rules.
 const FETCHED: &[u32] = &[
   822, 1950, 1951, 1952, 2045, 2046, 2183, 3986, 4647, 5322, 6454, 6455, 7578, 7692, 7838, 8187,
-  8259, 8441, 9110, 9111, 9112, 9113, 9114, 9220,
+  8259, 8441, 9110, 9111, 9112, 9113, 9114, 9220, 9298,
 ];
 
 /// The untriaged backlog, per file, as it stands — and the whole of what makes

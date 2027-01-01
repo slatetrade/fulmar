@@ -5,6 +5,7 @@
 
 mod class;
 mod config;
+mod datagrams;
 mod facts;
 mod h3;
 mod headers;
@@ -16,11 +17,13 @@ mod stream;
 mod types;
 
 pub use config::{ClientConfig, ServerConfig};
+#[cfg(feature = "net")]
+pub(crate) use datagrams::{ENTRY_OVERHEAD, MaySend, is_datagram_protocol};
 pub use h3_proto::{Client, Role, Server};
 pub use types::{
-  BodyRead, BodyRule, Code, ConnId, ConnView, Ecn, Event, InboundRequest, InboundResponse,
-  InvalidHead, OpenRefused, RecvMeta, RequestSettings, SendRefused, ShardId, Stage, Stats,
-  StreamFailure, StreamKey, Transmit, Unreachable,
+  BodyRead, BodyRule, Code, ConnId, ConnView, DatagramError, Ecn, Event, InboundRequest,
+  InboundResponse, InvalidHead, OpenRefused, RecvMeta, RequestSettings, SendRefused, ShardId,
+  Stage, Stats, StreamFailure, StreamKey, Transmit, Unreachable,
 };
 
 use crate::{
@@ -31,7 +34,10 @@ use crate::{
     h3::{BodySink, Scratch},
     keys::{CidKey, ResetKey, Secret},
     prng::{Prng, SeededClientCidGen, ServerCidGen, derive_seed},
-    stream::{Core, CriticalOut, EV_HEAD, GoAwayStep, RxState, SchedLists, StreamSlab, WaitQueue},
+    stream::{
+      Core, CriticalOut, EV_DATAGRAM, EV_HEAD, GoAwayStep, RxState, SchedLists, StreamSlab,
+      WaitQueue,
+    },
   },
   quic::{
     ConnectError, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Endpoint,
@@ -158,6 +164,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) quic: Connection,
   pub(crate) handle: ConnectionHandle,
   pub(crate) core: Core,
+  pub(crate) datagrams: Option<Box<datagrams::ConnDatagrams>>,
   pub(crate) core_started: bool,
   pub(crate) stage: Stage,
   pub(crate) in_handshakes: bool,
@@ -288,20 +295,21 @@ impl RoleState {
   }
 
   fn new_core(&self) -> Core {
+    let datagrams = self.limits().datagram_buffer() != 0;
     match self {
       Self::Client { config, .. } => {
         #[cfg(feature = "__interop")]
         if config.use_hq {
           return Core::new_hq_client();
         }
-        Core::new_client(config.h3_limits())
+        Core::new_client(config.h3_limits(), datagrams)
       }
       Self::Server { config, .. } => {
         #[cfg(feature = "__interop")]
         if config.use_hq {
           return Core::new_hq_server();
         }
-        Core::new_server(config.h3_limits(), config.extended_connect)
+        Core::new_server(config.h3_limits(), config.extended_connect, datagrams)
       }
     }
   }
@@ -980,15 +988,27 @@ impl Engine<Server> {
     let now = self.now;
     let timeouts = self.state.timeouts();
     let conn = self.conn_any_mut(key.conn)?;
-    let (head, expects_continue, is_end) = {
+    let (head, expects_continue, is_end, has_datagrams) = {
       let s = conn.streams.get_checked_mut(key.index, key.generation)?;
       let req = s.inbound_req.take()?;
       s.handed = true;
       let expects_continue = req.expects_continue();
       let is_end = s.rx == RxState::End && s.kept.is_empty();
-      (req.into_head(), expects_continue, is_end)
+      let has_datagrams = s.datagrams.as_deref().is_some_and(|d| !d.in_q.is_empty());
+      (req.into_head(), expects_continue, is_end, has_datagrams)
     };
+    let mut push_told = false;
+    if has_datagrams {
+      conn.mark_stream(key.index, EV_DATAGRAM);
+      if conn.has_told_events() && !conn.on_told_conn {
+        conn.on_told_conn = true;
+        push_told = true;
+      }
+    }
     conn.look(key.index, now, timeouts);
+    if push_told {
+      self.told_conns.push_back(key.conn);
+    }
     self.rearm(key.conn);
     Some(InboundRequest::new(head, expects_continue, is_end))
   }
@@ -1206,7 +1226,7 @@ impl<Ro: Role> Engine<Ro> {
               for slot in waiting {
                 conn.fail_waiting_end(slot, End::Transport, None, &mut sc);
               }
-              conn.reclaim_freed();
+              conn.reclaim_freed(sc.stats);
             }
             conn.doubt = Some(Doubt {
               twice: true,
@@ -1301,14 +1321,31 @@ impl<Ro: Role> Engine<Ro> {
           continue;
         };
         wall(isolate, || {
+          let before = conn.ask_streams();
           #[cfg(test)]
           conn.maybe_panic(PanicAt::PollTransmit);
-          conn.quic.poll_transmit(now, max_segments, out)
+          let most = conn.batch_limit(max_segments);
+          let qt = conn.quic.poll_transmit(now, most, out);
+          (before, qt)
         })
       };
       match polled {
-        Ok(Some(qt)) => {
-          if let Some(conn) = self.get_mut(id) {
+        Ok((before, Some(qt))) => {
+          let (datagrams, last) = match qt.segment_size.and_then(|s| NonZeroU64::new(s as u64)) {
+            Some(seg) => {
+              let n = (qt.size as u64).div_ceil(seg.get());
+              let seg_usize = qt.segment_size.unwrap_or(qt.size);
+              let last = qt.size.saturating_sub(
+                usize::try_from(n.saturating_sub(1))
+                  .unwrap_or(0)
+                  .saturating_mul(seg_usize),
+              );
+              (n, last)
+            }
+            None => (1, qt.size),
+          };
+          let mut need_touch = false;
+          if let Some(conn) = conn_mut(&mut self.conns, id) {
             if qt.destination == conn.quic.remote_address() {
               conn.moved = false;
             }
@@ -1319,19 +1356,19 @@ impl<Ro: Role> Engine<Ro> {
                 d.more = true;
               }
             }
+            need_touch = conn.after_sending(before, datagrams, last, &mut self.stats);
+          }
+          if need_touch {
+            self.touch(id);
           }
           self.send.push_back(id);
           self.rearm(id);
           self.answered = false;
-          let datagrams = match qt.segment_size.and_then(|s| NonZeroU64::new(s as u64)) {
-            Some(seg) => (qt.size as u64).div_ceil(seg.get()),
-            None => 1,
-          };
           self.stats.datagrams_out = self.stats.datagrams_out.saturating_add(datagrams);
           self.stats.bytes_out = self.stats.bytes_out.saturating_add(qt.size as u64);
           return Some(Transmit::from_quic(qt));
         }
-        Ok(None) => {
+        Ok((_, None)) => {
           if let Some(conn) = self.get_mut(id) {
             conn.on_send = false;
           }
@@ -1599,6 +1636,105 @@ impl<Ro: Role> Engine<Ro> {
         conn.send(key.index, chunk, sc)
       })
       .unwrap_or(Err(SendRefused::Gone))
+  }
+
+  /// Enqueues an outbound HTTP datagram payload on `key` without ever waiting.
+  ///
+  /// `Ok(())` means the datagram will go out or give way to a newer one if the per-stream queue
+  /// fills. A payload counts with its length, and a slice keeps its whole buffer until it is sent.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`DatagramError::Unsupported`] if datagrams are disabled locally, not supported by
+  /// the peer, or not allowed on this stream; [`DatagramError::Closed`] if the connection or send
+  /// half has ended (or a server has not sent its final head yet); or [`DatagramError::TooLarge`]
+  /// if `payload` exceeds [`max_datagram`](Self::max_datagram).
+  pub fn send_datagram(
+    &mut self,
+    now: Instant,
+    key: StreamKey,
+    payload: Bytes,
+  ) -> Result<(), DatagramError> {
+    self.now = now;
+    self
+      .with_conn_wall(key.conn, "send_datagram", true, |conn, sc| {
+        if conn
+          .streams
+          .get_checked(key.index, key.generation)
+          .is_none()
+        {
+          return Err(DatagramError::Closed);
+        }
+        conn.send_datagram(key.index, payload, sc)
+      })
+      .unwrap_or(Err(DatagramError::Closed))
+  }
+
+  /// Takes the next inbound HTTP datagram queued on `key`. May be called at any time, including
+  /// without waiting for [`Event::Datagram`].
+  pub fn take_datagram(&mut self, key: StreamKey) -> Option<Bytes> {
+    let conn = self.conn_any_mut(key.conn)?;
+    conn.streams.get_checked(key.index, key.generation)?;
+    conn.take_datagram(key.index)
+  }
+
+  /// Returns how long an outbound HTTP datagram payload may be right now on `key`, or `None` if
+  /// this stream does not support datagrams, is closed, or negotiation is not yet complete.
+  pub fn max_datagram(&self, key: StreamKey) -> Option<usize> {
+    match self.may_send_inner(key) {
+      datagrams::MaySend::Max(n) => Some(n),
+      datagrams::MaySend::NotYet | datagrams::MaySend::Never | datagrams::MaySend::Closed => None,
+    }
+  }
+
+  fn may_send_inner(&self, key: StreamKey) -> datagrams::MaySend {
+    let Some(conn) = self.get(key.conn) else {
+      return datagrams::MaySend::Closed;
+    };
+    if conn
+      .streams
+      .get_checked(key.index, key.generation)
+      .is_none()
+    {
+      return datagrams::MaySend::Closed;
+    }
+    conn.may_send_datagram(key.index)
+  }
+
+  #[cfg(feature = "net")]
+  pub(crate) fn may_send(&self, key: StreamKey) -> MaySend {
+    self.may_send_inner(key)
+  }
+
+  /// Returns whether `key`'s connection has ended, its receiving half has ended (`End` or `Over`),
+  /// or the stream is gone.
+  #[cfg(feature = "net")]
+  pub(crate) fn datagrams_over(&self, key: StreamKey) -> bool {
+    let Some(conn) = self
+      .get(key.conn)
+      .or_else(|| self.leaving.get(&key.conn).map(Box::as_ref))
+    else {
+      return true;
+    };
+    if conn.has_ended() {
+      return true;
+    }
+    let Some(s) = conn.streams.get_checked(key.index, key.generation) else {
+      return true;
+    };
+    matches!(s.rx, RxState::End | RxState::Over)
+  }
+
+  #[cfg(feature = "net")]
+  pub(crate) fn note_datagrams_dropped_in(&mut self, count: u64) {
+    self.stats.http_datagrams_dropped_in =
+      self.stats.http_datagrams_dropped_in.saturating_add(count);
+  }
+
+  #[cfg(feature = "net")]
+  pub(crate) fn note_datagrams_dropped_out(&mut self, count: u64) {
+    self.stats.http_datagrams_dropped_out =
+      self.stats.http_datagrams_dropped_out.saturating_add(count);
   }
 
   /// Ends our outbound half of `key`, optionally sending trailing fields first.
@@ -2243,7 +2379,12 @@ impl<Ro: Role> Engine<Ro> {
     }
   }
 
-  fn insert(&mut self, handle: ConnectionHandle, quic: Connection, attempt: TlsAttempt) -> ConnId {
+  fn insert(
+    &mut self,
+    handle: ConnectionHandle,
+    mut quic: Connection,
+    attempt: TlsAttempt,
+  ) -> ConnId {
     let idx = handle.0;
     if idx >= self.conns.len() {
       let new_len = idx.saturating_add(1);
@@ -2262,11 +2403,16 @@ impl<Ro: Role> Engine<Ro> {
       .connect()
       .and_then(|d| self.now.checked_add(d));
     let core = self.state.new_core();
+    let datagrams = (self.state.limits().datagram_buffer() != 0).then(|| {
+      let empty_send_space = quic.datagrams().send_buffer_space();
+      Box::new(datagrams::ConnDatagrams::new(empty_send_space))
+    });
     let conn = Box::new(Conn {
       id,
       quic,
       handle,
       core,
+      datagrams,
       core_started: false,
       stage: Stage::Handshake,
       in_handshakes: true,
@@ -2581,6 +2727,10 @@ impl<Ro: Role> Engine<Ro> {
           let mut did = moved;
           // 3. Drain core events.
           did |= conn.core_events(&mut sc);
+          // 3.5. Synchronize datagram size/negotiation/counters, then read inbound datagrams.
+          // Datagrams are read behind the streams of the same turn.
+          conn.sync_datagrams(&mut sc);
+          did |= conn.read_datagrams(&mut sc);
           // 4. Closing ends writes for this round.
           if conn.stage != Stage::Closing {
             // 5. Critical streams, pre-opened IDs, queued client requests.
@@ -2590,10 +2740,11 @@ impl<Ro: Role> Engine<Ro> {
             // 6. Serve only if steps 1..5 did something or new bytes were queued.
             if did || conn.fresh {
               conn.fresh = false;
+              did |= conn.serve_datagrams(&mut sc);
               did |= conn.serve(&mut sc);
             }
           }
-          conn.reclaim_freed();
+          conn.reclaim_freed(sc.stats);
           did
         })
       };
@@ -2703,12 +2854,13 @@ impl<Ro: Role> Engine<Ro> {
     let Some(mut conn) = self.take_conn(id) else {
       return;
     };
+    conn.count_gone(true, &mut self.stats);
     if conn.in_handshakes {
       conn.in_handshakes = false;
       self.handshakes = self.handshakes.saturating_sub(1);
       self.stats.handshakes_failed = self.stats.handshakes_failed.saturating_add(1);
     }
-    conn.reclaim_freed();
+    conn.reclaim_freed(&mut self.stats);
 
     #[cfg(test)]
     let drop_streams = self.faults.gone_drop_streams;
@@ -2754,6 +2906,7 @@ impl<Ro: Role> Engine<Ro> {
     } else {
       return;
     };
+    conn.count_gone(true, &mut self.stats);
     self.subtract_conn_counts(&mut conn);
     self.retire_unaccepted(id, &conn);
     if conn.in_handshakes {
@@ -2967,6 +3120,17 @@ fn on_event_inner<Ro: Role>(
     }
     QuicEvent::Stream(stream_event) => {
       conn.handle_stream_event(stream_event, sc);
+    }
+    QuicEvent::DatagramReceived => {
+      if let Some(cdg) = conn.datagrams.as_deref_mut() {
+        cdg.arrived = true;
+      }
+    }
+    QuicEvent::DatagramsUnblocked => {
+      if let Some(cdg) = conn.datagrams.as_deref_mut() {
+        cdg.blocked = false;
+      }
+      conn.fresh = true;
     }
     _ => {}
   }

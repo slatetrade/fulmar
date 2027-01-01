@@ -404,7 +404,7 @@ Server Push is opt-in and available on `General` connections:
   never comes to the connection, and nothing is queued.
 - `CapsuleDecoder` parses RFC 9297 capsule streams incrementally from HTTP/3
   `DATA` chunks and yields `CapsuleItem::Capsule` or
-  `CapsuleItem::OversizedDatagram(len)` (oversized DATAGRAM capsules are skipped
+  `CapsuleItem::OversizedDatagram { length, context, .. }` (oversized DATAGRAM capsules are skipped
   without aborting the stream). `CapsuleItems` is `#[must_use]` — always drain
   it completely so buffered capsules are not discarded.
 - `connect_udp` and `connect_ip` provide URI/header validation, Context ID `0`

@@ -215,35 +215,90 @@ fn run(input: &[u8], sink: &mut impl Sink) -> Result<(), HuffmanError> {
   let end = (input.len() as u64).wrapping_mul(8);
   // The first bit that is not decoded yet.
   let mut at = 0u64;
-  loop {
-    // As long as there are eight octets from there on. A load has 57 bits at least that
-    // count. Three entries take up to 36 of them, and the fourth needs 12. It is the
-    // first one of the next round, and looked up before that has its load: the two run
-    // side by side.
-    let mut next = look_up(window(input, at));
-    while let Some(octets) = rest_at(input, at).first_chunk::<8>() {
-      let bits = (!u64::from_be_bytes(*octets)).wrapping_shl(at as u32 & 7);
-      let a = next;
-      let bits = bits.wrapping_shl(a);
-      let b = look_up(bits);
-      let bits = bits.wrapping_shl(b);
-      let c = look_up(bits);
-      next = look_up(bits.wrapping_shl(c));
-      let (taken, len) = totals(a.wrapping_add(b).wrapping_add(c));
-      if !sink.put(join(a, b, c), len) {
-        return Err(NO_ROOM);
+  if input.len() < 8 {
+    // All input bits fit in a single load; avoid the eight-byte loop setup.
+    let all = short(input);
+    let mut bits = all;
+    loop {
+      let mut a = look_up(bits);
+      while a != 0 {
+        bits = bits.wrapping_shl(a);
+        let b = look_up(bits);
+        bits = bits.wrapping_shl(b);
+        let c = look_up(bits);
+        bits = bits.wrapping_shl(c);
+        let (taken, len) = totals(a.wrapping_add(b).wrapping_add(c));
+        if !sink.put(join(a, b, c), len) {
+          return Err(NO_ROOM);
+        }
+        at = at.wrapping_add(taken);
+        if c == 0 || bits == 0 {
+          break;
+        }
+        a = look_up(bits);
       }
-      at = at.wrapping_add(taken);
-      if c == 0 {
-        // 21 bits are left at least, so this is not the padding.
-        at = long_codes(input, at, end, sink)?;
-        next = look_up(window(input, at));
+      match end.checked_sub(at) {
+        // The table has stopped at nine ones or more, those behind the end among them.
+        // So what is left are ones.
+        Some(0..=7) => return Ok(()),
+        Some(_) => {
+          at = long_codes(input, at, end, sink)?;
+          bits = all.wrapping_shl(at as u32);
+        }
+        // A code has begun with the last bits of the input, and ended behind them.
+        None => return Err(HuffmanError::Padding),
+      }
+    }
+  }
+  loop {
+    let mut prefetched = 0u32;
+    let mut has_prefetched = false;
+    if let Some(first_eight) = rest_at(input, at).first_chunk::<8>() {
+      // As long as there are eight octets from there on. A load has 57 bits at least that
+      // count. Three entries take up to 36 of them, and the fourth needs 12. It is the
+      // first one of the next round, and looked up before that has its load: the two run
+      // side by side.
+      let mut bits = (!u64::from_be_bytes(*first_eight)).wrapping_shl(at as u32 & 7);
+      let mut next = look_up(bits);
+      loop {
+        let a = next;
+        bits = bits.wrapping_shl(a);
+        let b = look_up(bits);
+        bits = bits.wrapping_shl(b);
+        let c = look_up(bits);
+        next = look_up(bits.wrapping_shl(c));
+        let (taken, len) = totals(a.wrapping_add(b).wrapping_add(c));
+        if !sink.put(join(a, b, c), len) {
+          return Err(NO_ROOM);
+        }
+        at = at.wrapping_add(taken);
+        if c == 0 {
+          // 21 bits are left at least, so this is not the padding.
+          at = long_codes(input, at, end, sink)?;
+          if let Some(octets) = rest_at(input, at).first_chunk::<8>() {
+            bits = (!u64::from_be_bytes(*octets)).wrapping_shl(at as u32 & 7);
+            next = look_up(bits);
+            continue;
+          }
+          break;
+        }
+        if let Some(octets) = rest_at(input, at).first_chunk::<8>() {
+          bits = (!u64::from_be_bytes(*octets)).wrapping_shl(at as u32 & 7);
+        } else {
+          prefetched = next;
+          has_prefetched = true;
+          break;
+        }
       }
     }
     // The rest is all in one load.
-    let mut bits = window(input, at);
-    loop {
-      let a = look_up(bits);
+    let mut bits = window_tail(input, at);
+    let mut a = if has_prefetched {
+      prefetched
+    } else {
+      look_up(bits)
+    };
+    while a != 0 {
       bits = bits.wrapping_shl(a);
       let b = look_up(bits);
       bits = bits.wrapping_shl(b);
@@ -254,9 +309,10 @@ fn run(input: &[u8], sink: &mut impl Sink) -> Result<(), HuffmanError> {
         return Err(NO_ROOM);
       }
       at = at.wrapping_add(taken);
-      if c == 0 {
+      if c == 0 || bits == 0 {
         break;
       }
+      a = look_up(bits);
     }
     match end.checked_sub(at) {
       // The table has stopped at nine ones or more, those behind the end among them.
@@ -344,17 +400,39 @@ fn window(input: &[u8], at: u64) -> u64 {
   bits.wrapping_shl(at as u32 & 7)
 }
 
+/// The remaining tail bits from `at` on when `input.len() >= 8` and fewer than
+/// eight octets remain from `at`, inverted, with zeros behind them.
+#[inline(always)]
+fn window_tail(input: &[u8], at: u64) -> u64 {
+  let rest = rest_at(input, at);
+  let bits = if let Some(octets) = input.last_chunk::<8>() {
+    let front = u64::BITS.wrapping_sub((rest.len() as u32).wrapping_mul(8));
+    (!u64::from_be_bytes(*octets))
+      .checked_shl(front)
+      .unwrap_or(0)
+  } else {
+    0
+  };
+  bits.wrapping_shl(at as u32 & 7)
+}
+
 /// Up to seven octets, inverted, the first one highest, and zeros behind them.
 #[inline(always)]
 fn short(octets: &[u8]) -> u64 {
-  if let (Some(first), Some(last)) = (octets.first_chunk::<4>(), octets.last_chunk::<4>()) {
-    // Four from each end. Those in the middle are the same twice.
-    let [first, last] = [first, last].map(|four| u64::from(!u32::from_be_bytes(*four)));
-    let behind = u64::BITS.wrapping_sub((octets.len() as u32).wrapping_mul(8));
-    first.wrapping_shl(32) | last.wrapping_shl(behind)
-  } else {
-    octets.iter().rev().fold(0, |bits: u64, &octet| {
-      bits.wrapping_shr(8) | u64::from(!octet).wrapping_shl(56)
-    })
+  match octets {
+    [] => 0,
+    &[a] => u64::from(!a).wrapping_shl(56),
+    &[a, b] => u64::from(!u16::from_be_bytes([a, b])).wrapping_shl(48),
+    &[a, b, c] => u64::from(!u32::from_be_bytes([a, b, c, 0xff])).wrapping_shl(32),
+    _ => {
+      if let (Some(first), Some(last)) = (octets.first_chunk::<4>(), octets.last_chunk::<4>()) {
+        // Four from each end. Those in the middle are the same twice.
+        let [first, last] = [first, last].map(|four| u64::from(!u32::from_be_bytes(*four)));
+        let behind = u64::BITS.wrapping_sub((octets.len() as u32).wrapping_mul(8));
+        first.wrapping_shl(32) | last.wrapping_shl(behind)
+      } else {
+        0
+      }
+    }
   }
 }

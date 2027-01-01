@@ -3,7 +3,7 @@
 pub(crate) mod tls;
 
 pub(crate) use bytes::{Bytes as QuicBytes, BytesMut as QuicBuffer};
-#[cfg(feature = "__test-harness")]
+#[cfg(any(test, feature = "__test-harness"))]
 pub(crate) use quinn_proto::crypto;
 #[cfg(test)]
 pub(crate) use quinn_proto::{
@@ -13,7 +13,7 @@ pub(crate) use quinn_proto::{
   ClientConfig as QuicClientConfig, ClosedStream, ConnectError, Connection, ConnectionError,
   ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, Dir, EcnCodepoint,
   Endpoint, EndpointConfig, EndpointEvent, Event as QuicEvent, FinishError, IdleTimeout, Incoming,
-  InvalidCid, RandomConnectionIdGenerator, ReadError, ReadableError,
+  InvalidCid, RandomConnectionIdGenerator, ReadError, ReadableError, SendDatagramError,
   ServerConfig as QuicServerConfig, StreamEvent, StreamId, Transmit as QuicTransmit,
   TransportConfig, VarInt, WriteError, Written,
 };

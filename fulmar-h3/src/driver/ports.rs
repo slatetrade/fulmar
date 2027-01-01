@@ -8,6 +8,7 @@ use crate::{
       BodyReader, COLLECT_READ_CHUNK, Collect, CollectAnswer, Received, known_body,
       refused_collect, yield_now,
     },
+    datagrams::TunnelDatagrams,
     tunnel::{OutboundCell, TunnelInner},
   },
   engine::{BodyRead, Client, ConnId, StreamKey},
@@ -44,6 +45,7 @@ pub(crate) enum OpenBody {
   /// Extended or plain `CONNECT` tunnel; cells are created once the server answers `2xx`.
   Tunnel {
     extended: bool,
+    takes_datagrams: bool,
     orig_head: Option<Box<RequestHead>>,
   },
 }
@@ -68,6 +70,7 @@ impl<S: Sharing> Open<S> {
       OpenBody::Tunnel {
         extended,
         orig_head,
+        ..
       } => {
         return if extended {
           let head = orig_head.map_or(self.head, |h| *h);
@@ -104,6 +107,7 @@ pub(crate) enum PortBody {
   Pumped,
   Tunnel {
     extended: bool,
+    takes_datagrams: bool,
     orig_head: Option<Box<RequestHead>>,
   },
 }
@@ -264,6 +268,7 @@ pub(crate) struct Port<S: Sharing, P = ClientPort<S>> {
   pub(crate) role: P,
   pub(crate) receiver: Option<BodyReceiver>,
   pub(crate) out: Option<S::Ref<OutboundCell<S>>>,
+  pub(crate) datagrams: Option<S::Ref<TunnelDatagrams<S>>>,
   pub(crate) waker: Option<Waker>,
   pub(crate) wants: bool,
   pub(crate) tunnel: bool,
@@ -296,6 +301,7 @@ impl<S: Sharing> Port<S, ClientPort<S>> {
       },
       receiver,
       out: None,
+      datagrams: None,
       waker: None,
       wants: true,
       tunnel: false,
@@ -327,6 +333,7 @@ impl<S: Sharing> Port<S, ClientPort<S>> {
       PortBody::Tunnel {
         extended,
         orig_head,
+        ..
       } => {
         return if extended {
           let ret_head = orig_head.map_or(head, |h| *h);
@@ -356,6 +363,7 @@ impl<S: Sharing> Port<S, ServerPort<S>> {
       role: ServerPort::new(max_body, expects, connect),
       receiver: None,
       out: None,
+      datagrams: None,
       waker: None,
       wants: true,
       tunnel: false,
@@ -573,6 +581,50 @@ impl<S: Sharing, P> Ports<S, P> {
     if self.pulls_buf.is_empty() {
       self.pulls_buf = buf;
     }
+  }
+
+  /// Returns keys of active ports that have a live datagram tunnel on `conn` (or all connections
+  /// when `conn` is `None`).
+  pub(crate) fn datagram_keys(&self, conn: Option<ConnId>) -> Vec<StreamKey> {
+    if self.live == 0 {
+      return Vec::new();
+    }
+    let mut out = Vec::new();
+    let collect = |cid: ConnId, cp: &ConnPorts<S, P>, dst: &mut Vec<StreamKey>| {
+      for (idx, slot) in cp.slots.iter().enumerate() {
+        if let Some((generation, port)) = slot
+          && port.datagrams.is_some()
+        {
+          dst.push(StreamKey {
+            conn: cid,
+            index: idx as u32,
+            generation: *generation,
+          });
+        }
+      }
+    };
+    if let Some(cid) = conn {
+      if let Some(cp) = self.map.get(cid) {
+        collect(cid, cp, &mut out);
+      }
+      return out;
+    }
+    for (index, entry) in self.map.now.iter().enumerate() {
+      if let Some((generation, cp)) = entry {
+        collect(
+          ConnId {
+            index,
+            generation: *generation,
+          },
+          cp,
+          &mut out,
+        );
+      }
+    }
+    for (&cid, cp) in &self.map.leaving {
+      collect(cid, cp, &mut out);
+    }
+    out
   }
 
   /// Removes and returns every remaining port belonging to `conn`.
@@ -1133,6 +1185,11 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
     // `out` wakes any blocked `Tunnel::poll_write`.
     if let Some(out) = port.out.take()
       && let Some(w) = out.fail()
+    {
+      wake.push(w);
+    }
+    if let Some(dg) = port.datagrams.take()
+      && let (_, _, Some(w)) = dg.end_both()
     {
       wake.push(w);
     }

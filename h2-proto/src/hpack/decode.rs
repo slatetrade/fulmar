@@ -261,20 +261,37 @@ cfg_heap! {
     ) -> Result<HuffOutcome, HpackError> {
       // The shortest code of RFC 7541 has 5 bits, so what comes out is never longer
       // than twice what goes in. Nor is more written than the list still allows.
-      let already = decoded_list_size
-        .saturating_add(ENTRY_OVERHEAD)
-        .saturating_add(already_field_bytes);
-      let budget = max_header_list_size.map_or(usize::MAX, |limit| limit.saturating_sub(already));
+      let Some(already) = decoded_list_size
+        .checked_add(already_field_bytes)
+        .and_then(|n| n.checked_add(ENTRY_OVERHEAD))
+      else {
+        return classify_unwritten_huffman(
+          raw,
+          offset,
+          self.len(),
+          decoded_list_size,
+          already_field_bytes,
+          max_header_list_size,
+        );
+      };
+      let budget = match max_header_list_size {
+        Some(limit) => {
+          let Some(rem) = limit.checked_sub(already) else {
+            return classify_unwritten_huffman(
+              raw,
+              offset,
+              self.len(),
+              decoded_list_size,
+              already_field_bytes,
+              max_header_list_size,
+            );
+          };
+          rem
+        }
+        None => usize::MAX.saturating_sub(already),
+      };
       let end = offset.saturating_add(raw.len().saturating_mul(2).min(budget));
-      // If the field is too long before its first octet, nothing is asked for.
-      let is_over = field_size_exceeds(
-        decoded_list_size,
-        already_field_bytes,
-        0,
-        max_header_list_size,
-      )
-      .is_some();
-      if is_over || self.ensure(end).is_err() {
+      if self.ensure(end).is_err() {
         return classify_unwritten_huffman(
           raw,
           offset,
@@ -285,13 +302,30 @@ cfg_heap! {
         );
       }
       // What is behind `end` makes the last octets faster, and says nothing.
-      FixedScratch(self.as_mut()).decode_huffman_at(
-        offset,
-        raw,
-        decoded_list_size,
-        already_field_bytes,
-        max_header_list_size,
-      )
+      let have = self.len();
+      let tail = self.as_mut().get_mut(offset..).unwrap_or(&mut []);
+      match huffman::decode(raw, tail) {
+        Ok(n) => {
+          if n > budget {
+            Ok(HuffOutcome::OverBudget(n))
+          } else {
+            Ok(HuffOutcome::Fit(n))
+          }
+        }
+        Err(HpackError::Buffer(detail)) => {
+          let decoded_len = detail.needed();
+          if decoded_len > budget {
+            Ok(HuffOutcome::OverBudget(decoded_len))
+          } else {
+            Ok(HuffOutcome::ScratchTooSmall {
+              decoded_len,
+              needed_scratch: offset.saturating_add(decoded_len),
+              have_scratch: have,
+            })
+          }
+        }
+        Err(err) => Err(err),
+      }
     }
   }
 }
@@ -746,23 +780,26 @@ impl<'a> Decoder<'a> {
 
 /// Splits an RFC 7541 §5.2 string literal `(H-bit + 7-bit length + octets)`
 /// from the front of `input`, returning `(is_huffman, raw_bytes, total_consumed)`.
-#[inline]
+#[inline(always)]
 fn split_wire_string(input: &[u8]) -> Result<(bool, &[u8], usize), HpackError> {
   let &first = input
     .first()
     .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
   let is_huffman = (first & 0x80) != 0;
-  let (int_len, str_len_u64) = int::decode(input, 7)?;
-  let str_len = usize::try_from(str_len_u64).map_err(|_| HpackError::BadInteger)?;
+  let low = first & 0x7f;
+  let (int_len, str_len) = if low < 0x7f {
+    (1usize, usize::from(low))
+  } else {
+    let (int_len, str_len_u64) = int::decode(input, 7)?;
+    let str_len = usize::try_from(str_len_u64).map_err(|_| HpackError::BadInteger)?;
+    (int_len, str_len)
+  };
   let total = int_len.checked_add(str_len).ok_or(HpackError::BadInteger)?;
-  if input.len() < total {
+  let Some(raw) = input.get(int_len..total) else {
     return Err(HpackError::Truncated(TruncatedDetail::new(
       total.saturating_sub(input.len()),
     )));
-  }
-  let raw = input
-    .get(int_len..total)
-    .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
+  };
   Ok((is_huffman, raw, total))
 }
 
@@ -913,83 +950,123 @@ impl DecoderState {
     F: FnMut(HeaderField<'_>, Tag) -> Tag,
   {
     let mut rest = block;
-    let mut seen_header_field = false;
     let mut decoded_list_size: usize = 0;
     let mut overflowed = false;
     let overrun_cap = self
       .max_header_list_size
       .map(|limit| limit.saturating_mul(HEADER_LIST_OVERRUN_FACTOR));
 
+    // RFC 7541 §4.2 / §6.3: Dynamic table size updates may only appear at the
+    // beginning of a header block, before any header field representation.
+    while let Some(&first) = rest.first() {
+      if (first & 0xe0) != 0x20 {
+        break;
+      }
+      let (consumed, new_size_u64) = int::decode(rest, 5)?;
+      rest = rest
+        .get(consumed..)
+        .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
+      if new_size_u64 > u64::from(self.protocol_max_size) {
+        return Err(HpackError::InvalidTableSizeUpdate);
+      }
+      let new_size = u32::try_from(new_size_u64).map_err(|_| HpackError::InvalidTableSizeUpdate)?;
+      // RFC 9113 §4.3.1 / RFC 7541 §4.2: when a protocol reduction is pending,
+      // the very first dynamic table size update MUST satisfy that reduction.
+      if let Some(req_min) = self.pending_min_table_size
+        && new_size > req_min
+      {
+        return Err(HpackError::InvalidTableSizeUpdate);
+      }
+      table.set_max_size(new_size)?;
+      self.wire_table_size = new_size;
+      self.pending_min_table_size = None;
+    }
+
+    // RFC 7541 §4.2: a pending reduction MUST have been signaled in this block.
+    if self.pending_min_table_size.is_some() {
+      return Err(HpackError::InvalidTableSizeUpdate);
+    }
+
+    let limit = self.max_header_list_size.unwrap_or(usize::MAX);
+
     while let Some(&first) = rest.first() {
       if (first & 0x80) != 0 {
         // RFC 7541 §6.1: Indexed Header Field Representation (7-bit prefix).
-        if self.pending_min_table_size.is_some() {
-          return Err(HpackError::InvalidTableSizeUpdate);
-        }
-        seen_header_field = true;
-        let (consumed, idx_u64) = int::decode(rest, 7)?;
-        rest = rest
-          .get(consumed..)
-          .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
-        let idx = usize::try_from(idx_u64).map_err(|_| HpackError::InvalidIndex)?;
-        let (name, value, tag) = lookup_pair(table, idx)?;
-        if field_size_exceeds(
-          decoded_list_size,
-          name.len(),
-          value.len(),
-          self.max_header_list_size,
-        )
-        .is_some()
-        {
-          overflowed = true;
-        }
-        decoded_list_size =
-          add_decoded_field_size(decoded_list_size, name.len(), value.len(), overrun_cap)?;
         if !overflowed {
-          let _ = on_field(HeaderField::new(name, value), tag);
+          while let Some(&b) = rest.first() {
+            if (b & 0x80) == 0 {
+              break;
+            }
+            let low = b & 0x7f;
+            let idx = if low < 0x7f {
+              rest = rest.get(1..).unwrap_or(&[]);
+              usize::from(low)
+            } else {
+              let (consumed, idx_u64) = int::decode(rest, 7)?;
+              rest = rest
+                .get(consumed..)
+                .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
+              usize::try_from(idx_u64).map_err(|_| HpackError::InvalidIndex)?
+            };
+            let (name, value, tag) = lookup_pair(table, idx)?;
+            let next = name
+              .len()
+              .checked_add(value.len())
+              .and_then(|n| n.checked_add(ENTRY_OVERHEAD))
+              .and_then(|f| decoded_list_size.checked_add(f));
+            if let Some(next) = next
+              && next <= limit
+            {
+              decoded_list_size = next;
+              let _ = on_field(HeaderField::new(name, value), tag);
+            } else {
+              overflowed = true;
+              decoded_list_size =
+                add_decoded_field_size(decoded_list_size, name.len(), value.len(), overrun_cap)?;
+              break;
+            }
+          }
+        } else {
+          let low = first & 0x7f;
+          let idx = if low < 0x7f {
+            rest = rest.get(1..).unwrap_or(&[]);
+            usize::from(low)
+          } else {
+            let (consumed, idx_u64) = int::decode(rest, 7)?;
+            rest = rest
+              .get(consumed..)
+              .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
+            usize::try_from(idx_u64).map_err(|_| HpackError::InvalidIndex)?
+          };
+          let (name, value, _) = lookup_pair(table, idx)?;
+          decoded_list_size =
+            add_decoded_field_size(decoded_list_size, name.len(), value.len(), overrun_cap)?;
         }
       } else if (first & 0xe0) == 0x20 {
-        // RFC 7541 §6.3: Dynamic Table Size Update (5-bit prefix).
-        if seen_header_field {
-          return Err(HpackError::InvalidTableSizeUpdate);
-        }
-        let (consumed, new_size_u64) = int::decode(rest, 5)?;
-        rest = rest
-          .get(consumed..)
-          .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
-        if new_size_u64 > u64::from(self.protocol_max_size) {
-          return Err(HpackError::InvalidTableSizeUpdate);
-        }
-        let new_size =
-          u32::try_from(new_size_u64).map_err(|_| HpackError::InvalidTableSizeUpdate)?;
-        // RFC 9113 §4.3.1 / RFC 7541 §4.2: when a protocol reduction is pending,
-        // the very first dynamic table size update MUST satisfy that reduction.
-        if let Some(req_min) = self.pending_min_table_size
-          && new_size > req_min
-        {
-          return Err(HpackError::InvalidTableSizeUpdate);
-        }
-        table.set_max_size(new_size)?;
-        self.wire_table_size = new_size;
-        self.pending_min_table_size = None;
+        // Any leading size update was already consumed; a size update after a
+        // header field violates RFC 7541 §4.2.
+        return Err(HpackError::InvalidTableSizeUpdate);
       } else {
         // RFC 7541 §6.2: Literal Header Field Representation.
-        if self.pending_min_table_size.is_some() {
-          return Err(HpackError::InvalidTableSizeUpdate);
-        }
-        seen_header_field = true;
-        let (prefix_bits, mode) = if (first & 0xc0) == 0x40 {
-          (6u32, LiteralMode::Index)
+        let (prefix_bits, prefix_mask, mode) = if (first & 0xc0) == 0x40 {
+          (6u32, 0x3fu8, LiteralMode::Index)
         } else if (first & 0xf0) == 0x10 {
-          (4u32, LiteralMode::NeverIndex)
+          (4u32, 0x0fu8, LiteralMode::NeverIndex)
         } else {
-          (4u32, LiteralMode::WithoutIndex)
+          (4u32, 0x0fu8, LiteralMode::WithoutIndex)
         };
 
-        let (consumed, name_idx_u64) = int::decode(rest, prefix_bits)?;
-        rest = rest
-          .get(consumed..)
-          .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
+        let low = first & prefix_mask;
+        let name_idx_u64 = if low < prefix_mask {
+          rest = rest.get(1..).unwrap_or(&[]);
+          u64::from(low)
+        } else {
+          let (consumed, idx_u64) = int::decode(rest, prefix_bits)?;
+          rest = rest
+            .get(consumed..)
+            .ok_or(HpackError::Truncated(TruncatedDetail::new(1)))?;
+          idx_u64
+        };
 
         if overflowed {
           let name_spec = if name_idx_u64 == 0 {
@@ -1221,17 +1298,22 @@ impl DecoderState {
           (ValSrc::Block(raw_val), raw_val.len())
         };
 
-        let field_over = field_size_exceeds(
-          decoded_list_size,
-          name_len,
-          val_len,
-          self.max_header_list_size,
-        )
-        .is_some();
-        decoded_list_size =
-          add_decoded_field_size(decoded_list_size, name_len, val_len, overrun_cap)?;
-        if field_over {
-          overflowed = true;
+        if val_huff {
+          // `HuffOutcome::Fit` already verified `decoded_list_size + name_len + val_len + 32 <= limit`.
+          decoded_list_size = saturating_add_field_size(decoded_list_size, name_len, val_len);
+        } else {
+          let field_over = field_size_exceeds(
+            decoded_list_size,
+            name_len,
+            val_len,
+            self.max_header_list_size,
+          )
+          .is_some();
+          decoded_list_size =
+            add_decoded_field_size(decoded_list_size, name_len, val_len, overrun_cap)?;
+          if field_over {
+            overflowed = true;
+          }
         }
 
         match mode {
@@ -1312,11 +1394,6 @@ impl DecoderState {
           }
         }
       }
-    }
-
-    // RFC 7541 §4.2: a pending reduction MUST have been signaled in this block.
-    if self.pending_min_table_size.is_some() {
-      return Err(HpackError::InvalidTableSizeUpdate);
     }
 
     if overflowed {
