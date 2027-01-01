@@ -212,6 +212,9 @@ pub(crate) trait ServerEngine: BodyReader {
   fn may_send(&self, _key: StreamKey) -> MaySend {
     MaySend::Never
   }
+  fn datagrams_over(&self, _key: StreamKey) -> bool {
+    false
+  }
   fn note_datagrams_dropped_in(&mut self, _count: u64) {}
   fn note_datagrams_dropped_out(&mut self, _count: u64) {}
 }
@@ -294,6 +297,9 @@ impl ServerEngine for EngineServerOps<'_> {
   fn may_send(&self, key: StreamKey) -> MaySend {
     self.engine.may_send(key)
   }
+  fn datagrams_over(&self, key: StreamKey) -> bool {
+    self.engine.datagrams_over(key)
+  }
   fn note_datagrams_dropped_in(&mut self, count: u64) {
     self.engine.note_datagrams_dropped_in(count);
   }
@@ -336,6 +342,7 @@ fn drain_datagrams<S: Sharing, E: ServerEngine>(
   engine: &mut E,
   wake: &mut Vec<Waker>,
 ) {
+  let over = engine.datagrams_over(key);
   let mut items = VecDeque::new();
   while let Some(d) = engine.take_datagram(key) {
     items.push_back(d);
@@ -344,6 +351,9 @@ fn drain_datagrams<S: Sharing, E: ServerEngine>(
   engine.note_datagrams_dropped_in(dropped);
   dg.set_max(engine.may_send(key));
   if let Some(w) = waker {
+    wake.push(w);
+  }
+  if over && let Some(w) = dg.end_in() {
     wake.push(w);
   }
 }
@@ -626,8 +636,9 @@ pub(crate) fn upgrade<S: Sharing, E: ServerEngine>(
       wake.push(w);
     }
     if let Some(dg) = datagrams {
-      let (dropped, w) = dg.end_both();
-      engine.note_datagrams_dropped_out(dropped);
+      let (dropped_out, dropped_in, w) = dg.end_both();
+      engine.note_datagrams_dropped_out(dropped_out);
+      engine.note_datagrams_dropped_in(dropped_in);
       if let Some(w) = w {
         wake.push(w);
       }
@@ -675,8 +686,9 @@ pub(crate) fn upgrade<S: Sharing, E: ServerEngine>(
         wake.push(w);
       }
       if let Some(dg) = datagrams {
-        let (dropped, w) = dg.end_both();
-        engine.note_datagrams_dropped_out(dropped);
+        let (dropped_out, dropped_in, w) = dg.end_both();
+        engine.note_datagrams_dropped_out(dropped_out);
+        engine.note_datagrams_dropped_in(dropped_in);
         if let Some(w) = w {
           wake.push(w);
         }
@@ -964,8 +976,9 @@ pub(crate) fn reset<S: Sharing, E: ServerEngine>(
         wake.push(w);
       }
       if let Some(dg) = port.datagrams.take() {
-        let (dropped, w) = dg.end_both();
-        engine.note_datagrams_dropped_out(dropped);
+        let (dropped_out, dropped_in, w) = dg.end_both();
+        engine.note_datagrams_dropped_out(dropped_out);
+        engine.note_datagrams_dropped_in(dropped_in);
         if let Some(w) = w {
           wake.push(w);
         }
@@ -997,8 +1010,9 @@ pub(crate) fn released_closed<S: Sharing, E: ServerEngine>(
   if let Some(mut port) = ports.remove(key) {
     if let Some(dg) = port.datagrams.take() {
       flush_outbound_server_datagrams(key, &dg, engine);
-      let (dropped, w) = dg.end_both();
-      engine.note_datagrams_dropped_out(dropped);
+      let (dropped_out, dropped_in, w) = dg.end_both();
+      engine.note_datagrams_dropped_out(dropped_out);
+      engine.note_datagrams_dropped_in(dropped_in);
       if let Some(w) = w {
         wake.push(w);
       }
@@ -1206,7 +1220,7 @@ pub(crate) fn finish_one_port<S: Sharing>(
     wake.push(w);
   }
   if let Some(dg) = port.datagrams.take()
-    && let (_, Some(w)) = dg.end_both()
+    && let (_, _, Some(w)) = dg.end_both()
   {
     wake.push(w);
   }

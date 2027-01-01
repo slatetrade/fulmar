@@ -11,26 +11,42 @@
 
 **Sans-I/O WebSocket protocol state machines for Rust.**
 
-RFC 6455 (client & server), RFC 7692 (permessage-deflate), and the handshake/negotiation surfaces for RFC 8441 / RFC 9220 (WebSocket over HTTP/2 and HTTP/3) — `no_std` capable (with or without `alloc`), zero-copy on the hot path, panic-free.
-
 </div>
 
 ---
 
+## What it is
+
+`websocket-proto` implements the RFC 6455 WebSocket client and server state
+machines, RFC 7692 permessage-deflate, and the opening handshake and negotiation
+surfaces for HTTP/1.1 (`ClientHandshake`, `ServerHandshake`, and the buffered
+`ClientExchange` / `ServerExchange` drivers on heap tiers) and HTTP/2 Extended
+`CONNECT` (RFC 8441). It is `no_std`-capable (with or without `alloc`),
+`#![forbid(unsafe_code)]`, and panic-free on its proven leaf paths, owning no
+sockets, threads, clocks, or async runtime.
+
+## What it does not do
+
+- It performs no network I/O, DNS lookup, TLS, or async task scheduling; use
+  `fulmar-reactor`, `fulmar-compio`, `fulmar-h2`, or `fulmar-http` for async
+  drivers.
+- It does not drive keepalive or close timers on its own: the caller supplies a
+  monotonic clock and wakes the state machine at `Connection::poll_timeout`.
+- It does not assemble fragmented frames into owned messages unless the caller
+  uses `MessageAssembler` (heap tiers) or `SliceAssembler` (bare tier).
+- The `deflate` feature requires an allocator with native atomics and is not
+  available on the bare no-`alloc` or `no-atomic` tiers.
+
 ## Status
 
-**Cycle-1 core complete.** The full RFC 6455 client and server framing and
-close handshake, the RFC 7692 permessage-deflate transform (inflate on receive,
-opt-in compress on send, context takeover, window-bits, inflated-size caps), the
-HTTP/1.1 opening handshake for both roles, and the RFC 8441 / RFC 9220
-negotiation surfaces are implemented and tested. Conformance is checked against
-the [Autobahn TestSuite](#conformance) (sections 1–9 and the §12/§13
+The full RFC 6455 client and server framing and close handshake, the RFC 7692
+permessage-deflate transform (inflate on receive, opt-in compress on send,
+context takeover, window-bits, inflated-size caps), the HTTP/1.1 opening
+handshake and buffered exchange helpers for both roles, and the RFC 8441 /
+RFC 9220 negotiation surfaces are implemented and tested. Conformance is checked
+against the [Autobahn TestSuite](#conformance) (sections 1–9 and the §12/§13
 permessage-deflate cases pass; see below). Async drivers live in sibling crates
 and are not part of this core.
-
-The state machines carry their own validation, fragmentation, and close
-sequencing; what remains for later cycles is ergonomics and the driver layer,
-not protocol coverage.
 
 ## Design
 
@@ -424,10 +440,10 @@ facade are separate crates, mirroring the `quinn` layering:
 | `websocket-proto` | Sans-I/O protocol state machines (this crate) |
 | [`h1-proto`] | Sans-I/O HTTP/1.1 core; the h1 opening handshake runs on its Tunnel API |
 | [`fulmar`](https://crates.io/crates/fulmar) | umbrella facade (protocol cores + tracing shim + opt-in async drivers) |
-| [`fulmar-reactor`](https://crates.io/crates/fulmar-reactor) | runtime-agnostic async h1 driver (`tokio` & `smol`) |
-| [`fulmar-compio`](https://crates.io/crates/fulmar-compio) | `compio` (thread-per-core) async h1 driver |
-| `fulmar-h2` *(planned)* | RFC 8441 driver over the `h2` crate |
-| `fulmar-h3` *(planned)* | RFC 9220 driver over `quinn` |
+| [`fulmar-reactor`](https://crates.io/crates/fulmar-reactor) | runtime-agnostic async HTTP/1.1 WebSocket driver (`tokio` & `smol`) |
+| [`fulmar-compio`](https://crates.io/crates/fulmar-compio) | `compio` (thread-per-core) async HTTP/1.1 WebSocket driver |
+| [`fulmar-h2`](https://crates.io/crates/fulmar-h2) | async HTTP/2 and RFC 8441 Extended-CONNECT driver over `h2-proto` |
+| [`fulmar-http`](https://crates.io/crates/fulmar-http) | pooled HTTP client and one-port HTTP/WebSocket server (`Responder::into_websocket`) |
 | [`fulmar-trace`](https://crates.io/crates/fulmar-trace) | observability shim |
 
 ## Conformance

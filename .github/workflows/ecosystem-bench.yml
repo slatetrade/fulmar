@@ -9,6 +9,18 @@ name: ecosystem-bench
 # aarch64 runners.
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'ecosystem-bench/**'
+      - 'ci/ecosystem_bench.py'
+      - '.github/workflows/ecosystem-bench.yml'
+      - 'h1-proto/**'
+      - 'h2-proto/**'
+      - 'h3-proto/**'
+      - 'http-semantics/**'
+      - 'uri-proto/**'
   pull_request:
     paths:
       - 'ecosystem-bench/**'
@@ -98,7 +110,7 @@ env:
 jobs:
   ecosystem-bench-check:
     name: ecosystem-bench-check (${{ matrix.os }})
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.callgrind_rows == '' && inputs.suites != 'suite8' && inputs.octets != true)
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.callgrind_rows == '' && inputs.suites != 'suite8' && inputs.octets != true)
     strategy:
       fail-fast: false
       matrix:
@@ -108,11 +120,25 @@ jobs:
           - macos-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/ecosystem-bench/target
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ecosystem-bench-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            ecosystem-bench/bench-h1 -> ../target
+            ecosystem-bench/bench-h1-swar -> ../target
+            ecosystem-bench/bench-httparse-scalar -> ../target
+            ecosystem-bench/bench-semantics -> ../target
+            ecosystem-bench/bench-qpack -> ../target
+            ecosystem-bench/bench-h2 -> ../target
+            ecosystem-bench/bench-h3 -> ../target
       - name: Install native C build tools and fetch ls-hpack
         run: |
           set -euo pipefail
@@ -206,7 +232,7 @@ jobs:
               exit 1
             fi
             if [ "${{ runner.os }}-${{ runner.arch }}" = Linux-X64 ]; then
-              pico_lib="$(find ecosystem-bench/bench-h1/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
+              pico_lib="$(find ecosystem-bench/target/debug/build -name 'libpicohttpparser.a' -print -quit)"
               test -n "$pico_lib"
               pico_disasm="$(objdump -d "$pico_lib")"
               if ! grep -qi 'pcmpestri' <<< "$pico_disasm"; then
@@ -746,10 +772,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ecosystem-bench/bench-sockets/${{ matrix.program }}
-          key: sockets-pilot-${{ matrix.program }}
+      # Manual suite-8 builds upload 30-day binary artifacts reusable via
+      # `sockets_build_run`; caching 24 per-program workspaces here consumed
+      # >3 GiB of the 10 GiB repository cache budget and evicted CI caches.
       - name: Build and record dependencies
         env:
           PROGRAM: ${{ matrix.program }}
@@ -820,11 +845,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            ecosystem-bench/bench-sockets/${{ matrix.program }} -> target
-          key: sockets-${{ matrix.os }}-${{ matrix.program }}
+      # Manual suite-8 builds upload 30-day binary artifacts reusable via
+      # `sockets_build_run`; caching 24 per-program workspaces here consumed
+      # >3 GiB of the 10 GiB repository cache budget and evicted CI caches.
       - name: Install native dependencies
         run: |
           sudo apt-get update

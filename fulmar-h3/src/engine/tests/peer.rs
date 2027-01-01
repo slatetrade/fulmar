@@ -308,6 +308,35 @@ impl BarePeer {
     Self::server_with_tls(Arc::new(certs.server.clone()), local, transport)
   }
 
+  /// Builds a bare server peer with an explicit connection-ID length.
+  pub(in crate::engine) fn server_with_cid_len(
+    certs: &Ed25519Certs,
+    local: SocketAddr,
+    transport: TransportConfig,
+    cid_len: usize,
+  ) -> Self {
+    let tls = ServerTls::new(Arc::new(certs.server.clone())).unwrap();
+    let mut scfg = QuicServerConfig::with_crypto(tls);
+    scfg.transport_config(Arc::new(transport));
+    let mut ep_cfg = EndpointConfig::default();
+    ep_cfg.cid_generator(move || Box::new(crate::quic::RandomConnectionIdGenerator::new(cid_len)));
+    let endpoint = Endpoint::new(Arc::new(ep_cfg), Some(Arc::new(scfg)), true, None);
+    Self {
+      endpoint,
+      handle: None,
+      conn: None,
+      local,
+      connected: false,
+      lost: None,
+      drained: false,
+      opened_bi: VecDeque::new(),
+      opened_uni: VecDeque::new(),
+      streams: BTreeMap::new(),
+      auto_read: true,
+      buf: Vec::new(),
+    }
+  }
+
   /// Builds a bare server peer using an explicit rustls `ServerConfig` and custom `transport`.
   pub(crate) fn server_with_tls(
     server_tls: Arc<fulmar_tls::rustls::ServerConfig>,

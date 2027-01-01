@@ -833,6 +833,8 @@ pub(crate) struct Stream {
   /// Start instant of the 5 s peer-FIN grace period after a tunnel is cleanly released and our
   /// FIN is with QUIC.
   pub(crate) tunnel_end: Option<Instant>,
+  /// Deadline until which `STREAM(FIN)` waits for queued datagrams to leave.
+  pub(crate) ending_until: Option<Instant>,
   pub(crate) write_progress_bytes: usize,
   /// Last pass in which a refused or held stream was excused because the connection moved without
   /// showing free connection credit. The `write` clock never resets a stream that may be waiting
@@ -848,7 +850,9 @@ pub(crate) struct Stream {
   pub(crate) req_is_head: bool,
   /// Whether the request method is `CONNECT` (set on both client and server).
   pub(crate) connect: bool,
-  /// Whether this is a `CONNECT` whose `:protocol` is `connect-udp` or `connect-ip`.
+  /// Whether this is a `CONNECT` whose `:protocol` is `connect-udp` or `connect-ip`. The end of its
+  /// receiving half is told with `EV_DATAGRAM` too, whether it has become a tunnel or not: who
+  /// reads its datagrams waits for nothing else.
   pub(crate) takes_datagrams: bool,
   /// Whether this stream has become a tunnel (a `2xx` to a `CONNECT`, set by the engine alone).
   pub(crate) tunnel: bool,
@@ -956,6 +960,7 @@ impl Stream {
       clk_body: None,
       clk_write: None,
       tunnel_end: None,
+      ending_until: None,
       write_progress_bytes: 0,
       excused_at: None,
       body_late_sent: false,
@@ -1069,6 +1074,7 @@ impl Stream {
       clk_body: None,
       clk_write: None,
       tunnel_end: None,
+      ending_until: None,
       write_progress_bytes: 0,
       excused_at: None,
       body_late_sent: false,

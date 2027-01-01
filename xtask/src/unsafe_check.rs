@@ -183,14 +183,26 @@ pub fn allowlisted_crates(workspace: &Path) -> Result<Vec<String>, Error> {
 }
 
 /// One workspace package, as `cargo metadata` describes it.
-struct Package {
-  name: String,
+pub(crate) struct Package {
+  pub(crate) name: String,
   /// The directory holding its manifest.
-  dir: PathBuf,
+  pub(crate) dir: PathBuf,
   /// Its library target's root, when it has one.
-  lib: Option<PathBuf>,
+  pub(crate) lib: Option<PathBuf>,
   /// The package names of its normal dependencies, on every target.
   deps: Vec<String>,
+}
+
+#[cfg(test)]
+impl Package {
+  pub(crate) fn library_for_test(name: &str, dir: PathBuf, lib: PathBuf) -> Self {
+    Self {
+      name: name.to_string(),
+      dir,
+      lib: Some(lib),
+      deps: Vec::new(),
+    }
+  }
 }
 
 /// One allowlist line: a crate and a module in it.
@@ -394,7 +406,7 @@ fn check(
 }
 
 /// Every workspace package, asked of `cargo metadata --no-deps`.
-fn packages(workspace: &Path) -> Result<Vec<Package>, Error> {
+pub(crate) fn packages(workspace: &Path) -> Result<Vec<Package>, Error> {
   let output = Command::new("cargo")
     .current_dir(workspace)
     .args(["metadata", "--no-deps", "--format-version", "1"])
@@ -693,23 +705,23 @@ fn toml_string(line: &str, key: &str) -> Option<String> {
 
 /// `path` as a repo-relative site, or as it is when it lies outside
 /// `workspace`.
-fn shown(workspace: &Path, path: &Path) -> String {
+pub(crate) fn shown(workspace: &Path, path: &Path) -> String {
   site(path.strip_prefix(workspace).unwrap_or(path))
 }
 
 /// The text of `path`.
-fn read(path: &Path) -> Result<String, Error> {
+pub(crate) fn read(path: &Path) -> Result<String, Error> {
   fs::read_to_string(path).map_err(|err| format!("could not read {}: {err}", path.display()).into())
 }
 
 /// `path` resolved, for telling whether two spellings name one file; `path`
 /// itself when it cannot be resolved.
-fn canonical(path: &Path) -> PathBuf {
+pub(crate) fn canonical(path: &Path) -> PathBuf {
   fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Every `.rs` file under `dir`, at any depth.
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
+pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
   let entries =
     fs::read_dir(dir).map_err(|err| format!("could not read {}: {err}", dir.display()))?;
   for entry in entries {
@@ -846,7 +858,7 @@ fn resolve(file: &Path, owns_dir: bool, declared: &Declared) -> Result<(PathBuf,
 /// One token of Rust source: as much of the lexical grammar as finding
 /// attributes and `mod` items needs, and no more.
 #[derive(Clone, Debug, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
   /// An identifier or a keyword; a raw identifier without its `r#`.
   Ident(String),
   /// The body of a plain or raw string literal, escapes as written. A
@@ -860,13 +872,13 @@ enum Tok {
 
 /// A [`Tok`] and the line it starts on.
 #[derive(Debug)]
-struct Token {
-  tok: Tok,
-  line: usize,
+pub(crate) struct Token {
+  pub(crate) tok: Tok,
+  pub(crate) line: usize,
 }
 
 /// `source` as [`Token`]s, with comments and whitespace dropped.
-fn tokenize(source: &str) -> Vec<Token> {
+pub(crate) fn tokenize(source: &str) -> Vec<Token> {
   let chars: Vec<char> = source.chars().collect();
   let at = |index: usize| chars.get(index).copied();
   let mut tokens = Vec::new();
@@ -1198,7 +1210,7 @@ fn held(settings: &[Setting], lint: &str) -> Option<Level> {
 }
 
 /// The tokens inside `name(…)` when `tokens` is exactly that.
-fn call<'a>(tokens: &'a [Token], name: &str) -> Option<&'a [Token]> {
+pub(crate) fn call<'a>(tokens: &'a [Token], name: &str) -> Option<&'a [Token]> {
   let first = tokens.first()?;
   if !matches!(&first.tok, Tok::Ident(word) if word == name) {
     return None;
@@ -1215,7 +1227,7 @@ fn call<'a>(tokens: &'a [Token], name: &str) -> Option<&'a [Token]> {
 
 /// The index of the delimiter that closes the one at `open`. Every kind of
 /// delimiter is counted, so a `]` inside parentheses does not close a bracket.
-fn closing(tokens: &[Token], open: usize) -> Option<usize> {
+pub(crate) fn closing(tokens: &[Token], open: usize) -> Option<usize> {
   let mut depth = 0usize;
   for (index, token) in tokens.iter().enumerate().skip(open) {
     match &token.tok {
@@ -1234,7 +1246,7 @@ fn closing(tokens: &[Token], open: usize) -> Option<usize> {
 
 /// `tokens` split at the commas outside any delimiter, with empty pieces
 /// dropped.
-fn split_commas(tokens: &[Token]) -> Vec<&[Token]> {
+pub(crate) fn split_commas(tokens: &[Token]) -> Vec<&[Token]> {
   let mut pieces = Vec::new();
   let mut depth = 0usize;
   let mut start = 0;
@@ -1430,7 +1442,7 @@ fn scan(tokens: &[Token]) -> Scan {
 
 /// The attribute starting at `index`, if one does: the tokens between its
 /// brackets, whether it is an inner attribute, and the index just past it.
-fn attribute_at(tokens: &[Token], index: usize) -> Option<(&[Token], bool, usize)> {
+pub(crate) fn attribute_at(tokens: &[Token], index: usize) -> Option<(&[Token], bool, usize)> {
   if tokens.get(index)?.tok != Tok::Punct('#') {
     return None;
   }
@@ -1467,7 +1479,7 @@ fn inline_modules(frames: &[Frame]) -> Vec<String> {
 }
 
 /// The value of `path = "…"`, when `attribute` is exactly that.
-fn path_value(attribute: &[Token]) -> Option<String> {
+pub(crate) fn path_value(attribute: &[Token]) -> Option<String> {
   match attribute {
     [
       Token {
@@ -1488,12 +1500,12 @@ fn path_value(attribute: &[Token]) -> Option<String> {
 }
 
 /// Whether `token` is the identifier `word`.
-fn is_word(token: &Token, word: &str) -> bool {
+pub(crate) fn is_word(token: &Token, word: &str) -> bool {
   matches!(&token.tok, Tok::Ident(found) if found == word)
 }
 
 /// The identifier at `index`, if there is one.
-fn word_at(tokens: &[Token], index: usize) -> Option<String> {
+pub(crate) fn word_at(tokens: &[Token], index: usize) -> Option<String> {
   match tokens.get(index).map(|token| &token.tok) {
     Some(Tok::Ident(word)) => Some(word.clone()),
     _ => None,

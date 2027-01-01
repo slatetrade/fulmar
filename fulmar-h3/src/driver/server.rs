@@ -1137,7 +1137,7 @@ impl<U: Udp> Driver<U> {
             wake.push(w);
           }
           if let Some(dg) = up.datagrams
-            && let (_, Some(w)) = dg.end_both()
+            && let (_, _, Some(w)) = dg.end_both()
           {
             wake.push(w);
           }

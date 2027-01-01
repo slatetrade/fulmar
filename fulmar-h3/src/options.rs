@@ -531,7 +531,9 @@ impl Limits {
   /// Defaults to `0` for both roles: HTTP datagrams are disabled and `SETTINGS_H3_DATAGRAM` is
   /// not advertised. Values from `1` to `2_047` are refused under the name `datagram_buffer`
   /// because a single datagram would not fit. In the worst case, twice this many octets may lie
-  /// buffered for each direction: once in the engine and once at the tunnel.
+  /// buffered for each direction: once in the engine and once at the tunnel. A payload counts with
+  /// its length, and a slice keeps its whole buffer until it is sent. With datagrams on, QUIC
+  /// itself keeps up to 1 MiB of arrived ones for each connection until the engine takes them.
   pub const fn datagram_buffer(&self) -> usize {
     self.datagram_buffer
   }

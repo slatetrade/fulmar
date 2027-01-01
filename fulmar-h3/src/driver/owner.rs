@@ -1628,39 +1628,20 @@ where
       ports.take_news(&mut news_keys);
     }
     for &key in &news_keys {
-      let (outcome, cell_just_ended) = {
+      let outcome = {
         let Some(ports) = self.ports.as_mut() else {
           break;
         };
         let Some(port) = ports.get_mut(key) else {
           continue;
         };
-        let was_ended = port.cell_ended;
         port.news = false;
         let mut reader = EngineBodyReader {
           engine: &mut self.engine,
           now,
         };
-        let outcome = with_wake(lease, |wake| fill_port(key, port, &mut reader, wake));
-        (
-          outcome,
-          !was_ended && port.cell_ended && port.datagrams.is_some(),
-        )
+        with_wake(lease, |wake| fill_port(key, port, &mut reader, wake))
       };
-      if cell_just_ended
-        && let Some(dg) = self
-          .ports
-          .as_ref()
-          .and_then(|p| p.get(key))
-          .and_then(|p| p.datagrams.clone())
-      {
-        with_wake(lease, |wake| {
-          drain_engine_datagrams(key, &dg, &mut self.engine, wake);
-          if let Some(w) = dg.end_in() {
-            wake.push(w);
-          }
-        });
-      }
       match outcome {
         FillOutcome::Done => self.on_fill_done(key, now),
         FillOutcome::Retry => {
@@ -1819,8 +1800,9 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
               );
             }
             if let Some(dg) = port.datagrams.take() {
-              let (dropped, w) = dg.end_both();
-              self.engine.note_datagrams_dropped_out(dropped);
+              let (dropped_out, dropped_in, w) = dg.end_both();
+              self.engine.note_datagrams_dropped_out(dropped_out);
+              self.engine.note_datagrams_dropped_in(dropped_in);
               push_or_wake(lease, w);
             }
             port.reads = false;
@@ -1844,8 +1826,9 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
           if let Some(mut port) = self.ports.as_mut().and_then(|p| p.remove(key)) {
             if let Some(dg) = port.datagrams.take() {
               flush_outbound_datagrams(key, &dg, &mut self.engine, now);
-              let (dropped, w) = dg.end_both();
-              self.engine.note_datagrams_dropped_out(dropped);
+              let (dropped_out, dropped_in, w) = dg.end_both();
+              self.engine.note_datagrams_dropped_out(dropped_out);
+              self.engine.note_datagrams_dropped_in(dropped_in);
               push_or_wake(lease, w);
             }
             if let Some(out) = port.out.take() {
@@ -2387,9 +2370,10 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
                   wake.push(w);
                 }
                 if let Some(dg) = port.datagrams.take() {
-                  let (dropped, w) = dg.end_both();
+                  let (dropped_out, dropped_in, w) = dg.end_both();
                   if !panicking {
-                    self.engine.note_datagrams_dropped_out(dropped);
+                    self.engine.note_datagrams_dropped_out(dropped_out);
+                    self.engine.note_datagrams_dropped_in(dropped_in);
                   }
                   if let Some(w) = w {
                     wake.push(w);
@@ -2465,8 +2449,8 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       finish_ports_with::<S, EngineBodyReader<'_, Client>>(&mut ports, None, &fallback, wake);
     } else {
       for key in ports.datagram_keys(None) {
-        if let Some(dg) = ports.get_mut(key).and_then(|p| p.datagrams.take()) {
-          end_engine_datagrams(key, &dg, &mut self.engine, wake);
+        if let Some(dg) = ports.get(key).and_then(|p| p.datagrams.as_deref()) {
+          end_engine_datagrams(key, dg, &mut self.engine, wake);
         }
       }
       let mut reader = EngineBodyReader {
@@ -2789,7 +2773,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       if let Some(out) = port.out.take() {
         push_or_wake(lease, out.fail());
       }
-      port.datagrams.take()
+      port.datagrams.clone()
     } else {
       None
     };
@@ -3312,8 +3296,9 @@ where
         } else {
           push_or_wake(lease, cmd.out.fail());
           if let Some(dg) = cmd.datagrams {
-            let (dropped, w) = dg.end_both();
-            self.engine.note_datagrams_dropped_out(dropped);
+            let (dropped_out, dropped_in, w) = dg.end_both();
+            self.engine.note_datagrams_dropped_out(dropped_out);
+            self.engine.note_datagrams_dropped_in(dropped_in);
             push_or_wake(lease, w);
           }
         }
@@ -3642,11 +3627,11 @@ where
           }
         }
         Event::Closed(conn, err) => {
-          if let Some(ports) = self.ports.as_mut() {
+          if let Some(ports) = self.ports.as_ref() {
             for key in ports.datagram_keys(Some(*conn)) {
-              if let Some(dg) = ports.get_mut(key).and_then(|p| p.datagrams.take()) {
+              if let Some(dg) = ports.get(key).and_then(|p| p.datagrams.as_deref()) {
                 with_wake(lease, |wake| {
-                  end_engine_datagrams(key, &dg, &mut self.engine, wake);
+                  end_engine_datagrams(key, dg, &mut self.engine, wake);
                 });
               }
             }
@@ -3930,9 +3915,10 @@ where
             wake.push(w);
           }
           if let Some(dg) = up.datagrams {
-            let (dropped, w) = dg.end_both();
+            let (dropped_out, dropped_in, w) = dg.end_both();
             if !panicking {
-              self.engine.note_datagrams_dropped_out(dropped);
+              self.engine.note_datagrams_dropped_out(dropped_out);
+              self.engine.note_datagrams_dropped_in(dropped_in);
             }
             if let Some(w) = w {
               wake.push(w);
@@ -3945,10 +3931,10 @@ where
 
     // Step 4: part every connection, end `accepts`, and answer all `stops`.
     let mut ports = self.ports.take();
-    if !panicking && let Some(ports) = ports.as_mut() {
+    if !panicking && let Some(ports) = ports.as_ref() {
       for key in ports.datagram_keys(None) {
-        if let Some(dg) = ports.get_mut(key).and_then(|p| p.datagrams.take()) {
-          end_engine_datagrams(key, &dg, &mut self.engine, &mut wake);
+        if let Some(dg) = ports.get(key).and_then(|p| p.datagrams.as_deref()) {
+          end_engine_datagrams(key, dg, &mut self.engine, &mut wake);
         }
       }
     }

@@ -170,14 +170,9 @@
 //! forwarders exist to make that body one line long, so that reading is short —
 //! but it is a reading, not a gate.
 //!
-//! What a symbol DOES say, it is now made to say. The match was on the shim's
-//! name as a mangled path component, which any crate or module in the link
-//! could spell: an executable carries every dependency's symbols and every
-//! symbol it merely references, so `shim_decode` from some other crate, or an
-//! undefined entry of that name, satisfied it. No forgery was needed for that —
-//! an ordinary dependency collision does it — and this doc used to describe the
-//! narrow, deliberate case while the code admitted the wide, accidental one.
-//! The rule is now the whole path, the symbol's kind, and WHOSE crate it is:
+//! Matching only the shim's name as a mangled path component would let any
+//! dependency's symbol or undefined reference satisfy it. Instead, the rule
+//! checks the whole path, the symbol's kind, and WHOSE crate it is:
 //!
 //! - the path is PARSED rather than scanned for, down to the crate root it
 //!   hangs off and the item under it — `_RNvC3foo26xNvC8no_panic11shim_decode`
@@ -300,6 +295,15 @@ const LIE: Control = Control {
   feature: "test-no-panic-lie",
 };
 
+/// The profile of a proof that is built without fat LTO.
+///
+/// `no-panic` accepts a call only where LLVM sees the body of what is called, and
+/// LLVM sees no further than the shim's own codegen unit. rustc divides a crate
+/// into units by the sizes of its functions: with the default sixteen, a function
+/// that grows can move a callee out of the shim's unit, and the link then fails
+/// without a panic anywhere.
+const ONE_UNIT: &[(&str, &str)] = &[("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")];
+
 /// Every crate that carries a link proof, and the build each one needs.
 ///
 /// A LIST rather than only a walk, for the reason `doc-check`'s `GATED_CRATES`
@@ -320,12 +324,12 @@ const PROOFS: &[Proof] = &[
   },
   Proof {
     krate: "h3-proto",
-    env: &[],
+    env: ONE_UNIT,
     controls: &[LIE],
   },
   Proof {
     krate: "websocket-proto",
-    env: &[],
+    env: ONE_UNIT,
     controls: &[
       LIE,
       // The clock refusal `assert-contracts` turns into a panic, reached
@@ -380,9 +384,6 @@ const PROOF_FEATURE: &str = "test-no-panic";
 /// It is the crate's NAME, and a name is not a crate: which `no_panic` the
 /// binary is comes from [`CRATE_ANCHOR`], and this constant is what that anchor
 /// is looked up under.
-///
-/// This paragraph used to describe a requirement the code did not enforce,
-/// which is the defect class this whole check exists to remove.
 const PROOF_TARGET: &str = "no_panic";
 
 /// The item at that crate's root this establishes the binary's IDENTITY from.
@@ -616,17 +617,14 @@ enum FileVerdict {
 /// THE SOURCE HALF. Checks how each shim in one `tests/no_panic.rs` is written,
 /// appending every problem to `problems`.
 ///
-/// Two rules and their floors, and NOT reachability — that moved to
-/// [`instantiation`] after four separate bypasses of four different corners of
-/// reading Rust as text. What is left here is what a symbol table cannot see:
+/// Two rules and their floors, and NOT reachability — that lives in
+/// [`instantiation`], which inspects the compiled binary rather than scanning
+/// Rust as text. What is left here is what a symbol table cannot see:
 /// every argument at every call site is a whole `black_box(…)`, and every
 /// call's answer is live.
 ///
-/// A FUNCTION, and the test module below calls this one rather than a second
-/// copy of it. That module used to re-implement this body over the same
-/// helpers, which made it blind in both directions: a rule ADDED here and not
-/// there was a rule no test exercised, and a rule REMOVED here left every test
-/// still passing on the copy.
+/// Kept as a standalone function so the unit tests below exercise this exact
+/// implementation rather than a duplicate helper.
 fn check_file(
   display: &str,
   text: &str,
@@ -1310,12 +1308,26 @@ fn build(root: &Path, proof: &Proof) -> Result<PathBuf, String> {
     .map_err(|err| format!("`{shown}` could not be run: {err}"))?;
   if !output.status.success() {
     return Err(format!(
-      "`{shown}` exited {}. Its own output:\n{}",
+      "`{shown}` exited {}. Its own output:\n{}{}",
       output.status,
+      compiler_words(&String::from_utf8_lossy(&output.stdout)),
       String::from_utf8_lossy(&output.stderr).trim_end()
     ));
   }
   executable(&String::from_utf8_lossy(&output.stdout), &shown)
+}
+
+/// What the compiler said in a `--message-format=json` build that failed.
+///
+/// With that format the errors of rustc, the linker's among them, are JSON on
+/// stdout, and stderr says only that the crate did not compile. The linker's error
+/// is the one that names the shim.
+fn compiler_words(stdout: &str) -> String {
+  stdout
+    .lines()
+    .filter(|line| line.contains(r#""reason":"compiler-message""#))
+    .filter_map(|line| json_string(line, "rendered"))
+    .collect()
 }
 
 /// The one test executable a `--message-format=json` build reported.
@@ -1812,13 +1824,11 @@ fn shown_at(text: &str, at: usize, len: usize) -> String {
 ///
 /// # Every literal form, and a refusal for anything else
 ///
-/// Rust's literal forms are enumerated here rather than approximated, and the
-/// reason is the fourth bypass of this gate: this function used to know only
-/// ordinary `"…"`, so in `r#"assert!(shim_x(black_box(b"a")))"#` the quotes
-/// INSIDE the raw literal ended and restarted its blanking, and it handed the
-/// call scanner a fake call as code. Raw and raw-byte strings of any hash
-/// count, byte and C-string prefixes, character literals and the lifetimes that
-/// share their `'` are each read whole.
+/// Rust's literal forms are enumerated here rather than approximated: knowing
+/// only ordinary `"…"` would misparse quotes inside `r#"assert!(shim_x(black_box(b"a")))"#`
+/// and hand the call scanner a fake call as code. Raw and raw-byte strings of
+/// any hash count, byte and C-string prefixes, character literals and the
+/// lifetimes that share their `'` are each read whole.
 ///
 /// A form it cannot finish — an unterminated literal or block comment — is an
 /// [`Unlexable`], not a guess. Guessing where a literal ended is what let a
@@ -2271,15 +2281,10 @@ mod tests {
   /// A `tests/no_panic.rs` in miniature: the macro, one shim declared under
   /// `attributes`, and whatever `items` the caller writes below it.
   ///
-  /// The macro is the one all five live files define, expansion included —
-  /// `#[inline(never)]` and the `black_box` around the shim's ANSWER, which
-  /// this module's own doc calls load-bearing. It used to be a shortened
-  /// stand-in that dropped the `black_box` wrap, which made every test below
-  /// run against a macro no file has. What GUARDS those two is the artifact
-  /// half rather than a rule here — without `#[inline(never)]` there is no
-  /// symbol to find, and without the wrap a trivial shim is deleted whole —
-  /// so this fixture has to carry them or the tests describe a different
-  /// subject than the one the five files declare.
+  /// The macro matches the live files, expansion included — `#[inline(never)]`
+  /// and the `black_box` around the shim's ANSWER. Without `#[inline(never)]`
+  /// there is no symbol to find, and without the wrap a trivial shim is
+  /// optimized away, so this fixture carries both to match the real files.
   fn file_full(attributes: &str, shim: &str, items: &str) -> String {
     format!(
       "macro_rules! no_panic_shim {{\n  \
@@ -2309,16 +2314,9 @@ mod tests {
     file_with(shim, &format!("#[test]\nfn t() {{\n  {call}\n}}"))
   }
 
-  /// Runs the SOURCE half over one in-memory file, and answers the failures it
-  /// recorded.
-  ///
-  /// [`check_file`] ITSELF, not a second copy of it. The copy that used to live
-  /// here drove the same helpers in the same order, which is exactly as much
-  /// coverage as remembering to update it: a rule added to `run` and not here
-  /// was a rule no test could fail on, and a rule deleted from `run` left every
-  /// test below still green on the copy. The real `run` reads the workspace and
-  /// builds five crates, so this is the seam that lets a test hand it a file
-  /// the workspace does not contain.
+  /// Runs the SOURCE half over one in-memory file via [`check_file`] itself,
+  /// avoiding workspace filesystem reads while exercising the exact production
+  /// rule sequence.
   fn problems(text: &str) -> Vec<String> {
     let mut counts = Counts::default();
     let mut out = Vec::new();
@@ -3373,13 +3371,20 @@ mod tests {
         demonstrated += 1;
       }
       // The lie-control's step is one shell function called once per crate,
-      // so the crate has to be among its calls.
+      // so the crate has to be among its calls, with the profile of its proof.
       assert!(
         workflow.lines().any(|line| {
           let mut words = line.split_whitespace();
-          words.next() == Some("lie_check") && words.next() == Some(proof.krate)
+          words.next() == Some("lie_check")
+            && words.next() == Some(proof.krate)
+            && words.eq(
+              proof
+                .env
+                .iter()
+                .map(|(name, value)| format!("{name}={value}")),
+            )
         }),
-        "{} is in `PROOFS` and its lie-check never runs",
+        "{} is in `PROOFS` and its lie-check never runs under the same profile",
         proof.krate
       );
     }
@@ -3440,6 +3445,26 @@ mod tests {
       let err = executable(&stdout, "cmd").expect_err("this is not one no_panic binary");
       assert!(err.contains(expected), "{expected}: {err}");
     }
+  }
+
+  // The linker's error names the shim, and with JSON messages it is on stdout.
+  #[test]
+  fn a_failed_build_shows_what_the_compiler_said() {
+    let stdout = concat!(
+      r#"{"reason":"compiler-artifact","executable":null}"#,
+      "\n",
+      r#"{"reason":"compiler-message","message":{"rendered":"error: linking failed\n  in function `shim_x`\n","children":[{"rendered":null}]}}"#,
+      "\n",
+      r#"{"reason":"build-finished","success":false}"#,
+    );
+    assert_eq!(
+      compiler_words(stdout),
+      "error: linking failed\n  in function `shim_x`\n"
+    );
+    assert_eq!(
+      compiler_words(r#"{"reason":"build-finished","success":false}"#),
+      ""
+    );
   }
 
   // A path cargo escaped is a path this has to unescape, and a form it does not

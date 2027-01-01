@@ -73,10 +73,14 @@
 //! `CARGO_PROFILE_RELEASE_LTO=fat`, because their shims call leaves that are
 //! not `#[inline]`: without whole-program optimization the linker sees an
 //! opaque cross-crate call that might unwind and EVERY shim false-positives.
-//! The leaves shimmed here are `#[inline]`, so they inline into the shim under
-//! the default profile and the proof holds without it. Do not add fat LTO to
-//! this crate's step to "match" theirs — the profile the shims were verified
-//! under is the one that should keep running them.
+//! The leaves shimmed here are `#[inline]`, so this test crate compiles
+//! them itself and the proof holds without it.
+//!
+//! What it needs is ONE codegen unit. The guard goes away only where LLVM sees
+//! the body of what a shim calls, and it sees no further than the shim's own
+//! unit. rustc divides a crate into units by the sizes of its functions, so with
+//! the default sixteen a function that grows can move a callee out of the
+//! shim's unit, and the link fails without a panic anywhere.
 //!
 //! What it costs is worth stating, because it lands on the lie-check. There is
 //! no second, LTO-shaped reason for the lie build to fail here, so CI's
@@ -94,6 +98,7 @@
 //! below) and would otherwise false-positive.
 //!
 //! ```sh
+//! export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 //! cargo test -p h3-proto --release --features test-no-panic --test no_panic
 //!
 //! # …and the lie-check, which MUST fail to build:

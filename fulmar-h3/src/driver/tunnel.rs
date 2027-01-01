@@ -358,7 +358,7 @@ pub(crate) struct TunnelInner<S: Sharing> {
   taken: VecDeque<Bytes>,
   current: Bytes,
   offset: usize,
-  read_end: Option<Result<(), io::ErrorKind>>,
+  read_end: Option<Result<(), (io::ErrorKind, Error)>>,
   closed: bool,
   released: bool,
 }
@@ -445,10 +445,10 @@ impl<S: Sharing> TunnelInner<S> {
         return Poll::Ready(Ok(self.copy_from_current(buf)));
       }
     }
-    if let Some(end) = self.read_end {
+    if let Some(ref end) = self.read_end {
       return match end {
         Ok(()) => Poll::Ready(Ok(0)),
-        Err(kind) => Poll::Ready(Err(io::Error::from(kind))),
+        Err((kind, _)) => Poll::Ready(Err(io::Error::from(*kind))),
       };
     }
     if buf.is_empty() {
@@ -466,7 +466,7 @@ impl<S: Sharing> TunnelInner<S> {
     if let Some(end) = end {
       self.read_end = Some(match end {
         Ok(_) => Ok(()),
-        Err(_) => Err(io::ErrorKind::ConnectionReset),
+        Err(err) => Err((io::ErrorKind::ConnectionReset, err)),
       });
     }
 
@@ -478,9 +478,9 @@ impl<S: Sharing> TunnelInner<S> {
       }
     }
 
-    match self.read_end {
+    match &self.read_end {
       Some(Ok(())) => Poll::Ready(Ok(0)),
-      Some(Err(kind)) => Poll::Ready(Err(io::Error::from(kind))),
+      Some(Err((kind, _))) => Poll::Ready(Err(io::Error::from(*kind))),
       None => {
         cx.waker().wake_by_ref();
         Poll::Pending
@@ -565,6 +565,20 @@ impl<S: Sharing> TunnelInner<S> {
     self.datagrams.as_deref()?.max_datagram()
   }
 
+  pub(crate) fn datagrams_agreed(&self) -> bool {
+    self
+      .datagrams
+      .as_deref()
+      .is_some_and(TunnelDatagrams::datagrams_agreed)
+  }
+
+  pub(crate) fn read_error(&self) -> Option<Error> {
+    match self.read_end.as_ref()? {
+      Ok(()) => None,
+      Err((_, err)) => Some(err.clone()),
+    }
+  }
+
   pub(crate) fn reset_in_place(&mut self, code: Code) {
     if self.released {
       return;
@@ -641,7 +655,8 @@ impl Tunnel {
   ///
   /// **It is sent or lost, and never waits.** `connect-udp` and `connect-ip` tunnels support
   /// datagrams when [`Limits::datagram_buffer`](crate::Limits::datagram_buffer) is nonzero and
-  /// negotiated; other tunnels return [`engine::DatagramError::Unsupported`].
+  /// negotiated; other tunnels return [`engine::DatagramError::Unsupported`]. A payload counts
+  /// with its length, and a slice keeps its whole buffer until it is sent.
   ///
   /// # Errors
   ///
@@ -653,6 +668,9 @@ impl Tunnel {
   }
 
   /// Receives the next inbound HTTP datagram payload (RFC 9297). Safe to cancel.
+  ///
+  /// Octets that nobody reads hide the end that lies behind them. Datagrams that arrive in the
+  /// same turn as the peer's `CONNECTION_CLOSE` are dropped and counted.
   ///
   /// # Errors
   ///
@@ -676,8 +694,16 @@ impl Tunnel {
     self.inner.max_datagram()
   }
 
+  pub(crate) fn datagrams_agreed(&self) -> bool {
+    self.inner.datagrams_agreed()
+  }
+
   pub(crate) fn preflight_datagram(&self, len: usize) -> Result<(), engine::DatagramError> {
     self.inner.preflight_datagram(len)
+  }
+
+  pub(crate) fn read_error(&self) -> Option<Error> {
+    self.inner.read_error()
   }
 
   pub(crate) fn reset_in_place(&mut self, code: engine::Code) {

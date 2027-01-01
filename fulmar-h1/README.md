@@ -9,30 +9,59 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**HTTP/1.1 connection engine and driver crate for the [Fulmar](https://github.com/slatetrade/fulmar) family.**
-
-Built over the Sans-I/O [`h1-proto`] state machine, [`fulmar-proto`], and [`fulmar-net`].
+**HTTP/1.1 connection engine and client/server driver for the [Fulmar](https://github.com/slatetrade/fulmar) family.**
 
 </div>
 
 ---
 
-## Status
+## What it is
 
-Provides:
+`fulmar-h1` drives HTTP/1.1 client and server connections over the Sans-I/O
+[`h1-proto`] state machine, [`fulmar-proto`], and [`fulmar-net`]. It provides
+zero-allocation Sans-I/O connection engines in [`engine`], caller-driven async
+client and server drivers (`net`, `tokio`, `smol`), and a synchronous HTTP/1.1
+client driver (`blocking`) with no async runtime.
 
-- the Sans-I/O, zero-allocation HTTP/1.1 client and server connection engines in [`engine`] (compiled with no async runtime or TLS dependency when default features are used);
-- the caller-driven HTTP/1.1 client driver behind the `net` feature (`ClientConnection`, `H1Connection`, `ClientOptions`, `Switch`, and `Upgraded`) with no background connection task;
-- the caller-driven HTTP/1.1 server driver behind the `net` feature (`ServerConnection`, `ServerOptions`, `Exchange`, `Responder`, `BodyWriter`, and `UpgradeError`) with no background connection task, plus `Responder::into_websocket` and `UpgradeError::suggested_response` behind the `websocket` feature;
-- re-export of [`h1-proto`] as [`proto`] and structured tracing through [`fulmar-trace`].
+## What it provides
+
+- **Sans-I/O engines (`engine`):** client and server HTTP/1.1 connection
+  engines with no sockets, clocks, locks, or async runtime (available with
+  default features).
+- **Async client and server drivers (`net`, `tokio`, `smol`):** caller-driven
+  `ClientConnection`, `H1Connection`, `ServerConnection`, `Exchange`,
+  `Responder`, `BodyWriter`, `Switch`, and `Upgraded` with no background
+  connection tasks.
+- **Blocking client driver (`blocking`):** `blocking::H1Connection`,
+  `blocking::BodyReader`, and `blocking::SendBody` over `std::net::TcpStream`
+  without pulling in any async runtime.
+- **WebSocket upgrade (`websocket`):** `Responder::into_websocket` and
+  `UpgradeError::suggested_response` over `fulmar-reactor` and
+  `websocket-proto`.
+- **Re-exports and tracing:** re-exports [`h1-proto`] as [`proto`] and wires
+  optional `tracing` diagnostics via [`fulmar-trace`].
+
+## What it does not do
+
+- It does not manage a connection pool, follow redirects, or decompress
+  responses; use `fulmar-http` (or pair `H1Connection` with
+  `fulmar-net::ClientPool`) for those.
+- It does not dial TCP or TLS sockets by itself: callers hand it a `NetStream`
+  from `fulmar-net` (or any compatible transport).
+- It speaks HTTP/1.1 and HTTP/1.0 only; it does not speak HTTP/2.
+- It spawns no background connection tasks: progress happens only while the
+  caller polls connection or body futures.
 
 ## Features
 
-- `net`: enables the async client and server drivers over `fulmar-net` and `futures-util`.
-- `tokio`: enables `net` with the `tokio` runtime backend.
-- `smol`: enables `net` with the `smol` runtime backend.
-- `websocket`: enables `Responder::into_websocket` and `UpgradeError::suggested_response` over `fulmar-reactor` and `websocket-proto` (implies `net`).
-- `tracing`: enables structured `tracing` instrumentation via [`fulmar-trace`], [`fulmar-proto`], `fulmar-net`, and `fulmar-reactor`.
+| Feature | Enables |
+|---------|---------|
+| `net` | async client and server drivers over `fulmar-net` and `futures-util` |
+| `blocking` | blocking HTTP/1.1 client driver (`blocking::H1Connection`, `BodyReader`, `SendBody`) over `fulmar-net/blocking`, with no async runtime |
+| `tokio` | `net` with the `tokio` runtime backend |
+| `smol` | `net` with the `smol` runtime backend |
+| `websocket` | `Responder::into_websocket` and `UpgradeError::suggested_response` over `fulmar-reactor` and `websocket-proto` (implies `net`) |
+| `tracing` | structured `tracing` instrumentation via [`fulmar-trace`], [`fulmar-proto`], `fulmar-net`, and `fulmar-reactor` |
 
 ## License
 

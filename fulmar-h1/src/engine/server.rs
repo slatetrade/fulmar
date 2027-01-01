@@ -1069,23 +1069,6 @@ impl ServerConnection {
       )));
     }
 
-    let mut caller_has_date = false;
-    let mut caller_says_close = false;
-    let mut caller_says_keep_alive = false;
-    start.fields.visit(&mut |name, value| {
-      if name.eq_ignore_ascii_case("date") {
-        caller_has_date = true;
-      } else if name.eq_ignore_ascii_case("connection") {
-        if token_list_contains(value, "close") {
-          caller_says_close = true;
-        }
-        if token_list_contains(value, "keep-alive") {
-          caller_says_keep_alive = true;
-        }
-      }
-    });
-    let date_to_emit = if caller_has_date { None } else { start.date };
-
     // Malformed request body: the core is failed and allows one bare refusal.
     if self.core.transport() == Transport::Failed {
       let effective_status = if start.status.is_success() {
@@ -1096,20 +1079,8 @@ impl ServerConnection {
       let bodiless = self.method_head
         || effective_status == StatusCode::NO_CONTENT
         || effective_status == StatusCode::NOT_MODIFIED;
-      let headers = ErrorResponseHeaders {
-        date: date_to_emit,
-        emit_content_length_zero: !bodiless,
-        fields: start.fields,
-      };
-      let written = self
-        .core
-        .send_error_response(
-          effective_status.code(),
-          effective_status.reason().as_bytes(),
-          &headers,
-          out,
-        )
-        .map_err(map_out_error)?;
+      let written =
+        self.encode_error_response(effective_status, start.date, !bodiless, start.fields, out)?;
 
       self.close_after_answer = true;
       self.takes_body_flag = false;
@@ -1169,50 +1140,16 @@ impl ServerConnection {
       }
     };
 
-    let unread_and_not_reading = matches!(self.rx, RxState::Abandoned)
-      || (matches!(self.rx, RxState::Comes) && !self.body_begun);
-
-    let close = self.core.transport() != Transport::Live
-      || self.shutdown
-      || matches!(self.rx, RxState::Broken | RxState::Cut)
-      || self.expect_100_owed
-      || (unread_and_not_reading && !self.drainable_remaining_fits())
-      || matches!(plan, BodyPlan::CloseDelimited)
-      || caller_says_close;
-
-    let connection = if close {
-      if caller_says_close {
-        None
-      } else {
-        Some(("connection", b"close".as_slice()))
-      }
-    } else if is_http10 && !caller_says_keep_alive {
-      Some(("connection", b"keep-alive".as_slice()))
-    } else {
-      None
-    };
-
     let keep_content_length = (self.method_head || start.status == StatusCode::NOT_MODIFIED)
       && start.status != StatusCode::NO_CONTENT;
 
-    let headers = ResponseHeaders {
-      date: date_to_emit,
-      framing,
-      fields: start.fields,
-      keep_content_length,
-      connection,
+    let (written, close) = if start.fields.len() <= 5 {
+      self.encode_response_slice::<8>(start, plan, framing, keep_content_length, out)?
+    } else if start.fields.len() <= 61 {
+      self.encode_response_slice_large(start, plan, framing, keep_content_length, out)?
+    } else {
+      self.encode_response_fallback(start, plan, framing, keep_content_length, out)?
     };
-
-    let written = self
-      .core
-      .send_response(
-        start.status.code(),
-        start.status.reason().as_bytes(),
-        &headers,
-        plan,
-        out,
-      )
-      .map_err(map_out_error)?;
 
     self.close_after_answer = close;
     self.takes_body_flag = takes_body;
@@ -1616,8 +1553,8 @@ impl ServerConnection {
   ) -> RequestView<'b> {
     let mut expects_continue = false;
     let mut rx_ended = false;
+    let mut more = self.core.handle(&[]);
     loop {
-      let mut more = self.core.handle(&[]);
       match more.next() {
         Ok(Some(Item::ExpectContinue { .. })) => {
           expects_continue = true;
@@ -1625,6 +1562,7 @@ impl ServerConnection {
         Ok(Some(Item::ExpectOther { .. })) => {}
         Ok(Some(Item::ExchangeComplete { .. })) => {
           rx_ended = true;
+          break;
         }
         Ok(Some(_)) => {}
         Ok(None) | Err(_) => break,
@@ -2005,6 +1943,272 @@ impl ServerConnection {
     };
 
     clock::earlier(write_deadline, state_deadline)
+  }
+
+  /// Encodes a normal final response head through `h1-proto`'s zero-digest
+  /// slice fast path by collecting up to `N - 3` filtered caller fields into a
+  /// stack array in the same walk that inspects `date` and `connection`.
+  #[inline]
+  fn encode_response_slice<'a, const N: usize>(
+    &mut self,
+    start: ResponseStart<'a>,
+    plan: BodyPlan,
+    framing: Option<(&'static str, &'a [u8])>,
+    keep_content_length: bool,
+    out: &mut [u8],
+  ) -> Result<(usize, bool), OutError> {
+    let mut pairs: [(&'a str, &'a [u8]); N] = [("", &[]); N];
+    let limit = N.saturating_sub(1);
+    let mut end = 2usize;
+    let mut caller_has_date = false;
+    let mut caller_says_close = false;
+    let mut caller_says_keep_alive = false;
+    let mut overflow = false;
+
+    start.fields.visit_borrowed(|name, value| {
+      match name.len() {
+        4 if name.eq_ignore_ascii_case("date") => caller_has_date = true,
+        10 if name.eq_ignore_ascii_case("connection") => {
+          if token_list_contains(value, "close") {
+            caller_says_close = true;
+          }
+          if token_list_contains(value, "keep-alive") {
+            caller_says_keep_alive = true;
+          }
+        }
+        14 if !keep_content_length && name.eq_ignore_ascii_case("content-length") => return,
+        17 if name.eq_ignore_ascii_case("transfer-encoding") => return,
+        _ => {}
+      }
+      if end < limit
+        && let Some(slot) = pairs.get_mut(end)
+      {
+        *slot = (name, value);
+        end = end.saturating_add(1);
+      } else {
+        overflow = true;
+      }
+    });
+
+    if overflow {
+      return self.encode_response_fallback(start, plan, framing, keep_content_length, out);
+    }
+
+    let date_to_emit = if caller_has_date { None } else { start.date };
+    let close = self.should_close_after_response(plan, caller_says_close);
+    let connection =
+      self.response_connection_header(close, caller_says_close, caller_says_keep_alive);
+
+    let mut start_idx = 2usize;
+    if let Some(framing_pair) = framing {
+      start_idx = start_idx.saturating_sub(1);
+      if let Some(slot) = pairs.get_mut(start_idx) {
+        *slot = framing_pair;
+      }
+    }
+    if let Some(date) = date_to_emit {
+      start_idx = start_idx.saturating_sub(1);
+      if let Some(slot) = pairs.get_mut(start_idx) {
+        *slot = ("date", date.as_slice());
+      }
+    }
+    if let Some(conn_pair) = connection
+      && let Some(slot) = pairs.get_mut(end)
+    {
+      *slot = conn_pair;
+      end = end.saturating_add(1);
+    }
+
+    let slice = pairs.get(start_idx..end).unwrap_or_default();
+    let written = self
+      .core
+      .send_response(
+        start.status.code(),
+        start.status.reason().as_bytes(),
+        slice,
+        plan,
+        out,
+      )
+      .map_err(map_out_error)?;
+    Ok((written, close))
+  }
+
+  /// Outlined 64-slot stack tier for responses carrying 6 to 61 caller fields.
+  #[cold]
+  #[inline(never)]
+  fn encode_response_slice_large<'a>(
+    &mut self,
+    start: ResponseStart<'a>,
+    plan: BodyPlan,
+    framing: Option<(&'static str, &'a [u8])>,
+    keep_content_length: bool,
+    out: &mut [u8],
+  ) -> Result<(usize, bool), OutError> {
+    self.encode_response_slice::<64>(start, plan, framing, keep_content_length, out)
+  }
+
+  /// Fallback path using [`ResponseHeaders`] when a response carries more than
+  /// 61 caller fields.
+  #[cold]
+  #[inline(never)]
+  fn encode_response_fallback<'a>(
+    &mut self,
+    start: ResponseStart<'a>,
+    plan: BodyPlan,
+    framing: Option<(&'static str, &'a [u8])>,
+    keep_content_length: bool,
+    out: &mut [u8],
+  ) -> Result<(usize, bool), OutError> {
+    let mut caller_has_date = false;
+    let mut caller_says_close = false;
+    let mut caller_says_keep_alive = false;
+    start.fields.visit_borrowed(|name, value| {
+      if name.eq_ignore_ascii_case("date") {
+        caller_has_date = true;
+      } else if name.eq_ignore_ascii_case("connection") {
+        if token_list_contains(value, "close") {
+          caller_says_close = true;
+        }
+        if token_list_contains(value, "keep-alive") {
+          caller_says_keep_alive = true;
+        }
+      }
+    });
+    let date_to_emit = if caller_has_date { None } else { start.date };
+    let close = self.should_close_after_response(plan, caller_says_close);
+    let connection =
+      self.response_connection_header(close, caller_says_close, caller_says_keep_alive);
+
+    let headers = ResponseHeaders {
+      date: date_to_emit,
+      framing,
+      fields: start.fields,
+      keep_content_length,
+      connection,
+    };
+
+    let written = self
+      .core
+      .send_response(
+        start.status.code(),
+        start.status.reason().as_bytes(),
+        &headers,
+        plan,
+        out,
+      )
+      .map_err(map_out_error)?;
+    Ok((written, close))
+  }
+
+  /// Encodes a bare refusal after a malformed request body through
+  /// `send_error_response`, using a stack slice for up to 62 caller fields.
+  #[cold]
+  #[inline(never)]
+  fn encode_error_response(
+    &mut self,
+    effective_status: StatusCode,
+    date: Option<&[u8; 29]>,
+    emit_content_length_zero: bool,
+    fields: FieldList<'_>,
+    out: &mut [u8],
+  ) -> Result<usize, OutError> {
+    let mut pairs: [(&str, &[u8]); 64] = [("", &[]); 64];
+    let mut end = 2usize;
+    let mut caller_has_date = false;
+    let mut overflow = false;
+
+    fields.visit_borrowed(|name, value| {
+      match name.len() {
+        4 if name.eq_ignore_ascii_case("date") => caller_has_date = true,
+        10 if name.eq_ignore_ascii_case("connection") => return,
+        14 if name.eq_ignore_ascii_case("content-length") => return,
+        17 if name.eq_ignore_ascii_case("transfer-encoding") => return,
+        _ => {}
+      }
+      if let Some(slot) = pairs.get_mut(end) {
+        *slot = (name, value);
+        end = end.saturating_add(1);
+      } else {
+        overflow = true;
+      }
+    });
+
+    let date_to_emit = if caller_has_date { None } else { date };
+    if overflow {
+      let headers = ErrorResponseHeaders {
+        date: date_to_emit,
+        emit_content_length_zero,
+        fields,
+      };
+      return self
+        .core
+        .send_error_response(
+          effective_status.code(),
+          effective_status.reason().as_bytes(),
+          &headers,
+          out,
+        )
+        .map_err(map_out_error);
+    }
+
+    let mut start_idx = 2usize;
+    if emit_content_length_zero {
+      start_idx = start_idx.saturating_sub(1);
+      if let Some(slot) = pairs.get_mut(start_idx) {
+        *slot = ("content-length", b"0".as_slice());
+      }
+    }
+    if let Some(d) = date_to_emit {
+      start_idx = start_idx.saturating_sub(1);
+      if let Some(slot) = pairs.get_mut(start_idx) {
+        *slot = ("date", d.as_slice());
+      }
+    }
+
+    let slice = pairs.get(start_idx..end).unwrap_or_default();
+    self
+      .core
+      .send_error_response(
+        effective_status.code(),
+        effective_status.reason().as_bytes(),
+        slice,
+        out,
+      )
+      .map_err(map_out_error)
+  }
+
+  #[inline]
+  fn should_close_after_response(&self, plan: BodyPlan, caller_says_close: bool) -> bool {
+    let unread_and_not_reading = matches!(self.rx, RxState::Abandoned)
+      || (matches!(self.rx, RxState::Comes) && !self.body_begun);
+
+    self.core.transport() != Transport::Live
+      || self.shutdown
+      || matches!(self.rx, RxState::Broken | RxState::Cut)
+      || self.expect_100_owed
+      || (unread_and_not_reading && !self.drainable_remaining_fits())
+      || matches!(plan, BodyPlan::CloseDelimited)
+      || caller_says_close
+  }
+
+  #[inline]
+  fn response_connection_header(
+    &self,
+    close: bool,
+    caller_says_close: bool,
+    caller_says_keep_alive: bool,
+  ) -> Option<(&'static str, &'static [u8])> {
+    if close {
+      if caller_says_close {
+        None
+      } else {
+        Some(("connection", b"close".as_slice()))
+      }
+    } else if self.req_version == Version::Http10 && !caller_says_keep_alive {
+      Some(("connection", b"keep-alive".as_slice()))
+    } else {
+      None
+    }
   }
 }
 

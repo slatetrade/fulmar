@@ -4,16 +4,24 @@ use crate::{
   driver::owner::park_waker,
   engine::{DatagramError, ENTRY_OVERHEAD, Engine, MaySend, Role, StreamKey},
 };
+#[cfg(not(all(test, fulmar_loom)))]
+use core::sync::atomic::AtomicUsize;
 use core::{
   mem,
-  sync::atomic::{AtomicUsize, Ordering},
+  sync::atomic::Ordering,
   task::{Context, Poll, Waker},
 };
 use fulmar_proto::{
   Bytes, Error, ErrorKind, RetryClass,
   mux::{Lock, Sharing, Threads},
 };
+#[cfg(all(test, fulmar_loom))]
+use loom::sync::atomic::AtomicUsize;
 use std::{collections::VecDeque, time::Instant};
+
+/// Sentinel in `TunnelDatagrams::max` meaning HTTP datagrams were agreed (or not ruled out)
+/// while the outbound half is now closed. `0` means never agreed and `usize::MAX` means unknown.
+const CLOSED: usize = usize::MAX - 1;
 
 struct ListState {
   queue: VecDeque<Bytes>,
@@ -50,6 +58,10 @@ impl<S: Sharing> DatagramList<S> {
 
   fn push_bounded(st: &mut ListState, payload: Bytes, evicted: &mut Vec<Bytes>) -> u64 {
     let weight = payload.len().saturating_add(ENTRY_OVERHEAD);
+    if weight > st.limit {
+      evicted.push(payload);
+      return 1;
+    }
     let mut dropped = 0u64;
     while !st.queue.is_empty() && st.bytes.saturating_add(weight) > st.limit {
       if let Some(old) = st.queue.pop_front() {
@@ -84,6 +96,10 @@ impl<S: Sharing> DatagramList<S> {
         evicted.push(payload);
         return Err(DatagramError::Unsupported);
       }
+      if limit == CLOSED {
+        evicted.push(payload);
+        return Err(DatagramError::Closed);
+      }
       if limit != usize::MAX && payload.len() > limit {
         evicted.push(payload);
         return Err(DatagramError::TooLarge);
@@ -110,6 +126,9 @@ impl<S: Sharing> DatagramList<S> {
       let limit = max.load(Ordering::Acquire);
       if limit == 0 {
         return Err(DatagramError::Unsupported);
+      }
+      if limit == CLOSED {
+        return Err(DatagramError::Closed);
       }
       if limit != usize::MAX && len > limit {
         return Err(DatagramError::TooLarge);
@@ -176,9 +195,16 @@ impl<S: Sharing> DatagramList<S> {
   /// Marks the inbound list ended while leaving already-queued payloads for the reader to drain.
   #[must_use]
   pub(crate) fn end_in(&self) -> Option<Waker> {
+    self.end_in_with_count().1
+  }
+
+  /// Marks the inbound list ended while leaving already-queued payloads for the reader to drain,
+  /// returning `(unread_queued, reader_waker)`.
+  #[must_use]
+  pub(crate) fn end_in_with_count(&self) -> (u64, Option<Waker>) {
     self.state.with(|st| {
       st.ended = true;
-      st.waker.take()
+      (st.queue.len() as u64, st.waker.take())
     })
   }
 
@@ -222,19 +248,30 @@ impl<S: Sharing> TunnelDatagrams<S> {
   #[inline]
   pub(crate) fn max_datagram(&self) -> Option<usize> {
     match self.max.load(Ordering::Acquire) {
-      0 | usize::MAX => None,
+      0 | CLOSED | usize::MAX => None,
       n => Some(n),
     }
   }
 
+  /// Returns whether HTTP datagrams were agreed for this tunnel, even if the outbound half is now
+  /// closed.
+  #[inline]
+  pub(crate) fn datagrams_agreed(&self) -> bool {
+    !matches!(self.max.load(Ordering::Acquire), 0 | usize::MAX)
+  }
+
   #[inline]
   pub(crate) fn set_max(&self, may: MaySend) {
-    let v = match may {
-      MaySend::Max(n) => n,
-      MaySend::NotYet => usize::MAX,
-      MaySend::Never | MaySend::Closed => 0,
-    };
-    self.max.store(v, Ordering::Release);
+    match may {
+      MaySend::Max(n) => self.max.store(n, Ordering::Release),
+      MaySend::NotYet => self.max.store(usize::MAX, Ordering::Release),
+      MaySend::Never => self.max.store(0, Ordering::Release),
+      MaySend::Closed => {
+        if self.max.load(Ordering::Relaxed) != 0 {
+          self.max.store(CLOSED, Ordering::Release);
+        }
+      }
+    }
   }
 
   pub(crate) fn send(&self, payload: Bytes) -> Result<bool, DatagramError> {
@@ -259,21 +296,26 @@ impl<S: Sharing> TunnelDatagrams<S> {
     self.outbound.end_out()
   }
 
+  /// Ends both lists, returning `(dropped_out, unread_in, inbound_waker)`.
   #[must_use]
-  pub(crate) fn end_both(&self) -> (u64, Option<Waker>) {
-    self.max.store(0, Ordering::Release);
-    (self.outbound.end_out(), self.inbound.end_in())
+  pub(crate) fn end_both(&self) -> (u64, u64, Option<Waker>) {
+    self.set_max(MaySend::Closed);
+    let dropped_out = self.outbound.end_out();
+    let (unread_in, waker) = self.inbound.end_in_with_count();
+    (dropped_out, unread_in, waker)
   }
 }
 
-/// Drains arrived engine datagrams into `dg.inbound`, records any drops, updates `dg.max`, and
-/// collects any reader waker to wake outside locks.
+/// Drains arrived engine datagrams into `dg.inbound`, records any drops, updates `dg.max`, ends
+/// `dg.inbound` when the receiving half is over, and collects any reader waker to wake outside
+/// locks.
 pub(crate) fn drain_engine_datagrams<Ro: Role, S: Sharing>(
   key: StreamKey,
   dg: &TunnelDatagrams<S>,
   engine: &mut Engine<Ro>,
   wake: &mut Vec<Waker>,
 ) {
+  let over = engine.datagrams_over(key);
   let mut items = VecDeque::new();
   while let Some(d) = engine.take_datagram(key) {
     items.push_back(d);
@@ -284,10 +326,17 @@ pub(crate) fn drain_engine_datagrams<Ro: Role, S: Sharing>(
   if let Some(w) = waker {
     wake.push(w);
   }
+  if over && let Some(w) = dg.end_in() {
+    wake.push(w);
+  }
 }
 
 /// Drains arrived engine datagrams into `dg.inbound`, ends both lists, records every drop, and
 /// collects any reader waker.
+///
+/// What lies unread in `dg.inbound` is not counted here: the caller leaves `dg` in its port, and
+/// the release counts it. Where the port goes without one, since the driver ends or the connection
+/// fell behind the wall, nothing is counted: the application can still read it.
 pub(crate) fn end_engine_datagrams<Ro: Role, S: Sharing>(
   key: StreamKey,
   dg: &TunnelDatagrams<S>,
@@ -295,7 +344,7 @@ pub(crate) fn end_engine_datagrams<Ro: Role, S: Sharing>(
   wake: &mut Vec<Waker>,
 ) {
   drain_engine_datagrams(key, dg, engine, wake);
-  let (dropped, w) = dg.end_both();
+  let (dropped, _, w) = dg.end_both();
   engine.note_datagrams_dropped_out(dropped);
   if let Some(w) = w {
     wake.push(w);

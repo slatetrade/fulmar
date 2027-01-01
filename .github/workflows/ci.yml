@@ -94,27 +94,9 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
-  codegen:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Fail if the committed QPACK or HPACK tables drift from xtask/src/*_data.rs.
-      - run: cargo run -p xtask -- qpack-codegen --check
-      - run: cargo run -p xtask -- hpack-codegen --check
-      # Where `unsafe` may be written: every library crate root at `forbid` or
-      # `deny` of `unsafe_code`, any `allow` of it only on a module
-      # `xtask/unsafe-allowlist.txt` names, and every crate that list names
-      # carrying the two `unsafe` lints and cargo-fuzz targets `fuzz-smoke`
-      # runs. `xtask/src/unsafe_check.rs` has the rules, and what it prints is
-      # its denominator.
-      - run: cargo run -p xtask -- unsafe-check
-
   clippy:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -206,6 +188,8 @@ jobs:
       - run: cargo clippy -p unsafe-canary --features canary-alias --tests -- -D warnings
 
   doc:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -235,12 +219,18 @@ jobs:
       # nightly-only doc-continuity check would vanish silently the day this
       # job is edited, and a green run would not say so.
       - run: cargo run -p xtask -- doc-check --require-all
+      # Ensure production library files do not ask the system for time or
+      # randomness outside xtask/src/outside_check.rs's allowlist.
+      - run: cargo run -p xtask -- outside-check
 
-  # Split into three jobs that run side by side: `http-semantics`'s feature
-  # powerset, the rest up to `fulmar-h3`, and what stands on `fulmar-proto` and
-  # `fulmar-net`. All share one cache (`shared-key: hack`)
-  # to stay inside GitHub's 10 GB repository cache limit, and only `hack-2` saves
-  # on `main`.
+  # Split into four jobs that run side by side: `http-semantics`'s feature
+  # powerset (`hack`), protocol cores through `fulmar-h1` (`hack-2`),
+  # `fulmar-h2` and `fulmar-h3` (`hack-4`), and what stands on `fulmar-proto`,
+  # `fulmar-net`, `fulmar-tls`, `fulmar-compio`, `fulmar-reactor`, and `fulmar`
+  # (`hack-3`). `hack` and `hack-2` share `shared-key: hack` (saved by `hack-2`
+  # on `main`), while `hack-3` and `hack-4` keep their own `main`-only keys so
+  # `fulmar-compio` (`rustls 0.23`), `fulmar-h2`, and `fulmar-h3` do not miss
+  # cache on every pull request.
   hack:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -254,8 +244,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - run: cargo hack build -p http-semantics --each-feature
-      - run: cargo hack test -p http-semantics --each-feature
+      - run: cargo hack build -p http-semantics --each-feature --exclude-features default
+      # Every single-feature set is already run by `--feature-powerset` below;
+      # `default` aliases `std`, `test-no-panic*` run in `no-panic` and `test`,
+      # and `--all-features` runs in `test (ubuntu-latest)`.
       - run: cargo hack test -p http-semantics --feature-powerset --exclude-features default,test-no-panic,test-no-panic-lie
 
   hack-2:
@@ -274,29 +266,44 @@ jobs:
       # `unsafe-canary` is never listed here: `--each-feature` turns its
       # features on one at a time, which is exactly what arms each deliberate
       # defect, and `cargo hack test` would then RUN it, outside the only jobs
-      # whose tools can read it.
-      - run: cargo hack build -p websocket-proto --each-feature
-      - run: cargo hack test -p websocket-proto --each-feature
-      - run: cargo hack build -p formdata-proto --each-feature
-      - run: cargo hack test -p formdata-proto --each-feature
-      - run: cargo hack build -p jsonrpc-proto --each-feature
-      - run: cargo hack test -p jsonrpc-proto --each-feature
-      - run: cargo hack build -p uri-proto --each-feature
-      - run: cargo hack test -p uri-proto --each-feature
-      - run: cargo hack build -p h1-proto --each-feature
-      - run: cargo hack test -p h1-proto --each-feature
+      # whose tools can read it. `--exclude-all-features` skips `--all-features`
+      # on test passes because `test (ubuntu-latest)` runs it for every crate.
+      - run: cargo hack build -p websocket-proto --each-feature --exclude-features default
+      - run: cargo hack test -p websocket-proto --each-feature --exclude-features default --exclude-all-features
+      - run: cargo hack build -p formdata-proto --each-feature --exclude-features default
+      - run: cargo hack test -p formdata-proto --each-feature --exclude-features default --exclude-all-features
+      - run: cargo hack build -p jsonrpc-proto --each-feature --exclude-features default
+      - run: cargo hack test -p jsonrpc-proto --each-feature --exclude-features default --exclude-all-features
+      - run: cargo hack build -p uri-proto --each-feature --exclude-features default
+      - run: cargo hack test -p uri-proto --each-feature --exclude-features default --exclude-all-features
+      - run: cargo hack build -p h1-proto --each-feature --exclude-features default
+      - run: cargo test -p h1-proto --no-default-features --features differential
       - run: cargo hack test -p h1-proto --feature-powerset --exclude-features default,differential,test-no-panic,test-no-panic-lie
-      - run: cargo hack build -p h2-proto --each-feature
-      - run: cargo hack test -p h2-proto --each-feature
-      - run: cargo hack build -p h3-proto --each-feature
-      - run: cargo hack test -p h3-proto --each-feature
-      - run: cargo hack test -p fulmar-trace --each-feature
-      - run: cargo hack test -p fulmar-h1 --each-feature
-      - run: cargo hack build -p fulmar-h1 --feature-powerset --no-dev-deps
-      - run: cargo hack test -p fulmar-h2 --each-feature
+      - run: cargo hack build -p h2-proto --each-feature --exclude-features default
+      - run: cargo hack test -p h2-proto --each-feature --exclude-features default --exclude-all-features
+      - run: cargo hack build -p h3-proto --each-feature --exclude-features default
+      - run: cargo hack test -p h3-proto --each-feature --exclude-features default --exclude-all-features
+      - run: cargo hack test -p fulmar-trace --each-feature --exclude-features default --exclude-all-features
+      - run: cargo hack test -p fulmar-h1 --each-feature --exclude-features default --exclude-all-features
+      - run: cargo hack build -p fulmar-h1 --feature-powerset --no-dev-deps --exclude-features default
+
+  hack-4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: hack-4
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - run: cargo hack test -p fulmar-h2 --each-feature --exclude-features default --exclude-all-features
       # Ten features: all of their combinations take 22 minutes, all pairs two.
-      - run: cargo hack build -p fulmar-h2 --feature-powerset --depth 2 --no-dev-deps
-      - run: cargo hack test -p fulmar-h3 --each-feature
+      - run: cargo hack build -p fulmar-h2 --feature-powerset --depth 2 --no-dev-deps --exclude-features default
+      - run: cargo hack test -p fulmar-h3 --each-feature --exclude-all-features
       - run: cargo test -p fulmar-h3 --no-default-features --features smol,tls-ring
       # `tls` only turns on `tls-aws-lc-rs`, `default` only `tls-aws-lc-rs,tokio`,
       # `platform-roots` only forwards to `fulmar-net`, and `websocket`/`deflate`
@@ -313,16 +320,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: hack
-          save-if: false
+          shared-key: hack-3
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - run: cargo hack test -p fulmar-proto --each-feature
-      - run: cargo hack test -p fulmar-net --each-feature
+      - run: cargo hack test -p fulmar-proto --each-feature --exclude-all-features
+      - run: cargo hack test -p fulmar-net --each-feature --exclude-features default --exclude-all-features
       # `tls` only turns on `tls-aws-lc-rs`, and `default` only `tokio`.
       - run: cargo hack build -p fulmar-net --feature-powerset --no-dev-deps --exclude-features tls,default
-      - run: cargo hack test -p fulmar-http --each-feature
+      - run: cargo hack test -p fulmar-http --each-feature --exclude-features default --exclude-all-features
       - run: cargo hack build -p fulmar-http --each-feature --no-dev-deps
       - run: cargo hack build -p fulmar-http --no-default-features --features blocking,tls-ring --no-dev-deps
       - name: the blocking client brings no runtime
@@ -347,7 +354,7 @@ jobs:
       - run: cargo hack build -p fulmar-reactor --feature-powerset --no-dev-deps --exclude-features tls,default
       # fulmar umbrella: each-feature covers every re-export feature on its own
       # without exploding the full powerset; `--all-features` runs in `test`.
-      - run: cargo hack test -p fulmar --each-feature
+      - run: cargo hack test -p fulmar --each-feature --exclude-all-features
       # fulmar-tls: every combination of its tiers, rustls, the two providers
       # and tracing. `tls` and `default` are aliases, and the other three only
       # serve tests. The tests that play a TLS peer want the harness and a
@@ -734,6 +741,8 @@ jobs:
           test "$records" -gt 0
 
   no-std:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -804,19 +813,13 @@ jobs:
       - run: cargo check -p http-semantics --no-default-features --features alloc,decompress --target thumbv7em-none-eabihf
       - run: cargo check -p http-semantics --no-default-features --features alloc,decompress --target wasm32-unknown-unknown
       - run: cargo check -p http-semantics --no-default-features --features no-atomic,decompress --target thumbv6m-none-eabi
-      # Bare tier on the host (x86_64), the same reason as h1-proto below: a
-      # cross-compiled target cannot execute tests in CI without QEMU.
-      - run: cargo test -p http-semantics --no-default-features
-      - run: cargo test -p http-semantics --no-default-features --features decompress
-      - run: cargo test -p http-semantics --no-default-features --features alloc,decompress
-      - run: cargo test -p http-semantics --no-default-features --features no-atomic,decompress
       # Opt-in `memspan` tier matrix on embedded/wasm/bare targets.
+      # Host `cargo test` for bare/decompress/memspan tiers runs in `hack`.
       - run: cargo check -p http-semantics --no-default-features --features memspan --target thumbv7em-none-eabihf
       - run: cargo check -p http-semantics --no-default-features --features memspan --target thumbv6m-none-eabi
       - run: cargo check -p http-semantics --no-default-features --features alloc,memspan --target thumbv7em-none-eabihf
       - run: cargo check -p http-semantics --no-default-features --features alloc,memspan --target wasm32-unknown-unknown
       - run: cargo check -p http-semantics --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
-      - run: cargo test -p http-semantics --no-default-features --features memspan
       # formdata-proto bare tier: no std, no alloc, on the same targets and for
       # the same reasons as http-semantics, the crate its framer comes from.
       - run: cargo check -p formdata-proto --no-default-features --target thumbv7em-none-eabihf
@@ -824,15 +827,12 @@ jobs:
       - run: cargo check -p formdata-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p formdata-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p formdata-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
-      - run: cargo test -p formdata-proto --no-default-features
       # jsonrpc-proto: bare and alloc tiers on the same targets.
       - run: cargo check -p jsonrpc-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p jsonrpc-proto --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target thumbv6m-none-eabi
-      - run: cargo test -p jsonrpc-proto --no-default-features
-      - run: cargo test -p jsonrpc-proto --no-default-features --features alloc
       # uri-proto: bare no_std, alloc, and no-atomic tiers on the embedded and wasm targets.
       - run: cargo check -p uri-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p uri-proto --no-default-features --target thumbv6m-none-eabi
@@ -840,7 +840,6 @@ jobs:
       - run: cargo check -p uri-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p uri-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p uri-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
-      - run: cargo test -p uri-proto --no-default-features
       # h1-proto bare tier: no std, no alloc — the start-line codecs, the head
       # scanner, the body/chunked decoders and the Connection state machine must
       # compile without an allocator. The `const _: () = assert!(…)` size bounds
@@ -853,18 +852,12 @@ jobs:
       # The `no-atomic` tier, checked on the core that motivates it — mirroring
       # websocket-proto above.
       - run: cargo check -p h1-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
-      # Run the bare tier on the host (x86_64): a cross-compiled target cannot
-      # execute tests in CI without QEMU. h1-proto has no separate tier smoke — its
-      # whole suite is tier-agnostic and runs at `--no-default-features`, so that IS
-      # the smoke.
-      - run: cargo test -p h1-proto --no-default-features
       # Opt-in `memspan` tier matrix on embedded/wasm/bare targets.
       - run: cargo check -p h1-proto --no-default-features --features memspan --target thumbv7em-none-eabihf
       - run: cargo check -p h1-proto --no-default-features --features memspan --target thumbv6m-none-eabi
       - run: cargo check -p h1-proto --no-default-features --features alloc,memspan --target thumbv7em-none-eabihf
       - run: cargo check -p h1-proto --no-default-features --features alloc,memspan --target wasm32-unknown-unknown
       - run: cargo check -p h1-proto --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
-      - run: cargo test -p h1-proto --no-default-features --features memspan
       # h2-proto: the frames and HPACK over slices without any allocator, and the
       # whole crate with `alloc`, which needs no atomics, so also for Cortex-M0+.
       - run: cargo check -p h2-proto --no-default-features --target thumbv7em-none-eabihf
@@ -872,7 +865,6 @@ jobs:
       - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p h2-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv6m-none-eabi
-      - run: cargo test -p h2-proto --no-default-features
       # h3-proto: the codecs over slices without any allocator, and the whole crate
       # with each kind of heap.
       - run: cargo check -p h3-proto --no-default-features --target thumbv7em-none-eabihf
@@ -880,13 +872,10 @@ jobs:
       - run: cargo check -p h3-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo check -p h3-proto --no-default-features --features alloc --target wasm32-unknown-unknown
       - run: cargo check -p h3-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
-      - run: cargo test -p h3-proto --no-default-features
       # fulmar-tls: the core tier, and `alloc` with rustls, which links `alloc`
       # and needs pointer-width atomics, so it has no thumbv6m row.
       - run: cargo check -p fulmar-tls --no-default-features --target thumbv6m-none-eabi
       - run: cargo check -p fulmar-tls --no-default-features --features alloc,rustls --target thumbv7em-none-eabihf
-      - run: cargo test -p fulmar-tls --no-default-features
-      - run: cargo test -p fulmar-tls --no-default-features --features alloc,rustls
       # Umbrella crate no_std core re-exports: bare (no alloc), alloc on wasm32,
       # and no-atomic on Cortex-M0+ (no native atomic CAS).
       - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace --target thumbv7em-none-eabihf
@@ -922,7 +911,7 @@ jobs:
   # each step here: `xtask/src/miri_test.rs` carries both, what they are for,
   # and why a developer measuring locally has to be making the same choices this
   # job makes.
-  # The eight Miri jobs share one cache (`shared-key: miri`) to stay inside
+  # The eleven Miri jobs share one cache (`shared-key: miri`) to stay inside
   # GitHub's 10 GB repository cache limit, and only `miri-8` saves on `main`.
   # Each job is written out without a matrix because `xtask/src/miri_test.rs`
   # reads the jobs by their names and single-line `run:` steps.
@@ -1020,11 +1009,11 @@ jobs:
           shared-key: miri
           save-if: false
       - run: cargo miri setup
-      # http-semantics holds `grammar` and `media` now, so this step runs their
-      # unit suites through the interpreter — and, under `--all-features`, the
-      # `test-no-panic` shims too, which in debug are plain functions (the link
-      # guard is release-only).
-      - run: cargo run -p xtask -- miri-test http-semantics
+      # http-semantics holds `grammar` and `media` now, so this step and
+      # `miri-9` split its suite through the interpreter — and, under
+      # `--all-features`, the `test-no-panic` shims too, which in debug are
+      # plain functions (the link guard is release-only).
+      - run: cargo run -p xtask -- miri-test http-semantics and
 
   miri-6:
     runs-on: ubuntu-latest
@@ -1043,7 +1032,7 @@ jobs:
           shared-key: miri
           save-if: false
       - run: cargo miri setup
-      - run: cargo run -p xtask -- miri-test h3-proto
+      - run: cargo run -p xtask -- miri-test h3-proto connection
 
   miri-7:
     runs-on: ubuntu-latest
@@ -1062,7 +1051,7 @@ jobs:
           shared-key: miri
           save-if: false
       - run: cargo miri setup
-      - run: cargo run -p xtask -- miri-test h2-proto
+      - run: cargo run -p xtask -- miri-test h2-proto connection
 
   miri-8:
     runs-on: ubuntu-latest
@@ -1086,6 +1075,51 @@ jobs:
       # uri-proto runs LAST in this job, so that a budget kill on it cannot
       # leave an older crate unrun; the convention holds per job.
       - run: cargo run -p xtask -- miri-test uri-proto
+
+  miri-9:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: false
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test http-semantics --skip and
+
+  miri-10:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: false
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test h3-proto --skip connection
+
+  miri-11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri
+          save-if: false
+      - run: cargo miri setup
+      - run: cargo run -p xtask -- miri-test h2-proto --skip connection
 
   # The gates `unsafe` has to pass, in the three jobs below and in
   # `fuzz-smoke`. They run over the crates `xtask gate-crates` prints, read
@@ -1111,6 +1145,8 @@ jobs:
   # least one test passed, so a crate whose suite ran nothing is a failure and
   # not a green.
   miri-gates:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     strategy:
       # Each model reports its own answer: a red under one must not cancel the
       # other, or the log would say nothing about it.
@@ -1140,7 +1176,8 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: miri
+          save-if: false
       - run: cargo miri setup
       # One script that loops, rather than a step per crate, because the crates
       # come from `gate-crates`. A loop inside a script is also outside what
@@ -1177,6 +1214,7 @@ jobs:
           echo "alias canary: miri reported it under $BORROWS borrows"
 
   sanitizers:
+    name: sanitizers (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
@@ -1187,7 +1225,11 @@ jobs:
           # heap redzone `heap-buffer-overflow` and prints the access as
           # `READ of size 1` (`compiler-rt/lib/asan/asan_errors.cpp`,
           # llvm-project e1f528a: `ErrorGeneric`'s constructor and `Print`).
-          - sanitizer: address
+          - name: address
+            sanitizer: address
+            cache_key: address-sanitizers
+            save_cache: true
+            shard: all
             flags: -Zsanitizer=address
             canary: canary-oob
             signature: 'ERROR: AddressSanitizer: heap-buffer-overflow'
@@ -1198,11 +1240,25 @@ jobs:
           # word read out of a heap block nothing wrote: `ReportUMR` prints the
           # warning, and `DescribeOrigin` where the value came from
           # (`compiler-rt/lib/msan/msan_report.cpp`, llvm-project e1f528a).
-          - sanitizer: memory
+          # Split into two complementary cells (`--skip multipart::` and
+          # `multipart::` on `http-semantics`, sharing one `memory-sanitizers`
+          # cache) because `http-semantics::multipart::tests` is ~50% of MSan
+          # runtime.
+          - name: memory
+            sanitizer: memory
+            cache_key: memory-sanitizers
+            save_cache: true
+            shard: main
             flags: -Zsanitizer=memory -Zsanitizer-memory-track-origins
             canary: canary-uninit
             signature: 'WARNING: MemorySanitizer: use-of-uninitialized-value'
             detail: Uninitialized value was created by a heap allocation
+          - name: memory-multipart
+            sanitizer: memory
+            cache_key: memory-sanitizers
+            save_cache: false
+            shard: multipart
+            flags: -Zsanitizer=memory -Zsanitizer-memory-track-origins
     runs-on: ubuntu-latest
     # No run of this job exists to take four times of. This is a first figure
     # for a gate set of one small crate, to be re-derived from real runs, by
@@ -1215,10 +1271,11 @@ jobs:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
-          # The two cells build every crate, std among them, under different
-          # flags; a shared key would hand each one the other's artifacts.
-          key: ${{ matrix.sanitizer }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # ASan and MSan build every crate, std among them, under different
+          # flags; the two MSan shards share one cache so sharding adds zero
+          # cache footprint.
+          shared-key: ${{ matrix.cache_key }}
+          save-if: ${{ matrix.save_cache && github.ref == 'refs/heads/main' }}
       # `-Zbuild-std` rebuilds std under the sanitizer. MSan cannot do without
       # it: the unstable book's sanitizer chapter calls it "strictly
       # necessary", and rustc refuses to link an MSan crate to an
@@ -1232,25 +1289,42 @@ jobs:
       # `-Dwarnings`, which reaches only this workspace's crates: cargo passes
       # `--cap-lints allow` to every unit that is not local, and build-std's
       # units are not (`Unit::is_local`, rust-lang/cargo 3aa504d).
-      - name: Each gate-set crate's tests under ${{ matrix.sanitizer }}
+      - name: Each gate-set crate's tests under ${{ matrix.name }}
         env:
           SANITIZER: ${{ matrix.sanitizer }}
+          SHARD: ${{ matrix.shard }}
           FLAGS: ${{ matrix.flags }}
           ASAN_OPTIONS: detect_leaks=1
         run: |
           set -euo pipefail
+          if [ "$SHARD" = multipart ]; then
+            log="$(mktemp)"
+            RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+              -p http-semantics --all-features --tests -- multipart:: 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
+              echo "::error::http-semantics (multipart::) ran no test under $SANITIZER, which passes over nothing"
+              exit 1
+            }
+            exit 0
+          fi
           crates="$(cargo run -q -p xtask -- gate-crates)"
           test -n "$crates" || { echo "::error::xtask gate-crates printed no crate"; exit 1; }
           for crate in $crates; do
             log="$(mktemp)"
-            RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
-              -p "$crate" --all-features --tests 2>&1 | tee "$log"
+            if [ "$SHARD" = main ] && [ "$crate" = http-semantics ]; then
+              RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+                -p "$crate" --all-features --tests -- --skip multipart:: 2>&1 | tee "$log"
+            else
+              RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+                -p "$crate" --all-features --tests 2>&1 | tee "$log"
+            fi
             grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
               echo "::error::$crate ran no test under $SANITIZER, which passes over nothing"
               exit 1
             }
           done
       - name: The ${{ matrix.canary }} canary under ${{ matrix.sanitizer }} (MUST FAIL)
+        if: ${{ matrix.shard != 'multipart' }}
         env:
           SANITIZER: ${{ matrix.sanitizer }}
           FLAGS: ${{ matrix.flags }}
@@ -1277,6 +1351,8 @@ jobs:
           echo "$CANARY: $SANITIZER reported it, for the expected reason"
 
   valgrind:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     # The same first figure as `sanitizers`, for the same reason.
     timeout-minutes: 45
@@ -1360,6 +1436,29 @@ jobs:
           echo "canary-uninit: memcheck reported it, for the expected reason"
 
   fuzz-smoke:
+    name: fuzz-smoke (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: cores-and-net
+            workspaces: |
+              .
+              h1-proto/fuzz
+              http-semantics/fuzz
+              websocket-proto/fuzz
+              h2-proto/fuzz
+              h3-proto/fuzz
+              jsonrpc-proto/fuzz
+              fulmar-tls/fuzz
+              fulmar-net/fuzz
+              fulmar-h1/fuzz
+              tests/unsafe-canary/fuzz
+          - shard: drivers-h2-h3
+            workspaces: |
+              .
+              fulmar-h2/fuzz
+              fulmar-h3/fuzz
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1367,37 +1466,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: fuzz-smoke-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: |
-            .
-            h1-proto/fuzz
-            http-semantics/fuzz
-            websocket-proto/fuzz
-            h2-proto/fuzz
-            h3-proto/fuzz
-            jsonrpc-proto/fuzz
-            fulmar-tls/fuzz
-            fulmar-net/fuzz
-            fulmar-h1/fuzz
-            fulmar-h2/fuzz
-            fulmar-h3/fuzz
-            tests/unsafe-canary/fuzz
+          workspaces: ${{ matrix.workspaces }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
       - name: Fuzz all targets — h1-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: h1-proto
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz all targets — http-semantics (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: http-semantics
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz all targets — websocket-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: websocket-proto
         # The target is pinned to gnu: recent cargo-fuzz defaults to musl on
         # Linux, where ASAN is incompatible with the statically linked libc
@@ -1414,18 +1504,21 @@ jobs:
             fi
           done
       - name: Fuzz all targets — h2-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: h2-proto
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz all targets — h3-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: h3-proto
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz both targets — jsonrpc-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: jsonrpc-proto
         # libFuzzer writes new inputs to the first directory and exits if it
         # is missing, so the committed vectors never come first.
@@ -1436,6 +1529,7 @@ jobs:
       # The crate has no `unsafe`. What these look for is a panic: in the client,
       # and in rustls, whose debug assertions cargo-fuzz leaves on.
       - name: Fuzz both targets — fulmar-tls (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: fulmar-tls
         run: |
           for target in $(cargo fuzz list); do
@@ -1444,18 +1538,21 @@ jobs:
       # A stream with TLS and the CONNECT proxy parser. This crate has no `unsafe`
       # either.
       - name: Fuzz all targets — fulmar-net (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: fulmar-net
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
           done
       - name: Fuzz all targets — fulmar-h1 (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: fulmar-h1
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
           done
       - name: Fuzz all targets — fulmar-h2 (bounded smoke)
+        if: ${{ matrix.shard == 'drivers-h2-h3' }}
         working-directory: fulmar-h2
         run: |
           for target in $(cargo fuzz list); do
@@ -1463,6 +1560,7 @@ jobs:
           done
       # The TLS sessions and QUIC endpoint of fulmar-h3. No `unsafe` here either.
       - name: Fuzz all targets — fulmar-h3 (bounded smoke)
+        if: ${{ matrix.shard == 'drivers-h2-h3' }}
         working-directory: fulmar-h3
         run: |
           for target in $(cargo fuzz list); do
@@ -1476,6 +1574,7 @@ jobs:
       # one-byte read past a heap block on every input, so the first input has
       # to crash with the report the `sanitizers` job matches as well.
       - name: Fuzz canary — unsafe-canary must crash under AddressSanitizer (MUST FAIL)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: tests/unsafe-canary
         run: |
           log="$(mktemp)"
@@ -1507,6 +1606,8 @@ jobs:
   # is not a reason against reading one; it is the reason the link proof works
   # there in the first place.
   no-panic:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1561,15 +1662,16 @@ jobs:
       # run that never looked.
       - name: no-panic shim structure and instantiation — written opaque, and actually linked
         run: cargo run -p xtask -- shim-check
-      # These two run WITHOUT fat LTO, unlike the three steps below, and that is a
-      # property of their shims rather than an oversight: the leaves they wrap
-      # are `#[inline]`, so they inline into the shim under the default profile
-      # and `no-panic` sees the whole body across the crate boundary. Do NOT add
-      # `CARGO_PROFILE_RELEASE_LTO: fat` here to "match" the steps below — the
-      # profile these were verified under is the one that should keep running
-      # them. What the missing LTO costs lands on their lie-checks, and is
-      # recorded with those.
-      - name: no-panic link-time verification (release)
+      # These two run WITHOUT fat LTO, unlike the steps below: what their shims
+      # call is `#[inline]` or generic, so the test crate compiles it itself. It
+      # has to be in the shim's own codegen unit, though, since LLVM sees no
+      # further and `no-panic` reports every call that it cannot see into. rustc
+      # divides a crate by the sizes of its functions, so with the default sixteen
+      # units these proofs fail when some function has grown. Hence one unit. What
+      # the missing LTO costs lands on their lie-checks, and is recorded with those.
+      - name: no-panic link-time verification (release, one codegen unit)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
         run: |
           cargo test -p websocket-proto --release --features test-no-panic --test no_panic
           cargo test -p h3-proto --release --features test-no-panic --test no_panic
@@ -1699,8 +1801,8 @@ jobs:
       - name: no-panic lie-checks — the seven link proofs must not be vacuous (MUST FAIL)
         run: |
           # $1 is the crate; anything after it is an env assignment for that
-          # crate's build, which is how the fat-LTO crates keep the profile their
-          # real steps above were verified under.
+          # crate's build, which is how each keeps the profile its real step above
+          # was verified under.
           lie_check() {
             local crate="$1"
             shift
@@ -1719,8 +1821,8 @@ jobs:
             echo "$crate: lie-check refused to link, for the right reason"
           }
 
-          lie_check websocket-proto
-          lie_check h3-proto
+          lie_check websocket-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          lie_check h3-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           lie_check h1-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
           lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
@@ -1754,6 +1856,8 @@ jobs:
       # clean, and `shim-check` reads that same binary and requires the control
       # ABSENT from it.
       - name: assert-contracts turns the clock refusal into a real panic (MUST FAIL)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
         run: |
           log="$(mktemp)"
           ! cargo test -p websocket-proto --release \
@@ -1768,37 +1872,15 @@ jobs:
           }
           echo "assert-contracts: the contract panic reached the linker, naming shim_assert_contracts"
 
-  # The index-first head reader at wasm's `simd128`. No other job runs that tier:
-  # `no-std` only checks that the crate builds for wasm.
-  # The loads that wait for stores in flight. No test and no instruction count shows
-  # them: `ci/blocked_reads.py` says what they are. It looks at the best tier of the
-  # runner's CPU and at AVX2, which every runner has.
-  blocked-reads:
+  # Short stable-toolchain checks grouped into one job so they do not occupy
+  # Wave-1 runner slots ahead of the long Miri, hack, test, sanitizer, and
+  # fuzz jobs. Every part runs in its own named step with `if: !cancelled()`
+  # so a failure in one part still reports every later part's answer.
+  fast-checks:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: python3 ci/blocked_reads.py --selftest
-      - name: The CPU's best tier
-        run: |
-          cargo build -p h1-proto --release --features memspan --example blocked_reads
-          python3 ci/blocked_reads.py target/release/examples/blocked_reads
-      - name: AVX2
-        if: always()
-        env:
-          RUSTFLAGS: -Dwarnings --cfg memspan_disable_avx512
-        run: |
-          cargo build -p h1-proto --release --features memspan --example blocked_reads \
-            --target-dir target/avx2
-          python3 ci/blocked_reads.py target/avx2/release/examples/blocked_reads
-
-  wasm-simd128:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -1807,12 +1889,54 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            tests/h3-tls-diff
+            tests/h3-oracle
       - uses: bytecodealliance/actions/wasmtime/setup@v1.1.3
         with:
           version: v48.0.10
+      # Fail if the committed QPACK or HPACK tables drift from xtask/src/*_data.rs.
+      - name: codegen — qpack-codegen --check
+        if: ${{ !cancelled() }}
+        run: cargo run -p xtask -- qpack-codegen --check
+      - name: codegen — hpack-codegen --check
+        if: ${{ !cancelled() }}
+        run: cargo run -p xtask -- hpack-codegen --check
+      # Where `unsafe` may be written: every library crate root at `forbid` or
+      # `deny` of `unsafe_code`, any `allow` of it only on a module
+      # `xtask/unsafe-allowlist.txt` names, and every crate that list names
+      # carrying the two `unsafe` lints and cargo-fuzz targets `fuzz-smoke`
+      # runs. `xtask/src/unsafe_check.rs` has the rules, and what it prints is
+      # its denominator.
+      - name: codegen — unsafe-check
+        if: ${{ !cancelled() }}
+        run: cargo run -p xtask -- unsafe-check
+      # The loads that wait for stores in flight. No test and no instruction count shows
+      # them: `ci/blocked_reads.py` says what they are. It looks at the best tier of the
+      # runner's CPU and at AVX2, which every runner has.
+      - name: blocked-reads — selftest
+        if: ${{ !cancelled() }}
+        run: python3 ci/blocked_reads.py --selftest
+      - name: blocked-reads — best CPU tier
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build -p h1-proto --release --features memspan --example blocked_reads
+          python3 ci/blocked_reads.py target/release/examples/blocked_reads
+      - name: blocked-reads — AVX2
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_disable_avx512
+        run: |
+          cargo build -p h1-proto --release --features memspan --example blocked_reads \
+            --target-dir target/avx2
+          python3 ci/blocked_reads.py target/avx2/release/examples/blocked_reads
+      # The index-first head reader at wasm's `simd128`. No other job runs that tier:
+      # `no-std` only checks that the crate builds for wasm.
       # Every test here passes in a build without the tier too, so one of them says
       # that this build has it.
-      - name: The index oracle under wasmtime
+      - name: wasm-simd128 — index oracle under wasmtime
+        if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings -C target-feature=+simd128
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --
@@ -1824,10 +1948,34 @@ jobs:
             echo "::error::the index has not run at simd128"
             exit 1
           }
+      - name: uri-corpus — ignored differential corpora (require 8 passed)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test -p uri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
+          grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" || {
+            echo "::error::uri-corpus did not report 8 passed tests"
+            exit 1
+          }
+      # The TLS of fulmar-h3 against quinn-proto's own, over real endpoints of quinn-proto.
+      # The crate is a workspace of its own, since it holds the rustls of both.
+      - name: h3-tls-diff — fulmar-h3 vs quinn-proto TLS
+        if: ${{ !cancelled() }}
+        working-directory: tests/h3-tls-diff
+        run: cargo test --release
+      # Interoperability oracle: fulmar-h3 client against h3 + quinn over loopback UDP.
+      # Standalone crate because quinn uses rustls 0.23 alongside fulmar-tls's rustls 0.24.
+      - name: h3-oracle — fulmar-h3 client vs h3 + quinn
+        if: ${{ !cancelled() }}
+        working-directory: tests/h3-oracle
+        run: cargo test --release
 
   # What handles and the owner of a connection share, in every order in which their
   # threads can run. `loom` takes the place of the types of `std::sync` under this cfg.
   loom:
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1835,6 +1983,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: loom
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
@@ -1852,13 +2001,12 @@ jobs:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
 
   # The three parties of one server connection, in every order in which their threads can run.
+  # Grouped into one job to share the compiled loom binary and free three runner slots; each
+  # group runs in its own named step with `if: !cancelled()` so later groups still run if one
+  # fails. `ci/loom_h1.sh` says which models are in each, and turns red if one is in none.
   loom-h1:
-    strategy:
-      # A group that hangs must not hide the answers of the others.
-      fail-fast: false
-      matrix:
-        # `ci/loom_h1.sh` says which models are in each, and turns red if one is in none.
-        group: [exchange, parties, next, rules]
+    needs: [hack-2]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1866,57 +2014,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: ci/loom_h1.sh ${{ matrix.group }}
+          shared-key: loom
+          save-if: false
+      - name: loom-h1 — exchange
+        if: ${{ !cancelled() }}
+        run: ci/loom_h1.sh exchange
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
           LOOM_MAX_PREEMPTIONS: 2
-
-  # The TLS of fulmar-h3 against quinn-proto's own, over real endpoints of quinn-proto.
-  # The crate is a workspace of its own, since it holds the rustls of both.
-  h3-tls-diff:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: tests/h3-tls-diff
-      - run: cargo test --release
-        working-directory: tests/h3-tls-diff
-
-  # Interoperability oracle: fulmar-h3 client against h3 + quinn over loopback UDP.
-  # Standalone crate because quinn uses rustls 0.23 alongside fulmar-tls's rustls 0.24.
-  h3-oracle:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: tests/h3-oracle
-      - run: cargo test --release
-        working-directory: tests/h3-oracle
-
-  uri-corpus:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run ignored differential corpora and require 8 passed
-        run: |
-          set -euo pipefail
-          log="$(mktemp)"
-          cargo test -p uri-proto --release --test differential -- --ignored 2>&1 | tee "$log"
-          grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" || {
-            echo "::error::uri-corpus did not report 8 passed tests"
-            exit 1
-          }
+      - name: loom-h1 — parties
+        if: ${{ !cancelled() }}
+        run: ci/loom_h1.sh parties
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
+      - name: loom-h1 — next
+        if: ${{ !cancelled() }}
+        run: ci/loom_h1.sh next
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2
+      - name: loom-h1 — rules
+        if: ${{ !cancelled() }}
+        run: ci/loom_h1.sh rules
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+          LOOM_MAX_PREEMPTIONS: 2

@@ -1153,7 +1153,7 @@ impl ClientConnection {
         Err(Error::new(ErrorKind::ProxyRefused, RetryClass::Unknown).with_head(head))
       }
       Switch::Switched(head, tunnel) => {
-        if tunnel.max_datagram().is_none() {
+        if !tunnel.datagrams_agreed() {
           tunnel.reset(Code::REQUEST_CANCELLED);
           return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown).with_head(head));
         }

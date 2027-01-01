@@ -202,8 +202,12 @@ impl UdpTunnel {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] once the tunnel has ended cleanly or the peer closed it, or
-  /// [`ErrorKind::Protocol`] if the peer sent a malformed datagram context or truncated capsule.
+  /// Returns [`ErrorKind::Closed`] once the tunnel has ended cleanly or the connection is over,
+  /// whoever closed it (carrying the peer's application error code on [`Error::code`] when
+  /// present), [`ErrorKind::Reset`] if the peer reset the stream, [`ErrorKind::Timeout`] if a time
+  /// limit such as shutdown drain elapsed, or [`ErrorKind::Protocol`] if the peer sent a malformed
+  /// datagram context, an oversized Context ID `0` `DATAGRAM` capsule, a truncated capsule, or
+  /// broke the transport protocol.
   pub async fn recv(&mut self) -> Result<Bytes, Error> {
     poll_fn(|cx| self.poll_recv(cx)).await
   }
@@ -254,6 +258,13 @@ impl UdpTunnel {
                 }
               }
             }
+            Ok(Some(CapsuleItem::OversizedDatagram {
+              context: Some(0) | None,
+              ..
+            })) => {
+              protocol_err = Some(Code::new(H3Error::DatagramError.code()));
+              break;
+            }
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(_) => {
@@ -283,10 +294,11 @@ impl UdpTunnel {
         None
       }
       Poll::Ready(Err(_)) => {
-        self.stream_end = Some(closed_err());
+        let err = self.tunnel.read_error().unwrap_or_else(closed_err);
+        self.stream_end = Some(err.clone());
         if self.datagrams_ended {
           self.ended = true;
-          return Some(Poll::Ready(Err(closed_err())));
+          return Some(Poll::Ready(Err(err)));
         }
         None
       }
@@ -321,29 +333,31 @@ impl UdpTunnel {
 
       if !self.datagrams_ended {
         match self.tunnel.poll_recv_datagram(cx) {
-          Poll::Ready(Ok(mut raw)) => match decode_udp_payload(&raw) {
-            Ok(decoded) if decoded.is_udp_packet() => {
-              let offset = raw.len().saturating_sub(decoded.payload().len());
-              raw.advance(offset);
-              self.datagram_run = self.datagram_run.saturating_add(1);
-              return Poll::Ready(Ok(raw));
-            }
-            Ok(_) => {
-              skipped_datagrams = skipped_datagrams.saturating_add(1);
-              if skipped_datagrams >= MAX_DATAGRAMS_PER_POLL {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+          Poll::Ready(Ok(mut raw)) => {
+            self.datagram_run = self.datagram_run.saturating_add(1);
+            match decode_udp_payload(&raw) {
+              Ok(decoded) if decoded.is_udp_packet() => {
+                let offset = raw.len().saturating_sub(decoded.payload().len());
+                raw.advance(offset);
+                return Poll::Ready(Ok(raw));
               }
-              continue;
+              Ok(_) => {
+                skipped_datagrams = skipped_datagrams.saturating_add(1);
+                if skipped_datagrams >= MAX_DATAGRAMS_PER_POLL {
+                  cx.waker().wake_by_ref();
+                  return Poll::Pending;
+                }
+                continue;
+              }
+              Err(_) => {
+                self.ended = true;
+                self
+                  .tunnel
+                  .reset_in_place(Code::new(H3Error::DatagramError.code()));
+                return Poll::Ready(Err(Error::new(ErrorKind::Protocol, RetryClass::Unknown)));
+              }
             }
-            Err(_) => {
-              self.ended = true;
-              self
-                .tunnel
-                .reset_in_place(Code::new(H3Error::DatagramError.code()));
-              return Poll::Ready(Err(Error::new(ErrorKind::Protocol, RetryClass::Unknown)));
-            }
-          },
+          }
           Poll::Ready(Err(_)) => {
             self.datagrams_ended = true;
             self.datagram_run = 0;

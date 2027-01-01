@@ -1189,7 +1189,7 @@ pub(crate) fn finish_ports_with<S: Sharing, R: BodyReader>(
       wake.push(w);
     }
     if let Some(dg) = port.datagrams.take()
-      && let (_, Some(w)) = dg.end_both()
+      && let (_, _, Some(w)) = dg.end_both()
     {
       wake.push(w);
     }

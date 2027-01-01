@@ -29,9 +29,11 @@ Set `Limits::with_datagram_buffer` to at least `2_048` octets (the default is `0
 negotiate HTTP datagrams (RFC 9297) on `connect-udp` and `connect-ip` tunnels, or open a proxied
 UDP tunnel with `ClientConnection::connect_udp` and `UdpTunnel`.
 
-- **Priority over streams:** QUIC transmits datagrams ahead of all stream data, so a tunnel that
-  sends continuously can starve ordinary HTTP requests on the same connection. Give heavy datagram
-  tunnels a connection of their own.
+- **Sharing with streams:** When a datagram tunnel and HTTP streams send at the same time on one
+  connection, they take turns packet by packet, so about half of the packets carry datagrams; what
+  a datagram leaves free in its packet goes to the streams. Both share the congestion control, so
+  give heavy datagram tunnels a connection of their own when you want them isolated from ordinary
+  requests.
 - **Inner QUIC (HTTP/3 over `CONNECT-UDP`):** QUIC Initial packets need at least `1_200` octets of
   UDP payload. Poll `UdpTunnel::max_payload()` again until it reports at least `1_200` octets, a
   few round trips after the outer connection opens and path MTU discovery runs.

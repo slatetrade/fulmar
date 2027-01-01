@@ -17,11 +17,25 @@
 
 ## Overview
 
-`fulmar-reactor` drives the Sans-I/O [`websocket-proto`] core on readiness-based
-runtimes — **tokio and smol**, selected by feature, via [`agnostic-net`] /
-[`agnostic-lite`]. It is **caller-driven**: there are no background tasks —
-polling `next()` and the `Sink` *is* the pump. `split()` gives concurrent read /
-write halves.
+`fulmar-reactor` is a caller-driven async WebSocket client and server driver
+over the Sans-I/O [`websocket-proto`] core for `tokio` and `smol` (via
+[`agnostic-net`] and [`agnostic-lite`]). It spawns no background tasks —
+polling `next()` and the `Sink` drives the connection, and `split()` yields
+concurrent read and write halves.
+
+## What it does not do
+
+- **Not published yet:** its dialling and TLS stand on [`fulmar-net`] and
+  rustls 0.24, so a crates.io release waits for rustls 0.24 to be stable.
+- It speaks WebSocket over HTTP/1.1 only; for a unified HTTP + WebSocket server
+  on one port (including HTTP/2 Extended CONNECT), use `fulmar-http`.
+- It enforces no handshake, liveness, read, write, or close deadlines on its
+  own (dialling in `connect` applies `DialOptions` resolve/connect/TLS limits,
+  but once TCP/TLS connects every WebSocket deadline is the caller's).
+- It spawns no background ping loop and does not reconnect automatically.
+- `connect` offers no ALPN protocol during TLS handshakes, and server-side TLS
+  comes from wrapping accepted sockets with `fulmar_reactor::net::Acceptor`
+  before calling `accept` or `accept_pending`.
 
 ```rust,no_run
 use fulmar_reactor::{ClientOptions, CloseCode, Message, tokio::connect};

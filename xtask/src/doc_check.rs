@@ -321,10 +321,9 @@ struct DocumentedItems {
   ///
   /// [`walk_item`] spells a path from names and normalized impl arguments,
   /// not from full type identity, so two items that differ only in something
-  /// the spelling drops still collapse onto one string. #62's two shapes — a
-  /// private field beside its same-named accessor, and one method name in two
-  /// differently-parameterized impls — are spelled apart now; what remains
-  /// is: two trait impls of one self type providing the same method name (the
+  /// the spelling drops still collapse onto one string. A private field beside
+  /// its same-named accessor, and one method name in two differently-parameterized
+  /// impls, are spelled apart; what remains is: two trait impls of one self type providing the same method name (the
   /// trait is not in the path, so `<Foo as Display>::fmt` and
   /// `<Foo as Debug>::fmt` are both `Foo::fmt`); two types with the same
   /// final path segment used as impl arguments; an argument shape
@@ -382,9 +381,8 @@ enum RustdocJson {
 /// Every documented item in `crate_name`, plus how ambiguous that set is —
 /// see [`DocumentedItems`].
 ///
-/// `--document-private-items` because the hazard is not public-only: the doc
-/// that went missing on #55 was on a `pub(crate)` function, which
-/// `missing_docs` cannot see.
+/// `--document-private-items` because the hazard is not public-only: a lost
+/// doc on a `pub(crate)` item is invisible to `missing_docs`.
 ///
 /// The two ways this does not produce a set are told apart by ASKING, not by
 /// assuming: on failure it probes whether `cargo +nightly` runs at all. If it
@@ -776,11 +774,10 @@ impl Join {
 ///
 /// # Two items, two paths
 ///
-/// A path built from names alone is not an identity. Nine paths in
-/// `h1-proto` were reached by two documented items each (#62), and a doc
-/// comment deleted from one of a pair left the path in the regenerated set
-/// and failed nothing — the exact loss [`continuity`] exists to catch. Two
-/// spellings tell them apart, and both are applied UNCONDITIONALLY. A
+/// A path built from names alone is not an identity: two documented items
+/// sharing a bare name collapse onto one path, so deleting a doc comment from
+/// one of the pair leaves the path in the regenerated set and fails nothing —
+/// the exact loss [`continuity`] exists to catch. Two spellings tell them apart, and both are applied UNCONDITIONALLY. A
 /// discriminator added only where a collision happens to exist today would
 /// re-spell a path the day a neighbouring item arrives, and the snapshot is
 /// compared line by line, so that re-spelling reads as documentation lost.
@@ -1013,9 +1010,8 @@ fn as_ids(value: Option<&json::Value>) -> Vec<u64> {
 ///
 /// Read off the impl's SELF TYPE, which is where the arguments that separate
 /// two impls of one type live; `body` is the `impl` object out of rustdoc's
-/// JSON. An impl whose self type is not a resolved path — `impl Trait for
-/// [u8]`, of which `h1-proto` has two — has no argument list to read and
-/// contributes nothing, exactly as before #62.
+/// JSON. An impl whose self type is not a resolved path — such as
+/// `impl Trait for [u8]` — has no argument list to read and contributes nothing.
 fn impl_arguments(body: &json::Value) -> String {
   arguments(
     body
@@ -1192,9 +1188,9 @@ const GOVERNED_HEADER: &str = "| corner |";
 ///
 /// # The vocabulary is reserved to the table
 ///
-/// The design's §5.2 states three rules; the two above are rules 1 and 2.
-/// The third — no comment ELSEWHERE in the crate assigns a DIFFERENT verdict
-/// to a site the table names — is implemented here in its exclusive form:
+/// Beyond the two rules above, no comment ELSEWHERE in the crate may assign a
+/// DIFFERENT verdict to a site the table names. This is enforced in its
+/// exclusive form:
 ///
 /// > a declared verdict word written in a doc run that is not the governed
 /// > table's own is a failure.
@@ -1224,40 +1220,28 @@ const GOVERNED_HEADER: &str = "| corner |";
 ///   and the whole of that run is what is skipped —
 ///   `the_declaration_bullets_are_not_their_own_violation`.
 ///
-/// ## Why not the comparison §5.2 states literally
+/// ## Why not literal cross-file contradiction matching
 ///
-/// Because its candidate set is empty. Measured over `h1-proto/src`
-/// before this was built — a census of the corpus on the day it was taken,
-/// not a rule, so recount both numbers before reversing the decision:
+/// Because its candidate set is empty. Measured over `h1-proto/src`:
 ///
-/// - The three declared words occur on exactly **11 lines**, every one of
-///   them `connection/tunnel.rs`'s own declaration and rows, and on ZERO
-///   lines anywhere else. A check that fires only when some other comment
-///   writes `STRUCTURALLY EXCLUDED` about a site the table names would
-///   therefore govern nothing — today, and on the #55 defect it would have
-///   been written for, where the contradicting comment used no vocabulary
-///   word at all.
+/// - The three declared words occur on **11 lines**, every one of them
+///   `connection/tunnel.rs`'s own declaration and rows, and on ZERO lines
+///   anywhere else. A check that fires only when some other comment writes
+///   `STRUCTURALLY EXCLUDED` about a site the table names would therefore
+///   govern nothing when a contradicting comment uses no vocabulary word.
 /// - Matching a row's SITE identifier instead widens the candidate set on
 ///   the wrong side: the ten identifiers the table names appear in **56 doc
 ///   comments** outside `tunnel.rs`, nearly all of them ordinary API
 ///   cross-references, against roughly three that discuss the close
-///   invariant. Telling those apart is the fuzzy matching #63 asks a design
-///   for, and 56 against 3 is that design's answer — a hard gate on such a
-///   ratio reports neighbouring paragraphs and is blessed into silence
-///   inside a week.
+///   invariant. A hard gate on a 56-to-3 ratio would produce constant false
+///   positives.
 ///
 /// ## What still slips through
 ///
 /// A prose PARAPHRASE that contradicts a row without writing a vocabulary
-/// word. That is the shape #63 was filed for and this does NOT close it.
-/// #55's own defect is the worked example: `SWITCH_AFTER_CLOSE`'s doc
-/// described the CONNECT corners as "deliberately excluded because `close`
-/// there admits a benign reading a 101's cannot", while
-/// `TunnelPhase::Switched`'s table stated the invariant unqualified, with no
-/// such exclusion — two documents, one rule, opposite answers. Every word of
-/// that prose is lower case, so the reservation above passes over it in
-/// silence. A reader who takes this check for "the table and the crate
-/// cannot disagree" has been told more than it does.
+/// word — for example, one comment describing an exception in lower-case
+/// prose while a table states the invariant unqualified. The vocabulary
+/// reservation passes over such prose in silence.
 fn verdicts(root: &Path, report: &mut Report) -> Result<(), Error> {
   let (files, census) = gated_files(root, "table-verdicts", report)?;
 
@@ -1347,11 +1331,9 @@ fn verdicts(root: &Path, report: &mut Report) -> Result<(), Error> {
 
 /// Every `.rs` file under `dir`, recursively.
 ///
-/// Every io error names the directory it came from. A Rust io error carries no
-/// path, so the bare `?` this used to be surfaced `No such file or directory
-/// (os error 2)` as the command's ENTIRE output — a message that cannot be
-/// acted on, from a check whose whole subject is saying what it could not
-/// reach.
+/// Every io error names the directory it came from, because a bare Rust io
+/// error carries no path and would otherwise surface only
+/// `No such file or directory (os error 2)`.
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
   let entries =
     fs::read_dir(dir).map_err(|err| format!("could not read {}: {err}", dir.display()))?;
@@ -1679,7 +1661,7 @@ fn is_caps_word(word: &str) -> bool {
 ///   same `ends_persistence`" — no module, so [`qualified_final_segment`]
 ///   never sees a `::` and this check passes over it in silence.
 /// - A **path-qualified mention on a sentence with none of
-///   [`ASSERTIVE_VERBS`]** (Ruling 13). Most of these crates' cross-referential
+///   [`ASSERTIVE_VERBS`]**. Most of these crates' cross-referential
 ///   prose — a shared-invariant paragraph, a send/receive counterpart, a note
 ///   to a field's future writer — path-qualifies a name without one of these
 ///   verbs, and is invisible here by design: it is a "see also", not a claim
@@ -1855,14 +1837,13 @@ fn split_comments(item: &str) -> (String, String) {
 ///   the item must use it. Reading only the final segment left the module
 ///   half — half of the very claim the qualified form is admitted here for —
 ///   taken on trust.
-/// - **On an assertive sentence** ([`assertive_mentions`], Ruling 13): the
-///   original defect's comment read "Tunnel mode decides the same thing
-///   about the same fact, through `` `validate::has_close_option` ``", and
-///   "through" is the whole claim. The SAME path-qualified name in a
-///   "see also" sentence — a shared-invariant paragraph, a send/receive
-///   counterpart, a note to a field's future writer — refers to a
-///   NEIGHBOUR, not to what this item itself does, and is not a claim this
-///   check can verify locally at all.
+/// - **On an assertive sentence** ([`assertive_mentions`]): a sentence such as
+///   "Tunnel mode decides the same thing about the same fact, through
+///   `` `validate::has_close_option` ``" makes an assertion via "through". The
+///   SAME path-qualified name in a "see also" sentence — a shared-invariant
+///   paragraph, a send/receive counterpart, a note to a field's future writer
+///   — refers to a NEIGHBOUR, not to what this item itself does, and is not a
+///   claim this check can verify locally at all.
 ///
 /// Path-qualified mentions of a crate function in `h1-proto/src`: 46.
 /// Of those, on an assertive sentence: 5.
@@ -2103,14 +2084,12 @@ fn sentences(text: &str) -> Vec<&str> {
 
 /// The verbs (or verb phrases) that turn a path-qualified mention into a
 /// checkable CLAIM — "this is what runs here" — rather than a cross-reference
-/// to a neighbour. Closed and printed here, not left for a reader to
-/// reconstruct from behavior — the same lesson `verdicts`'s em-dash rule
-/// already learned (Task 6).
+/// to a neighbour. Kept closed and listed explicitly here so readers do not
+/// have to reconstruct it from behavior.
 ///
-/// Ruling 13's own seed list: `through`, `asks`, `reads`, `calls`, `via`,
-/// `uses`, `answered by`. Matched case-insensitively and at a word boundary
-/// (via [`names_identifier`]), so `Asks` at a sentence's start still counts
-/// and `via` does not fire inside `trivial`.
+/// Matched case-insensitively and at a word boundary (via [`names_identifier`]),
+/// so `Asks` at a sentence's start still counts and `via` does not fire inside
+/// `trivial`.
 const ASSERTIVE_VERBS: &[&str] = &[
   "through",
   "asks",
@@ -2810,7 +2789,7 @@ mod tests {
     assert!(report.finish(true).is_err());
   }
 
-  // Task 1's contract: `continuity` names the crate and the snapshot it
+  // `continuity` names the crate and the snapshot it
   // compares, so a second crate is a second call rather than a second copy of
   // the function. Without this the crate list is a comment, and a crate
   // dropped from it is invisible.
@@ -2903,13 +2882,12 @@ mod tests {
     assert!(super::lost_docs(&snapshot, &current).is_empty());
   }
 
-  // #62, as a fixture: `walk_item` gave a field and its accessor one path,
-  // and gave one method name declared in two differently-parameterized impls
-  // one path, so a doc deleted from either half failed nothing. The two impls
-  // below also spell the SAME types two ways — `crate::c::Server` in one and
-  // `Server` in the next — and carry a lifetime argument each, because
-  // rustdoc really does vary both within a single crate's JSON and a path
-  // that varied with it would fail the snapshot for no reason at all.
+  // Fixture for path disambiguation: a field and its same-named accessor, and
+  // one method name declared in two differently-parameterized impls, must yield
+  // three distinct paths. The two impls below also spell the SAME types two
+  // ways — `crate::c::Server` in one and `Server` in the next — and carry a
+  // lifetime argument each, because rustdoc varies both within a single
+  // crate's JSON and a path that varied with it would churn the snapshot.
   #[test]
   fn a_field_its_accessor_and_an_impl_twin_are_three_paths() {
     let value = super::json::parse(
@@ -3255,15 +3233,11 @@ fn b() {
     assert!(super::names_identifier("fn close(&mut self)", "close"));
   }
 
-  // Ruling 13: a path-qualified mention alone is not yet a checkable claim.
-  // This sentence is exactly the "see also" shape the ruling distinguishes
-  // from the original defect's "through `validate::ends_persistence`" —
-  // naming a TWIN function over shared grammar, no assertive verb anywhere —
-  // so it must produce nothing even though the item's body never uses
-  // `ends_persistence` either. Paired with
+  // A path-qualified mention alone is not yet a checkable claim: a "see also"
+  // sentence naming a twin function without an assertive verb must not fail
+  // even when the body never calls it. Paired with
   // `a_path_qualified_name_the_body_never_uses_is_a_failure` (same unused
-  // name, but sitting after `through`), which still fails: the two together
-  // pin that assertiveness, not mere non-use, is what this check now keys on.
+  // name after `through`), which fails, pinning that assertiveness is required.
   #[test]
   fn a_path_qualified_mention_on_a_non_assertive_sentence_is_not_flagged() {
     let item = "\
@@ -3357,7 +3331,7 @@ fn switched() {}
     report
   }
 
-  // Task 1's OTHER contract, and the one no other test in this file bites on:
+  // The other contract of `continuity`, and the one no other test in this file bites on:
   // `verdicts` and `callees` scan a SET of crates. Both halves are asserted
   // here, because either alone leaves the same hole in the other:
   //

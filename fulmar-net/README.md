@@ -17,26 +17,43 @@
 
 ## Overview
 
-`fulmar-net` turns an `Origin` into a configured byte stream (`NetStream`), and wraps an accepted
-TCP socket into the same surface. It provides:
+`fulmar-net` turns an `Origin` into a configured TCP or TLS `NetStream` and
+manages HTTP connection pools, HTTP proxies, and accepted server streams for
+Fulmar's HTTP and WebSocket drivers. It is runtime-agnostic over `tokio` and
+`smol`, with a synchronous `blocking` transport layer that requires no async
+runtime.
+
+It provides:
 
 - **Name lookup (`Resolve`, `SystemResolver`, `ServiceHint`)** and **Happy Eyeballs (`Eyeballs`,
   `Next`)** implementing RFC 8305 §4–§5 address interleaving and attempt spacing without I/O.
 - **Client dialling (`Dialer`, `DialOptions`)** and **server acceptance (`Acceptor`,
   `AcceptorOptions`)** with `TcpOptions`, `Keepalive`, per-step timeouts, and `Family` filtering.
+- **HTTP proxies (`ProxyOptions`, `Forward`)**: `CONNECT` tunnelling for `https` origins and
+  forward-proxy routing for plain `http` origins.
 - **TLS (`TlsClient`, `TlsServer`)** 1.2 and 1.3 with rustls 0.24, for dialled and accepted streams
-  and over any other. The result is the same `NetStream`: whoever reads and writes it need not know.
+  and over any other stream. The result is the same `NetStream`: whoever reads and writes it need
+  not know.
+- **Connection pooling (`ClientPool`, `Lease`, `Home`, `WeakClientPool`)** and pool traits
+  (`Protocol`, `Established`, `Exclusive`, `Parking`, `SharedConnection`, `Change`).
 - **`NetStream` and `Duplex`**: windowed reads (`poll_fill`, `filled`, `consume`, `settle`),
   direct reads (`poll_read`), vectored writes with monotonic `Progress` accounting, graceful
   shutdown and discard, and reset-on-drop `abort`.
+- **Blocking transport (`blocking` feature)**: `blocking::Dialer` and `blocking::NetStream` over
+  `std::net::TcpStream` with no async runtime.
 - **Driver utilities**: `Watch` (one stable waker per connection) and `LazyTimer` (one lazy sleep
   that avoids resetting the timer wheel when deadlines move later).
-- **Connection-pool traits**: `Protocol`, `Established`, `Exclusive`, `Parking`,
-  `SharedConnection`, and `Change`.
 
-CONNECT proxies and the async connection pool layer on top of these types.
+## What it does not do
 
-**Not published:** a release waits for rustls 0.24 to be stable.
+- **Not published yet:** a crates.io release waits for rustls 0.24 to be stable.
+- It does not parse or encode HTTP/1.1 or HTTP/2 requests and responses (beyond the HTTP `CONNECT`
+  proxy handshake); use `fulmar-h1`, `fulmar-h2`, or `fulmar-http` above it.
+- It does not support SOCKS proxies (`socks4` / `socks5`).
+- `SystemResolver` uses the operating system's address resolver and does not query DNS `SVCB` or
+  `HTTPS` records (callers with custom DNS can plug in `Resolve`).
+- `ClientPool` evicts idle exclusive (HTTP/1.1) connections under `max_connections`; idle shared
+  (HTTP/2) connections are not evicted to make room for a new origin.
 
 ## TLS
 
@@ -58,6 +75,7 @@ CONNECT proxies and the async connection pool layer on top of these types.
 | Feature | What it adds |
 |---|---|
 | `tokio` (default), `smol` | that runtime |
+| `blocking` | blocking `Dialer` and `NetStream` over `std::net::TcpStream` with no async runtime |
 | `tls-aws-lc-rs`, or its alias `tls` | TLS with the crypto provider aws-lc-rs |
 | `tls-ring` | TLS with the crypto provider ring. With both on, aws-lc-rs is used unless a configuration says otherwise |
 | `platform-roots` | `TlsClient::platform_roots`, where there is TLS |

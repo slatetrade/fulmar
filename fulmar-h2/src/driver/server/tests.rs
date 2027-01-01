@@ -1,7 +1,9 @@
 use super::{BodyWriter, Exchange, INLINE_BODY_LIMIT, Responder, ServerConnection};
 use crate::Options;
 use fulmar_net::NetStream;
-use fulmar_proto::{Body, BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Response, StatusCode};
+use fulmar_proto::{
+  Body, BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Limit, Response, StatusCode,
+};
 use h2_proto::{H2Error, StreamId};
 use http_sim::{
   Plan,
@@ -362,4 +364,210 @@ async fn omit_feed_bounds_pieces_and_bytes_per_round_and_requeues_in_pulls() {
     tx.finish(None);
     pump(&mut server, &mut client);
   }
+}
+
+/// Saturating past `u64::MAX` in `ServerBodyWriter::send` counts as an exact-length overrun and
+/// resets the stream with `INTERNAL_ERROR`.
+#[tokio::test(start_paused = true)]
+async fn body_writer_checked_add_overflow_counts_as_overrun() {
+  let (mut server, mut client) = connect(73_009, &Options::server());
+  let sid = request(&mut client, "GET");
+  let (_, responder) = pull(&mut server, &mut client).into_parts();
+  let mut writer = responder
+    .start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Exact(u64::MAX),
+    )
+    .await
+    .unwrap();
+  pump(&mut server, &mut client);
+
+  writer.inner.sent = u64::MAX - 2;
+  let err = writer
+    .send(Bytes::copy_from_slice(b"abc"))
+    .await
+    .expect_err("checked_add overflow must be treated as overrun");
+  assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+  assert!(writer.send(Bytes::new()).await.is_err());
+  assert!(writer.finish(None).await.is_err());
+
+  pump(&mut server, &mut client);
+  let st = client.stream(sid).expect("stream");
+  assert_eq!(st.reset_code, Some(H2Error::InternalError));
+  assert!(st.data.is_empty());
+}
+
+/// Polls `work` to its end, and moves both sides in between.
+fn drive<T>(
+  server: &mut ServerConnection<TokioNet>,
+  client: &mut H2Client,
+  work: impl Future<Output = T>,
+) -> T {
+  let mut cx = Context::from_waker(Waker::noop());
+  let mut work = pin!(work);
+  for _ in 0..64 {
+    if let Poll::Ready(out) = work.as_mut().poll(&mut cx) {
+      return out;
+    }
+    pump(server, client);
+  }
+  panic!("nothing moves any more");
+}
+
+/// A request with five octets and a trailer, with a `content-length` or without. Either they come
+/// whole with the head, or only two of them do.
+fn post(
+  server: &mut ServerConnection<TokioNet>,
+  client: &mut H2Client,
+  is_whole: bool,
+  is_declared: bool,
+) -> (StreamId, Exchange) {
+  let push_rest = |client: &mut H2Client, sid| {
+    client.push_data(sid, b"llo".to_vec(), false);
+    client.push_trailers(sid, vec![("x-tr".to_owned(), "1".to_owned())]);
+  };
+  let fields: &[_] = if is_declared {
+    &[("content-length", "5")]
+  } else {
+    &[]
+  };
+  let sid = client
+    .send_request_head("POST", "http", "sim.test", "/", fields, false)
+    .unwrap();
+  client.push_data(sid, b"he".to_vec(), false);
+  if is_whole {
+    push_rest(client, sid);
+  }
+  let exchange = pull(server, client);
+  assert_eq!(exchange.inner.inlined.is_some(), is_whole);
+  if !is_whole {
+    push_rest(client, sid);
+  }
+  (sid, exchange)
+}
+
+/// Reads to the end, and gives the kind of the error that came instead.
+async fn read_out(body: &mut Body) -> Option<ErrorKind> {
+  while let Some(data) = body.data().await {
+    if let Err(error) = data {
+      return Some(error.kind());
+    }
+  }
+  None
+}
+
+/// What a handler does with five octets under a limit of four, and the error that it meets. It
+/// never answers.
+async fn under_low_limit(case: &str, mut exchange: Exchange) -> Option<ErrorKind> {
+  exchange.set_max_body(Some(4));
+  match case {
+    "unread" => None,
+    "read" => read_out(exchange.request_mut().body_mut()).await,
+    "raised" => {
+      exchange.set_max_body(None);
+      let body = exchange.request_mut().body_mut();
+      let met = read_out(body).await;
+      let trailers = body.trailers().expect("they come with the body");
+      assert_eq!(trailers.get("x-tr"), Some(b"1".as_slice()));
+      met
+    }
+    "raised too late" => {
+      let met = read_out(exchange.request_mut().body_mut()).await;
+      exchange.set_max_body(None);
+      assert_eq!(read_out(exchange.request_mut().body_mut()).await, met);
+      met
+    }
+    "collected" => {
+      let (request, _responder) = exchange.into_parts();
+      let error = request.into_body().collect(4).await.unwrap_err();
+      Some(error.kind())
+    }
+    "discarded" => {
+      let (request, _responder) = exchange.into_parts();
+      let error = request.into_body().discard(4).await.unwrap_err();
+      Some(error.kind())
+    }
+    "replaced" => {
+      *exchange.request_mut().body_mut() = Body::from("mine");
+      exchange.set_max_body(None);
+      let data = exchange.request_mut().body_mut().data().await;
+      assert_eq!(&data.unwrap().unwrap()[..], b"mine");
+      None
+    }
+    other => unreachable!("{other}"),
+  }
+}
+
+/// Whether a body comes whole with its head is a matter of its length and of time. A handler cannot
+/// tell, so a limit that it sets has to do the same in both cases.
+#[tokio::test(start_paused = true)]
+async fn a_late_limit_does_the_same_to_a_whole_body_and_to_one_that_still_comes() {
+  for (case, error, status) in [
+    ("unread", None, "500"),
+    ("read", Some(Limit::Body), "413"),
+    ("raised", None, "500"),
+    ("raised too late", Some(Limit::Body), "413"),
+    ("collected", Some(Limit::Body), "413"),
+    ("discarded", Some(Limit::Body), "413"),
+    ("replaced", None, "500"),
+  ] {
+    for (is_whole, is_declared) in [(true, true), (true, false), (false, true), (false, false)] {
+      let about = format!("{case}, whole: {is_whole}, declared: {is_declared}");
+      let (error, status) = match case {
+        // Whoever collects sees the declared length, and refuses it without asking for an octet.
+        "collected" | "discarded" if is_declared => (Some(Limit::Collect), "500"),
+        _ => (error, status),
+      };
+      let (mut server, mut client) = connect(73_021, &Options::server());
+      let (sid, exchange) = post(&mut server, &mut client, is_whole, is_declared);
+      let handler = under_low_limit(case, exchange);
+      let met = drive(&mut server, &mut client, handler);
+      assert_eq!(met, error.map(ErrorKind::Refused), "{about}");
+
+      pump(&mut server, &mut client);
+      let stream = client.stream(sid).expect("stream");
+      assert_eq!(stream.status(), Some(status), "{about}");
+    }
+  }
+}
+
+/// A limit counts the whole body, also when it is set behind the first read.
+#[tokio::test(start_paused = true)]
+async fn a_limit_behind_the_first_read_counts_what_was_read_before() {
+  let (mut server, mut client) = connect(73_022, &Options::server());
+  let (sid, mut exchange) = post(&mut server, &mut client, true, true);
+  let mut two = [0; 2];
+  let read = exchange.request_mut().body_mut().read(&mut two).await;
+  assert_eq!(read.unwrap(), 2);
+
+  exchange.set_max_body(Some(4));
+  let met = read_out(exchange.request_mut().body_mut()).await;
+  assert_eq!(met, Some(ErrorKind::Refused(Limit::Body)));
+
+  drop(exchange);
+  pump(&mut server, &mut client);
+  let stream = client.stream(sid).expect("stream");
+  assert_eq!(stream.status(), Some("413"));
+}
+
+/// An empty send puts nothing on the wire, but it says whether somebody is still there.
+#[tokio::test(start_paused = true)]
+async fn an_empty_send_fails_behind_a_reset() {
+  let (mut server, mut client) = connect(73_023, &Options::server());
+  let sid = request(&mut client, "GET");
+  let (_, responder) = pull(&mut server, &mut client).into_parts();
+  let mut writer = responder
+    .start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Exact(3),
+    )
+    .await
+    .unwrap();
+  pump(&mut server, &mut client);
+  writer.send(Bytes::new()).await.unwrap();
+
+  client.reset_stream(sid, H2Error::Cancel).unwrap();
+  pump(&mut server, &mut client);
+  let error = writer.send(Bytes::new()).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Closed);
 }

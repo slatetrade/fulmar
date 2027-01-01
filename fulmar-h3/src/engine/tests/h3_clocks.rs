@@ -6346,6 +6346,7 @@ fn a_thousand_exchanges() {
     default_test_limits(true),
     Timeouts::server()
       .with_idle(Some(Duration::from_secs(120)))
+      .with_request_head(Some(Duration::from_secs(120)))
       .with_body(Some(Duration::from_secs(120)))
       .with_write(Some(Duration::from_secs(120))),
   );

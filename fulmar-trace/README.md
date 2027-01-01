@@ -9,15 +9,27 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**Zero-cost tracing shim for the Fulmar protocol family.**
+**Optional `tracing` facade for the Fulmar protocol family.**
 
 </div>
 
 ---
 
-With the `tracing` feature the macros forward to the [`tracing`] crate;
-without it they compile to nothing while still type-checking their
-arguments, so instrumented code carries no cost and no `cfg` noise.
+## What it is
+
+`fulmar-trace` wraps the [`tracing`] macros so Fulmar crates can emit spans and
+events when the `tracing` feature is enabled and compile those call sites out
+completely when it is not. When disabled, every macro still type-checks its
+arguments without pulling `tracing` into the dependency graph and works under
+`no_std`.
+
+## What it does not do
+
+- It does not install a subscriber, collector, or log formatter; the binary
+  configures `tracing-subscriber` (or another subscriber) itself.
+- It does not forward events to the `log` crate on its own, and with `tracing`
+  disabled it emits nothing at runtime.
+- It is not a general telemetry SDK (no metrics, no OTLP exporter).
 
 [`tracing`]: https://docs.rs/tracing
 

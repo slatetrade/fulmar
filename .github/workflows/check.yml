@@ -71,6 +71,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 1
 
 concurrency:
   group: check-${{ inputs.os }}-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}-${{ inputs.seam_seeds }}-${{ inputs.fuzz_seconds }}
@@ -91,9 +92,27 @@ jobs:
         with:
           components: clippy
           targets: ${{ inputs.tiers && 'thumbv6m-none-eabi' }}
+      # Bare check and `tiers` reuse CI's `clippy` and `hack` caches without writing
+      # separate copies. `test` clears RUSTFLAGS so it keeps one `check-test` cache,
+      # saved only when the checked-out Cargo.lock matches `main` so feature-branch
+      # dispatches do not spawn duplicate 500–600 MiB entries under `refs/heads/main`.
+      - name: Check whether Cargo.lock matches main
+        id: lock_match
+        if: ${{ github.ref == 'refs/heads/main' && inputs.test != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          same=false
+          if git fetch --depth 1 --no-tags origin main 2>/dev/null \
+            && git show origin/main:Cargo.lock > "$RUNNER_TEMP/main.Cargo.lock" 2>/dev/null \
+            && cmp -s Cargo.lock "$RUNNER_TEMP/main.Cargo.lock"; then
+            same=true
+          fi
+          echo "same=$same" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check${{ inputs.test && '-test' }}${{ inputs.tiers && '-tiers' }}
+          shared-key: ${{ inputs.test && 'check-test' || (inputs.tiers && 'hack' || 'clippy') }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.test != '' && steps.lock_match.outputs.same == 'true' }}
       # The command of the job `clippy` in ci.yml. `--keep-going` shows the errors of
       # every crate, and not of the first alone.
       - name: The workspace with every feature
