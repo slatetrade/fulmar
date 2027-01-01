@@ -3615,7 +3615,7 @@ mod shared {
       .unwrap();
 
     let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server));
-    let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+    let (mut endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
     assert!(endpoint.__count_with(Arc::new(|_proven| {
       fulmar_h3::Entry::Place(Arc::new(ForeignPlace))
     })));
@@ -4588,6 +4588,151 @@ mod shared {
     drop(h3_conn);
     drop(h3_pool);
   }
+
+  /// Connections already queued on an HTTP/3 endpoint before `serve_with_http3` is called receive
+  /// a shared place before the first poll, so a forced zero-drain stop counts them as cut off
+  /// rather than returning `0`, a non-zero drain closes them cleanly (`0`), and excess queued
+  /// connections above `max_connections` are rejected without overcounting.
+  pub async fn run_h3_prequeued_connection_counted_on_immediate_stop<R: TestRt>() {
+    let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
+    let client_cfg = H3ClientConfig::new(
+      H3ClientOptions::new(Arc::clone(&tls.quic_client))
+        .with_timeouts(Timeouts::client().with_connect(Some(Duration::from_secs(5)))),
+    )
+    .unwrap();
+
+    // Part A: 1 pre-queued H3 connection, `stop = ready(())`, `drain = 0` -> returns `1`.
+    {
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let conn = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().connections() >= 1,
+        "pre-queued H3 connection established before serve_with_http3 (drain=0)",
+      )
+      .await;
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let open = serve_with_http3::<R::Net, _, _, _>(
+        listener,
+        endpoint,
+        ServeOptions::new(server_opts),
+        |_ex: Exchange<R::Net>| async {},
+        std::future::ready(()),
+      )
+      .await;
+      assert_eq!(
+        open, 1,
+        "forced zero-drain stop must count pre-queued HTTP/3 connection as cut off"
+      );
+
+      h3_drv_done.wait().await;
+      let res = conn
+        .send_request(Request::get(&format!("https://127.0.0.1:{}/gone", udp_addr.port())).unwrap())
+        .await;
+      assert!(
+        res.is_err(),
+        "cut-off pre-queued H3 client connection must fail subsequent requests"
+      );
+      drop(conn);
+    }
+
+    // Part B: 1 pre-queued H3 connection, `stop = ready(())`, non-zero drain -> drains cleanly (`0`).
+    {
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::from_secs(5))));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let conn = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().connections() >= 1,
+        "pre-queued H3 connection established before serve_with_http3 (drain=5s)",
+      )
+      .await;
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::from_secs(5))));
+      let open = serve_with_http3::<R::Net, _, _, _>(
+        listener,
+        endpoint,
+        ServeOptions::new(server_opts),
+        |_ex: Exchange<R::Net>| async {},
+        std::future::ready(()),
+      )
+      .await;
+      assert_eq!(
+        open, 0,
+        "pre-queued HTTP/3 connection must drain cleanly within non-zero drain window"
+      );
+
+      h3_drv_done.wait().await;
+      drop(conn);
+    }
+
+    // Part C: 2 pre-queued H3 connections with `max_connections(1)`, `drain = 0` -> returns `1`
+    // (the second excess connection is rejected in `__count_with`, never overcounted).
+    {
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let conn1 = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      let conn2 = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().connections() >= 2,
+        "two pre-queued H3 connections established before serve_with_http3",
+      )
+      .await;
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let open = serve_with_http3::<R::Net, _, _, _>(
+        listener,
+        endpoint,
+        ServeOptions::new(server_opts).with_max_connections(1),
+        |_ex: Exchange<R::Net>| async {},
+        std::future::ready(()),
+      )
+      .await;
+      assert_eq!(
+        open, 1,
+        "forced zero-drain stop with max_connections=1 must count only the 1 admitted connection"
+      );
+
+      h3_drv_done.wait().await;
+      drop(conn1);
+      drop(conn2);
+    }
+  }
 }
 
 #[cfg(feature = "tokio")]
@@ -4938,4 +5083,16 @@ fn serve_dropped_before_first_poll_closes_idle_h3_at_once_smol() {
   smol::block_on(
     shared::run_serve_dropped_before_first_poll_closes_idle_h3_at_once::<shared::SmolRt>(),
   );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h3_prequeued_connection_counted_on_immediate_stop_tokio() {
+  shared::run_h3_prequeued_connection_counted_on_immediate_stop::<shared::TokioRt>().await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn h3_prequeued_connection_counted_on_immediate_stop_smol() {
+  smol::block_on(shared::run_h3_prequeued_connection_counted_on_immediate_stop::<shared::SmolRt>());
 }

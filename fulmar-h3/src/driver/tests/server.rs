@@ -6356,7 +6356,7 @@ async fn admission_gate_queued_connection_at_shutdown_and_panicking_gate() {
   // Part A: a connection admitted by the gate sitting in `endpoint`'s accept queue at shutdown
   // drops its shared place once both the queue and the engine retire it.
   {
-    let (mut env, ep, drv) = SimServerHarness::start(9_107, |c| {
+    let (mut env, mut ep, drv) = SimServerHarness::start(9_107, |c| {
       ServerOptions::new(c.server.clone())
         .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)))
     });
@@ -6401,7 +6401,7 @@ async fn admission_gate_queued_connection_at_shutdown_and_panicking_gate() {
   // Part B: a panicking admission gate is isolated behind `wall`, counted in `panics`, and
   // refuses the attempt without starting a handshake.
   {
-    let (env, ep, drv) = SimServerHarness::start(9_108, |c| {
+    let (env, mut ep, drv) = SimServerHarness::start(9_108, |c| {
       ServerOptions::new(c.server.clone()).isolate_panics(true)
     });
     assert!(ep.__count_with(Arc::new(|_proven| -> Entry {
@@ -6690,4 +6690,367 @@ async fn empty_send_fails_after_stop_sending() {
   bounded(drv_task).await.unwrap();
   drop(ep);
   env.stop_pump();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn count_with_counts_already_queued_connections_and_enforces_limits() {
+  use crate::{Entry, Place};
+  use std::sync::OnceLock;
+
+  struct CountingPlace {
+    held: Arc<AtomicUsize>,
+    proven_addrs: Arc<Mutex<Vec<SocketAddr>>>,
+    recorded: OnceLock<SocketAddr>,
+  }
+
+  impl Place for CountingPlace {
+    fn proven(&self, addr: SocketAddr) -> bool {
+      if self.recorded.get().is_some() {
+        return true;
+      }
+      if self.recorded.set(addr).is_ok() {
+        self.proven_addrs.lock().unwrap().push(addr);
+      }
+      true
+    }
+  }
+
+  impl Drop for CountingPlace {
+    fn drop(&mut self) {
+      self.held.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+
+  struct RejectProvenPlace {
+    active: Arc<AtomicUsize>,
+  }
+
+  impl Place for RejectProvenPlace {
+    fn proven(&self, _addr: SocketAddr) -> bool {
+      false
+    }
+  }
+
+  impl Drop for RejectProvenPlace {
+    fn drop(&mut self) {
+      self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+
+  // Part A: two connections are already queued before `__count_with` installs a 1-place gate.
+  // The first gets the single place synchronously in FIFO order; the second is refused and shut
+  // down immediately.
+  {
+    let (mut env, mut ep, drv) = SimServerHarness::start(9_112, |c| {
+      ServerOptions::new(c.server.clone())
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::from_millis(50))))
+    });
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(drv);
+
+    let (cli1, cli1_drv) = env
+      .connect_client(Limits::client(), Timeouts::client())
+      .await;
+    let (cli2, cli2_drv) = env
+      .connect_client(Limits::client(), Timeouts::client())
+      .await;
+    let mut steps = 0usize;
+    while handle.stats().connections() < 2 {
+      assert!(steps < 200, "two pre-queued connections never established");
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      steps += 1;
+    }
+
+    let held = Arc::new(AtomicUsize::new(0));
+    let proven_addrs = Arc::new(Mutex::new(Vec::new()));
+    let held_gate = Arc::clone(&held);
+    let proven_gate = Arc::clone(&proven_addrs);
+    assert!(ep.__count_with(Arc::new(move |proven| {
+      assert!(proven, "queued connection already proved its address");
+      if held_gate
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+      {
+        Entry::Place(Arc::new(CountingPlace {
+          held: Arc::clone(&held_gate),
+          proven_addrs: Arc::clone(&proven_gate),
+          recorded: OnceLock::new(),
+        }))
+      } else {
+        Entry::Full
+      }
+    })));
+
+    // Place and proven address are accounted synchronously before any poll of `accept`.
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+    assert_eq!(proven_addrs.lock().unwrap().len(), 1);
+
+    let mut sc1 = bounded(ep.accept())
+      .await
+      .expect("first pre-queued connection must be accepted");
+    assert!(
+      sc1.__place().is_some(),
+      "accepted pre-queued connection must carry its shared place"
+    );
+
+    let srv_task = ::tokio::spawn(async move {
+      let ex = bounded(sc1.next_request()).await.unwrap().unwrap();
+      let _ = ex
+        .into_parts()
+        .1
+        .respond(Response::new(StatusCode::OK).with_body("first"))
+        .await;
+      sc1
+    });
+    let resp = bounded(cli1.send_request(Request::get("https://localhost/one").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      bounded(resp.into_body().collect(64)).await.unwrap(),
+      b"first"
+    );
+    let sc1 = bounded(srv_task).await.unwrap();
+
+    // The second pre-queued connection was refused and shut down by `__count_with`.
+    let second_err = bounded(cli2.send_request(Request::get("https://localhost/two").unwrap()))
+      .await
+      .expect_err("excess pre-queued connection must fail after refusal");
+    assert_ne!(second_err.error().kind(), ErrorKind::Internal);
+
+    drop(sc1);
+    drop(cli1);
+    drop(cli2);
+    let _ = bounded(cli1_drv).await;
+    let _ = bounded(cli2_drv).await;
+    assert_eq!(
+      bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+      0
+    );
+    assert!(bounded(ep.accept()).await.is_none());
+    bounded(drv_task).await.unwrap();
+    assert_eq!(
+      held.load(Ordering::SeqCst),
+      0,
+      "held place for pre-queued connection must be released on shutdown"
+    );
+    drop(ep);
+    env.stop_pump();
+  }
+
+  // Part B: a pre-queued connection whose `Place::proven` returns `false` drops its place
+  // synchronously inside `__count_with` and is never handed out by `accept`.
+  {
+    let (mut env, mut ep, drv) = SimServerHarness::start(9_113, |c| {
+      ServerOptions::new(c.server.clone())
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::from_millis(50))))
+    });
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(drv);
+
+    let (cli, cli_drv) = env
+      .connect_client(Limits::client(), Timeouts::client())
+      .await;
+    let mut steps = 0usize;
+    while handle.stats().connections() < 1 {
+      assert!(steps < 200, "pre-queued connection never established");
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      steps += 1;
+    }
+
+    let active_places = Arc::new(AtomicUsize::new(0));
+    let active_gate = Arc::clone(&active_places);
+    assert!(ep.__count_with(Arc::new(move |_proven| {
+      active_gate.fetch_add(1, Ordering::SeqCst);
+      Entry::Place(Arc::new(RejectProvenPlace {
+        active: Arc::clone(&active_gate),
+      }))
+    })));
+    assert_eq!(
+      active_places.load(Ordering::SeqCst),
+      0,
+      "refused pre-queued place must be dropped synchronously inside __count_with"
+    );
+
+    let err = bounded(cli.send_request(Request::get("https://localhost/denied").unwrap()))
+      .await
+      .expect_err("per-address rejected pre-queued connection must fail");
+    assert_ne!(err.error().kind(), ErrorKind::Internal);
+
+    drop(cli);
+    let _ = bounded(cli_drv).await;
+    assert_eq!(
+      bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+      0
+    );
+    assert!(
+      bounded(ep.accept()).await.is_none(),
+      "rejected pre-queued connection must never be accepted"
+    );
+    bounded(drv_task).await.unwrap();
+    drop(ep);
+    env.stop_pump();
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn count_with_counts_mid_handshake_connection_on_connected() {
+  use crate::{Entry, Place};
+  use std::sync::OnceLock;
+
+  struct TestPlace {
+    held: Arc<AtomicUsize>,
+    proven: OnceLock<SocketAddr>,
+  }
+
+  impl Place for TestPlace {
+    fn proven(&self, addr: SocketAddr) -> bool {
+      let _ = self.proven.set(addr);
+      true
+    }
+  }
+
+  impl Drop for TestPlace {
+    fn drop(&mut self) {
+      self.held.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+
+  // Part A: handshake begins before `__count_with` and finishes after it; the engine asks the
+  // gate on `QuicEvent::Connected` and attaches the shared place before `Event::Connected`.
+  {
+    let (mut env, mut ep, drv) = SimServerHarness::start(9_114, |c| {
+      ServerOptions::new(c.server.clone())
+        .with_timeouts(Timeouts::server().with_connect(Some(Duration::from_secs(5))))
+    });
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(drv);
+    let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+    let io = SimSocket::bind(env.world.clone(), env.next_client_addr());
+    let now = LazyTimer::<TokioRuntime>::now();
+    let mut engine = Engine::<Client>::new(c_cfg, io.may_fragment(), now).unwrap();
+    let conn = engine.connect(now, env.server_addr, SERVER_NAME).unwrap();
+    let mut cli = ManualClient { engine, conn, io };
+
+    // Send only the Client Initial so the server accepts the handshake with no gate yet.
+    let _ = cli.step();
+    let mut steps = 0usize;
+    while handle.stats().accepted() < 1 {
+      assert!(steps < 200, "server never accepted initial handshake");
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      steps += 1;
+    }
+
+    let held = Arc::new(AtomicUsize::new(0));
+    let held_gate = Arc::clone(&held);
+    assert!(ep.__count_with(Arc::new(move |proven| {
+      assert!(
+        proven,
+        "mid-handshake connection proves address on Connected"
+      );
+      held_gate.fetch_add(1, Ordering::SeqCst);
+      Entry::Place(Arc::new(TestPlace {
+        held: Arc::clone(&held_gate),
+        proven: OnceLock::new(),
+      }))
+    })));
+    assert_eq!(held.load(Ordering::SeqCst), 0);
+
+    // Finish the handshake now that the gate is installed.
+    let mut connected = false;
+    for _ in 0..200 {
+      if cli
+        .step()
+        .iter()
+        .any(|ev| matches!(ev, Event::Connected(_)))
+      {
+        connected = true;
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(connected, "client handshake never completed");
+
+    let sc = bounded(ep.accept())
+      .await
+      .expect("admitted mid-handshake connection must be accepted");
+    assert!(
+      sc.__place().is_some(),
+      "mid-handshake connection must receive a place on Connected"
+    );
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+
+    drop(sc);
+    drop(cli);
+    assert_eq!(
+      bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+      0
+    );
+    bounded(drv_task).await.unwrap();
+    assert_eq!(held.load(Ordering::SeqCst), 0);
+    drop(ep);
+    env.stop_pump();
+  }
+
+  // Part B: handshake begins before `__count_with`, then a full gate is installed before the
+  // handshake finishes; `QuicEvent::Connected` closes it with `H3_EXCESSIVE_LOAD`.
+  {
+    let (mut env, mut ep, drv) = SimServerHarness::start(9_115, |c| {
+      ServerOptions::new(c.server.clone())
+        .with_timeouts(Timeouts::server().with_connect(Some(Duration::from_secs(5))))
+    });
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(drv);
+    let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+    let io = SimSocket::bind(env.world.clone(), env.next_client_addr());
+    let now = LazyTimer::<TokioRuntime>::now();
+    let mut engine = Engine::<Client>::new(c_cfg, io.may_fragment(), now).unwrap();
+    let conn = engine.connect(now, env.server_addr, SERVER_NAME).unwrap();
+    let mut cli = ManualClient { engine, conn, io };
+
+    let _ = cli.step();
+    let mut steps = 0usize;
+    while handle.stats().accepted() < 1 {
+      assert!(steps < 200, "server never accepted initial handshake");
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      steps += 1;
+    }
+
+    assert!(ep.__count_with(Arc::new(|_proven| Entry::Full)));
+
+    let mut close_code = None;
+    for _ in 0..200 {
+      for ev in cli.step() {
+        if let Event::Closed(_, err) = ev {
+          close_code = err.code();
+        }
+      }
+      if close_code.is_some() {
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+      close_code,
+      Some(Code::EXCESSIVE_LOAD.get()),
+      "mid-handshake connection refused on Connected must close with H3_EXCESSIVE_LOAD"
+    );
+    assert!(
+      handle.stats().handshakes_failed() >= 1,
+      "refused mid-handshake connection must count in handshakes_failed"
+    );
+
+    drop(cli);
+    assert_eq!(
+      bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+      0
+    );
+    assert!(
+      bounded(ep.accept()).await.is_none(),
+      "refused mid-handshake connection must never reach endpoint.accept()"
+    );
+    bounded(drv_task).await.unwrap();
+    drop(ep);
+    env.stop_pump();
+  }
 }
