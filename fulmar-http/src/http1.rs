@@ -272,18 +272,15 @@ pub(crate) fn offer_late_to<N: Net, D: Connector<N>>(pool: &ClientPool<N::Runtim
     return;
   };
   let offer_pool = pool.downgrade();
-  let permit_pool = pool.downgrade();
+  let reserve_pool = pool.downgrade();
   h3.offer_to(
-    move |to, connection, found, permit| {
+    move |to, connection, found, reservation| {
       if let Some(pool) = offer_pool.upgrade() {
         let shared = SharedClient::H3(connection, found);
-        match permit {
-          Some(permit) => pool.__offer_with_permit(to, shared, permit),
-          None => pool.offer(to, Established::Shared(shared)),
-        }
+        pool.offer(to, shared, reservation);
       }
     },
-    move || permit_pool.upgrade()?.__try_acquire_permit(),
+    move || reserve_pool.upgrade()?.try_reserve(),
   );
 }
 
@@ -402,7 +399,7 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     if at_most == Version::H3
       && let Some(h3) = self.h3_to(to)
-      && let Some((quic, has_start, target, permit)) = h3.dial::<N::Runtime>(to, false)
+      && let Some((quic, has_start, target, _)) = h3.dial::<N::Runtime>(to, false)
     {
       let mut race = Race::<N::Runtime, _, _, _>::new(quic, move || tcp);
       if !has_start {
@@ -412,17 +409,10 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
       return Box::pin(async move {
         let (connection, other) = match race.await? {
           Won::Quic(connection) => {
-            if h3
-              .known
-              .still_same_place(&to, LazyTimer::<N::Runtime>::now(), target)
-            {
-              return Ok(Established::Shared(SharedClient::H3(
-                connection,
-                Found::new(&to, target),
-              )));
-            }
-            drop(connection);
-            return Err(Error::new(ErrorKind::Closed, RetryClass::Unprocessed));
+            return Ok(Established::Shared(SharedClient::H3(
+              connection,
+              Found::new(&to, target),
+            )));
           }
           Won::Tcp(connection, other) => (connection, other),
         };
@@ -435,7 +425,9 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
             target.port,
           ),
           Other::UnderWay(quic) => {
-            N::Runtime::spawn_detach(h3.late::<N::Runtime>(quic, to, target, permit));
+            if let Some(reservation) = h3.try_reserve() {
+              N::Runtime::spawn_detach(h3.late::<N::Runtime>(quic, to, target, reservation));
+            }
           }
         }
         Ok(connection)
@@ -547,7 +539,24 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
   }
 
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  fn begin(&self, to: &Origin, lease: &Lease<Self>, first_try: bool) -> Option<Beside> {
+  fn speaks(&self, head: &fulmar_proto::RequestHead) -> bool {
+    if self.h3.is_none() {
+      return true;
+    }
+    head
+      .fields()
+      .get_all("host")
+      .all(|host| host.eq_ignore_ascii_case(head.authority().as_bytes()))
+  }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  fn begin(
+    &self,
+    to: &Origin,
+    lease: &Lease<Self>,
+    first_try: bool,
+    speaks: bool,
+  ) -> Option<Beside> {
     let h3 = self.h3.as_ref()?;
     if let Lease::Shared {
       connection: SharedClient::H3(connection, found),
@@ -560,14 +569,21 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
         origin: to.clone(),
         known: Arc::clone(&h3.known),
         now: LazyTimer::<N::Runtime>::now,
+        speaks,
         armed: true,
       });
     }
-    if first_try
+    if speaks
+      && first_try
       && let Some(h3) = self.h3_to(to)
-      && let Some((quic, _, target, permit)) = h3.dial::<N::Runtime>(to, true)
+      && let Some((quic, _, target, Some(reservation))) = h3.dial::<N::Runtime>(to, true)
     {
-      N::Runtime::spawn_detach(Arc::clone(h3).late::<N::Runtime>(quic, to.clone(), target, permit));
+      N::Runtime::spawn_detach(Arc::clone(h3).late::<N::Runtime>(
+        quic,
+        to.clone(),
+        target,
+        reservation,
+      ));
     }
     None
   }
@@ -578,12 +594,14 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
     to: &Origin,
     mut beside: Option<Beside>,
     outcome: &Result<Response, SendError>,
+    speaks: bool,
   ) -> Ended {
     if self.h3.is_none() {
       return Ended::AsIt;
     }
     let now = LazyTimer::<N::Runtime>::now();
-    if let Ok(r) = outcome
+    if speaks
+      && let Ok(r) = outcome
       && r.status() != StatusCode::MISDIRECTED_REQUEST
       && let Some(h3) = self.h3_to(to)
       && h3.discover
@@ -597,24 +615,26 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
     match outcome {
       Ok(r) if r.status() != StatusCode::MISDIRECTED_REQUEST => {
         if b.found.mark_answered() {
-          b.known.worked(to, b.found.network);
+          b.known.worked(to, b.found.network, b.found.port);
         }
         Ended::AsIt
       }
-      Ok(_) if b.found.alt_used.is_some() => {
+      Ok(_) if speaks && b.found.alt_used.is_some() => {
+        b.connection.retire();
         b.known.refused(to, now, b.found.port, true);
-        if b.found.is_answered() {
-          Ended::AsIt
-        } else {
-          Ended::Misdirected
-        }
+        Ended::Misdirected
       }
       Err(e) if e.error().kind() == ErrorKind::OtherVersion => {
-        b.known.refused(to, now, b.found.port, false);
+        if speaks {
+          b.connection.retire();
+          b.known.refused(to, now, b.found.port, false);
+        }
         Ended::AsIt
       }
-      Err(_) if !b.found.is_answered() && !b.connection.is_open() => {
-        b.known.failed(to, now, b.found.network, b.found.port);
+      Err(_) if !b.connection.is_open() => {
+        if !b.found.is_answered() {
+          b.known.failed(to, now, b.found.network, b.found.port);
+        }
         Ended::Lost
       }
       _ => Ended::AsIt,
@@ -622,9 +642,9 @@ impl<N: Net, D: Connector<N>> Wire for Http<N, D> {
   }
 
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  fn highest(&self, to: &Origin) -> Version {
+  fn highest(&self, to: &Origin, speaks: bool) -> Version {
     self.h3.as_ref().map_or(Version::H3, |h3| {
-      h3.known.highest(to, LazyTimer::<N::Runtime>::now())
+      h3.known.highest(to, LazyTimer::<N::Runtime>::now(), speaks)
     })
   }
 

@@ -8,7 +8,7 @@ use crate::{
 use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
 use fulmar_h3::{ClientConnection, ClientOptions, Dialing, H3, Udp};
-use fulmar_net::{__PoolPermit, DialOptions, LazyTimer};
+use fulmar_net::{DialOptions, LazyTimer, Reservation};
 use fulmar_proto::{Error, ErrorKind, OptionsError, Origin, Phase, RetryClass, pool::Shared as _};
 use std::{
   any::TypeId,
@@ -29,12 +29,11 @@ const LATE: Duration = Duration::from_secs(10);
 /// A dial over HTTP/3 that has an entry in [`Attempts`].
 type Attempted = Pin<Box<dyn QuicDial<ClientConnection>>>;
 
-/// Gives a connection to the pool for which nobody has asked, optionally handing on a pre-acquired
-/// pool permit.
-type Offer = Box<dyn Fn(&Origin, ClientConnection, Arc<Found>, Option<__PoolPermit>) + Send + Sync>;
+/// Gives a connection to the pool for which nobody has asked, together with its reservation.
+type Offer = Box<dyn Fn(&Origin, ClientConnection, Arc<Found>, Reservation) + Send + Sync>;
 
-/// Acquires a non-blocking connection permit from the pool before starting a background dial.
-type AcquirePermit = Box<dyn Fn() -> Option<__PoolPermit> + Send + Sync>;
+/// Reserves a connection slot from the pool before starting a background dial.
+type Reserve = Box<dyn Fn() -> Option<Reservation> + Send + Sync>;
 
 /// Per-connection HTTP/3 provenance kept beside `SharedClient::H3`.
 pub(crate) struct Found {
@@ -84,12 +83,13 @@ pub(crate) struct Beside {
   pub(crate) origin: Origin,
   pub(crate) known: Arc<Known>,
   pub(crate) now: fn() -> Instant,
+  pub(crate) speaks: bool,
   pub(crate) armed: bool,
 }
 
 impl Beside {
   pub(crate) fn may_retry_421(&self) -> bool {
-    !self.found.is_answered() && self.found.alt_used.is_some()
+    self.speaks && !self.found.is_answered() && self.found.alt_used.is_some()
   }
 }
 
@@ -119,8 +119,8 @@ pub(crate) struct Http3 {
   late: Duration,
   /// Where a late connection goes. Set once, when the pool is there.
   offer: OnceLock<Offer>,
-  /// Acquires a pool connection permit before starting a background dial. Set once with `offer`.
-  acquire_permit: OnceLock<AcquirePermit>,
+  /// Reserves a pool connection slot before starting a background dial. Set once with `offer`.
+  reserve: OnceLock<Reserve>,
 }
 
 impl Http3 {
@@ -155,7 +155,7 @@ impl Http3 {
       discover,
       late: dial.timeouts().connect().unwrap_or(LATE),
       offer: OnceLock::new(),
-      acquire_permit: OnceLock::new(),
+      reserve: OnceLock::new(),
     })))
   }
 
@@ -173,56 +173,83 @@ impl Http3 {
       discover: false,
       late: connect.unwrap_or(LATE),
       offer: OnceLock::new(),
-      acquire_permit: OnceLock::new(),
+      reserve: OnceLock::new(),
     }
   }
 
-  /// Sets where a late connection goes and how background dials reserve a pool permit.
+  /// Sets where a late connection goes and how background dials reserve a pool slot.
   pub(crate) fn offer_to(
     &self,
-    offer: impl Fn(&Origin, ClientConnection, Arc<Found>, Option<__PoolPermit>) + Send + Sync + 'static,
-    acquire_permit: impl Fn() -> Option<__PoolPermit> + Send + Sync + 'static,
+    offer: impl Fn(&Origin, ClientConnection, Arc<Found>, Reservation) + Send + Sync + 'static,
+    reserve: impl Fn() -> Option<Reservation> + Send + Sync + 'static,
   ) {
     let _ = self.offer.set(Box::new(offer));
-    let _ = self.acquire_permit.set(Box::new(acquire_permit));
+    let _ = self.reserve.set(Box::new(reserve));
+  }
+
+  /// Reserves one connection slot from the pool for a dial that runs without a waiting request.
+  pub(crate) fn try_reserve(&self) -> Option<Reservation> {
+    self.reserve.get()?()
   }
 
   /// Begins a dial to an https origin that no proxy stands before, and says whether HTTP/3 has a
   /// start. `None` if HTTP/3 is not to be tried there, is being tried, or (for a background dial
-  /// beside a request) no pool permit is free.
+  /// beside a request) no pool reservation is free.
   pub(crate) fn dial<R: RuntimeLite>(
     &self,
     to: &Origin,
     beside: bool,
-  ) -> Option<(Attempted, bool, Target, Option<__PoolPermit>)> {
+  ) -> Option<(Attempted, bool, Target, Option<Reservation>)> {
     let now = LazyTimer::<R>::now();
     let target = self.known.lookup(to, now, beside)?;
-    let permit = if beside {
-      if let Some(acquire) = self.acquire_permit.get() {
-        Some(acquire()?)
-      } else {
-        None
-      }
+    let reservation = if beside {
+      Some(self.try_reserve()?)
     } else {
       None
     };
-    let attempt = self.attempts.begin(to, Arc::clone(&self.known))?;
+    let attempt = self.attempts.begin(to, Arc::clone(&self.known), target)?;
     let has_start = self.known.has_start(to);
     if beside {
       self.known.note_tried(to, now, target.network);
     }
     let dial = self.dialer.dial(to, target.port);
     Some((
-      Box::pin(WithAttempt { dial, attempt }),
+      Box::pin(WithAttempt {
+        dial,
+        attempt,
+        now: LazyTimer::<R>::now,
+        is_unwanted: false,
+      }),
       has_start,
       target,
-      permit,
+      reservation,
+    ))
+  }
+
+  /// Wraps a generic `QuicDial<Q>` with `WithAttempt` judging, for unit tests without sockets.
+  #[cfg(test)]
+  pub(crate) fn judge_dial<R: RuntimeLite, Q: Send + 'static>(
+    &self,
+    to: &Origin,
+    dial: Pin<Box<dyn QuicDial<Q>>>,
+  ) -> Option<(Pin<Box<dyn QuicDial<Q>>>, Target)> {
+    let now = LazyTimer::<R>::now();
+    let target = self.known.lookup(to, now, false)?;
+    let attempt = self.attempts.begin(to, Arc::clone(&self.known), target)?;
+    Some((
+      Box::pin(WithAttempt {
+        dial,
+        attempt,
+        now: LazyTimer::<R>::now,
+        is_unwanted: false,
+      }),
+      target,
     ))
   }
 
   #[cfg(test)]
   pub(crate) fn has_failed<R: RuntimeLite>(&self, to: &Origin) -> bool {
-    self.known.is_blocked(to, LazyTimer::<R>::now())
+    self.known.is_blocked(to, None, LazyTimer::<R>::now())
   }
 
   #[cfg(test)]
@@ -241,7 +268,32 @@ impl Http3 {
     mut quic: Attempted,
     to: Origin,
     target: Target,
-    permit: Option<__PoolPermit>,
+    reservation: Reservation,
+  ) {
+    self
+      .late_inner::<R>(&mut quic, &to, target, Some(reservation))
+      .await;
+    // The attempt ends behind that, so that nobody begins another one in between.
+    drop(quic);
+  }
+
+  #[cfg(test)]
+  pub(crate) async fn late_for_test<R: RuntimeLite>(
+    self: Arc<Self>,
+    mut quic: Attempted,
+    to: Origin,
+    target: Target,
+  ) {
+    self.late_inner::<R>(&mut quic, &to, target, None).await;
+    drop(quic);
+  }
+
+  async fn late_inner<R: RuntimeLite>(
+    &self,
+    quic: &mut Attempted,
+    to: &Origin,
+    target: Target,
+    reservation: Option<Reservation>,
   ) {
     let until = LazyTimer::<R>::now().checked_add(self.late);
     let mut timer = LazyTimer::<R>::new();
@@ -258,25 +310,19 @@ impl Http3 {
     .await;
     let now = LazyTimer::<R>::now();
     match end {
-      Ok(connection) if !self.known.still_same_place(&to, now, target) => {
-        drop(connection);
-        drop(permit);
-      }
       Ok(connection) => {
-        if let Some(offer) = self.offer.get() {
-          offer(&to, connection, Found::new(&to, target), permit);
+        if let (Some(offer), Some(reservation)) = (self.offer.get(), reservation) {
+          offer(to, connection, Found::new(to, target), reservation);
         }
       }
       Err(error) if counts(quic.heard(), &error) => {
-        drop(permit);
-        self.known.failed(&to, now, target.network, target.port);
+        drop(reservation);
+        self.known.failed(to, now, target.network, target.port);
       }
       Err(_) => {
-        drop(permit);
+        drop(reservation);
       }
     }
-    // The attempt ends behind that, so that nobody begins another one in between.
-    drop(quic);
   }
 }
 
@@ -323,7 +369,7 @@ struct Attempts(Arc<Mutex<HashSet<Origin>>>);
 
 impl Attempts {
   /// Marks `to` as having an in-flight dial, returning `None` if one is already under way.
-  fn begin(&self, to: &Origin, known: Arc<Known>) -> Option<Attempt> {
+  fn begin(&self, to: &Origin, known: Arc<Known>, target: Target) -> Option<Attempt> {
     if !self.lock().insert(to.clone()) {
       return None;
     }
@@ -331,6 +377,7 @@ impl Attempts {
       attempts: self.clone(),
       known,
       to: to.clone(),
+      target,
       is_ready: false,
     })
   }
@@ -346,39 +393,60 @@ impl Attempts {
 }
 
 /// An in-flight entry in [`Attempts`]. Dropping removes it from `Attempts` and records in
-/// [`Known`] whether the dial brought a connection.
+/// [`Known`] whether the dial brought a connection (only if the network generation is unchanged).
 struct Attempt {
   attempts: Attempts,
   known: Arc<Known>,
   to: Origin,
+  target: Target,
   is_ready: bool,
 }
 
 impl Drop for Attempt {
   fn drop(&mut self) {
-    self.known.note_attempt(&self.to, self.is_ready);
+    self
+      .known
+      .note_attempt(&self.to, self.is_ready, self.target.network);
     self.attempts.lock().remove(&self.to);
   }
 }
 
 /// A dial, and its entry, which goes with it: also if it was never polled.
-struct WithAttempt {
-  dial: Pin<Box<dyn QuicDial<ClientConnection>>>,
+///
+/// Judges whether `Known` still names the dial's place when it finishes, both for a race and for
+/// a late dial: if the place has gone or changed, returns an uncounted `Connect` error so a race
+/// continues with TCP immediately.
+struct WithAttempt<Q = ClientConnection> {
+  dial: Pin<Box<dyn QuicDial<Q>>>,
   attempt: Attempt,
+  now: fn() -> Instant,
+  is_unwanted: bool,
 }
 
-impl Future for WithAttempt {
-  type Output = Result<ClientConnection, Error>;
+impl<Q> Future for WithAttempt<Q> {
+  type Output = Result<Q, Error>;
 
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let end = self.dial.as_mut().poll(cx);
-    self.attempt.is_ready = matches!(end, Poll::Ready(Ok(_)));
-    end
+    let this = &mut *self;
+    let end = ready!(this.dial.as_mut().poll(cx));
+    let Attempt {
+      known,
+      to,
+      target,
+      is_ready,
+      ..
+    } = &mut this.attempt;
+    *is_ready = end.is_ok();
+    if end.is_ok() && !known.still_same_place(to, (this.now)(), *target) {
+      this.is_unwanted = true;
+      return Poll::Ready(Err(Error::new(ErrorKind::Connect, RetryClass::Unprocessed)));
+    }
+    Poll::Ready(end)
   }
 }
 
-impl QuicDial<ClientConnection> for WithAttempt {
+impl<Q: Send> QuicDial<Q> for WithAttempt<Q> {
   fn heard(&self) -> bool {
-    self.dial.heard()
+    !self.is_unwanted && self.dial.heard()
   }
 }

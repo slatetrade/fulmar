@@ -4163,3 +4163,470 @@ async fn channel_body_retry_still_drains_without_response_poll() {
     assert_eq!(body.as_slice(), n.to_string().as_bytes());
   }
 }
+
+/// An answer carrying `Alt-Svc` to a request with a caller-supplied `Host` override (over both
+/// HTTP/1.1 and HTTP/2) teaches nothing to the URI origin, and a request with its own `Host`
+/// goes over TCP even while an alternative HTTP/3 connection is already open.
+#[tokio::test]
+async fn host_override_learns_nothing_and_skips_alternative() {
+  for versions in [&[Version::Http11][..], &[Version::H2, Version::Http11][..]] {
+    let expected_tcp = versions[0];
+    let world = World::new(Setup {
+      alt_port: true,
+      advertise_alt_svc: true,
+      tcp: if expected_tcp == Version::Http11 {
+        OverTcp::Http11
+      } else {
+        OverTcp::Both
+      },
+      ..Setup::default()
+    });
+    let client = ClientHandle::new(world.alt_svc_options().with_versions(versions)).unwrap();
+
+    // Requests with an overridden `Host` receive `Alt-Svc`, yet teach nothing: zero UDP packets.
+    for _ in 0..3 {
+      let n = world.number();
+      let req = world.get(n).with_field("host", "other.example").unwrap();
+      assert_eq!(
+        hear(n, client.send_request(req).await).await,
+        answer(200, expected_tcp)
+      );
+    }
+    sleep(ms(150)).await;
+    assert_eq!(
+      world.path.arrived(),
+      0,
+      "{versions:?}: Alt-Svc on a Host-overridden response must teach nothing"
+    );
+
+    // Ordinary requests now discover and open the alternative HTTP/3 connection.
+    let n1 = world.number();
+    assert_eq!(
+      hear(n1, client.send_request(world.get(n1)).await).await,
+      answer(200, expected_tcp)
+    );
+    let n2 = world.number();
+    assert_eq!(
+      hear(n2, client.send_request(world.get(n2)).await).await,
+      answer(200, expected_tcp)
+    );
+    eventually("alternative HTTP/3 connection is open", || {
+      client.stats().shared() >= 1 && world.book.connected() >= 1
+    })
+    .await;
+
+    // An ordinary request uses HTTP/3; a Host-overridden request stays on TCP.
+    let n_h3 = world.number();
+    assert_eq!(
+      hear(n_h3, client.send_request(world.get(n_h3)).await).await,
+      answer(200, Version::H3)
+    );
+    let n_host = world.number();
+    let host_req = world
+      .get(n_host)
+      .with_field("host", "other.example")
+      .unwrap();
+    assert_eq!(
+      hear(n_host, client.send_request(host_req).await).await,
+      answer(200, expected_tcp),
+      "{versions:?}: Host-overridden request must stay on TCP while alternative H3 is open"
+    );
+  }
+}
+
+/// A 421 on an alternative that arrives behind a 200 on another stream that started concurrently
+/// (while the connection was still unanswered when this request began) is still retried over TCP.
+#[tokio::test]
+async fn a_421_behind_concurrent_200_is_retried_over_tcp() {
+  let world = World::new(Setup {
+    alt_port: true,
+    advertise_alt_svc: true,
+    script: Arc::new(|asked| match asked.number {
+      10 => &[Step::Answer(200)],
+      11 => &[Step::Hold, Step::Answer(421)],
+      _ => &[Step::Answer(200)],
+    }),
+    ..Setup::default()
+  });
+  let client = ClientHandle::new(world.alt_svc_options()).unwrap();
+  bring_unanswered_h3(&world, &client).await;
+
+  // Start request 11 first (while H3 is unanswered -> backup saved) and hold its 421; then send
+  // request 10 which answers 200 and marks the connection answered before 11's 421 comes back.
+  let req11 = tokio::spawn({
+    let client = client.clone();
+    let req = world.get(11);
+    async move { hear(11, client.send_request(req).await).await }
+  });
+  eventually("request 11 reached H3 before request 10 answered", || {
+    world.book.heads(11) == 1
+  })
+  .await;
+
+  assert_eq!(
+    hear(10, client.send_request(world.get(10)).await).await,
+    answer(200, Version::H3)
+  );
+  world.book.let_go();
+
+  assert_eq!(
+    req11.await.unwrap(),
+    answer(200, Version::H2),
+    "421 arriving behind concurrent 200 must still retry over TCP"
+  );
+  assert_eq!(world.book.versions(11), [Version::H3, Version::H2]);
+}
+
+/// Alternative A names B in `Alt-Svc` and then returns 421: A is retired immediately so ten more
+/// requests never reach A, both right away and after 257 other origins are learned in between.
+#[tokio::test]
+async fn retired_alternative_takes_no_more_requests_even_after_new_port_or_eviction() {
+  // Part 1: Alternative A advertises another port B first, then answers 421.
+  {
+    let world = World::new(Setup {
+      alt_port: true,
+      advertise_alt_svc: true,
+      script: Arc::new(|asked| match asked.number {
+        20 => &[Step::AnswerWithAltSvc(200, r#"h3=":65001"; ma=3600"#)],
+        21 => &[Step::Answer(421)],
+        _ => &[Step::Answer(200)],
+      }),
+      ..Setup::default()
+    });
+    let client = ClientHandle::new(world.alt_svc_options()).unwrap();
+    bring_unanswered_h3(&world, &client).await;
+
+    // Request 20 on A succeeds and advertises port 65001 (replacing A's port in Known).
+    assert_eq!(
+      hear(20, client.send_request(world.get(20)).await).await,
+      answer(200, Version::H3)
+    );
+    // Request 21 on A returns 421 (A already answered -> 421 returned, AND A is retired).
+    assert_eq!(
+      hear(21, client.send_request(world.get(21)).await).await,
+      answer(421, Version::H3)
+    );
+    let h3_heads_after_421 = world.book.heads.lock().unwrap().len();
+
+    // Ten more requests: none may reach A.
+    for _ in 0..10 {
+      let n = world.number();
+      assert_eq!(
+        hear(n, client.send_request(world.get(n)).await).await,
+        answer(200, Version::H2)
+      );
+    }
+    assert_eq!(
+      world.book.heads.lock().unwrap().len(),
+      h3_heads_after_421,
+      "retired H3 connection A must take zero further requests after advertising B then 421"
+    );
+  }
+
+  // Part 2: After 257 other origins are learned in between (evicting A's refusal from Known),
+  // A is still retired and takes zero further requests.
+  {
+    let world = World::new(Setup {
+      alt_port: true,
+      advertise_alt_svc: true,
+      script: Arc::new(|asked| match asked.number {
+        30 => &[Step::Answer(200)],
+        31 => &[Step::Answer(421)],
+        _ => &[Step::Answer(200)],
+      }),
+      ..Setup::default()
+    });
+    let client = ClientHandle::new(world.alt_svc_options()).unwrap();
+    bring_unanswered_h3(&world, &client).await;
+
+    assert_eq!(
+      hear(30, client.send_request(world.get(30)).await).await,
+      answer(200, Version::H3)
+    );
+    assert_eq!(
+      hear(31, client.send_request(world.get(31)).await).await,
+      answer(421, Version::H3)
+    );
+    let h3_heads_after_421 = world.book.heads.lock().unwrap().len();
+
+    // Learn 257 distinct origins on loopback ports (`https://127.0.0.1:<p>`) so A's origin entry
+    // is evicted from `Known`'s 256-entry LRU cache. Run one shared Tokio accept loop per port
+    // on the test runtime (no 257 OS threads) so eviction completes in a fraction of a second.
+    let tls_cfg = world.trust.server(&[Version::Http11]);
+    let mut ports = Vec::with_capacity(257);
+    let mut tasks = JoinSet::new();
+    for _ in 0..257 {
+      let std_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+      std_listener.set_nonblocking(true).unwrap();
+      let port = std_listener.local_addr().unwrap().port();
+      let listener = agnostic_net::tokio::TcpListener::try_from(std_listener).unwrap();
+      let accept = AcceptorOptions::new().with_tls(tls_cfg.clone());
+      let server_opts = ServerOptions::new(accept).unwrap();
+      let (stop_tx, stop_rx) = oneshot::channel::<()>();
+      tasks.spawn(async move {
+        let handler = |exchange: Exchange<TokioNet>| async move {
+          let (req, resp) = exchange.into_parts();
+          let _ = req.into_body().collect(1 << 20).await;
+          let answer = Response::new(StatusCode::OK)
+            .with_field("alt-svc", r#"h3=":65002"; ma=3600"#)
+            .unwrap()
+            .with_field("connection", "close")
+            .unwrap()
+            .with_body("ok");
+          let _ = resp.respond(answer).await;
+        };
+        let _ = serve::<TokioNet, _, _, _>(
+          listener,
+          ServeOptions::new(server_opts),
+          handler,
+          async move {
+            let _ = stop_rx.await;
+          },
+        )
+        .await;
+      });
+      ports.push((port, stop_tx));
+    }
+    let learn_futs = ports.iter().map(|&(port, _)| {
+      let client = client.clone();
+      async move {
+        let resp = client
+          .send_request(Request::get(&format!("https://127.0.0.1:{port}/1")).unwrap())
+          .await
+          .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect(1 << 20).await.unwrap();
+      }
+    });
+    join_all(learn_futs).await;
+    for (_, stop_tx) in ports {
+      let _ = stop_tx.send(());
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+
+    // Ten more requests to the original world: A was retired, so none may reach A.
+    for _ in 0..10 {
+      let n = world.number();
+      assert_eq!(
+        hear(n, client.send_request(world.get(n)).await).await,
+        answer(200, Version::H2)
+      );
+    }
+    assert_eq!(
+      world.book.heads.lock().unwrap().len(),
+      h3_heads_after_421,
+      "retired H3 connection A must take zero further requests even after 257 other origins evicted Known"
+    );
+  }
+}
+
+/// A long answer on alternative A goes on to its end, longer than `Timeouts::drain`, while
+/// another request on A hears 421; once the long answer finishes, A closes and frees its slot.
+#[tokio::test]
+async fn retired_connection_finishes_long_stream_beyond_drain_timeout_then_closes() {
+  let world = World::new(Setup {
+    alt_port: true,
+    advertise_alt_svc: true,
+    script: Arc::new(|asked| match asked.number {
+      40 => &[Step::Begin, Step::Hold, Step::End],
+      41 => &[Step::Answer(421)],
+      _ => &[Step::Answer(200)],
+    }),
+    ..Setup::default()
+  });
+  let opts = world
+    .alt_svc_options()
+    .with_timeouts(clocks().with_drain(Some(ms(200))));
+  let client = ClientHandle::new(opts).unwrap();
+  bring_unanswered_h3(&world, &client).await;
+
+  // Start long streaming response 40 on A; wait until its first bytes arrive.
+  let resp40 = client.send_request(world.get(40)).await.unwrap();
+  assert_eq!(resp40.info().and_then(|i| i.version()), Some(Version::H3));
+  let mut body40 = resp40.into_body();
+  let first = body40.data().await.unwrap().unwrap();
+  assert_eq!(first.as_ref(), b"begun");
+
+  // While 40 is still streaming, request 41 hears 421 on A -> retires A without cutting 40.
+  assert_eq!(
+    hear(41, client.send_request(world.get(41)).await).await,
+    answer(421, Version::H3)
+  );
+
+  // Wait LONGER than `Timeouts::drain` (200 ms) while 40 is still in flight.
+  sleep(ms(450)).await;
+  world.book.let_go();
+
+  let rest = body40.collect(1 << 20).await.unwrap();
+  assert_eq!(
+    rest.as_slice(),
+    b", done",
+    "in-flight stream on retired H3 connection must finish even past Timeouts::drain"
+  );
+  // Once 40 finishes, A shuts down and frees its place in the pool.
+  eventually("retired H3 connection ends and frees its pool slot", || {
+    client.stats().shared() == 1 && world.book.closed() >= 1
+  })
+  .await;
+}
+
+/// A connection over HTTP/3 that has answered earlier requests dies, and a new QUIC dial would
+/// take the retry and never answer: the repeat goes over TCP instead and finishes in time.
+#[tokio::test]
+async fn lost_answered_h3_connection_retries_over_tcp_not_new_quic() {
+  let world = World::new(Setup {
+    alt_port: true,
+    advertise_alt_svc: true,
+    script: Arc::new(|asked| match asked.number {
+      50 => &[Step::Answer(200)],
+      _ => &[Step::Hold, Step::Answer(200)],
+    }),
+    ..Setup::default()
+  });
+  let limits = clocks()
+    .with_idle(Some(ms(1_500)))
+    .with_response_head(Some(ms(10_000)))
+    .with_total(Some(ms(5_000)));
+  let client = ClientHandle::new(world.alt_svc_options().with_timeouts(limits)).unwrap();
+  bring_unanswered_h3(&world, &client).await;
+
+  // Request 50 succeeds on H3 so `found.is_answered() == true`.
+  assert_eq!(
+    hear(50, client.send_request(world.get(50)).await).await,
+    answer(200, Version::H3)
+  );
+  let attempts_before = world.path.attempts();
+
+  // Wait > 1 s so the answered H3 connection is idle (`was_idle = true`), then mute it so the
+  // next request on it times out idle (`Closed / IdleClosed`, connection no longer open), while
+  // any NEW QUIC dial would connect and hang forever on `Step::Hold`.
+  sleep(ms(1_100)).await;
+  world.path.mute();
+
+  let n = world.number();
+  let heard = tokio::time::timeout(
+    Duration::from_secs(6),
+    hear(n, client.send_request(world.get(n)).await),
+  )
+  .await
+  .expect("retry of lost answered H3 connection must finish over TCP in time");
+  assert_eq!(
+    heard,
+    answer(200, Version::H2),
+    "lost answered H3 connection must retry over TCP, not dial a hanging new QUIC connection"
+  );
+  assert_eq!(
+    world.path.attempts(),
+    attempts_before,
+    "lost answered H3 retry must go straight to TCP without opening another QUIC dial"
+  );
+  world.book.let_go();
+}
+
+/// With `max_connections = 1`: when TCP wins a race, no UDP packet leaves behind it for a
+/// detached QUIC loser; and after a 421 returns with that one place, the next request goes over
+/// TCP and gets 200.
+#[tokio::test]
+async fn single_permit_race_drops_quic_loser_and_after_421_next_goes_over_tcp() {
+  // 1. Race with `max_connections = 1` where TCP wins: QUIC loser cannot reserve a second permit
+  // so it is dropped immediately and no UDP packet leaves behind TCP winning.
+  {
+    let world = World::new(Setup {
+      alt_port: true,
+      advertise_alt_svc: true,
+      tcp: OverTcp::Http11,
+      closes: true,
+      gate: Gate::Shut,
+      ..Setup::default()
+    });
+    let pool = PoolLimits::default()
+      .with_max_connections(1)
+      .with_max_idle(1);
+    let opts = world
+      .alt_svc_options()
+      .with_pool(pool)
+      .with_versions(&[Version::Http11]);
+    let client = ClientHandle::new(opts).unwrap();
+
+    // Request 1 over HTTP/1.1 learns Alt-Svc and closes (`Connection: close`), leaving 0 conns.
+    let n1 = world.number();
+    assert_eq!(
+      hear(n1, client.send_request(world.get(n1)).await).await,
+      answer(200, Version::Http11)
+    );
+    eventually("closed H1 leaves pool empty", || {
+      client.stats().idle() == 0 && client.stats().busy() == 0
+    })
+    .await;
+
+    // Request 2 races QUIC (gated shut -> never completes) vs TCP: TCP wins at ~100 ms and holds
+    // the sole permit; QUIC loser tries `try_reserve()` -> `None` -> dropped immediately.
+    let n2 = world.number();
+    assert_eq!(
+      hear(n2, client.send_request(world.get(n2)).await).await,
+      answer(200, Version::Http11)
+    );
+    let arrived_at_win = world.path.arrived();
+    // Wait long enough for QUIC PTO retransmissions if the loser were still running.
+    sleep(ms(400)).await;
+    assert_eq!(
+      world.path.arrived(),
+      arrived_at_win,
+      "with max_connections=1, detached QUIC loser must be dropped and send no UDP packet behind TCP"
+    );
+  }
+
+  // 2. With `max_connections = 1`: a 421 over H3 returns 421 (sole permit held by H3), and then
+  // the retired H3 closes so the next request goes over TCP and receives 200.
+  {
+    let world = World::new(Setup {
+      alt_port: true,
+      advertise_alt_svc: true,
+      tcp: OverTcp::Http11,
+      closes: true,
+      tcp_delay: ms(40),
+      script: Arc::new(|_| &[Step::Answer(421)]),
+      ..Setup::default()
+    });
+    let pool = PoolLimits::default()
+      .with_max_connections(1)
+      .with_max_idle(1);
+    let timeouts = clocks().with_pool_wait(Some(ms(150)));
+    let opts = world
+      .alt_svc_options()
+      .with_pool(pool)
+      .with_timeouts(timeouts)
+      .with_versions(&[Version::Http11]);
+    let client = ClientHandle::new(opts).unwrap();
+
+    let n1 = world.number();
+    assert_eq!(
+      hear(n1, client.send_request(world.get(n1)).await).await,
+      answer(200, Version::Http11)
+    );
+    eventually("closed H1 leaves pool empty", || {
+      client.stats().idle() == 0 && client.stats().busy() == 0
+    })
+    .await;
+
+    // Request 2 goes over H3 and returns 421 (sole permit held while 421 response is read).
+    let n2 = world.number();
+    assert_eq!(
+      hear(n2, client.send_request(world.get(n2)).await).await,
+      answer(421, Version::H3)
+    );
+    // Once 421's body is finished, retired H3 closes and frees the sole permit -> next goes TCP!
+    eventually("retired H3 closes and frees sole permit", || {
+      client.stats().shared() == 0 && client.stats().draining() == 0
+    })
+    .await;
+
+    let n3 = world.number();
+    assert_eq!(
+      hear(n3, client.send_request(world.get(n3)).await).await,
+      answer(200, Version::Http11),
+      "request behind 421 with max_connections=1 must succeed over TCP"
+    );
+  }
+}

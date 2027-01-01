@@ -523,7 +523,7 @@ async fn one_attempt() {
     .expect("the entry is gone with the failure");
 
   // A late one has it until it is known what became of it. From then on nobody tries there.
-  let mut late = pin!(Arc::clone(&h3).late::<TokioRuntime>(late, one.clone(), target, permit));
+  let mut late = pin!(Arc::clone(&h3).late_for_test::<TokioRuntime>(late, one.clone(), target));
   assert!(!h3.has_failed::<TokioRuntime>(&one));
   assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
   assert!(poll_once(late.as_mut()).is_ready());
@@ -562,9 +562,9 @@ async fn one_start() {
 
   // One that goes on behind TCP has not been given up.
   quic.set(End::Fails(50, ErrorKind::Connect));
-  let (attempt, has_start, target, permit) = h3.dial::<TokioRuntime>(&one, false).unwrap();
+  let (attempt, has_start, target, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(!has_start, "the last one has failed");
-  let late = Arc::clone(&h3).late::<TokioRuntime>(attempt, one.clone(), target, permit);
+  let late = Arc::clone(&h3).late_for_test::<TokioRuntime>(attempt, one.clone(), target);
   let late = tokio::spawn(late);
   sleep(ms(49)).await;
   assert!(
@@ -855,4 +855,68 @@ async fn who_may_race() {
       }
     }
   }
+}
+
+/// A dial whose place vanishes while QUIC is slow turns into an uncounted Connect error in
+/// `WithAttempt::poll`, so the race starts TCP immediately, takes its connection, and records no
+/// failure against the origin.
+#[tokio::test(start_paused = true)]
+async fn place_gone_while_quic_slow_starts_tcp_at_once_and_notes_nothing() {
+  let to = Origin::parse("https://gone.example").unwrap();
+  let h3 = Http3::over(StuckDialer::new(End::Never), Vec::new(), None);
+  let mut alt = fulmar_proto::Fields::new();
+  alt.append("alt-svc", r#"h3=":8443"; ma=300"#).unwrap();
+  let t0 = fulmar_net::LazyTimer::<TokioRuntime>::now();
+  h3.known.learn(&to, &alt, t0);
+
+  // QUIC hears at 10 ms (pushing normal TCP start to 200 ms) and finishes at 50 ms.
+  let quic_raw: Pin<Box<dyn QuicDial<()>>> = Box::pin(Quic::new(End::Ready(50), Some(10)));
+  let (judged, _target) = h3.judge_dial::<TokioRuntime, ()>(&to, quic_raw).unwrap();
+
+  let tcp_started = Rc::new(Cell::new(None));
+  let tcp_started_c = Rc::clone(&tcp_started);
+  let start_instant = Instant::now();
+  let token = Arc::new(());
+  let mut race = pin!(Race::<TokioRuntime, (), (), _>::new(judged, move || {
+    tcp_started_c.set(Some((Instant::now() - start_instant).as_millis()));
+    tcp(End::Ready(10), Arc::clone(&token))
+  }));
+
+  // Poll at t=0: QUIC pending, TCP not yet started.
+  assert!(poll_once(race.as_mut()).is_pending());
+  assert_eq!(tcp_started.get(), None);
+
+  // Clear the advertised place at t=20 ms while QUIC is still slow.
+  sleep(ms(20)).await;
+  let mut clear = fulmar_proto::Fields::new();
+  clear.append("alt-svc", "clear").unwrap();
+  h3.known
+    .learn(&to, &clear, fulmar_net::LazyTimer::<TokioRuntime>::now());
+
+  // At t=50 ms QUIC finishes, WithAttempt rejects it as unwanted Connect (heard=false),
+  // Race starts TCP IMMEDIATELY at 50 ms (not 200 ms!), and TCP wins at 60 ms with Other::Nothing.
+  let won = timeout(ms(100), race)
+    .await
+    .expect("race must finish quickly via TCP")
+    .expect("TCP must win");
+  assert_eq!(
+    tcp_started.get(),
+    Some(50),
+    "TCP must begin at once when unwanted QUIC finishes at 50 ms"
+  );
+  assert_eq!(
+    (Instant::now() - start_instant).as_millis(),
+    60,
+    "TCP must finish 10 ms after starting"
+  );
+  match won {
+    Won::Tcp((), Other::Nothing) => {}
+    Won::Tcp((), Other::Failed) => panic!("unwanted dial must not count as a failure"),
+    Won::Tcp((), Other::UnderWay(_)) => panic!("QUIC had already finished"),
+    Won::Quic(()) => panic!("unwanted QUIC must not win"),
+  }
+  assert!(
+    !h3.has_failed::<TokioRuntime>(&to),
+    "nothing may be noted against the origin"
+  );
 }
