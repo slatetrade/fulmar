@@ -1044,6 +1044,435 @@ fn insert_with_name_ref_shares_name_buffer_and_survives_self_eviction() {
   assert_eq!(dec1.table().get_abs(8).unwrap(), (&long_name[..], &b""[..]));
 }
 
+#[test]
+fn dynamic_table_compaction_matches_model_and_bounds_buffer_after_shrink() {
+  struct Model {
+    entries: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+    size: usize,
+    cap: usize,
+    max_cap: usize,
+  }
+
+  impl Model {
+    fn new(max_cap: usize) -> Self {
+      Self {
+        entries: std::collections::VecDeque::new(),
+        size: 0,
+        cap: 0,
+        max_cap,
+      }
+    }
+
+    fn evict(&mut self, target: usize) {
+      while self.size > target {
+        let Some((n, v)) = self.entries.pop_front() else {
+          self.size = 0;
+          break;
+        };
+        self.size = self.size.saturating_sub(n.len() + v.len() + 32);
+      }
+    }
+
+    fn set_capacity(&mut self, new_cap: usize) -> bool {
+      if new_cap > self.max_cap {
+        return false;
+      }
+      self.evict(new_cap);
+      self.cap = new_cap;
+      true
+    }
+
+    fn insert(&mut self, name: Vec<u8>, val: Vec<u8>) -> bool {
+      let need = name.len() + val.len() + 32;
+      if need > self.cap {
+        return false;
+      }
+      self.evict(self.cap - need);
+      self.size += need;
+      self.entries.push_back((name, val));
+      true
+    }
+
+    fn insert_name_ref(&mut self, rel: usize, val: Vec<u8>) -> bool {
+      let Some(idx) = self.entries.len().checked_sub(1 + rel) else {
+        return false;
+      };
+      let name = self.entries[idx].0.clone();
+      self.insert(name, val)
+    }
+
+    fn duplicate(&mut self, rel: usize) -> bool {
+      let Some(idx) = self.entries.len().checked_sub(1 + rel) else {
+        return false;
+      };
+      let (name, val) = self.entries[idx].clone();
+      self.insert(name, val)
+    }
+
+    fn snapshot(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+      self.entries.iter().cloned().collect()
+    }
+  }
+
+  let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+  let mut next_u64 = || {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    rng
+  };
+
+  let mut shrink_count = 0usize;
+  let cases: &[(usize, usize)] = if cfg!(miri) {
+    &[(512, 160), (2048, 220)]
+  } else {
+    &[(256, 600), (1024, 900), (4096, 1200)]
+  };
+  for &(max_cap, steps) in cases {
+    let mut table = DynamicTable::new(max_cap);
+    let mut model = Model::new(max_cap);
+    table.set_capacity(max_cap).unwrap();
+    assert!(model.set_capacity(max_cap));
+
+    for step in 0..steps {
+      let prev_len = table.buf_len();
+      let prev_moved = table.compacted_bytes_moved();
+      let mut appended_after_compact = 0usize;
+      let op = next_u64() % 100;
+      if op < 38 {
+        let cap = table.capacity();
+        let max_payload = cap.saturating_sub(32).min(512);
+        let nlen = if max_payload == 0 {
+          0
+        } else {
+          ((next_u64() as usize) % (max_payload.min(64) + 1))
+            .max(1)
+            .min(max_payload)
+        };
+        let vlen = if max_payload <= nlen {
+          0
+        } else {
+          (next_u64() as usize) % (max_payload - nlen + 1)
+        };
+        let name: Vec<u8> = (0..nlen)
+          .map(|i| b'a' + ((next_u64().wrapping_add(i as u64) % 26) as u8))
+          .collect();
+        let val: Vec<u8> = (0..vlen)
+          .map(|i| b'0' + ((next_u64().wrapping_add(i as u64) % 64) as u8))
+          .collect();
+        let m_ok = model.insert(name.clone(), val.clone());
+        let t_ok = table.insert(&name, &val).is_ok();
+        assert_eq!(t_ok, m_ok, "step {step} insert mismatch");
+        if t_ok {
+          appended_after_compact = name.len() + val.len();
+        }
+      } else if op < 68 {
+        let len = table.len();
+        if len > 0 {
+          let rel = (next_u64() as usize) % len;
+          let max_v = table.capacity().saturating_sub(33).min(256);
+          let vlen = if max_v == 0 {
+            0
+          } else {
+            (next_u64() as usize) % (max_v + 1)
+          };
+          let val: Vec<u8> = (0..vlen)
+            .map(|i| b'A' + ((next_u64().wrapping_add(i as u64) % 26) as u8))
+            .collect();
+          let m_ok = model.insert_name_ref(rel, val.clone());
+          let t_ok = table.insert_with_name_ref(rel as u64, &val).is_ok();
+          assert_eq!(t_ok, m_ok, "step {step} name_ref mismatch");
+        }
+      } else if op < 92 {
+        let len = table.len();
+        if len > 0 {
+          let rel = (next_u64() as usize) % len;
+          let m_ok = model.duplicate(rel);
+          let t_ok = table.duplicate(rel as u64).is_ok();
+          assert_eq!(t_ok, m_ok, "step {step} duplicate mismatch");
+        }
+      } else {
+        let new_cap = match next_u64() % 5 {
+          0 => 0,
+          1 => max_cap,
+          2 => max_cap / 2,
+          3 => max_cap / 4,
+          _ => ((next_u64() as usize) % (max_cap + 1)).max(32).min(max_cap),
+        };
+        assert_eq!(
+          table.set_capacity(new_cap).is_ok(),
+          model.set_capacity(new_cap)
+        );
+      }
+
+      let cur_len = table.buf_len();
+      if table.compacted_bytes_moved() > prev_moved {
+        assert!(
+          table.last_compacted_len() <= table.compact_threshold_bytes() / 2,
+          "step {step} (max_cap={max_cap}): compact left {} > half threshold {}",
+          table.last_compacted_len(),
+          table.compact_threshold_bytes() / 2
+        );
+      }
+      if cur_len < prev_len {
+        shrink_count += 1;
+        let post_compact = cur_len.saturating_sub(appended_after_compact);
+        assert!(
+          post_compact <= table.compact_threshold_bytes() / 2,
+          "step {step} (max_cap={max_cap}): compacted buf_len {post_compact} exceeded half threshold {}",
+          table.compact_threshold_bytes() / 2
+        );
+      }
+      assert_eq!(table.size(), model.size, "step {step} size mismatch");
+      assert_eq!(
+        table.entries_snapshot(),
+        model.snapshot(),
+        "step {step} entries mismatch"
+      );
+      assert!(
+        table.buf_len()
+          <= table
+            .compact_threshold_bytes()
+            .saturating_add(table.capacity()),
+        "step {step}: buf_len {} exceeded threshold + cap",
+        table.buf_len()
+      );
+    }
+  }
+  assert!(shrink_count > 0, "random test must exercise compaction");
+}
+
+#[test]
+fn dynamic_table_compaction_bounds_moved_bytes_under_duplicate_prefix_attack() {
+  // Sequence adapted from the pinned-prefix duplicate workload: keeps `k` 1-byte names near
+  // offset 0 via duplicates, fills the arena past `compact_threshold()`, then issues 1-byte
+  // `Duplicate(0)` instructions that each evict a single 1-byte name at the front.
+  let caps: &[usize] = if cfg!(miri) { &[4096] } else { &[4096, 16_384] };
+  let cycles = if cfg!(miri) { 1 } else { 3 };
+  let filler_name = [b'f'; 28];
+
+  for &cap in caps {
+    let mut table = DynamicTable::new(cap);
+    table.set_capacity(cap).unwrap();
+    let k = (cap / 33) * 3 / 5;
+    let f = (cap - 33 * k) / 60;
+    assert!(k >= 10 && f >= 2);
+    let mut wire = 0u64;
+
+    for c in 0..cycles {
+      if c > 0 {
+        table.set_capacity(0).unwrap();
+        table.set_capacity(cap).unwrap();
+        wire += 4;
+      }
+      for i in 0..k {
+        let name = [b'a' + (i % 26) as u8];
+        table.insert(&name, b"").unwrap();
+        wire += 3;
+      }
+      while table.get_abs(table.dropped_count()).unwrap().0.len() != 1 || table.size() + 60 <= cap {
+        table.insert(&filler_name, b"").unwrap();
+        wire += 2;
+      }
+      while table.buf_len() + 28 * f <= table.compact_threshold_bytes() {
+        for _ in 0..k {
+          let rel = (table.len() - 1) as u64;
+          table.duplicate(rel).unwrap();
+          wire += 2;
+        }
+        for _ in 0..f {
+          table.insert(&filler_name, b"").unwrap();
+          wire += 2;
+        }
+      }
+      for _ in 0..k {
+        let rel = (table.len() - 1) as u64;
+        table.duplicate(rel).unwrap();
+        wire += 2;
+      }
+      while table.buf_len() + 28 <= table.compact_threshold_bytes()
+        && table.get_abs(table.dropped_count()).unwrap().0.len() != 1
+      {
+        table.insert(&filler_name, b"").unwrap();
+        wire += 2;
+      }
+      let mut old_bytes = 0usize;
+      for abs in table.dropped_count()..table.insert_count() {
+        let (n, v) = table.get_abs(abs).unwrap();
+        if n.len() == 1 && v.is_empty() {
+          break;
+        }
+        old_bytes += n.len() + v.len() + 32;
+      }
+      let y = (old_bytes + cap).saturating_sub(table.size() + 32);
+      if y > 0 && y + 32 <= cap {
+        let big_val = std::vec![b'v'; y];
+        table.insert(b"", &big_val).unwrap();
+        wire += 3 + (y * 5).div_ceil(8) as u64;
+      }
+      let low = (table.dropped_count()..table.insert_count())
+        .filter(|&abs| {
+          let (n, v) = table.get_abs(abs).unwrap();
+          n.len() == 1 && v.is_empty()
+        })
+        .count();
+      if low >= 2 {
+        let rel = (table.len() - low) as u64;
+        table.duplicate(rel).unwrap();
+        wire += 2;
+        let moved_before = table.compacted_bytes_moved();
+        for _ in 0..(low - 2) {
+          table.duplicate(0).unwrap();
+          wire += 1;
+        }
+        let dup_moved = table.compacted_bytes_moved() - moved_before;
+        assert!(
+          dup_moved <= (cap as u64) * 2,
+          "cap={cap}: 1-byte duplicate burst moved {dup_moved} bytes (unbounded shift regression)"
+        );
+      }
+    }
+
+    let total_moved = table.compacted_bytes_moved();
+    assert!(
+      total_moved <= wire * 4,
+      "cap={cap}: moved {total_moved} bytes for {wire} wire bytes (> 4x)"
+    );
+    assert!(
+      table.buf_len() <= table.compact_threshold_bytes(),
+      "cap={cap}: final buf_len {} > threshold {}",
+      table.buf_len(),
+      table.compact_threshold_bytes()
+    );
+  }
+}
+
+#[test]
+fn dynamic_table_compaction_bounds_arena_growth_under_name_ref_cascade() {
+  // Sequence where dynamic name references repeatedly pin low 1-byte names while appending
+  // growing values across table turnovers; dense repacking must keep `buf.len()` bounded
+  // and shrink excess capacity on every compaction path.
+  let caps: &[usize] = if cfg!(miri) { &[4096] } else { &[4096, 16_384] };
+  let filler_28 = [b'f'; 28];
+
+  for &cap in caps {
+    let mut n = 1usize;
+    while cap / (2 * n) >= 256 {
+      n *= 2;
+    }
+    let chunk_size = cap / n;
+    let mut table = DynamicTable::new(cap);
+    table.set_capacity(cap).unwrap();
+    let threshold = table.compact_threshold_bytes();
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (i.trailing_ones(), i));
+
+    // Insert 2*n distinct 1-byte names using unique tag bytes (`v` slots then `s` slots).
+    let mut v_tags = Vec::with_capacity(n);
+    let mut s_tags = Vec::with_capacity(n);
+    for i in 0..n {
+      let tag = (i as u8).wrapping_mul(2);
+      table.insert(&[tag], b"").unwrap();
+      v_tags.push(tag);
+    }
+    for &i in &order {
+      let tag = (i as u8).wrapping_mul(2).wrapping_add(1);
+      table.insert(&[tag], b"").unwrap();
+      s_tags.push((i, tag));
+    }
+    let all_tags: Vec<u8> = v_tags
+      .iter()
+      .copied()
+      .chain(s_tags.iter().map(|&(_, t)| t))
+      .collect();
+
+    let find_rel = |table: &DynamicTable, tag: u8| -> u64 {
+      let top = table.insert_count();
+      for rel in 0..table.len() {
+        let abs = top - 1 - rel as u64;
+        let (name, val) = table.get_abs(abs).unwrap();
+        if name == [tag] && val.is_empty() {
+          return rel as u64;
+        }
+      }
+      panic!("pinned tag {tag} missing from dynamic table");
+    };
+
+    let chunks_bytes = if chunk_size > 98 {
+      n * (chunk_size - 98)
+    } else {
+      0
+    };
+    while table.buf_len() + chunks_bytes + 28 * 40 < threshold {
+      let room = cap.saturating_sub(33 * all_tags.len());
+      let batch = (room / 60).saturating_sub(2).max(1);
+      for _ in 0..batch {
+        if table.buf_len() + chunks_bytes + 28 * 40 >= threshold {
+          break;
+        }
+        table.insert(&filler_28, b"").unwrap();
+      }
+      for &tag in &all_tags {
+        let rel = find_rel(&table, tag);
+        table.duplicate(rel).unwrap();
+      }
+    }
+
+    let s_tag_for = |i: usize| (i as u8).wrapping_mul(2).wrapping_add(1);
+    for (i, &v_tag) in v_tags.iter().enumerate() {
+      let vr = find_rel(&table, v_tag);
+      table.duplicate(vr).unwrap();
+      let sr = find_rel(&table, s_tag_for(i));
+      table.duplicate(sr).unwrap();
+    }
+    for (i, &v_tag) in v_tags.iter().enumerate() {
+      let vr = find_rel(&table, v_tag);
+      table.duplicate(vr).unwrap();
+      let sr = find_rel(&table, s_tag_for(i));
+      table.duplicate(sr).unwrap();
+      if chunk_size > 98 {
+        let pad = std::vec![b'p'; chunk_size - 98];
+        table.insert(&pad, b"").unwrap();
+      }
+    }
+
+    let mut p = n;
+    let mut k = chunk_size;
+    let mut peak_buf = table.buf_len();
+    loop {
+      for _ in 0..p {
+        // Second-oldest entry holds the chunk's `s` slice (oldest is `v` or prior turnover pair).
+        let rel = (table.len() - 2) as u64;
+        let val = std::vec![b'g'; k - 33];
+        table.insert_with_name_ref(rel, &val).unwrap();
+        peak_buf = peak_buf.max(table.buf_len());
+      }
+      if p == 1 {
+        break;
+      }
+      p /= 2;
+      k *= 2;
+    }
+
+    let max_allowed_buf = threshold + cap;
+    assert!(
+      peak_buf <= max_allowed_buf,
+      "cap={cap}: peak buf {peak_buf} exceeded threshold + cap ({max_allowed_buf})"
+    );
+    assert!(
+      table.buf_len() <= threshold,
+      "cap={cap}: final buf_len {} exceeded threshold {threshold}",
+      table.buf_len()
+    );
+    assert!(
+      table.buf_capacity() <= max_allowed_buf.saturating_mul(2),
+      "cap={cap}: final buf_capacity {} remained unbounded",
+      table.buf_capacity()
+    );
+  }
+}
+
 mod properties {
   use super::*;
   use proptest::prelude::*;

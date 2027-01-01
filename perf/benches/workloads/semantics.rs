@@ -41,10 +41,41 @@ const CONTENT_TYPE: &str = include_str!("../../fixtures/semantics/content_type.t
 /// A boundary as Chrome writes one.
 const BOUNDARY: &[u8] = b"----WebKitFormBoundaryq2HkVQ8iB3dM4fXr";
 
+/// A heap-backed byte slice aligned to a 64-byte cache-line boundary so
+/// measurements do not drift with `.rodata` or allocator placement.
+struct AlignedBytes {
+  buf: Vec<u8>,
+  start: usize,
+  len: usize,
+}
+
+impl AlignedBytes {
+  const ALIGN: usize = 64;
+
+  fn from_slice(src: &[u8]) -> Self {
+    let mut buf = vec![0u8; src.len() + Self::ALIGN];
+    let addr = buf.as_ptr().addr();
+    let start = (Self::ALIGN - (addr & (Self::ALIGN - 1))) & (Self::ALIGN - 1);
+    buf[start..start + src.len()].copy_from_slice(src);
+    let out = Self {
+      buf,
+      start,
+      len: src.len(),
+    };
+    assert_eq!(out.as_slice().as_ptr().addr() % Self::ALIGN, 0);
+    out
+  }
+
+  fn as_slice(&self) -> &[u8] {
+    &self.buf[self.start..self.start + self.len]
+  }
+}
+
 pub(super) fn field_value_long(n: usize, region: &mut Region<'_>) {
   let value = LONG_VALUE.trim_ascii_end();
   assert!(value.len() >= n, "the long value is {} bytes", value.len());
-  let value = &value[..n];
+  let aligned = AlignedBytes::from_slice(&value[..n]);
+  let value = aligned.as_slice();
   assert_eq!(grammar::validate_field_value(value), Ok(()));
   region(&mut || {
     black_box(grammar::validate_field_value(black_box(value)).is_ok());
@@ -52,23 +83,29 @@ pub(super) fn field_value_long(n: usize, region: &mut Region<'_>) {
 }
 
 pub(super) fn accept_ranges(n: usize, region: &mut Region<'_>) {
-  let value = join(ACCEPT, n, ", ");
-  assert_eq!(read_accept(&value).0, n);
+  let aligned = AlignedBytes::from_slice(&join(ACCEPT, n, ", "));
+  let value = aligned.as_slice();
+  assert_eq!(read_accept(value).0, n);
   region(&mut || {
-    black_box(read_accept(black_box(&value)));
+    black_box(read_accept(black_box(value)));
   });
 }
 
 pub(super) fn cache_control(n: usize, region: &mut Region<'_>) {
-  let value = join(CACHE_CONTROL, n, ", ");
-  assert_eq!(read_cache_control(&value).0, n);
+  let aligned = AlignedBytes::from_slice(&join(CACHE_CONTROL, n, ", "));
+  let value = aligned.as_slice();
+  assert_eq!(read_cache_control(value).0, n);
   region(&mut || {
-    black_box(read_cache_control(black_box(&value)));
+    black_box(read_cache_control(black_box(value)));
   });
 }
 
 pub(super) fn content_type(n: usize, region: &mut Region<'_>) {
-  let values: Vec<&[u8]> = lines(CONTENT_TYPE).take(n).map(str::as_bytes).collect();
+  let owned: Vec<AlignedBytes> = lines(CONTENT_TYPE)
+    .take(n)
+    .map(|line| AlignedBytes::from_slice(line.as_bytes()))
+    .collect();
+  let values: Vec<&[u8]> = owned.iter().map(AlignedBytes::as_slice).collect();
   assert_eq!(values.len(), n);
   assert!(read_content_types(&values) > 0);
   region(&mut || {
@@ -77,24 +114,26 @@ pub(super) fn content_type(n: usize, region: &mut Region<'_>) {
 }
 
 pub(super) fn multipart_binary(n: usize, region: &mut Region<'_>) {
-  let mut body = Vec::with_capacity(n + 256);
-  body.extend_from_slice(b"--");
-  body.extend_from_slice(BOUNDARY);
-  body.extend_from_slice(
+  let mut raw = Vec::with_capacity(n + 256);
+  raw.extend_from_slice(b"--");
+  raw.extend_from_slice(BOUNDARY);
+  raw.extend_from_slice(
     b"\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"capture.bin\"\r\n\
       Content-Type: application/octet-stream\r\n\r\n",
   );
-  body.extend_from_slice(&tile(BINARY, n));
-  body.extend_from_slice(b"\r\n--");
-  body.extend_from_slice(BOUNDARY);
-  body.extend_from_slice(b"--\r\n");
+  raw.extend_from_slice(&tile(BINARY, n));
+  raw.extend_from_slice(b"\r\n--");
+  raw.extend_from_slice(BOUNDARY);
+  raw.extend_from_slice(b"--\r\n");
+  let aligned = AlignedBytes::from_slice(&raw);
+  let body = aligned.as_slice();
   assert_eq!(
-    frame(&body),
+    frame(body),
     n,
     "the framer delivers the whole payload as one part's content"
   );
   region(&mut || {
-    black_box(frame(black_box(&body)));
+    black_box(frame(black_box(body)));
   });
 }
 
