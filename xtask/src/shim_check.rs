@@ -295,6 +295,15 @@ const LIE: Control = Control {
   feature: "test-no-panic-lie",
 };
 
+/// The profile of a proof that is built without fat LTO.
+///
+/// `no-panic` accepts a call only where LLVM sees the body of what is called, and
+/// LLVM sees no further than the shim's own codegen unit. rustc divides a crate
+/// into units by the sizes of its functions: with the default sixteen, a function
+/// that grows can move a callee out of the shim's unit, and the link then fails
+/// without a panic anywhere.
+const ONE_UNIT: &[(&str, &str)] = &[("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")];
+
 /// Every crate that carries a link proof, and the build each one needs.
 ///
 /// A LIST rather than only a walk, for the reason `doc-check`'s `GATED_CRATES`
@@ -315,12 +324,12 @@ const PROOFS: &[Proof] = &[
   },
   Proof {
     krate: "h3-proto",
-    env: &[],
+    env: ONE_UNIT,
     controls: &[LIE],
   },
   Proof {
     krate: "websocket-proto",
-    env: &[],
+    env: ONE_UNIT,
     controls: &[
       LIE,
       // The clock refusal `assert-contracts` turns into a panic, reached
@@ -1299,12 +1308,26 @@ fn build(root: &Path, proof: &Proof) -> Result<PathBuf, String> {
     .map_err(|err| format!("`{shown}` could not be run: {err}"))?;
   if !output.status.success() {
     return Err(format!(
-      "`{shown}` exited {}. Its own output:\n{}",
+      "`{shown}` exited {}. Its own output:\n{}{}",
       output.status,
+      compiler_words(&String::from_utf8_lossy(&output.stdout)),
       String::from_utf8_lossy(&output.stderr).trim_end()
     ));
   }
   executable(&String::from_utf8_lossy(&output.stdout), &shown)
+}
+
+/// What the compiler said in a `--message-format=json` build that failed.
+///
+/// With that format the errors of rustc, the linker's among them, are JSON on
+/// stdout, and stderr says only that the crate did not compile. The linker's error
+/// is the one that names the shim.
+fn compiler_words(stdout: &str) -> String {
+  stdout
+    .lines()
+    .filter(|line| line.contains(r#""reason":"compiler-message""#))
+    .filter_map(|line| json_string(line, "rendered"))
+    .collect()
 }
 
 /// The one test executable a `--message-format=json` build reported.
@@ -3348,13 +3371,20 @@ mod tests {
         demonstrated += 1;
       }
       // The lie-control's step is one shell function called once per crate,
-      // so the crate has to be among its calls.
+      // so the crate has to be among its calls, with the profile of its proof.
       assert!(
         workflow.lines().any(|line| {
           let mut words = line.split_whitespace();
-          words.next() == Some("lie_check") && words.next() == Some(proof.krate)
+          words.next() == Some("lie_check")
+            && words.next() == Some(proof.krate)
+            && words.eq(
+              proof
+                .env
+                .iter()
+                .map(|(name, value)| format!("{name}={value}")),
+            )
         }),
-        "{} is in `PROOFS` and its lie-check never runs",
+        "{} is in `PROOFS` and its lie-check never runs under the same profile",
         proof.krate
       );
     }
@@ -3415,6 +3445,26 @@ mod tests {
       let err = executable(&stdout, "cmd").expect_err("this is not one no_panic binary");
       assert!(err.contains(expected), "{expected}: {err}");
     }
+  }
+
+  // The linker's error names the shim, and with JSON messages it is on stdout.
+  #[test]
+  fn a_failed_build_shows_what_the_compiler_said() {
+    let stdout = concat!(
+      r#"{"reason":"compiler-artifact","executable":null}"#,
+      "\n",
+      r#"{"reason":"compiler-message","message":{"rendered":"error: linking failed\n  in function `shim_x`\n","children":[{"rendered":null}]}}"#,
+      "\n",
+      r#"{"reason":"build-finished","success":false}"#,
+    );
+    assert_eq!(
+      compiler_words(stdout),
+      "error: linking failed\n  in function `shim_x`\n"
+    );
+    assert_eq!(
+      compiler_words(r#"{"reason":"build-finished","success":false}"#),
+      ""
+    );
   }
 
   // A path cargo escaped is a path this has to unescape, and a form it does not

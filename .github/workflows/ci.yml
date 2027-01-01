@@ -1662,15 +1662,16 @@ jobs:
       # run that never looked.
       - name: no-panic shim structure and instantiation — written opaque, and actually linked
         run: cargo run -p xtask -- shim-check
-      # These two run WITHOUT fat LTO, unlike the three steps below, and that is a
-      # property of their shims rather than an oversight: the leaves they wrap
-      # are `#[inline]`, so they inline into the shim under the default profile
-      # and `no-panic` sees the whole body across the crate boundary. Do NOT add
-      # `CARGO_PROFILE_RELEASE_LTO: fat` here to "match" the steps below — the
-      # profile these were verified under is the one that should keep running
-      # them. What the missing LTO costs lands on their lie-checks, and is
-      # recorded with those.
-      - name: no-panic link-time verification (release)
+      # These two run WITHOUT fat LTO, unlike the steps below: what their shims
+      # call is `#[inline]` or generic, so the test crate compiles it itself. It
+      # has to be in the shim's own codegen unit, though, since LLVM sees no
+      # further and `no-panic` reports every call that it cannot see into. rustc
+      # divides a crate by the sizes of its functions, so with the default sixteen
+      # units these proofs fail when some function has grown. Hence one unit. What
+      # the missing LTO costs lands on their lie-checks, and is recorded with those.
+      - name: no-panic link-time verification (release, one codegen unit)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
         run: |
           cargo test -p websocket-proto --release --features test-no-panic --test no_panic
           cargo test -p h3-proto --release --features test-no-panic --test no_panic
@@ -1800,8 +1801,8 @@ jobs:
       - name: no-panic lie-checks — the seven link proofs must not be vacuous (MUST FAIL)
         run: |
           # $1 is the crate; anything after it is an env assignment for that
-          # crate's build, which is how the fat-LTO crates keep the profile their
-          # real steps above were verified under.
+          # crate's build, which is how each keeps the profile its real step above
+          # was verified under.
           lie_check() {
             local crate="$1"
             shift
@@ -1820,8 +1821,8 @@ jobs:
             echo "$crate: lie-check refused to link, for the right reason"
           }
 
-          lie_check websocket-proto
-          lie_check h3-proto
+          lie_check websocket-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          lie_check h3-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           lie_check h1-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
           lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
@@ -1855,6 +1856,8 @@ jobs:
       # clean, and `shim-check` reads that same binary and requires the control
       # ABSENT from it.
       - name: assert-contracts turns the clock refusal into a real panic (MUST FAIL)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
         run: |
           log="$(mktemp)"
           ! cargo test -p websocket-proto --release \
