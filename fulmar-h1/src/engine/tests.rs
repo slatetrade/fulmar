@@ -3249,3 +3249,40 @@ fn note_exposed_worsens_retry_class_and_never_improves() {
     assert_eq!(conn.retry_class(), RetryClass::Unknown);
   }
 }
+
+#[test]
+fn trailers_only_request_omits_expect_continue() {
+  let t0 = Instant::now();
+  let timeouts = Timeouts::client();
+  let mut out = [0u8; 256];
+
+  let mut conn = ClientConnection::new(&Limits::client(), &timeouts);
+  let start = RequestStart::new(
+    "POST",
+    Target::Origin {
+      path_and_query: "/trailers-only",
+    },
+  )
+  .with_host("example.com")
+  .with_body(BodyLength::Exact(0))
+  .with_trailers(true)
+  .with_expect_continue(true);
+  let n = conn.send_request(t0, start, &mut out).expect("send");
+  assert_eq!(
+    &out[..n],
+    b"POST /trailers-only HTTP/1.1\r\nhost: example.com\r\ntransfer-encoding: chunked\r\n\r\n",
+    "trailers alone are not content and must go out without Expect"
+  );
+  assert!(
+    conn.may_send_body(),
+    "trailers-only request must not wait for 100 Continue"
+  );
+  conn.handle_sent(t0, n, 0, true);
+
+  let mut tr = Fields::new();
+  tr.append("x-digest", "ok").unwrap();
+  let tn = conn
+    .finish(t0, FieldList::from(&tr), &mut out)
+    .expect("finish trailers");
+  assert_eq!(&out[..tn], b"0\r\nx-digest: ok\r\n\r\n");
+}

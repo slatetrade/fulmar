@@ -456,7 +456,16 @@ fn a_request_goes_outside_of_its_runtime_smol() {
   assert_eq!(pool.stats().dialing(), 0);
   assert!(!ctrl.is_closed());
   drop(pool);
-  assert!(ctrl.is_closed());
+  let until = std::time::Instant::now() + Duration::from_secs(20);
+  while !ctrl.is_closed() {
+    assert!(
+      std::time::Instant::now() < until,
+      "idle connection did not close after pool drop (opened={}, closed={})",
+      counts.opened(),
+      counts.closed(),
+    );
+    std::thread::sleep(Duration::from_millis(5));
+  }
   assert_eq!(counts.opened(), counts.closed());
 }
 

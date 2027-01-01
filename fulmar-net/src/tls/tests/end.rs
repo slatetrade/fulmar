@@ -395,6 +395,183 @@ mod loopback {
     }
   }
 
+  async fn fatal_read_wakes_waiting_writer<N: Net>() {
+    use agnostic_lite::RuntimeLite as _;
+    use futures_util::{
+      future::{Either, select},
+      io::{AsyncReadExt as _, AsyncWriteExt as _},
+    };
+    use std::sync::{
+      Mutex,
+      atomic::{AtomicUsize, Ordering},
+      mpsc,
+    };
+
+    struct DoneFlag(Mutex<(bool, Option<Waker>)>);
+    impl DoneFlag {
+      fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new((false, None))))
+      }
+      fn trigger(&self) {
+        let waker = {
+          let mut g = self.0.lock().unwrap();
+          g.0 = true;
+          g.1.take()
+        };
+        if let Some(w) = waker {
+          w.wake();
+        }
+      }
+      async fn wait(&self) {
+        poll_fn(|cx| {
+          let mut g = self.0.lock().unwrap();
+          if g.0 {
+            Poll::Ready(())
+          } else {
+            g.1 = Some(cx.waker().clone());
+            Poll::Pending
+          }
+        })
+        .await;
+      }
+    }
+
+    let authority = Authority::new("fulmar's tests");
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    for version in versions() {
+      let certified = authority.issue("127.0.0.1");
+      let listener = TcpListener::bind(any).unwrap();
+      let origin = format!("https://{}/", listener.local_addr().unwrap());
+      let mut server = testing::server(showing(&version.provider, certified));
+
+      let (peer_ready_tx, peer_ready_rx) = mpsc::channel::<()>();
+      let (writer_stalled_tx, writer_stalled_rx) = mpsc::channel::<()>();
+      let (reader_done_tx, reader_done_rx) = mpsc::channel::<()>();
+
+      let peer = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let limit = Some(Duration::from_secs(20));
+        socket.set_read_timeout(limit).unwrap();
+        socket.set_write_timeout(limit).unwrap();
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(16 * 1024);
+
+        socket.write_all(&server.read(&[])).unwrap();
+        let mut buffer = [0; 4_096];
+        while server.opened() != b"go" {
+          let read = socket.read(&mut buffer).unwrap();
+          assert_ne!(read, 0);
+          let answer = server.read(&buffer[..read]);
+          assert_eq!(server.error(), None);
+          socket.write_all(&answer).unwrap();
+        }
+        let _ = peer_ready_tx.send(());
+
+        // Stop reading completely until the client writer is blocked on the full send buffer.
+        if writer_stalled_rx
+          .recv_timeout(Duration::from_secs(10))
+          .is_err()
+        {
+          return;
+        }
+        let mut bad = server.write(b"corrupt");
+        *bad.last_mut().unwrap() ^= 1;
+        let _ = socket.write_all(&bad);
+
+        // Wait until the client reader has observed the TLS error and exited, then reset the socket.
+        let _ = reader_done_rx.recv_timeout(Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(50));
+        let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
+        drop(socket);
+      });
+
+      let client = TlsClient::from_config(Arc::new(trusting(&version.provider, &authority)));
+      let dialer = Dialer::<N>::new(DialOptions::new().with_tls(client)).unwrap();
+      let origin = Origin::parse(&origin).unwrap();
+      let mut stream = dialer.dial(&origin, &[Version::Http11]).await.unwrap();
+
+      let parts = [IoSlice::new(b"go")];
+      assert_eq!(
+        poll_fn(|cx| stream.poll_write(cx, &parts)).await.unwrap(),
+        2
+      );
+      poll_fn(|cx| stream.poll_flush(cx)).await.unwrap();
+
+      while peer_ready_rx.try_recv().is_err() {
+        N::Runtime::sleep(Duration::from_millis(5)).await;
+      }
+
+      let (mut reader, mut writer) = stream.split();
+      let written = Arc::new(AtomicUsize::new(0));
+      let writer_done = DoneFlag::new();
+      let reader_done = DoneFlag::new();
+
+      let written_w = Arc::clone(&written);
+      let writer_done_w = Arc::clone(&writer_done);
+      N::Runtime::spawn_detach(async move {
+        let chunk = vec![0x5Au8; 16 * 1024];
+        while writer.write_all(&chunk).await.is_ok() {
+          written_w.fetch_add(chunk.len(), Ordering::Release);
+        }
+        writer_done_w.trigger();
+      });
+
+      let reader_done_r = Arc::clone(&reader_done);
+      N::Runtime::spawn_detach(async move {
+        let mut buf = [0u8; 64];
+        let res = reader.read(&mut buf).await;
+        assert!(res.is_err(), "expected TLS error on damaged record");
+        let _ = reader_done_tx.send(());
+        reader_done_r.trigger();
+      });
+
+      // Wait until the writer has filled the send buffer and stalled in `Poll::Pending`.
+      let mut last = 0usize;
+      let mut stable_ms = 0u64;
+      let mut waited_ms = 0u64;
+      while waited_ms < 5_000 {
+        N::Runtime::sleep(Duration::from_millis(30)).await;
+        waited_ms += 30;
+        let cur = written.load(Ordering::Acquire);
+        if cur > 0 && cur == last {
+          stable_ms += 30;
+          if stable_ms >= 150 {
+            break;
+          }
+        } else {
+          last = cur;
+          stable_ms = 0;
+        }
+      }
+      assert!(last > 0, "writer never wrote before stalling");
+      let _ = writer_stalled_tx.send(());
+
+      let read_ok = matches!(
+        select(
+          pin!(reader_done.wait()),
+          pin!(N::Runtime::sleep(Duration::from_secs(5))),
+        )
+        .await,
+        Either::Left(_)
+      );
+      assert!(read_ok, "reader task hung after damaged record");
+
+      let write_ok = matches!(
+        select(
+          pin!(writer_done.wait()),
+          pin!(N::Runtime::sleep(Duration::from_secs(5))),
+        )
+        .await,
+        Either::Left(_)
+      );
+      let _ = peer.join();
+      assert!(
+        write_ok,
+        "writer task hung after fatal read stole transport write waker"
+      );
+    }
+  }
+
   #[cfg(feature = "tokio")]
   #[tokio::test]
   async fn the_end_of_a_stream_on_tokio() {
@@ -405,5 +582,80 @@ mod loopback {
   #[test]
   fn the_end_of_a_stream_on_smol() {
     smol::block_on(ends::<agnostic_net::smol::Net>());
+  }
+
+  #[cfg(feature = "tokio")]
+  #[tokio::test]
+  async fn fatal_read_wakes_waiting_writer_on_tokio() {
+    fatal_read_wakes_waiting_writer::<agnostic_net::tokio::Net>().await;
+  }
+
+  #[cfg(feature = "smol")]
+  #[test]
+  fn fatal_read_wakes_waiting_writer_on_smol() {
+    smol::block_on(fatal_read_wakes_waiting_writer::<agnostic_net::smol::Net>());
+  }
+}
+
+/// A fatal read error flushes its alert over the transport even while a writer owns write
+/// readiness, so it must wake the waiting writer whether the transport stays stuck or drains.
+#[test]
+fn fatal_read_wakes_waiting_writer_unit() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::task::Wake;
+
+  struct Counter(AtomicUsize);
+  impl Wake for Counter {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  for suite in suites() {
+    for role in ROLES {
+      for is_stuck in [true, false] {
+        let Connected {
+          mut stream,
+          link,
+          mut peer,
+        } = connected(role, &suite);
+        let payload = data(1, 20_000);
+        link.cut_writes(&[100, 0], false);
+        assert_eq!(done(poll_write(&mut stream, &payload)), payload.len());
+        assert!(stream.waiting() > 0);
+
+        link.set_stuck(true);
+        let write_woken = Arc::new(Counter(AtomicUsize::new(0)));
+        let write_waker = Waker::from(Arc::clone(&write_woken));
+        let mut write_cx = Context::from_waker(&write_waker);
+        assert!(
+          stream
+            .poll_write(&mut write_cx, &[IoSlice::new(b"next")])
+            .is_pending()
+        );
+        assert!(link.has_write_waker());
+
+        link.set_stuck(is_stuck);
+        let mut bad = peer.write(b"corrupt");
+        *bad.last_mut().unwrap() ^= 1;
+        link.deliver(&bad);
+
+        let read_woken = Arc::new(Counter(AtomicUsize::new(0)));
+        let read_waker = Waker::from(Arc::clone(&read_woken));
+        let mut read_cx = Context::from_waker(&read_waker);
+        let mut into = [0u8; 64];
+        assert_eq!(
+          failed(stream.poll_read(&mut read_cx, &mut into)).kind(),
+          ErrorKind::Tls
+        );
+        assert!(
+          write_woken.0.load(Ordering::SeqCst) >= 1,
+          "fatal read alert must wake the waiting writer (is_stuck={is_stuck})"
+        );
+      }
+    }
   }
 }

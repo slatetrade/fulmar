@@ -1611,3 +1611,29 @@ mod known {
     }
   }
 }
+
+#[test]
+fn plain_connect_authority_port_matrix_both_directions() {
+  for direction in [ValidationDirection::Inbound, ValidationDirection::Outbound] {
+    let cfg = ValidationConfig::new().with_direction(direction);
+    for bad in ["example.com", "example.com:", "example.com:0", "[::1]"] {
+      assert_eq!(
+        validate_slice(
+          MessageKind::Request,
+          cfg,
+          &[(b":method", b"CONNECT"), (b":authority", bad.as_bytes())],
+        )
+        .unwrap_err(),
+        ValidationError::InvalidAuthority,
+        "plain CONNECT with {bad:?} must fail in {direction:?}"
+      );
+    }
+    let meta = validate_slice(
+      MessageKind::Request,
+      cfg,
+      &[(b":method", b"CONNECT"), (b":authority", b"[::1]:443")],
+    )
+    .expect("plain CONNECT with [::1]:443 must pass");
+    assert!(meta.is_connect());
+  }
+}

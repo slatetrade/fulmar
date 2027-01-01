@@ -226,6 +226,60 @@ fn a_refusal_goes_out_at_once() {
   }
 }
 
+/// A write that waited and was dropped must not hold back a protocol record (such as a TLS 1.2
+/// renegotiation warning alert) queued by the next read, and any waiting writer waker is woken.
+#[test]
+fn dropped_waiting_write_does_not_hold_back_protocol_record_on_read() {
+  for suite in suites().into_iter().filter(|suite| !suite.is_tls13) {
+    let asking = Suite {
+      provider: peer::with_encrypter(&suite.provider, |inner, _| {
+        Box::new(Asking { inner, seq: 0 })
+      }),
+      ..suite.clone()
+    };
+    let link = Link::new();
+    let mut server = plain(Role::Client, &asking);
+    let mut stream = meet(handshake(Role::Client, &suite, &link), &link, &mut *server).unwrap();
+
+    // Start a write that stalls on the transport and drop the writer without polling it again.
+    let payload = data(1, 20_000);
+    link.cut_writes(&[100, 0], false);
+    assert_eq!(done(poll_write(&mut stream, &payload)), payload.len());
+    assert!(stream.waiting() > 0);
+    link.set_stuck(true);
+    let (write_waker, write_woken) = counting_waker();
+    let mut write_cx = Context::from_waker(&write_waker);
+    assert!(
+      stream
+        .poll_write(&mut write_cx, &[IoSlice::new(b"next")])
+        .is_pending()
+    );
+
+    // Transport becomes writable again while the dropped writer never comes back.
+    link.set_stuck(false);
+    link.cut_writes(&[], false);
+
+    // Server sends first plaintext record, then HelloRequest + second plaintext record.
+    link.deliver(&server.write(b"first"));
+    link.deliver(&server.write(b"second"));
+    assert_eq!(done(poll_fill(&mut stream)), 5);
+
+    // Opening the second record processes the HelloRequest and queues the warning alert; the read
+    // must flush the queued bytes and the alert immediately and wake the saved writer waker.
+    assert_eq!(done(poll_fill(&mut stream)), 6);
+    assert_eq!(stream.waiting(), 0);
+    assert!(
+      write_woken.load(Ordering::SeqCst) >= 1,
+      "flushing a protocol record during read must wake any saved write waker"
+    );
+    let sent = link.take_sent();
+    assert!(!sent.is_empty());
+    server.read(&sent);
+    assert_eq!(server.opened(), payload);
+    assert_eq!(server.error(), None);
+  }
+}
+
 /// `room` limits a read, but a record is read to its end.
 #[test]
 fn a_read_has_room_for_a_record() {
@@ -416,11 +470,10 @@ fn a_read_does_not_drain_waiting_writes() {
   }
 }
 
-/// A post-handshake warning alert (`HelloRequest` refusal under TLS 1.2) is still flushed by reads
-/// on an idle write side (including across a blocked transport), but never steals an active
-/// pending write or clears its write registration.
+/// A post-handshake warning alert (`HelloRequest` refusal under TLS 1.2) is flushed by reads once
+/// the transport unblocks, waking any waiting writer whose write readiness the read took over.
 #[test]
-fn a_warning_alert_waits_for_a_pending_write_and_flushes_when_idle() {
+fn a_warning_alert_flushes_on_read_and_wakes_a_pending_write() {
   for suite in suites().into_iter().filter(|suite| !suite.is_tls13) {
     let asking = Suite {
       provider: peer::with_encrypter(&suite.provider, |inner, _| {
@@ -455,15 +508,14 @@ fn a_warning_alert_waits_for_a_pending_write_and_flushes_when_idle() {
       assert_eq!(server.error(), None);
     }
 
-    // 2. Active pending caller write: a warning alert is appended behind the waiting data and left
-    //    for the write side to drain without disturbing its write registration.
+    // 2. Active pending caller write: a warning alert is flushed by the read alongside the queued
+    //    data, and the waiting writer's waker is woken so it can observe completion.
     {
       let (mut stream, link, mut server) = setup();
       let payload = data(2, 4_000);
       link.set_stuck(true);
       assert_eq!(done(poll_write(&mut stream, &payload)), payload.len());
-      let waiting_before = stream.waiting();
-      let (write_waker, _) = counting_waker();
+      let (write_waker, write_woken) = counting_waker();
       let mut write_cx = Context::from_waker(&write_waker);
       assert!(stream.poll_flush(&mut write_cx).is_pending());
       assert!(link.has_write_waker());
@@ -472,9 +524,9 @@ fn a_warning_alert_waits_for_a_pending_write_and_flushes_when_idle() {
       link.deliver(&server.write(b"second"));
       link.set_stuck(false);
       assert_eq!(done(poll_fill(&mut stream)), 6);
-      assert!(stream.waiting() > waiting_before);
-      assert!(link.take_write_lens().is_empty());
-      assert!(link.has_write_waker());
+      assert_eq!(stream.waiting(), 0);
+      assert!(!link.take_write_lens().is_empty());
+      assert!(write_woken.load(Ordering::SeqCst) >= 1);
 
       done(stream.poll_flush(&mut write_cx));
       assert_eq!(stream.waiting(), 0);
@@ -484,16 +536,15 @@ fn a_warning_alert_waits_for_a_pending_write_and_flushes_when_idle() {
     }
 
     // 3. Warning alert queued on a blocked transport, then the write side polls and blocks on it:
-    //    once the write side owns write readiness, a later read poll must not drain the alert.
+    //    once the transport unblocks, a read poll flushes the alert and wakes the waiting writer.
     {
       let (mut stream, link, mut server) = setup();
       link.set_stuck(true);
       link.deliver(&server.write(b"second"));
       assert_eq!(done(poll_fill(&mut stream)), 6);
-      let alert_len = stream.waiting();
-      assert!(alert_len > 0);
+      assert!(stream.waiting() > 0);
 
-      let (write_waker, _) = counting_waker();
+      let (write_waker, write_woken) = counting_waker();
       let mut write_cx = Context::from_waker(&write_waker);
       assert!(
         stream
@@ -505,9 +556,9 @@ fn a_warning_alert_waits_for_a_pending_write_and_flushes_when_idle() {
 
       link.set_stuck(false);
       assert!(poll_fill(&mut stream).is_pending());
-      assert_eq!(stream.waiting(), alert_len);
-      assert!(link.take_write_lens().is_empty());
-      assert!(link.has_write_waker());
+      assert_eq!(stream.waiting(), 0);
+      assert!(!link.take_write_lens().is_empty());
+      assert!(write_woken.load(Ordering::SeqCst) >= 1);
 
       assert_eq!(
         done(stream.poll_write(&mut write_cx, &[IoSlice::new(b"after")])),
@@ -552,6 +603,311 @@ fn a_read_does_not_drain_pending_shutdown() {
       assert!(link.is_shut());
       peer.read(&link.take_sent());
       assert!(peer.is_closed());
+    }
+  }
+}
+
+/// Encrypter for a TLS 1.2 client that turns its second application write (`seq == 2`, right
+/// after `Finished` and the request) into a renegotiation `ClientHello` handshake record.
+struct Renegotiating {
+  inner: Box<dyn RecordEncrypter>,
+  client_hello: Vec<u8>,
+}
+
+impl RecordEncrypter for Renegotiating {
+  fn encrypt(
+    &mut self,
+    record: Record<OutboundPlain<'_>>,
+    seq: u64,
+    out: &mut Vec<u8>,
+  ) -> Result<(), rustls::Error> {
+    if seq == 2 {
+      let hello = OutboundPlain::from(self.client_hello.as_slice());
+      let reneg = Record::new(ContentType::Handshake, record.version, hello);
+      return self.inner.encrypt(reneg, seq, out);
+    }
+    self.inner.encrypt(record, seq, out)
+  }
+
+  fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+    self.inner.encrypted_payload_len(payload_len)
+  }
+}
+
+/// A TLS 1.2 peer that asks for a large answer, stops reading, and sends one renegotiation
+/// `ClientHello` must not cause a single-task reader/writer to wake itself in a spin loop.
+#[test]
+fn a_tls12_renegotiation_while_write_is_blocked_does_not_wake_the_same_task() {
+  for suite in suites().into_iter().filter(|suite| !suite.is_tls13) {
+    // Capture a valid TLS 1.2 ClientHello handshake message from a fresh peer.
+    let mut probe = plain(Role::Server, &suite);
+    let ch_record = probe.read(&[]);
+    assert_eq!(ch_record.first().copied(), Some(22));
+    let ch_len = usize::from(u16::from_be_bytes([ch_record[3], ch_record[4]]));
+    let client_hello = ch_record[5..5 + ch_len].to_vec();
+    assert_eq!(client_hello.first().copied(), Some(1));
+
+    static RENEG_CLIENT_HELLO: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    *RENEG_CLIENT_HELLO.lock().unwrap() = client_hello;
+
+    let reneg = Suite {
+      provider: peer::with_encrypter(&suite.provider, |inner, _| {
+        Box::new(Renegotiating {
+          inner,
+          client_hello: RENEG_CLIENT_HELLO.lock().unwrap().clone(),
+        })
+      }),
+      ..suite.clone()
+    };
+
+    let link = Link::new();
+    let mut client = plain(Role::Server, &reneg);
+    let mut stream = meet(handshake(Role::Server, &suite, &link), &link, &mut *client).unwrap();
+
+    // Peer asks for a large answer.
+    link.deliver(&client.write(b"GET /large"));
+    let mut req_buf = [0u8; 32];
+    assert_eq!(done(stream.poll_read(&mut context(), &mut req_buf)), 10);
+    assert_eq!(&req_buf[..10], b"GET /large");
+
+    // Server begins writing a large answer; peer stops reading so the transport blocks.
+    let answer = data(3, 64_000);
+    link.cut_writes(&[100, 0], false);
+    let first_written = done(poll_write(&mut stream, &answer));
+    assert!(first_written > 0 && first_written <= answer.len());
+    assert!(stream.waiting() > 0);
+    link.set_stuck(true);
+
+    // Single driver task (like H2 owner or H1 duplex loop) shares one waker for read and write.
+    let (task_waker, task_woken) = counting_waker();
+    let mut task_cx = Context::from_waker(&task_waker);
+    assert!(stream.poll_flush(&mut task_cx).is_pending());
+    assert!(link.has_write_waker());
+
+    // Peer sends one renegotiation ClientHello while still not reading.
+    link.deliver(&client.write(b"reneg"));
+
+    // Drive the single-task loop whenever it wakes itself; without the self-wake guard this spins
+    // forever. With the guard, one poll processes the ClientHello, leaves the saved write waker
+    // untouched on Pending flush, and returns Pending without waking itself.
+    let mut polls = 0usize;
+    let mut read_buf = [0u8; 64];
+    loop {
+      task_woken.store(0, Ordering::SeqCst);
+      polls += 1;
+      let _ = stream.poll_flush(&mut task_cx);
+      let _ = stream.poll_read(&mut task_cx, &mut read_buf);
+      if task_woken.load(Ordering::SeqCst) == 0 || polls >= 20 {
+        break;
+      }
+    }
+    assert_eq!(
+      polls, 1,
+      "single-task driver must not spin after TLS 1.2 renegotiation on a blocked write"
+    );
+    assert_eq!(task_woken.load(Ordering::SeqCst), 0);
+    assert!(link.has_write_waker());
+
+    // A separate task reading while flush is Pending registers both wakers without waking either
+    // while the transport has no room; once room returns, both tasks wake.
+    let (other_waker, other_woken) = counting_waker();
+    let mut other_cx = Context::from_waker(&other_waker);
+    assert!(stream.poll_read(&mut other_cx, &mut read_buf).is_pending());
+    assert_eq!(
+      task_woken.load(Ordering::SeqCst),
+      0,
+      "no task may be woken while the transport has no room"
+    );
+    assert_eq!(other_woken.load(Ordering::SeqCst), 0);
+    link
+      .take_write_waker()
+      .expect("combined write waker registered on blocked transport")
+      .wake();
+    assert_eq!(task_woken.load(Ordering::SeqCst), 1);
+    assert_eq!(other_woken.load(Ordering::SeqCst), 1);
+
+    // Once the peer resumes reading, the remaining answer and warning alert drain cleanly.
+    link.set_stuck(false);
+    link.cut_writes(&[], false);
+    let mut offset = first_written;
+    while offset < answer.len() {
+      offset += done(stream.poll_write(&mut task_cx, &[IoSlice::new(&answer[offset..])]));
+    }
+    done(stream.poll_flush(&mut task_cx));
+    assert_eq!(stream.waiting(), 0);
+    client.read(&link.take_sent());
+    assert_eq!(client.error(), None);
+    assert!(client.opened() == answer);
+  }
+}
+
+/// Two tasks waiting for transport write room behind TLS must each be woken when room returns,
+/// even if the other task polled last and then dropped its future; one task driving both halves
+/// must pass its own waker directly without building a combined waker.
+#[test]
+fn two_write_waiters_both_wake_on_room_and_one_task_builds_no_combined_waker() {
+  for suite in suites().into_iter().filter(|suite| !suite.is_tls13) {
+    let asking = Suite {
+      provider: peer::with_encrypter(&suite.provider, |inner, _| {
+        Box::new(Asking { inner, seq: 0 })
+      }),
+      ..suite.clone()
+    };
+    let setup = || {
+      let link = Link::new();
+      let mut server = plain(Role::Client, &asking);
+      let mut stream = meet(handshake(Role::Client, &suite, &link), &link, &mut *server).unwrap();
+      link.deliver(&server.write(b"first"));
+      let mut buf = [0u8; 16];
+      assert_eq!(done(stream.poll_read(&mut context(), &mut buf)), 5);
+      assert_eq!(&buf[..5], b"first");
+      assert!(link.take_sent().is_empty());
+      (stream, link, server)
+    };
+
+    // 1. Writer waits in flush; reader queues a protocol answer on blocked writes; writer polls
+    //    once more and its future is then dropped; room returns -> reader wakes and sends answer.
+    {
+      let (mut stream, link, mut server) = setup();
+      let payload = data(4, 4_000);
+      link.set_stuck(true);
+      assert_eq!(done(poll_write(&mut stream, &payload)), payload.len());
+      let sealed_len = stream.waiting();
+      assert!(sealed_len > 0);
+
+      let (write_waker, write_woken) = counting_waker();
+      let mut write_cx = Context::from_waker(&write_waker);
+      assert!(stream.poll_flush(&mut write_cx).is_pending());
+
+      let (read_waker, read_woken) = counting_waker();
+      let mut read_cx = Context::from_waker(&read_waker);
+      let mut buf = [0u8; 16];
+      link.deliver(&server.write(b"second"));
+      assert_eq!(done(stream.poll_read(&mut read_cx, &mut buf)), 6);
+      assert_eq!(&buf[..6], b"second");
+      assert!(stream.poll_read(&mut read_cx, &mut buf).is_pending());
+      assert!(stream.waiting() > sealed_len);
+      assert_eq!(write_woken.load(Ordering::SeqCst), 0);
+      assert_eq!(read_woken.load(Ordering::SeqCst), 0);
+
+      // Writer polls once more, then its future is dropped while the stream stays alive.
+      assert!(stream.poll_flush(&mut write_cx).is_pending());
+      assert_eq!(write_woken.load(Ordering::SeqCst), 0);
+      assert_eq!(read_woken.load(Ordering::SeqCst), 0);
+      drop(write_waker);
+
+      // Transport gets room: reader's task must be woken so the protocol answer goes out.
+      link.set_stuck(false);
+      link
+        .take_write_waker()
+        .expect("combined write waker registered")
+        .wake();
+      assert_eq!(
+        read_woken.load(Ordering::SeqCst),
+        1,
+        "reader task must wake after writer polled last and dropped"
+      );
+
+      assert!(stream.poll_read(&mut read_cx, &mut buf).is_pending());
+      assert_eq!(stream.waiting(), 0);
+      let sent = link.take_sent();
+      assert!(sent.len() > sealed_len);
+      server.read(&sent);
+      assert_eq!(server.error(), None);
+      assert!(server.opened() == payload);
+    }
+
+    // 2. Mirror: reader polls last on blocked writes and its future is dropped; room returns ->
+    //    writer wakes and finishes flushing.
+    {
+      let (mut stream, link, mut server) = setup();
+      let payload = data(5, 4_000);
+      link.set_stuck(true);
+      assert_eq!(done(poll_write(&mut stream, &payload)), payload.len());
+      let sealed_len = stream.waiting();
+      assert!(sealed_len > 0);
+
+      let (write_waker, write_woken) = counting_waker();
+      let mut write_cx = Context::from_waker(&write_waker);
+      assert!(stream.poll_flush(&mut write_cx).is_pending());
+
+      let (read_waker, read_woken) = counting_waker();
+      let mut read_cx = Context::from_waker(&read_waker);
+      let mut buf = [0u8; 16];
+      link.deliver(&server.write(b"second"));
+      assert_eq!(done(stream.poll_read(&mut read_cx, &mut buf)), 6);
+      assert_eq!(&buf[..6], b"second");
+      assert!(stream.poll_read(&mut read_cx, &mut buf).is_pending());
+      assert!(stream.waiting() > sealed_len);
+      assert_eq!(write_woken.load(Ordering::SeqCst), 0);
+      assert_eq!(read_woken.load(Ordering::SeqCst), 0);
+
+      // Reader's future is dropped while the stream stays alive.
+      drop(read_waker);
+
+      // Transport gets room: writer's task must wake and finish flushing.
+      link.set_stuck(false);
+      link
+        .take_write_waker()
+        .expect("combined write waker registered")
+        .wake();
+      assert_eq!(
+        write_woken.load(Ordering::SeqCst),
+        1,
+        "writer task must wake after reader polled last and dropped"
+      );
+
+      done(stream.poll_flush(&mut write_cx));
+      assert_eq!(stream.waiting(), 0);
+      let sent = link.take_sent();
+      assert!(sent.len() > sealed_len);
+      server.read(&sent);
+      assert_eq!(server.error(), None);
+      assert!(server.opened() == payload);
+    }
+
+    // 3. One task for both halves: no combined waker is built when both slots name the same task.
+    {
+      let (mut stream, link, mut server) = setup();
+      let payload = data(6, 4_000);
+      link.set_stuck(true);
+      assert_eq!(done(poll_write(&mut stream, &payload)), payload.len());
+
+      let (task_waker, task_woken) = counting_waker();
+      let mut task_cx = Context::from_waker(&task_waker);
+      assert!(stream.poll_flush(&mut task_cx).is_pending());
+
+      let mut buf = [0u8; 16];
+      link.deliver(&server.write(b"second"));
+      assert_eq!(done(stream.poll_read(&mut task_cx, &mut buf)), 6);
+      assert_eq!(&buf[..6], b"second");
+      assert!(stream.poll_read(&mut task_cx, &mut buf).is_pending());
+      assert_eq!(task_woken.load(Ordering::SeqCst), 0);
+
+      let registered_by_read = link
+        .take_write_waker()
+        .expect("single-task write waker registered by reader");
+      assert!(
+        registered_by_read.will_wake(&task_waker),
+        "single-task reader behind same-task writer must not allocate a combined waker"
+      );
+
+      assert!(stream.poll_flush(&mut task_cx).is_pending());
+      let registered_by_write = link
+        .take_write_waker()
+        .expect("single-task write waker registered by writer");
+      assert!(
+        registered_by_write.will_wake(&task_waker),
+        "single-task writer behind same-task reader must not allocate a combined waker"
+      );
+      assert_eq!(task_woken.load(Ordering::SeqCst), 0);
+
+      link.set_stuck(false);
+      done(stream.poll_flush(&mut task_cx));
+      assert_eq!(stream.waiting(), 0);
+      server.read(&link.take_sent());
+      assert_eq!(server.error(), None);
+      assert!(server.opened() == payload);
     }
   }
 }
