@@ -219,6 +219,9 @@ jobs:
       # nightly-only doc-continuity check would vanish silently the day this
       # job is edited, and a green run would not say so.
       - run: cargo run -p xtask -- doc-check --require-all
+      # Ensure production library files do not ask the system for time or
+      # randomness outside xtask/src/outside_check.rs's allowlist.
+      - run: cargo run -p xtask -- outside-check
 
   # Split into four jobs that run side by side: `http-semantics`'s feature
   # powerset (`hack`), protocol cores through `fulmar-h1` (`hack-2`),
@@ -1173,7 +1176,8 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: miri
+          save-if: false
       - run: cargo miri setup
       # One script that loops, rather than a step per crate, because the crates
       # come from `gate-crates`. A loop inside a script is also outside what
@@ -1210,6 +1214,7 @@ jobs:
           echo "alias canary: miri reported it under $BORROWS borrows"
 
   sanitizers:
+    name: sanitizers (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
@@ -1220,7 +1225,11 @@ jobs:
           # heap redzone `heap-buffer-overflow` and prints the access as
           # `READ of size 1` (`compiler-rt/lib/asan/asan_errors.cpp`,
           # llvm-project e1f528a: `ErrorGeneric`'s constructor and `Print`).
-          - sanitizer: address
+          - name: address
+            sanitizer: address
+            cache_key: address-sanitizers
+            save_cache: true
+            shard: all
             flags: -Zsanitizer=address
             canary: canary-oob
             signature: 'ERROR: AddressSanitizer: heap-buffer-overflow'
@@ -1231,11 +1240,25 @@ jobs:
           # word read out of a heap block nothing wrote: `ReportUMR` prints the
           # warning, and `DescribeOrigin` where the value came from
           # (`compiler-rt/lib/msan/msan_report.cpp`, llvm-project e1f528a).
-          - sanitizer: memory
+          # Split into two complementary cells (`--skip multipart::` and
+          # `multipart::` on `http-semantics`, sharing one `memory-sanitizers`
+          # cache) because `http-semantics::multipart::tests` is ~50% of MSan
+          # runtime.
+          - name: memory
+            sanitizer: memory
+            cache_key: memory-sanitizers
+            save_cache: true
+            shard: main
             flags: -Zsanitizer=memory -Zsanitizer-memory-track-origins
             canary: canary-uninit
             signature: 'WARNING: MemorySanitizer: use-of-uninitialized-value'
             detail: Uninitialized value was created by a heap allocation
+          - name: memory-multipart
+            sanitizer: memory
+            cache_key: memory-sanitizers
+            save_cache: false
+            shard: multipart
+            flags: -Zsanitizer=memory -Zsanitizer-memory-track-origins
     runs-on: ubuntu-latest
     # No run of this job exists to take four times of. This is a first figure
     # for a gate set of one small crate, to be re-derived from real runs, by
@@ -1248,10 +1271,11 @@ jobs:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
-          # The two cells build every crate, std among them, under different
-          # flags; a shared key would hand each one the other's artifacts.
-          key: ${{ matrix.sanitizer }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # ASan and MSan build every crate, std among them, under different
+          # flags; the two MSan shards share one cache so sharding adds zero
+          # cache footprint.
+          shared-key: ${{ matrix.cache_key }}
+          save-if: ${{ matrix.save_cache && github.ref == 'refs/heads/main' }}
       # `-Zbuild-std` rebuilds std under the sanitizer. MSan cannot do without
       # it: the unstable book's sanitizer chapter calls it "strictly
       # necessary", and rustc refuses to link an MSan crate to an
@@ -1265,25 +1289,42 @@ jobs:
       # `-Dwarnings`, which reaches only this workspace's crates: cargo passes
       # `--cap-lints allow` to every unit that is not local, and build-std's
       # units are not (`Unit::is_local`, rust-lang/cargo 3aa504d).
-      - name: Each gate-set crate's tests under ${{ matrix.sanitizer }}
+      - name: Each gate-set crate's tests under ${{ matrix.name }}
         env:
           SANITIZER: ${{ matrix.sanitizer }}
+          SHARD: ${{ matrix.shard }}
           FLAGS: ${{ matrix.flags }}
           ASAN_OPTIONS: detect_leaks=1
         run: |
           set -euo pipefail
+          if [ "$SHARD" = multipart ]; then
+            log="$(mktemp)"
+            RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+              -p http-semantics --all-features --tests -- multipart:: 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
+              echo "::error::http-semantics (multipart::) ran no test under $SANITIZER, which passes over nothing"
+              exit 1
+            }
+            exit 0
+          fi
           crates="$(cargo run -q -p xtask -- gate-crates)"
           test -n "$crates" || { echo "::error::xtask gate-crates printed no crate"; exit 1; }
           for crate in $crates; do
             log="$(mktemp)"
-            RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
-              -p "$crate" --all-features --tests 2>&1 | tee "$log"
+            if [ "$SHARD" = main ] && [ "$crate" = http-semantics ]; then
+              RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+                -p "$crate" --all-features --tests -- --skip multipart:: 2>&1 | tee "$log"
+            else
+              RUSTFLAGS="-Dwarnings $FLAGS" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+                -p "$crate" --all-features --tests 2>&1 | tee "$log"
+            fi
             grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log" || {
               echo "::error::$crate ran no test under $SANITIZER, which passes over nothing"
               exit 1
             }
           done
       - name: The ${{ matrix.canary }} canary under ${{ matrix.sanitizer }} (MUST FAIL)
+        if: ${{ matrix.shard != 'multipart' }}
         env:
           SANITIZER: ${{ matrix.sanitizer }}
           FLAGS: ${{ matrix.flags }}
@@ -1395,6 +1436,29 @@ jobs:
           echo "canary-uninit: memcheck reported it, for the expected reason"
 
   fuzz-smoke:
+    name: fuzz-smoke (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: cores-and-net
+            workspaces: |
+              .
+              h1-proto/fuzz
+              http-semantics/fuzz
+              websocket-proto/fuzz
+              h2-proto/fuzz
+              h3-proto/fuzz
+              jsonrpc-proto/fuzz
+              fulmar-tls/fuzz
+              fulmar-net/fuzz
+              fulmar-h1/fuzz
+              tests/unsafe-canary/fuzz
+          - shard: drivers-h2-h3
+            workspaces: |
+              .
+              fulmar-h2/fuzz
+              fulmar-h3/fuzz
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1402,37 +1466,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: fuzz-smoke-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: |
-            .
-            h1-proto/fuzz
-            http-semantics/fuzz
-            websocket-proto/fuzz
-            h2-proto/fuzz
-            h3-proto/fuzz
-            jsonrpc-proto/fuzz
-            fulmar-tls/fuzz
-            fulmar-net/fuzz
-            fulmar-h1/fuzz
-            fulmar-h2/fuzz
-            fulmar-h3/fuzz
-            tests/unsafe-canary/fuzz
+          workspaces: ${{ matrix.workspaces }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
       - name: Fuzz all targets — h1-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: h1-proto
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz all targets — http-semantics (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: http-semantics
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz all targets — websocket-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: websocket-proto
         # The target is pinned to gnu: recent cargo-fuzz defaults to musl on
         # Linux, where ASAN is incompatible with the statically linked libc
@@ -1449,18 +1504,21 @@ jobs:
             fi
           done
       - name: Fuzz all targets — h2-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: h2-proto
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz all targets — h3-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: h3-proto
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
       - name: Fuzz both targets — jsonrpc-proto (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: jsonrpc-proto
         # libFuzzer writes new inputs to the first directory and exits if it
         # is missing, so the committed vectors never come first.
@@ -1471,6 +1529,7 @@ jobs:
       # The crate has no `unsafe`. What these look for is a panic: in the client,
       # and in rustls, whose debug assertions cargo-fuzz leaves on.
       - name: Fuzz both targets — fulmar-tls (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: fulmar-tls
         run: |
           for target in $(cargo fuzz list); do
@@ -1479,18 +1538,21 @@ jobs:
       # A stream with TLS and the CONNECT proxy parser. This crate has no `unsafe`
       # either.
       - name: Fuzz all targets — fulmar-net (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: fulmar-net
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
           done
       - name: Fuzz all targets — fulmar-h1 (bounded smoke)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: fulmar-h1
         run: |
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=60
           done
       - name: Fuzz all targets — fulmar-h2 (bounded smoke)
+        if: ${{ matrix.shard == 'drivers-h2-h3' }}
         working-directory: fulmar-h2
         run: |
           for target in $(cargo fuzz list); do
@@ -1498,6 +1560,7 @@ jobs:
           done
       # The TLS sessions and QUIC endpoint of fulmar-h3. No `unsafe` here either.
       - name: Fuzz all targets — fulmar-h3 (bounded smoke)
+        if: ${{ matrix.shard == 'drivers-h2-h3' }}
         working-directory: fulmar-h3
         run: |
           for target in $(cargo fuzz list); do
@@ -1511,6 +1574,7 @@ jobs:
       # one-byte read past a heap block on every input, so the first input has
       # to crash with the report the `sanitizers` job matches as well.
       - name: Fuzz canary — unsafe-canary must crash under AddressSanitizer (MUST FAIL)
+        if: ${{ matrix.shard == 'cores-and-net' }}
         working-directory: tests/unsafe-canary
         run: |
           log="$(mktemp)"
@@ -1598,15 +1662,16 @@ jobs:
       # run that never looked.
       - name: no-panic shim structure and instantiation — written opaque, and actually linked
         run: cargo run -p xtask -- shim-check
-      # These two run WITHOUT fat LTO, unlike the three steps below, and that is a
-      # property of their shims rather than an oversight: the leaves they wrap
-      # are `#[inline]`, so they inline into the shim under the default profile
-      # and `no-panic` sees the whole body across the crate boundary. Do NOT add
-      # `CARGO_PROFILE_RELEASE_LTO: fat` here to "match" the steps below — the
-      # profile these were verified under is the one that should keep running
-      # them. What the missing LTO costs lands on their lie-checks, and is
-      # recorded with those.
-      - name: no-panic link-time verification (release)
+      # These two run WITHOUT fat LTO, unlike the steps below: what their shims
+      # call is `#[inline]` or generic, so the test crate compiles it itself. It
+      # has to be in the shim's own codegen unit, though, since LLVM sees no
+      # further and `no-panic` reports every call that it cannot see into. rustc
+      # divides a crate by the sizes of its functions, so with the default sixteen
+      # units these proofs fail when some function has grown. Hence one unit. What
+      # the missing LTO costs lands on their lie-checks, and is recorded with those.
+      - name: no-panic link-time verification (release, one codegen unit)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
         run: |
           cargo test -p websocket-proto --release --features test-no-panic --test no_panic
           cargo test -p h3-proto --release --features test-no-panic --test no_panic
@@ -1736,8 +1801,8 @@ jobs:
       - name: no-panic lie-checks — the seven link proofs must not be vacuous (MUST FAIL)
         run: |
           # $1 is the crate; anything after it is an env assignment for that
-          # crate's build, which is how the fat-LTO crates keep the profile their
-          # real steps above were verified under.
+          # crate's build, which is how each keeps the profile its real step above
+          # was verified under.
           lie_check() {
             local crate="$1"
             shift
@@ -1756,8 +1821,8 @@ jobs:
             echo "$crate: lie-check refused to link, for the right reason"
           }
 
-          lie_check websocket-proto
-          lie_check h3-proto
+          lie_check websocket-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          lie_check h3-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           lie_check h1-proto CARGO_PROFILE_RELEASE_LTO=fat
           lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
           lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
@@ -1791,6 +1856,8 @@ jobs:
       # clean, and `shim-check` reads that same binary and requires the control
       # ABSENT from it.
       - name: assert-contracts turns the clock refusal into a real panic (MUST FAIL)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
         run: |
           log="$(mktemp)"
           ! cargo test -p websocket-proto --release \
@@ -1916,6 +1983,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: loom
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p fulmar-proto --release --test loom_mux
         env:
@@ -1946,7 +2014,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: loom
+          save-if: false
       - name: loom-h1 — exchange
         if: ${{ !cancelled() }}
         run: ci/loom_h1.sh exchange

@@ -9,7 +9,7 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**The words that fulmar's HTTP drivers share, the same for HTTP/1.1, HTTP/2 and HTTP/3.**
+**Shared HTTP message, error, limit, and timeout types for Fulmar's HTTP drivers.**
 
 </div>
 
@@ -17,8 +17,10 @@
 
 ## What it is
 
-A request and an answer mean the same in every version of HTTP, and so do most of the ways in which
-an exchange can fail. This crate has the types for that:
+`fulmar-proto` defines the version-independent HTTP types shared across Fulmar's HTTP drivers so
+requests, responses, bodies, limits, timeouts, and retryable errors look the same over HTTP/1.1 and
+HTTP/2. It owns no sockets, no clocks, no threads, and no async runtime, and has no async or TLS
+dependencies.
 
 | | |
 |---|---|
@@ -27,9 +29,17 @@ an exchange can fail. This crate has the types for that:
 | `Limits`, `Timeouts` | how much and how long, on a client and on a server |
 | `Origin`, `ConnectInfo` | where a request goes, and what is known about its connection |
 | `BodySource`, `BodySender` | where the bytes of a body come from, if they are not here yet |
-| `HeadBuilder`, `buf`, `mux`, `date`, `pool` | for the drivers |
+| `HeadBuilder`, `buf`, `mux`, `date`, `pool` | building blocks for the drivers |
 
-It has no I/O, no runtime and no `unsafe`, and no async crate is among its dependencies.
+## What it does not do
+
+- It performs no network I/O, DNS lookup, TLS handshake, or HTTP wire parsing/encoding (use
+  `h1-proto` or `h2-proto` for wire formats, `fulmar-net` for transport, and `fulmar-http` for a
+  ready client and server).
+- It spawns no background tasks, holds no clocks, and depends on no async runtime.
+- `pool::Pool` is a pure state machine: locking, timers, dialling, and connection eviction belong
+  to the driver (`fulmar-net::ClientPool`).
+- It requires `std` (it is not `no_std`).
 
 ```rust
 use fulmar_proto::{Origin, Request};

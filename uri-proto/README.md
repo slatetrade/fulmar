@@ -19,23 +19,35 @@
 
 ## Overview
 
-`uri-proto` is a Sans-I/O RFC 3986 URI crate with zero runtime dependencies,
-`#![forbid(unsafe_code)]`, and a crate-wide panic-freedom lint wall. Every parse
-borrows slices of the caller's input without allocation, renderers (`write_into`)
-check capacity up front and leave the destination buffer untouched on
-`BufferTooSmall`, and every `Debug` implementation withholds userinfo, host,
-path, query, and fragment bytes (an `Endpoint` prints its `Scheme` and dial
-port).
+`uri-proto` parses, validates, resolves, normalizes, and percent-encodes RFC 3986
+URIs and HTTP(S)/WS(S) endpoints without owning sockets, DNS resolvers, clocks,
+or an async runtime. It has zero runtime dependencies, `#![forbid(unsafe_code)]`,
+works on bare `no_std` without allocation, checks destination buffer capacity up
+front so `write_into` never partially writes on `BufferTooSmall`, and redacts
+userinfo, host, path, query, and fragment bytes from `Debug` output (an
+`Endpoint` prints only its `Scheme` and dial port).
 
-**Status:** Pre-release. RFC 3986 URI/URI-reference parsing and validators (R1),
-HTTP(S)/WS(S) endpoints and prefix-preserving path joining (R2), strict
-percent-encoding/decoding (R3), strict RFC 3986 §5.2 reference resolution
+**Status:** Pre-release. RFC 3986 URI/URI-reference parsing and validators,
+HTTP(S)/WS(S) endpoints and prefix-preserving path joining, strict
+percent-encoding/decoding, RFC 3986 §5.2 reference resolution
 (`Uri::resolve_into`, `resolved_max_len`, `resolve_to_string`,
-`Uri::without_fragment`), and RFC 3986
-§6.2 / RFC 9110 §4.2.3 normalisation and streaming equivalence
-(`NormalizeMode`, `Uri::normalize_into`, `normalized_max_len`,
-`normalize_to_string`, `Uri::eq_normalized`, `Endpoint::normalize_into`) are
-implemented and verified by CI; public API may still change before 1.0.
+`Uri::without_fragment`), and RFC 3986 §6.2 / RFC 9110 §4.2.3 normalisation and
+streaming equivalence (`NormalizeMode`, `Uri::normalize_into`,
+`normalized_max_len`, `normalize_to_string`, `Uri::eq_normalized`,
+`Endpoint::normalize_into`) are implemented and verified by CI; public API may
+still change before 1.0.
+
+## What it does not do
+
+- It does not follow the WHATWG URL Standard (see *Not WHATWG* below): no
+  whitespace/control stripping, no backslash rewriting, no lossy recovery, no
+  IDNA/punycode host translation, no decimal/octal IPv4 shorthand, and no
+  `file:` special cases.
+- It performs no DNS resolution, socket I/O, or HTTP requests.
+- `Endpoint` refuses userinfo (`user:pass@`) and fragments (`#...`) rather than
+  carrying credentials or silently dropping fragments.
+- It does not parse query parameters (`application/x-www-form-urlencoded`) or
+  re-compress IPv6 addresses to RFC 5952 canonical form.
 
 ## Examples
 

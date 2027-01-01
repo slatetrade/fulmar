@@ -4465,3 +4465,211 @@ fn unflushed_octets_hold_closing_under_the_write_clock() {
     }
   }
 }
+
+#[test]
+fn request_settings_with_limit_for_overrides_per_wait_timeouts() {
+  let t0 = Instant::now();
+  let opts = Options::client().with_keep_alive(None).with_timeouts(
+    Timeouts::client()
+      .with_response_head(Some(Duration::from_secs(30)))
+      .with_body(Some(Duration::from_secs(30)))
+      .with_write(Some(Duration::from_secs(30)))
+      .with_idle(None),
+  );
+
+  // 1. Wait::ResponseHead: shortened to 2 s vs disabled (None).
+  {
+    let mut eng = Engine::<Client, Bytes>::new(&opts, t0).expect("eng");
+    let mut peer = Peer::new();
+    let mut exp = 0u64;
+    let _ = handshake(&mut eng, &mut peer, t0, &mut exp);
+
+    let k_short = eng
+      .request(
+        t0,
+        get_head("https://a.example/rh-short"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default().with_limit_for(Wait::ResponseHead, Some(Duration::from_secs(2))),
+      )
+      .expect("short");
+    let k_none = eng
+      .request(
+        t0,
+        get_head("https://a.example/rh-none"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default().with_limit_for(Wait::ResponseHead, None),
+      )
+      .expect("none");
+    let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
+
+    let mut failed: Vec<(StreamKey, ErrorKind)> = Vec::new();
+    eng
+      .handle_deadline(t0 + Duration::from_secs(1), |item| {
+        if let Inbound::Failed(f) = item {
+          failed.push((f.key(), f.fault().kind()));
+        }
+      })
+      .expect("1s");
+    assert!(failed.is_empty(), "neither request should expire at 1 s");
+
+    eng
+      .handle_deadline(t0 + Duration::from_secs(2), |item| {
+        if let Inbound::Failed(f) = item {
+          failed.push((f.key(), f.fault().kind()));
+        }
+      })
+      .expect("2s");
+    assert_eq!(
+      failed,
+      vec![(k_short, ErrorKind::Timeout(Phase::ResponseHead))]
+    );
+    eng.release(t0 + Duration::from_secs(2), k_short);
+    let _ = flush_to_peer(&mut eng, &mut peer, t0 + Duration::from_secs(2), &mut exp);
+
+    failed.clear();
+    eng
+      .handle_deadline(t0 + Duration::from_secs(60), |item| {
+        if let Inbound::Failed(f) = item {
+          failed.push((f.key(), f.fault().kind()));
+        }
+      })
+      .expect("60s");
+    assert!(
+      failed.is_empty(),
+      "Wait::ResponseHead None override must stay alive past connection default"
+    );
+    eng.release(t0 + Duration::from_secs(60), k_none);
+  }
+
+  // 2. Wait::Body: shortened to 3 s vs disabled (None).
+  {
+    let mut eng = Engine::<Client, Bytes>::new(&opts, t0).expect("eng");
+    let mut peer = Peer::new();
+    let mut exp = 0u64;
+    let _ = handshake(&mut eng, &mut peer, t0, &mut exp);
+
+    let k_short = eng
+      .request(
+        t0,
+        get_head("https://a.example/body-short"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default().with_limit_for(Wait::Body, Some(Duration::from_secs(3))),
+      )
+      .expect("short");
+    let k_none = eng
+      .request(
+        t0,
+        get_head("https://a.example/body-none"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default().with_limit_for(Wait::Body, None),
+      )
+      .expect("none");
+    let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
+
+    peer.send_response_head(StreamId::new(1).unwrap(), "200", &[]);
+    peer.send_response_head(StreamId::new(3).unwrap(), "200", &[]);
+    let wire = peer.take_tx();
+    eng.receive(t0, &wire, |_| {}).expect("recv heads");
+
+    let mut late: Vec<StreamKey> = Vec::new();
+    eng
+      .handle_deadline(t0 + Duration::from_secs(3), |item| {
+        if let Inbound::BodyLate(k) = item {
+          late.push(k);
+        }
+      })
+      .expect("3s");
+    assert_eq!(late, vec![k_short]);
+    eng.release(t0 + Duration::from_secs(3), k_short);
+    let _ = flush_to_peer(&mut eng, &mut peer, t0 + Duration::from_secs(3), &mut exp);
+
+    late.clear();
+    eng
+      .handle_deadline(t0 + Duration::from_secs(60), |item| {
+        if let Inbound::BodyLate(k) = item {
+          late.push(k);
+        }
+      })
+      .expect("60s");
+    assert!(
+      late.is_empty(),
+      "Wait::Body None override must stay alive past connection default"
+    );
+    eng.release(t0 + Duration::from_secs(60), k_none);
+  }
+
+  // 3. Wait::Write: shortened to 4 s vs disabled (None) while blocked on per-stream window.
+  {
+    let mut eng = Engine::<Client, Bytes>::new(&opts, t0).expect("eng");
+    let mut peer = Peer::new();
+    let mut exp = 0u64;
+    let _ = handshake(&mut eng, &mut peer, t0, &mut exp);
+
+    // Shrink peer's initial stream window to 16 bytes so each 32-byte upload stalls on its own
+    // stream window while the connection window remains wide open.
+    peer.update_settings(
+      SettingsUpdate::new()
+        .with_initial_window_size(16)
+        .expect("initial window"),
+    );
+    let small_win = peer.take_tx();
+    eng.receive(t0, &small_win, |_| {}).expect("recv small win");
+    let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
+
+    let k_short = eng
+      .request(
+        t0,
+        post_head("https://a.example/write-short"),
+        BodyLength::Exact(32),
+        false,
+        RequestSettings::default().with_limit_for(Wait::Write, Some(Duration::from_secs(4))),
+      )
+      .expect("short");
+    let k_none = eng
+      .request(
+        t0,
+        post_head("https://a.example/write-none"),
+        BodyLength::Exact(32),
+        false,
+        RequestSettings::default().with_limit_for(Wait::Write, None),
+      )
+      .expect("none");
+    let _ = eng
+      .send(t0, k_short, Bytes::from(vec![b'a'; 32]))
+      .expect("send short");
+    let _ = eng
+      .send(t0, k_none, Bytes::from(vec![b'b'; 32]))
+      .expect("send none");
+    let _ = flush_to_peer(&mut eng, &mut peer, t0, &mut exp);
+
+    let mut failed: Vec<(StreamKey, ErrorKind)> = Vec::new();
+    eng
+      .handle_deadline(t0 + Duration::from_secs(4), |item| {
+        if let Inbound::Failed(f) = item {
+          failed.push((f.key(), f.fault().kind()));
+        }
+      })
+      .expect("4s");
+    assert_eq!(failed, vec![(k_short, ErrorKind::Timeout(Phase::Write))]);
+    eng.release(t0 + Duration::from_secs(4), k_short);
+    let _ = flush_to_peer(&mut eng, &mut peer, t0 + Duration::from_secs(4), &mut exp);
+
+    failed.clear();
+    eng
+      .handle_deadline(t0 + Duration::from_secs(60), |item| {
+        if let Inbound::Failed(f) = item {
+          failed.push((f.key(), f.fault().kind()));
+        }
+      })
+      .expect("60s");
+    assert!(
+      failed.is_empty(),
+      "Wait::Write None override must stay alive past connection default"
+    );
+    eng.release(t0 + Duration::from_secs(60), k_none);
+  }
+}

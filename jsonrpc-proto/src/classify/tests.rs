@@ -1130,3 +1130,25 @@ fn redaction() {
   assert!(!refusal_display.contains("NOT_LEAKED_METHOD"));
   assert!(!refusal_display.contains("LEAK_CHECK"));
 }
+
+#[test]
+fn rpc_prefixed_methods_are_accepted_as_documented() {
+  let req = br#"{"jsonrpc":"2.0","id":1,"method":"rpc.discover"}"#;
+  match classify_default(req).expect("rpc. request accepted") {
+    Inbound::Single(Message::Request { id, method, params }) => {
+      assert_eq!(id.as_u64(), Some(1));
+      assert!(method.eq_str("rpc.discover"));
+      assert!(params.is_none());
+    }
+    other => panic!("unexpected classification: {other:?}"),
+  }
+
+  let notif = br#"{"jsonrpc":"2.0","method":"rpc.ping"}"#;
+  match classify_default(notif).expect("rpc. notification accepted") {
+    Inbound::Single(Message::Notification { method, params }) => {
+      assert!(method.eq_str("rpc.ping"));
+      assert!(params.is_none());
+    }
+    other => panic!("unexpected classification: {other:?}"),
+  }
+}

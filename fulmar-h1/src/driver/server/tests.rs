@@ -683,4 +683,225 @@ mod idle {
       "expected epoch Date header when unix_time() is None, got: {fallback_head:?}"
     );
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn request_head_timeout_fires_when_second_read_blocks_after_partial_head() {
+    use fulmar_proto::{ErrorKind, Phase, Timeouts};
+    use futures_util::{AsyncRead, AsyncWrite};
+    use std::{
+      io,
+      pin::Pin,
+      sync::{Arc, Mutex},
+      task::{Context, Poll},
+      time::Duration,
+    };
+
+    struct PartialHeadDuplex {
+      stage: u8,
+      written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncRead for PartialHeadDuplex {
+      fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        match self.stage {
+          0 => {
+            let chunk = b"GET / HTTP/1.1\r\n";
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            self.stage = 1;
+            Poll::Ready(Ok(n))
+          }
+          1 => {
+            self.stage = 2;
+            Poll::Pending
+          }
+          2 => {
+            let chunk = b"Host: example.org\r\n\r\n";
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            self.stage = 3;
+            Poll::Ready(Ok(n))
+          }
+          _ => Poll::Ready(Ok(0)),
+        }
+      }
+    }
+
+    impl AsyncWrite for PartialHeadDuplex {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        self.written.lock().unwrap().extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let duplex = PartialHeadDuplex {
+      stage: 0,
+      written: Arc::clone(&written),
+    };
+    let opts = ServerOptions::new()
+      .with_timeouts(Timeouts::server().with_request_head(Some(Duration::from_secs(1))));
+    let mut conn =
+      ServerConnection::<TokioNet>::new(NetStream::boxed(duplex, ConnectInfo::new(None)), &opts);
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    let err = conn
+      .next_request()
+      .await
+      .expect_err("expired partial head must time out with 408");
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+
+    let wire = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    assert!(
+      wire.starts_with("HTTP/1.1 408 "),
+      "client must receive 408 Request Timeout, got: {wire:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn writer_panic_during_first_flush_still_returns_turn_for_pipelined_request() {
+    use fulmar_proto::Timeouts;
+    use futures_util::{AsyncRead, AsyncWrite};
+    use std::{
+      collections::VecDeque,
+      io,
+      pin::Pin,
+      sync::{Arc, Mutex, PoisonError},
+      task::{Context, Poll},
+      time::Duration,
+    };
+
+    struct PanicState {
+      rx: VecDeque<u8>,
+      panicked: bool,
+      written: Vec<u8>,
+    }
+
+    struct PanicOnceWriteDuplex {
+      state: Arc<Mutex<PanicState>>,
+    }
+
+    impl AsyncRead for PanicOnceWriteDuplex {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.rx.is_empty() {
+          return Poll::Pending;
+        }
+        let n = st.rx.len().min(buf.len());
+        for slot in &mut buf[..n] {
+          *slot = st.rx.pop_front().unwrap();
+        }
+        Poll::Ready(Ok(n))
+      }
+    }
+
+    impl AsyncWrite for PanicOnceWriteDuplex {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.panicked {
+          st.panicked = true;
+          drop(st);
+          panic!("injected transport poll_write panic");
+        }
+        st.written.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    let pipelined =
+      b"GET /first HTTP/1.1\r\nHost: example.com\r\n\r\nGET /second HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let state = Arc::new(Mutex::new(PanicState {
+      rx: pipelined.iter().copied().collect(),
+      panicked: false,
+      written: Vec::new(),
+    }));
+    let duplex = PanicOnceWriteDuplex {
+      state: Arc::clone(&state),
+    };
+    let opts = ServerOptions::new().with_timeouts(
+      Timeouts::server()
+        .with_request_head(None)
+        .with_idle(None)
+        .with_body(None)
+        .with_write(None)
+        .with_linger(None),
+    );
+    let mut conn =
+      ServerConnection::<TokioNet>::new(NetStream::boxed(duplex, ConnectInfo::new(None)), &opts);
+
+    let ex1 = conn.next_request().await.unwrap().expect("first request");
+    let (req1, resp1) = ex1.into_parts();
+    assert_eq!(req1.head().path(), "/first");
+
+    let writer = tokio::spawn(async move {
+      resp1
+        .respond(Response::new(StatusCode::OK).with_body("first"))
+        .await
+    });
+    let join_err = writer
+      .await
+      .expect_err("first poll_write must unwind the writer task");
+    assert!(join_err.is_panic());
+
+    let ex2 = tokio::time::timeout(Duration::from_secs(5), conn.next_request())
+      .await
+      .expect("connection loop hung after writer panic")
+      .unwrap()
+      .expect("second request");
+    let (req2, resp2) = ex2.into_parts();
+    assert_eq!(req2.head().path(), "/second");
+    tokio::time::timeout(
+      Duration::from_secs(5),
+      resp2.respond(Response::new(StatusCode::OK).with_body("second")),
+    )
+    .await
+    .expect("second response hung")
+    .unwrap();
+
+    let wire = String::from_utf8(
+      state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .written
+        .clone(),
+    )
+    .unwrap();
+    assert!(
+      wire.contains("first") && wire.contains("second"),
+      "expected both responses on wire, got: {wire:?}"
+    );
+  }
 }

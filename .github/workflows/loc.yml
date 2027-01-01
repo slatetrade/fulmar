@@ -50,15 +50,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust
-        run: |
-          rustup update stable && rustup default stable
-          rustup component add clippy
-          rustup component add rustfmt
-      
+      - name: Cache tokeit binary
+        id: tokeit-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/tokeit
+          key: tokeit-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.tokeit-cache.outputs.cache-hit != 'true'
+
       - name: Install tokeit
-        run: |
-          cargo install tokeit --force
+        if: steps.tokeit-cache.outputs.cache-hit != 'true'
+        run: cargo install tokeit --force
+
+      - name: Add ~/.cargo/bin to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       
       - name: Count lines of code (workspace total + each crate)
         run: |

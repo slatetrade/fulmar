@@ -19,10 +19,10 @@ use agnostic_lite::LocalRuntimeLite;
 use agnostic_net::Net;
 use fulmar_net::{LazyTimer, NetStream};
 use fulmar_proto::{
-  Body, BodyLength, BodyParts, BodyReceiver, BodySender, Bytes, ConnectInfo, Error, ErrorKind,
-  Fields, Limit, Method, OptionsError, Phase, Request, RequestHead, RequestOptions, Response,
-  ResponseHead, RetryClass, Scheme, StatusCode, Version, Wait, date,
-  mux::{InboundCell, Reply, Sharing, Threads},
+  Body, BodyLength, BodyParts, BodyReceiver, BodySender, BodySource, Bytes, ConnectInfo, Error,
+  ErrorKind, Fields, Limit, Method, OptionsError, Phase, Request, RequestHead, RequestOptions,
+  Response, ResponseHead, RetryClass, Scheme, StatusCode, Version, Wait, date,
+  mux::{Flag, InboundCell, Reply, Sharing, Threads},
 };
 use std::{
   collections::VecDeque,
@@ -131,6 +131,8 @@ pub(crate) enum ServerCommand<S: Sharing> {
   SetLimit(Box<SetLimitCmd>),
   SetMaxBody(Box<SetMaxBodyCmd>),
   Begin(StreamKey),
+  /// A body that was handed over whole is longer than its limit, and the reader has been told.
+  TooLong(StreamKey),
   Watch(StreamKey, S::Ref<Reply<(), S>>),
   Unanswered(StreamKey),
   Credit(StreamKey),
@@ -646,7 +648,12 @@ impl<S: Sharing> ServerPorts<S> {
           #[cfg(feature = "websocket")]
           connect_head,
         );
-        return Some(ServerExchange { request, responder });
+        return Some(ServerExchange {
+          request,
+          responder,
+          inlined: None,
+          too_long: None,
+        });
       }
 
       let inline_ok = matches!(port.end, Some(Ok(_)))
@@ -658,6 +665,10 @@ impl<S: Sharing> ServerPorts<S> {
           .announced_len
           .is_none_or(|cl| port.max_body.is_none_or(|lim| cl <= lim));
 
+      let inlined = inline_ok.then(|| Inlined {
+        length: port.arrived_bytes as u64,
+        is_declared: port.announced_len.is_some(),
+      });
       let body = if inline_ok {
         let trailers = match port.end.take() {
           Some(Ok(tr)) => tr,
@@ -690,7 +701,12 @@ impl<S: Sharing> ServerPorts<S> {
       let is_head = head.method() == &Method::HEAD;
       let request = Request::from_parts(head, body, RequestOptions::default());
       let responder = ServerResponder::new(hub.clone(), key, max_interim, is_head);
-      return Some(ServerExchange { request, responder });
+      return Some(ServerExchange {
+        request,
+        responder,
+        inlined,
+        too_long: None,
+      });
     }
     None
   }
@@ -2271,6 +2287,12 @@ impl<S: Sharing> DriverRole<S> for Server {
         ports.handle_begin(key, now, engine, wake);
         true
       }
+      ServerCommand::TooLong(key) => {
+        if let Some(port) = ServerPorts::slot_mut(&mut ports.slots, key) {
+          port.broken.get_or_insert(StatusCode::CONTENT_TOO_LARGE);
+        }
+        true
+      }
       ServerCommand::Watch(key, reply) => {
         let failed = match ServerPorts::slot_mut(&mut ports.slots, key) {
           Some(port) if !port.peer_failed => {
@@ -2417,6 +2439,7 @@ impl<S: Sharing> DriverRole<S> for Server {
         | ServerCommand::SetLimit(_)
         | ServerCommand::SetMaxBody(_)
         | ServerCommand::Begin(_)
+        | ServerCommand::TooLong(_)
         | ServerCommand::Unanswered(_)
         | ServerCommand::Credit(_)
         | ServerCommand::Wrote(_)
@@ -2708,10 +2731,63 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
   }
 }
 
+/// A body that was handed over whole with its request, and then got a limit below its length.
+///
+/// It is judged when it is read, as a body that is still coming is. So the last limit counts that
+/// was set before, and a body that nobody reads is not refused.
+pub(crate) struct HeldBody<S: Sharing> {
+  hub: S::Ref<Hub<Server, S>>,
+  key: StreamKey,
+  /// What the last limit says. The exchange sets it.
+  too_long: S::Ref<S::Flag>,
+  /// See [`Inlined`].
+  is_declared: bool,
+  body: Body,
+}
+
+impl<S: Sharing> BodySource for HeldBody<S>
+where
+  Self: Send,
+{
+  fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    if self.too_long.get() && !self.body.is_end() {
+      let _ = self.hub.inbox.push(ServerCommand::TooLong(self.key), None);
+      let error = Error::new(ErrorKind::Refused(Limit::Body), RetryClass::Unknown);
+      return Poll::Ready(Some(Err(error)));
+    }
+    self.body.poll_data(cx)
+  }
+
+  /// As a body that is still coming says it: only what was declared. So whoever collects this one
+  /// asks for its octets too, and meets the limit of the exchange there.
+  fn length(&self) -> BodyLength {
+    if self.is_declared {
+      self.body.length()
+    } else {
+      BodyLength::Unknown
+    }
+  }
+
+  fn trailers(&mut self) -> Option<Fields> {
+    self.body.trailers()
+  }
+}
+
+/// A body that was handed over whole with its request.
+#[derive(Clone, Copy)]
+struct Inlined {
+  length: u64,
+  /// Whether the request has a `content-length`.
+  is_declared: bool,
+}
+
 /// Generic internal exchange carrying the request and its responder.
 pub(crate) struct ServerExchange<S: Sharing> {
   pub(crate) request: Request,
   pub(crate) responder: ServerResponder<S>,
+  inlined: Option<Inlined>,
+  /// Shared with the [`HeldBody`] in the request, if there is one.
+  too_long: Option<S::Ref<S::Flag>>,
 }
 
 impl<S: Sharing> ServerExchange<S> {
@@ -2749,7 +2825,27 @@ impl<S: Sharing> ServerExchange<S> {
     );
   }
 
-  pub(crate) fn set_max_body(&mut self, octets: Option<u64>) {
+  pub(crate) fn set_max_body(&mut self, octets: Option<u64>)
+  where
+    HeldBody<S>: Send,
+  {
+    if let Some(inlined) = self.inlined {
+      let is_too_long = octets.is_some_and(|octets| inlined.length > octets);
+      if let Some(too_long) = &self.too_long {
+        too_long.set(is_too_long);
+      } else if is_too_long && !self.request.body().is_end() {
+        let too_long = S::Ref::from(<S::Flag as Flag>::new(true));
+        let body = mem::take(self.request.body_mut());
+        *self.request.body_mut() = Body::from_source(Box::new(HeldBody {
+          hub: self.responder.hub.clone(),
+          key: self.responder.key,
+          too_long: too_long.clone(),
+          is_declared: inlined.is_declared,
+          body,
+        }));
+        self.too_long = Some(too_long);
+      }
+    }
     let _ = self.responder.hub.inbox.push(
       ServerCommand::SetMaxBody(Box::new(SetMaxBodyCmd {
         key: self.responder.key,
@@ -2953,6 +3049,14 @@ impl<S: Sharing> ServerResponder<S> {
       return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
     }
     let (head, (), _info) = response.into_parts();
+    let expected = if self.is_head
+      || head.status() == StatusCode::NO_CONTENT
+      || head.status() == StatusCode::NOT_MODIFIED
+    {
+      BodyLength::Unknown
+    } else {
+      length
+    };
     let (sender, ch_body) = Body::channel(self.hub.send_high_water);
     let BodyParts::Channel(receiver) = ch_body.into_parts() else {
       return Err(Error::new(ErrorKind::Internal, RetryClass::Unknown));
@@ -2978,6 +3082,8 @@ impl<S: Sharing> ServerResponder<S> {
       hub: self.hub.clone(),
       key: self.key,
       sender: Some(sender),
+      expected,
+      sent: 0,
       clean: false,
       watch,
       peer_gone,
@@ -3109,6 +3215,8 @@ pub(crate) struct ServerBodyWriter<S: Sharing> {
   hub: S::Ref<Hub<Server, S>>,
   key: StreamKey,
   sender: Option<BodySender>,
+  expected: BodyLength,
+  sent: u64,
   clean: bool,
   watch: Option<S::Ref<Reply<(), S>>>,
   peer_gone: bool,
@@ -3119,17 +3227,55 @@ impl<S: Sharing> ServerBodyWriter<S> {
     wait_peer_closed::<S>(&self.hub, self.key, &mut self.watch, &mut self.peer_gone).await;
   }
 
+  fn fail_length(&mut self) -> Error {
+    let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+    if let Some(sender) = self.sender.take() {
+      // Failing the channel preserves any chunks already queued ahead of this error, then causes
+      // the owner's `feed` to reset the stream with `Reason::InternalError`.
+      sender.fail(err.clone());
+    }
+    self.clean = true;
+    err
+  }
+
   pub(crate) async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
+    if self.sender.is_none() {
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    }
+    let data = data.into();
+    let next = if let BodyLength::Exact(max) = self.expected {
+      match u64::try_from(data.len())
+        .ok()
+        .and_then(|len| self.sent.checked_add(len))
+      {
+        Some(next) if next <= max => Some(next),
+        _ => return Err(self.fail_length()),
+      }
+    } else {
+      None
+    };
     let Some(sender) = self.sender.as_mut() else {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     };
-    sender
-      .send(data.into())
-      .await
-      .map_err(|_| Error::new(ErrorKind::Closed, RetryClass::Unknown))
+    if sender.send(data).await.is_err() {
+      let _ = self.sender.take();
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    }
+    if let Some(next) = next {
+      self.sent = next;
+    }
+    Ok(())
   }
 
   pub(crate) async fn finish(mut self, trailers: Option<&Fields>) -> Result<(), Error> {
+    if self.sender.is_none() {
+      return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+    }
+    if let BodyLength::Exact(max) = self.expected
+      && self.sent < max
+    {
+      return Err(self.fail_length());
+    }
     let Some(sender) = self.sender.as_mut() else {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     };
@@ -3379,7 +3525,7 @@ impl Exchange {
 
   /// Overrides the maximum request body size in octets for this exchange.
   ///
-  /// Call before the body is first read to raise the default limit.
+  /// Call it before the body is first read, taken out or replaced. The last limit counts.
   pub fn set_max_body(&mut self, octets: Option<u64>) {
     self.inner.set_max_body(octets);
   }
@@ -3617,7 +3763,9 @@ impl BodyWriter {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
+  /// Returns [`ErrorKind::InvalidMessage`] if `data` would exceed an exact [`BodyLength`] (before
+  /// queueing `data` and resetting the stream with [`Reason::InternalError`]), or
+  /// [`ErrorKind::Closed`] when the exchange or connection is over.
   pub async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
     self.inner.send(data).await
   }
@@ -3626,7 +3774,9 @@ impl BodyWriter {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
+  /// Returns [`ErrorKind::InvalidMessage`] if fewer octets than an exact [`BodyLength`] were sent
+  /// (resetting the stream with [`Reason::InternalError`]), or [`ErrorKind::Closed`] when the
+  /// exchange or connection is over.
   pub async fn finish(self, trailers: Option<&Fields>) -> Result<(), Error> {
     self.inner.finish(trailers).await
   }

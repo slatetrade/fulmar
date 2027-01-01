@@ -3,7 +3,7 @@
 use crate::{
   driver::{
     output::{Output, StageError},
-    sync::{self, AtomicWaker, Mutex},
+    sync::{self, AtomicBool, AtomicWaker, Mutex, Ordering},
   },
   engine::{self, Close, FieldList, InputFor, OutError, RequestView, ResponseStart, ServerEvent},
 };
@@ -94,6 +94,17 @@ pub(super) enum Party {
   Writer,
 }
 
+impl Party {
+  #[inline]
+  pub(super) const fn bit(self) -> u8 {
+    match self {
+      Party::Loop => 1 << 0,
+      Party::Reader => 1 << 1,
+      Party::Writer => 1 << 2,
+    }
+  }
+}
+
 /// Fan-out waker registering all three parties with one stable socket and timer waker.
 ///
 /// The transport and timer always see a [`Waker`] backed by this struct so a
@@ -166,6 +177,7 @@ pub(super) struct Link<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) core: Mutex<Core<T, C>>,
   fan: Arc<FanOut>,
   fan_waker: Waker,
+  drive_idle: AtomicBool,
   pub(super) info: Arc<ConnectInfo>,
   #[cfg(fulmar_loom)]
   pub(super) faults: FaultSwitches,
@@ -209,10 +221,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     );
     let fan = Arc::new(FanOut::new());
     let fan_waker = Waker::from(Arc::clone(&fan));
+    let drive_idle = AtomicBool::new(core.is_drive_idle());
     Arc::new(Self {
       core: Mutex::new(core),
       fan,
       fan_waker,
+      drive_idle,
       info,
       #[cfg(fulmar_loom)]
       faults: FaultSwitches::default(),
@@ -231,13 +245,29 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     let core = Core::new_at(stream, limits, timeouts, clock, info.tls().is_some(), None);
     let fan = Arc::new(FanOut::new());
     let fan_waker = Waker::from(Arc::clone(&fan));
+    let drive_idle = AtomicBool::new(core.is_drive_idle());
     Arc::new(Self {
       core: Mutex::new(core),
       fan,
       fan_waker,
+      drive_idle,
       info,
       faults,
     })
+  }
+
+  #[inline]
+  pub(super) fn update_drive_idle(&self, core: &mut Core<T, C>) {
+    let idle = core.is_drive_idle();
+    if core.last_drive_idle != idle {
+      core.last_drive_idle = idle;
+      self.drive_idle.store(idle, Ordering::Release);
+    }
+  }
+
+  #[inline]
+  pub(super) fn is_drive_idle(&self) -> bool {
+    self.drive_idle.load(Ordering::Acquire)
   }
 
   #[inline]
@@ -245,61 +275,19 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     &self.fan
   }
 
-  /// Wakes every party other than `me` whose condition changed between `before`
-  /// and `after`, according to the cross-party wakeup table. Must be called
-  /// after releasing `self.core`.
-  pub(super) fn tell(&self, me: Party, before: Levels, after: Levels) {
-    #[cfg(fulmar_loom)]
-    if self.faults.quiet {
+  /// Wakes every party selected in `mask`. Must be called after releasing `self.core`.
+  #[inline]
+  fn wake_by_mask(&self, mask: u8) {
+    if mask == 0 {
       return;
     }
-
-    let last_byte = !before.output_empty && after.output_empty;
-    #[cfg(fulmar_loom)]
-    let last_byte = last_byte && !self.faults.no_last_byte_wake;
-
-    let body_gone = before.body_gone != after.body_gone;
-    #[cfg(fulmar_loom)]
-    let body_gone = body_gone && !self.faults.drain_unsaid;
-
-    let rare_changed = before.turn != after.turn
-      || before.writer_done != after.writer_done
-      || before.peer_eof != after.peer_eof
-      || before.over != after.over
-      || before.rare != after.rare
-      || before.closing_state != after.closing_state
-      || before.owes_output != after.owes_output
-      || last_byte
-      || body_gone;
-
-    if rare_changed {
-      for other in [Party::Loop, Party::Reader, Party::Writer] {
-        if other != me {
-          self.fan().slot(other).wake();
-        }
-      }
-      return;
+    if mask & Party::Loop.bit() != 0 {
+      self.fan().slot(Party::Loop).wake();
     }
-
-    // Frequent wakeup 1: `peer_closed` read body bytes into the window.
-    let window_grew = after.came != before.came && after.body_comes && me != Party::Reader;
-    #[cfg(fulmar_loom)]
-    let window_grew = window_grew && !self.faults.no_window_wake;
-    if window_grew {
+    if mask & Party::Reader.bit() != 0 {
       self.fan().slot(Party::Reader).wake();
     }
-
-    // Frequent wakeup 2: output fell below the high-water mark.
-    if !before.below_mark && after.below_mark && me != Party::Writer {
-      self.fan().slot(Party::Writer).wake();
-    }
-
-    // Frequent wakeup 3: a `peer_closed` future is waiting and less than one
-    // head's worth remains unread in the window again.
-    let ahead_again = !before.ahead_can_read && after.ahead_can_read && me != Party::Writer;
-    #[cfg(fulmar_loom)]
-    let ahead_again = ahead_again && !self.faults.no_ahead_wake;
-    if ahead_again {
+    if mask & Party::Writer.bit() != 0 {
       self.fan().slot(Party::Writer).wake();
     }
   }
@@ -340,17 +328,50 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     #[cfg(not(fulmar_loom))]
     let late_take = false;
 
-    let (ready, before, after, taken_waker, drop_io, wake_self) = {
+    let bit = party.bit();
+    let (ready, wake_mask, taken_waker, drop_io, wake_self) = {
       let mut core = sync::lock(&self.core);
-      let before = core.levels();
-      let (ready, drop_io, wake_self) = f(&mut core, io_waker);
-      let taken_waker = if ready.is_some() && !late_take {
-        self.fan().slot(party).take()
+      if !late_waker {
+        core.has_waker |= bit;
+      }
+      let before = if core.any_other_waiting(party) {
+        Some(core.levels())
       } else {
         None
       };
-      let after = core.levels();
-      (ready, before, after, taken_waker, drop_io, wake_self)
+      let (ready, drop_io, wake_self) = f(&mut core, io_waker);
+      let taken_waker = if ready.is_some() {
+        core.waiting &= !bit;
+        if !late_take && (core.has_waker & bit) != 0 {
+          core.has_waker &= !bit;
+          self.fan().slot(party).take()
+        } else {
+          None
+        }
+      } else if wake_self {
+        core.waiting &= !bit;
+        None
+      } else {
+        core.waiting |= bit;
+        if late_waker {
+          core.has_waker |= bit;
+        }
+        None
+      };
+      self.update_drive_idle(&mut core);
+      let wake_mask = if let Some(before) = before {
+        let after = core.levels();
+        core.take_wakes(
+          party,
+          before,
+          after,
+          #[cfg(fulmar_loom)]
+          self.faults,
+        )
+      } else {
+        0
+      };
+      (ready, wake_mask, taken_waker, drop_io, wake_self)
     };
 
     if ready.is_some() && late_take {
@@ -361,9 +382,13 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       self.fan().slot(party).register_by_ref(cx.waker());
     }
 
+    let wakes = Wakes {
+      link: self,
+      mask: wake_mask,
+    };
     drop(taken_waker);
     drop(drop_io);
-    self.tell(party, before, after);
+    drop(wakes);
     if wake_self {
       cx.waker().wake_by_ref();
     }
@@ -372,6 +397,81 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       Some(value) => Poll::Ready(value),
       None => Poll::Pending,
     }
+  }
+
+  /// Optimistic variant of [`poll_party`](Self::poll_party) for polls expected
+  /// to complete synchronously: locks `core` without registering a waker first,
+  /// and falls back to `poll_party` only if `f` returns `None` without `wake_self`.
+  pub(super) fn poll_party_try_first<R>(
+    &self,
+    party: Party,
+    cx: &mut Context<'_>,
+    mut f: impl FnMut(&mut Core<T, C>, &Waker) -> (Option<R>, Option<NetStream<T>>, bool),
+  ) -> Poll<R> {
+    #[cfg(fulmar_loom)]
+    if self.faults.late_waker || self.faults.late_take {
+      return self.poll_party(party, cx, f);
+    }
+
+    #[cfg(fulmar_loom)]
+    let io_waker = if self.faults.own_waker {
+      cx.waker()
+    } else {
+      &self.fan_waker
+    };
+    #[cfg(not(fulmar_loom))]
+    let io_waker = &self.fan_waker;
+
+    let bit = party.bit();
+    let (ready, wake_mask, taken_waker, drop_io, wake_self) = {
+      let mut core = sync::lock(&self.core);
+      let before = if core.any_other_waiting(party) {
+        Some(core.levels())
+      } else {
+        None
+      };
+      let (ready, drop_io, wake_self) = f(&mut core, io_waker);
+      core.waiting &= !bit;
+      let taken_waker = if ready.is_some() && (core.has_waker & bit) != 0 {
+        core.has_waker &= !bit;
+        self.fan().slot(party).take()
+      } else {
+        None
+      };
+      self.update_drive_idle(&mut core);
+      let wake_mask = if let Some(before) = before {
+        let after = core.levels();
+        core.take_wakes(
+          party,
+          before,
+          after,
+          #[cfg(fulmar_loom)]
+          self.faults,
+        )
+      } else {
+        0
+      };
+      (ready, wake_mask, taken_waker, drop_io, wake_self)
+    };
+
+    let wakes = Wakes {
+      link: self,
+      mask: wake_mask,
+    };
+    drop(taken_waker);
+    drop(drop_io);
+    drop(wakes);
+    if wake_self {
+      cx.waker().wake_by_ref();
+    }
+
+    if let Some(value) = ready {
+      return Poll::Ready(value);
+    }
+    if wake_self {
+      return Poll::Pending;
+    }
+    self.poll_party(party, cx, f)
   }
 
   /// Runs steps 2 through 6 for a dropped handle or future.
@@ -390,9 +490,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
     #[cfg(not(fulmar_loom))]
     let early_turn = false;
 
-    let (active, before, after, taken_waker, drop_io) = {
+    let bit = party.bit();
+    let (wake_mask, taken_waker, drop_io) = {
       let mut core = sync::lock(&self.core);
-      let before = core.levels();
+      let before = if core.any_other_waiting(party) {
+        Some(core.levels())
+      } else {
+        None
+      };
       let (active, clear_slot, mut drop_io) = act(&mut core);
       if !active {
         return;
@@ -403,29 +508,66 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
         drop_io = core.take_and_abort();
       }
       let taken_waker = if clear_slot {
-        self.fan().slot(party).take()
+        core.waiting &= !bit;
+        if (core.has_waker & bit) != 0 {
+          core.has_waker &= !bit;
+          self.fan().slot(party).take()
+        } else {
+          None
+        }
       } else {
         None
       };
-      let after = core.levels();
-      (true, before, after, taken_waker, drop_io)
+      self.update_drive_idle(&mut core);
+      let mut wake_mask = if let Some(before) = before {
+        let after = core.levels();
+        core.take_wakes(
+          party,
+          before,
+          after,
+          #[cfg(fulmar_loom)]
+          self.faults,
+        )
+      } else {
+        0
+      };
+      let loop_bit = Party::Loop.bit();
+      if party == Party::Writer && (core.waiting & loop_bit) != 0 {
+        core.waiting &= !loop_bit;
+        wake_mask |= loop_bit;
+      }
+      (wake_mask, taken_waker, drop_io)
     };
 
+    #[cfg(fulmar_loom)]
+    let wake_mask = if self.faults.no_drop_wake {
+      0
+    } else {
+      wake_mask
+    };
+
+    let wakes = Wakes {
+      link: self,
+      mask: wake_mask,
+    };
     drop(taken_waker);
     drop(drop_io);
-    if !active {
-      return;
-    }
+    drop(wakes);
+  }
+}
 
-    #[cfg(fulmar_loom)]
-    if self.faults.no_drop_wake {
-      return;
-    }
+/// Wakes the parties of `mask` when it is dropped, and so also if the transport or a waker that is
+/// dropped in front of it panics: the bits of these parties are cleared already, and nobody else
+/// would wake them.
+struct Wakes<'a, T: agnostic_net::TcpStream, C: Clock> {
+  link: &'a Link<T, C>,
+  mask: u8,
+}
 
-    self.tell(party, before, after);
-    if party == Party::Writer {
-      self.fan().slot(Party::Loop).wake();
-    }
+impl<T: agnostic_net::TcpStream, C: Clock> Drop for Wakes<'_, T, C> {
+  #[inline]
+  fn drop(&mut self) {
+    self.link.wake_by_mask(self.mask);
   }
 }
 
@@ -581,6 +723,9 @@ pub(super) struct Core<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) now_shutting_down: bool,
   pub(super) head_bytes_seen: bool,
   pub(super) conn_error_taken: bool,
+  pub(super) last_drive_idle: bool,
+  pub(super) waiting: u8,
+  pub(super) has_waker: u8,
 }
 
 impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
@@ -632,7 +777,83 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
       now_shutting_down: false,
       head_bytes_seen: false,
       conn_error_taken: false,
+      last_drive_idle: true,
+      waiting: 0,
+      has_waker: 0,
     }
+  }
+
+  /// Whether any party other than `me` is currently waiting for a wakeup.
+  #[inline]
+  pub(super) fn any_other_waiting(&self, me: Party) -> bool {
+    (self.waiting & !me.bit()) != 0
+  }
+
+  /// Computes which waiting parties other than `me` must be woken after
+  /// releasing `core`, clearing their `waiting` flags in place.
+  pub(super) fn take_wakes(
+    &mut self,
+    me: Party,
+    before: Levels,
+    after: Levels,
+    #[cfg(fulmar_loom)] faults: FaultSwitches,
+  ) -> u8 {
+    #[cfg(fulmar_loom)]
+    if faults.quiet {
+      return 0;
+    }
+
+    let last_byte = !before.output_empty && after.output_empty;
+    #[cfg(fulmar_loom)]
+    let last_byte = last_byte && !faults.no_last_byte_wake;
+
+    let body_gone = before.body_gone != after.body_gone;
+    #[cfg(fulmar_loom)]
+    let body_gone = body_gone && !faults.drain_unsaid;
+
+    let rare_changed = before.turn != after.turn
+      || before.writer_done != after.writer_done
+      || before.peer_eof != after.peer_eof
+      || before.over != after.over
+      || before.rare != after.rare
+      || before.closing_state != after.closing_state
+      || before.owes_output != after.owes_output
+      || last_byte
+      || body_gone;
+
+    if rare_changed {
+      let mask = self.waiting & !me.bit();
+      self.waiting &= !mask;
+      return mask;
+    }
+
+    let mut mask = 0u8;
+
+    // Frequent wakeup 1: `peer_closed` read body bytes into the window.
+    let window_grew = after.came != before.came && after.body_comes && me != Party::Reader;
+    #[cfg(fulmar_loom)]
+    let window_grew = window_grew && !faults.no_window_wake;
+    let reader = Party::Reader.bit();
+    if window_grew && (self.waiting & reader) != 0 {
+      self.waiting &= !reader;
+      mask |= reader;
+    }
+
+    // Frequent wakeup 2: output fell below the high-water mark.
+    let below_mark = !before.below_mark && after.below_mark && me != Party::Writer;
+
+    // Frequent wakeup 3: a `peer_closed` future is waiting and less than one
+    // head's worth remains unread in the window again.
+    let ahead_again = !before.ahead_can_read && after.ahead_can_read && me != Party::Writer;
+    #[cfg(fulmar_loom)]
+    let ahead_again = ahead_again && !faults.no_ahead_wake;
+    let writer = Party::Writer.bit();
+    if (below_mark || ahead_again) && (self.waiting & writer) != 0 {
+      self.waiting &= !writer;
+      mask |= writer;
+    }
+
+    mask
   }
 
   /// Current monotonic time from the connection's clock.
@@ -656,6 +877,16 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
   pub(super) fn output_waiting_bytes(&self) -> usize {
     let in_stream = self.io.as_ref().map_or(0, NetStream::waiting);
     self.output.len().saturating_add(in_stream)
+  }
+
+  /// Whether `PumpGoal::Drive` has no work left for this connection.
+  #[inline]
+  pub(super) fn is_drive_idle(&self) -> bool {
+    self.closed
+      || (self.turn != Turn::Out
+        && self.engine.input_for() != InputFor::Drain
+        && self.output_empty()
+        && !self.engine.owes_output())
   }
 
   /// Whether no outbound bytes still wait to be written, or the transport has
@@ -951,6 +1182,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
       let asks_before = self.asks();
       let mut moved = false;
+      let mut blocked = false;
 
       // 1. Output: encode any owed automatic message, then write and flush.
       if self.engine.owes_output() {
@@ -1198,276 +1430,249 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
         if mine {
           if input_for == InputFor::Head
-            && self.io.as_mut().is_some_and(|io| !io.filled().is_empty())
+            && !self.peer_eof
+            && self.engine.wants_read()
+            && self.io.as_mut().is_some_and(|io| io.filled().is_empty())
           {
-            self.head_bytes_seen = true;
-          }
-
-          enum HandleStep {
-            Request {
-              consumed: usize,
-              body_len: BodyLength,
-              req_is_head: bool,
-              head: Result<RequestHead, HeadBuildError>,
-              #[cfg(feature = "websocket")]
-              offer: Option<Box<h1_proto::OwnedHead>>,
-            },
-            Data {
-              prefix: usize,
-              data_len: usize,
-            },
-            Trailer {
-              consumed: usize,
-              err: Option<ErrorKind>,
-            },
-            End {
-              consumed: usize,
-            },
-            None {
-              consumed: usize,
-            },
-            Fault(Error),
-          }
-
-          let step = {
-            let filled = self.io.as_mut().map_or(&mut [][..], |io| io.filled());
-            match self.engine.handle(now, filled) {
-              Err(fault) => HandleStep::Fault(Error::from(fault)),
-              Ok(step) => {
-                let consumed = step.consumed();
-                match step.into_event() {
-                  Some(ServerEvent::Request(view)) => {
-                    let head = build_request_head(&view, self.is_tls);
-                    #[cfg(feature = "websocket")]
-                    let offer = match &head {
-                      Ok(req_head) if req_head.protocol().is_some() => {
-                        Some(Box::new(h1_proto::OwnedHead::from(view.head())))
-                      }
-                      _ => None,
-                    };
-                    HandleStep::Request {
-                      consumed,
-                      body_len: view.length(),
-                      req_is_head: view.method() == "HEAD",
-                      head,
-                      #[cfg(feature = "websocket")]
-                      offer,
-                    }
-                  }
-                  Some(ServerEvent::Data(data)) => {
-                    let data_len = data.len();
-                    HandleStep::Data {
-                      prefix: consumed.saturating_sub(data_len),
-                      data_len,
-                    }
-                  }
-                  Some(ServerEvent::Trailer(line)) => {
-                    let map = self
-                      .body_trailers
-                      .get_or_insert_with(|| Box::new(Fields::new()));
-                    let err = match map.append(line.name(), line.value()) {
-                      Ok(()) => None,
-                      Err(err) => Some(match err.kind() {
-                        InvalidFieldKind::NoMemory => ErrorKind::Refused(Limit::Head),
-                        _ => ErrorKind::Protocol,
-                      }),
-                    };
-                    HandleStep::Trailer { consumed, err }
-                  }
-                  Some(ServerEvent::End) => HandleStep::End { consumed },
-                  None => HandleStep::None { consumed },
+            let room = self.max_head_bytes;
+            if room > 0 {
+              let fill_res = self.io.as_mut().map(|io| io.poll_fill(&mut io_cx, room));
+              match fill_res {
+                Some(Poll::Ready(Ok(0))) => {
+                  let end = self
+                    .io
+                    .as_ref()
+                    .and_then(NetStream::input_end)
+                    .unwrap_or(InputEnd::Clean);
+                  self.note_peer_eof(now, end);
+                  moved = true;
                 }
-              }
-            }
-          };
-
-          match step {
-            HandleStep::Request {
-              consumed,
-              body_len,
-              req_is_head,
-              head,
-              #[cfg(feature = "websocket")]
-              offer,
-            } => {
-              #[cfg(fulmar_loom)]
-              {
-                assert_eq!(party, Party::Loop, "Request event reached wrong party");
-                assert!(
-                  self.output_empty(),
-                  "Request taken while previous response output still waits"
-                );
-              }
-              if let Some(io) = self.io.as_mut() {
-                io.consume(consumed);
-              }
-              match head {
-                Ok(head) => {
-                  self.exchange_no = self.exchange_no.saturating_add(1);
-                  self.turn = Turn::Out;
-                  self.head_bytes_seen = false;
-                  self.req_is_head = req_is_head;
-                  self.writer_state = WriterState::Owed;
-                  self.writer_done = false;
-                  self.body_begun = false;
-                  self.body_error = None;
-                  self.body_trailers = None;
-                  #[cfg(feature = "websocket")]
-                  {
-                    self.offer = offer;
-                  }
-                  self.write_timeout = self.default_write_timeout;
-                  self.write_wait_deadline = None;
-                  let has_body = self.engine.input_for() == InputFor::Body;
-                  self.body_state = if has_body {
-                    BodyState::Comes
-                  } else {
-                    BodyState::Ended
-                  };
-                  self.settle_windows();
-                  return (
-                    PumpOutcome::Request {
-                      head,
-                      exchange_no: self.exchange_no,
-                      body_len,
-                      has_body,
-                    },
-                    drop_io,
-                    false,
-                  );
+                Some(Poll::Ready(Ok(n))) => {
+                  self.came = self
+                    .came
+                    .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                  self.head_bytes_seen = true;
+                  moved = true;
                 }
-                Err(head_err) => {
-                  self.refuse_built_request(now, head_err);
+                Some(Poll::Ready(Err(err))) => {
+                  self.fail(now, err, false);
                   continue;
                 }
+                None | Some(Poll::Pending) => {}
               }
             }
-            HandleStep::Data { prefix, data_len } => {
-              #[cfg(fulmar_loom)]
-              assert_eq!(party, Party::Reader, "Data event reached wrong party");
-              if let Some(io) = self.io.as_mut() {
-                io.consume(prefix);
-              }
-              self.lent = data_len;
-              continue;
+          }
+
+          let run_handle = !(input_for == InputFor::Head
+            && !self.peer_eof
+            && self.io.as_mut().is_some_and(|io| io.filled().is_empty()));
+
+          if run_handle {
+            if input_for == InputFor::Head
+              && self.io.as_mut().is_some_and(|io| !io.filled().is_empty())
+            {
+              self.head_bytes_seen = true;
             }
-            HandleStep::Trailer { consumed, err } => {
-              #[cfg(fulmar_loom)]
-              assert_eq!(party, Party::Reader, "Trailer event reached wrong party");
-              if let Some(io) = self.io.as_mut() {
-                io.consume(consumed);
-              }
-              if let Some(kind) = err {
-                let error = Error::new(kind, RetryClass::Unknown);
-                self.record_conn_error(error.clone());
-                self.fail_active_body(error);
-                self.engine.abandon_body(now);
-                self.rare = self.rare.wrapping_add(1);
-              }
-              continue;
+
+            enum HandleStep {
+              Request {
+                consumed: usize,
+                body_len: BodyLength,
+                req_is_head: bool,
+                head: Result<RequestHead, HeadBuildError>,
+                #[cfg(feature = "websocket")]
+                offer: Option<Box<h1_proto::OwnedHead>>,
+              },
+              Data {
+                prefix: usize,
+                data_len: usize,
+              },
+              Trailer {
+                consumed: usize,
+                err: Option<ErrorKind>,
+              },
+              End {
+                consumed: usize,
+              },
+              None {
+                consumed: usize,
+              },
+              Fault(Error),
             }
-            HandleStep::End { consumed } => {
-              #[cfg(fulmar_loom)]
-              assert_eq!(party, Party::Reader, "End event reached wrong party");
-              if let Some(io) = self.io.as_mut() {
-                io.consume(consumed);
+
+            let step = {
+              let filled = self.io.as_mut().map_or(&mut [][..], |io| io.filled());
+              match self.engine.handle(now, filled) {
+                Err(fault) => HandleStep::Fault(Error::from(fault)),
+                Ok(step) => {
+                  let consumed = step.consumed();
+                  match step.into_event() {
+                    Some(ServerEvent::Request(view)) => {
+                      let head = build_request_head(&view, self.is_tls);
+                      #[cfg(feature = "websocket")]
+                      let offer = match &head {
+                        Ok(req_head) if req_head.protocol().is_some() => {
+                          Some(Box::new(h1_proto::OwnedHead::from(view.head())))
+                        }
+                        _ => None,
+                      };
+                      HandleStep::Request {
+                        consumed,
+                        body_len: view.length(),
+                        req_is_head: view.method() == "HEAD",
+                        head,
+                        #[cfg(feature = "websocket")]
+                        offer,
+                      }
+                    }
+                    Some(ServerEvent::Data(data)) => {
+                      let data_len = data.len();
+                      HandleStep::Data {
+                        prefix: consumed.saturating_sub(data_len),
+                        data_len,
+                      }
+                    }
+                    Some(ServerEvent::Trailer(line)) => {
+                      let map = self
+                        .body_trailers
+                        .get_or_insert_with(|| Box::new(Fields::new()));
+                      let err = match map.append(line.name(), line.value()) {
+                        Ok(()) => None,
+                        Err(err) => Some(match err.kind() {
+                          InvalidFieldKind::NoMemory => ErrorKind::Refused(Limit::Head),
+                          _ => ErrorKind::Protocol,
+                        }),
+                      };
+                      HandleStep::Trailer { consumed, err }
+                    }
+                    Some(ServerEvent::End) => HandleStep::End { consumed },
+                    None => HandleStep::None { consumed },
+                  }
+                }
               }
-              self.body_state = BodyState::Ended;
-              self.settle_turn(now, early_turn);
-              continue;
-            }
-            HandleStep::Fault(err) => {
-              self.record_conn_error(err.clone());
-              if input_for == InputFor::Body || party == Party::Reader {
-                self.fail_active_body(err);
-              }
-              self.rare = self.rare.wrapping_add(1);
-              self.settle_turn(now, early_turn);
-              continue;
-            }
-            HandleStep::None { consumed } => {
-              if consumed > 0 {
+            };
+
+            match step {
+              HandleStep::Request {
+                consumed,
+                body_len,
+                req_is_head,
+                head,
+                #[cfg(feature = "websocket")]
+                offer,
+              } => {
+                #[cfg(fulmar_loom)]
+                {
+                  assert_eq!(party, Party::Loop, "Request event reached wrong party");
+                  assert!(
+                    self.output_empty(),
+                    "Request taken while previous response output still waits"
+                  );
+                }
                 if let Some(io) = self.io.as_mut() {
                   io.consume(consumed);
                 }
-                moved = true;
-              } else if self.engine.owes_output() {
-                // `100 Continue` became due; loop around to send it immediately.
-                moved = true;
-              } else if self.engine.wants_read() {
-                let direct_limit = self.direct_read_limit(input_for, &goal);
-                if let Some(limit) = direct_limit
-                  && let PumpGoal::BodyDirect { into, to_come, .. } = &mut goal
-                {
-                  let dst = into.get_mut(..limit).unwrap_or_default();
-                  let read_res = self.io.as_mut().map(|io| io.poll_read(&mut io_cx, dst));
-                  match read_res {
-                    Some(Poll::Ready(Ok(0))) => {
-                      let end = self
-                        .io
-                        .as_ref()
-                        .and_then(NetStream::input_end)
-                        .unwrap_or(InputEnd::Clean);
-                      self.note_peer_eof(now, end);
-                      moved = true;
+                match head {
+                  Ok(head) => {
+                    self.exchange_no = self.exchange_no.saturating_add(1);
+                    self.turn = Turn::Out;
+                    self.head_bytes_seen = false;
+                    self.req_is_head = req_is_head;
+                    self.writer_state = WriterState::Owed;
+                    self.writer_done = false;
+                    self.body_begun = false;
+                    self.body_error = None;
+                    self.body_trailers = None;
+                    #[cfg(feature = "websocket")]
+                    {
+                      self.offer = offer;
                     }
-                    Some(Poll::Ready(Ok(read))) => {
-                      let mut offset = 0usize;
-                      let mut direct_err = None;
-                      while offset < read {
-                        let slice = dst.get(offset..read).unwrap_or_default();
-                        match self.engine.handle(now, slice) {
-                          Err(fault) => {
-                            let err = Error::from(fault);
-                            self.record_conn_error(err.clone());
-                            self.fail_active_body(err.clone());
-                            direct_err = Some(err);
-                            break;
-                          }
-                          Ok(step) => {
-                            let used = step.consumed();
-                            match step.into_event() {
-                              Some(ServerEvent::Data(data)) if used > 0 && data.len() == used => {
-                                offset = offset.saturating_add(used);
-                              }
-                              _ => {
-                                let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
-                                self.record_conn_error(err.clone());
-                                self.fail_active_body(err.clone());
-                                direct_err = Some(err);
-                                break;
-                              }
-                            }
-                          }
-                        }
-                      }
-                      if let Some(err) = direct_err {
-                        self.settle_turn(now, early_turn);
-                        self.settle_windows();
-                        return (PumpOutcome::BodyErr(err), drop_io, false);
-                      }
-                      if let BodyLength::Exact(rem) = to_come {
-                        *rem = rem.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
-                      }
-                      self.engine.body_paused();
-                      self.settle_windows();
-                      return (PumpOutcome::BodyDirect(read), drop_io, false);
-                    }
-                    Some(Poll::Ready(Err(err))) => {
-                      self.fail(now, err, false);
-                      moved = true;
-                    }
-                    None | Some(Poll::Pending) => {}
+                    self.write_timeout = self.default_write_timeout;
+                    self.write_wait_deadline = None;
+                    let has_body = self.engine.input_for() == InputFor::Body;
+                    self.body_state = if has_body {
+                      BodyState::Comes
+                    } else {
+                      BodyState::Ended
+                    };
+                    self.settle_windows();
+                    return (
+                      PumpOutcome::Request {
+                        head,
+                        exchange_no: self.exchange_no,
+                        body_len,
+                        has_body,
+                      },
+                      drop_io,
+                      false,
+                    );
                   }
-                } else {
-                  let room = match input_for {
-                    InputFor::Head => self.max_head_bytes.saturating_sub(self.window_len()),
-                    InputFor::Body | InputFor::Drain => BODY_READ_ROOM,
-                    InputFor::Nobody => 0,
-                  };
-                  if room > 0 {
-                    let fill_res = self.io.as_mut().map(|io| io.poll_fill(&mut io_cx, room));
-                    match fill_res {
+                  Err(head_err) => {
+                    self.refuse_built_request(now, head_err);
+                    continue;
+                  }
+                }
+              }
+              HandleStep::Data { prefix, data_len } => {
+                #[cfg(fulmar_loom)]
+                assert_eq!(party, Party::Reader, "Data event reached wrong party");
+                if let Some(io) = self.io.as_mut() {
+                  io.consume(prefix);
+                }
+                self.lent = data_len;
+                continue;
+              }
+              HandleStep::Trailer { consumed, err } => {
+                #[cfg(fulmar_loom)]
+                assert_eq!(party, Party::Reader, "Trailer event reached wrong party");
+                if let Some(io) = self.io.as_mut() {
+                  io.consume(consumed);
+                }
+                if let Some(kind) = err {
+                  let error = Error::new(kind, RetryClass::Unknown);
+                  self.record_conn_error(error.clone());
+                  self.fail_active_body(error);
+                  self.engine.abandon_body(now);
+                  self.rare = self.rare.wrapping_add(1);
+                }
+                continue;
+              }
+              HandleStep::End { consumed } => {
+                #[cfg(fulmar_loom)]
+                assert_eq!(party, Party::Reader, "End event reached wrong party");
+                if let Some(io) = self.io.as_mut() {
+                  io.consume(consumed);
+                }
+                self.body_state = BodyState::Ended;
+                self.settle_turn(now, early_turn);
+                continue;
+              }
+              HandleStep::Fault(err) => {
+                self.record_conn_error(err.clone());
+                if input_for == InputFor::Body || party == Party::Reader {
+                  self.fail_active_body(err);
+                }
+                self.rare = self.rare.wrapping_add(1);
+                self.settle_turn(now, early_turn);
+                continue;
+              }
+              HandleStep::None { consumed } => {
+                if consumed > 0 {
+                  if let Some(io) = self.io.as_mut() {
+                    io.consume(consumed);
+                  }
+                  moved = true;
+                } else if self.engine.owes_output() {
+                  // `100 Continue` became due; loop around to send it immediately.
+                  moved = true;
+                } else if self.engine.wants_read() {
+                  let direct_limit = self.direct_read_limit(input_for, &goal);
+                  if let Some(limit) = direct_limit
+                    && let PumpGoal::BodyDirect { into, to_come, .. } = &mut goal
+                  {
+                    let dst = into.get_mut(..limit).unwrap_or_default();
+                    let read_res = self.io.as_mut().map(|io| io.poll_read(&mut io_cx, dst));
+                    match read_res {
                       Some(Poll::Ready(Ok(0))) => {
                         let end = self
                           .io
@@ -1477,20 +1682,91 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                         self.note_peer_eof(now, end);
                         moved = true;
                       }
-                      Some(Poll::Ready(Ok(n))) => {
-                        self.came = self
-                          .came
-                          .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                        if input_for == InputFor::Head {
-                          self.head_bytes_seen = true;
+                      Some(Poll::Ready(Ok(read))) => {
+                        let mut offset = 0usize;
+                        let mut direct_err = None;
+                        while offset < read {
+                          let slice = dst.get(offset..read).unwrap_or_default();
+                          match self.engine.handle(now, slice) {
+                            Err(fault) => {
+                              let err = Error::from(fault);
+                              self.record_conn_error(err.clone());
+                              self.fail_active_body(err.clone());
+                              direct_err = Some(err);
+                              break;
+                            }
+                            Ok(step) => {
+                              let used = step.consumed();
+                              match step.into_event() {
+                                Some(ServerEvent::Data(data)) if used > 0 && data.len() == used => {
+                                  offset = offset.saturating_add(used);
+                                }
+                                _ => {
+                                  let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+                                  self.record_conn_error(err.clone());
+                                  self.fail_active_body(err.clone());
+                                  direct_err = Some(err);
+                                  break;
+                                }
+                              }
+                            }
+                          }
                         }
-                        moved = true;
+                        if let Some(err) = direct_err {
+                          self.settle_turn(now, early_turn);
+                          self.settle_windows();
+                          return (PumpOutcome::BodyErr(err), drop_io, false);
+                        }
+                        if let BodyLength::Exact(rem) = to_come {
+                          *rem = rem.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+                        }
+                        self.engine.body_paused();
+                        self.settle_windows();
+                        return (PumpOutcome::BodyDirect(read), drop_io, false);
                       }
                       Some(Poll::Ready(Err(err))) => {
                         self.fail(now, err, false);
                         moved = true;
                       }
                       None | Some(Poll::Pending) => {}
+                    }
+                  } else {
+                    let room = match input_for {
+                      InputFor::Head => self.max_head_bytes.saturating_sub(self.window_len()),
+                      InputFor::Body | InputFor::Drain => BODY_READ_ROOM,
+                      InputFor::Nobody => 0,
+                    };
+                    if room > 0 {
+                      let fill_res = self.io.as_mut().map(|io| io.poll_fill(&mut io_cx, room));
+                      match fill_res {
+                        Some(Poll::Ready(Ok(0))) => {
+                          let end = self
+                            .io
+                            .as_ref()
+                            .and_then(NetStream::input_end)
+                            .unwrap_or(InputEnd::Clean);
+                          self.note_peer_eof(now, end);
+                          moved = true;
+                        }
+                        Some(Poll::Ready(Ok(n))) => {
+                          self.came = self
+                            .came
+                            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                          if input_for == InputFor::Head {
+                            self.head_bytes_seen = true;
+                          }
+                          moved = true;
+                        }
+                        Some(Poll::Ready(Err(err))) => {
+                          self.fail(now, err, false);
+                          moved = true;
+                        }
+                        None | Some(Poll::Pending) => {
+                          if input_for == InputFor::Head {
+                            blocked = true;
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -1540,9 +1816,10 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
         && self.output_empty()
         && !self.engine.owes_output();
       let allow_timer = (!matches!(goal, PumpGoal::Drive) || driving_work) && !idle_in_drive;
-      let round_moved_so_far = moved || asks_before != self.asks();
+      let asks_changed = !moved && asks_before != self.asks();
+      let round_moved_so_far = moved || asks_changed;
       if allow_timer
-        && !round_moved_so_far
+        && (!round_moved_so_far || blocked)
         && let Some(d) = match (self.engine.deadline(), self.write_wait_deadline) {
           (Some(a), Some(b)) => Some(a.min(b)),
           (Some(a), None) | (None, Some(a)) => Some(a),
@@ -1572,10 +1849,18 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
       self.settle_turn(now, early_turn);
 
-      if !moved && asks_before == self.asks() {
+      if !moved && !asks_changed && asks_before == self.asks() {
         self.settle_windows();
         return (PumpOutcome::Pending, drop_io, false);
       }
+    }
+
+    // The last round can have brought what `party` waits for. It is given out now: if that was the
+    // end of a body, the turn can belong to the next request by the next poll, and then another
+    // reader waits in this party's place.
+    if let Some(outcome) = self.check_goal(&mut goal, now, early_turn) {
+      self.settle_windows();
+      return (outcome, drop_io, false);
     }
 
     // Reached the per-poll round budget: yield to the executor and reschedule self.
@@ -1607,12 +1892,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
         None
       }
       PumpGoal::Drive => {
-        if self.closed
-          || (self.turn != Turn::Out
-            && self.engine.input_for() != InputFor::Drain
-            && self.output_empty()
-            && !self.engine.owes_output())
-        {
+        if self.is_drive_idle() {
           Some(PumpOutcome::DriveDone)
         } else {
           None
@@ -2130,15 +2410,34 @@ fn build_request_head(view: &RequestView<'_>, is_tls: bool) -> Result<RequestHea
   let target = view.target();
   let uri = h1_proto::target_uri(&target, host, scheme_str);
 
+  let auth = uri.authority();
+  let pq = uri.path_and_query();
+  let path_len = match target {
+    Target::Asterisk => 1,
+    _ if pq.is_empty() => 1,
+    _ if pq.starts_with('/') => pq.len(),
+    _ => pq.len().saturating_add(1),
+  };
+  let proto_len = if conn_has_upgrade {
+    first_upgrade_proto.map_or(0, <[u8]>::len)
+  } else {
+    0
+  };
+
   let mut builder = HeadBuilder::new(view.version()).with_capacity(bytes, count);
+  builder.set_target_capacity(
+    auth
+      .len()
+      .saturating_add(path_len)
+      .saturating_add(proto_len),
+  );
   builder.method(method.as_bytes());
   builder.scheme(scheme_str.as_bytes());
-  builder.authority(uri.authority().as_bytes());
+  builder.authority(auth.as_bytes());
 
   match target {
     Target::Asterisk => builder.path(b"*"),
     _ => {
-      let pq = uri.path_and_query();
       if pq.is_empty() {
         builder.path(b"/");
       } else if pq.starts_with('/') {

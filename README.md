@@ -15,9 +15,9 @@
 [![Coverage][codecov-badge]][codecov-url]
 [![License][license-badge]](#license)
 
-**A Sans-I/O HTTP & WebSocket protocol family for Rust.**
+**A Sans-I/O HTTP, WebSocket, and JSON-RPC protocol family for Rust.**
 
-`no_std`-capable, panic-free protocol cores with pluggable async drivers.
+`no_std`-capable, panic-free protocol cores with pluggable async and blocking drivers.
 
 </div>
 
@@ -25,27 +25,42 @@
 
 ## Introduction
 
-Fulmar splits protocol logic from I/O, mirroring the [`quinn-proto`] layering over one shared base
-of HTTP rules that belong to no single version. The protocol cores ([`http-semantics`](http-semantics),
-[`uri-proto`](uri-proto), [`formdata-proto`](formdata-proto), [`h1-proto`](h1-proto), [`h2-proto`](h2-proto), [`h3-proto`](h3-proto), and [`websocket-proto`](websocket-proto))
-are pure state machines with **no sockets, no clocks, no threads, and no async runtime** — the
-embedding application or driver supplies transport bytes, a monotonic `now`, and randomness, and
-drives each connection through a small `handle` / `poll_transmit` / `poll_timeout` surface.
+Fulmar splits HTTP, WebSocket, and JSON-RPC protocol logic from I/O, mirroring the [`quinn-proto`]
+layering over one shared base of version-independent HTTP rules. Its protocol cores
+([`http-semantics`](http-semantics), [`uri-proto`](uri-proto), [`formdata-proto`](formdata-proto),
+[`h1-proto`](h1-proto), [`h2-proto`](h2-proto), [`websocket-proto`](websocket-proto), and
+[`jsonrpc-proto`](jsonrpc-proto)) are pure state machines with **no sockets, no clocks, no threads,
+and no async runtime** — the embedding application or driver supplies transport bytes, a monotonic
+clock, and randomness.
 
-The same protocol cores therefore run identically under `tokio`, `smol`, [compio], bare metal
-(`no_std`, even without `alloc` or native atomic CAS), WebAssembly, language FFI boundaries, or a
-deterministic test harness. The [`fulmar`](fulmar) umbrella crate re-exports the protocol cores,
-the zero-cost tracing shim, and opt-in async drivers behind feature flags.
+Above the cores, Fulmar provides a shared HTTP type crate ([`fulmar-proto`](fulmar-proto)), a
+network and connection-pooling layer ([`fulmar-net`](fulmar-net)), versioned HTTP/1.1 and HTTP/2
+drivers ([`fulmar-h1`](fulmar-h1), [`fulmar-h2`](fulmar-h2)), one unified pooled client and server
+([`fulmar-http`](fulmar-http)), and WebSocket drivers for `tokio`/`smol`
+([`fulmar-reactor`](fulmar-reactor)) and [compio] ([`fulmar-compio`](fulmar-compio)). The
+[`fulmar`](fulmar) umbrella crate re-exports the family behind feature flags.
 
-## Status
+New to Fulmar? See the [first-page walkthrough in `fulmar-http`](fulmar-http/README.md) and the
+[Coming from hyper and reqwest](guides/coming-from-hyper-and-reqwest.md) guide.
 
-**Pre-release.** The shared HTTP semantics base (`http-semantics`), the Sans-I/O protocol cores
-(`uri-proto`, `h1-proto`, `h3-proto`, `websocket-proto`, `formdata-proto`), the zero-cost tracing shim (`fulmar-trace`),
-the async WebSocket drivers (`fulmar-reactor` for `tokio`/`smol` and `fulmar-compio` for [compio]),
-and the [`fulmar`](fulmar) umbrella crate are implemented and verified by CI (see *Correctness &
-Conformance* below). The HTTP/2 protocol core (`h2-proto`) and versioned async HTTP drivers
-(`fulmar-h1`, `fulmar-h2`, `fulmar-h3`) are scaffolded in the workspace and under active
-development; the public API may still change before 1.0.
+## First-release scope and what it does not include
+
+**Pre-release (public API may still change before 1.0).** The first release ships HTTP/1.1, HTTP/2,
+WebSocket (over HTTP/1.1 and HTTP/2 Extended CONNECT), JSON-RPC 2.0 wire codecs, `multipart/form-data`
+reading, RFC 3986 URIs, and shared HTTP semantics.
+
+What the first release deliberately does **not** include:
+
+- **No HTTP/3 in the first release.** HTTP/3 lives in the workspace as work in progress and is not
+  part of the first release.
+- **Crates pinned on rustls 0.24 pre-release (`fulmar-tls`, `fulmar-net`, `fulmar-reactor`,
+  `fulmar-http`)** remain `publish = false` until rustls 0.24.0 is stable.
+- **No automatic redirects by default** (`ClientOptions::with_redirects(0)`), **no cookie jar**,
+  and **no web router, middleware, or templating framework**.
+- **No `br` (Brotli) or `zstd` response decompression** (the optional `decompress` feature decodes
+  `gzip` and `deflate` under bounded expansion limits).
+- **No HTTP/2 server push** (`PUSH_PROMISE` is refused) and **no SOCKS proxy support** (HTTP
+  `CONNECT` and forward proxies only).
 
 [compio]: https://github.com/compio-rs/compio
 
@@ -53,98 +68,110 @@ development; the public API may still change before 1.0.
 
 | Crate | Role |
 |-------|------|
-| [`fulmar`](fulmar) | umbrella facade re-exporting the protocol cores (`proto::*`), tracing shim (`trace`), network layer (`net`), HTTP client (`http`), and opt-in async drivers (`h1`, `h2`, `h3`, `reactor`, `compio`) |
-| [`http-semantics`](http-semantics) | version-independent HTTP semantics — RFC 9110 field grammar, media types, negotiation, `HTTP-date`, `Retry-After`, safe & idempotent methods, validators, conditional & range requests, an incremental RFC 2046 multipart framer, auth, status codes (`no_std`, no-alloc capable, panic-free) |
-| [`uri-proto`](uri-proto) | Sans-I/O RFC 3986 URI & URI-reference parser, HTTP(S)/WS(S) endpoints and prefix-preserving join, and strict percent-encoding (`no_std`, no-alloc capable, panic-free) |
+| [`fulmar`](fulmar) | umbrella facade re-exporting the protocol cores (`proto::*`), tracing shim (`trace`), network layer (`net`), HTTP client/server (`http`), and opt-in drivers (`h1`, `h2`, `reactor`, `compio`) |
+| [`http-semantics`](http-semantics) | version-independent HTTP semantics — RFC 9110 field grammar, media types, negotiation, `HTTP-date`, `Retry-After`, safe & idempotent methods, validators, conditional & range requests, an incremental RFC 2046 multipart framer, auth, status codes, and bounded `gzip`/`deflate` decoding (`no_std`, no-alloc capable, panic-free) |
+| [`uri-proto`](uri-proto) | Sans-I/O RFC 3986 URI & URI-reference parser, reference resolution, normalisation, HTTP(S)/WS(S) endpoints and prefix-preserving join, and strict percent-encoding (`no_std`, no-alloc capable, zero-dependency, panic-free) |
 | [`formdata-proto`](formdata-proto) | Sans-I/O `multipart/form-data` reader — RFC 7578 over `http-semantics`'s incremental RFC 2046 framer: an event stream of parts and their bytes under caller-set limits, with a contiguous and a discontiguous feed (`no_std`, no-alloc capable, panic-free) |
 | [`h1-proto`](h1-proto) | Sans-I/O HTTP/1.1 connection state machine — RFC 9110 / RFC 9112 request/response, request-target parts and the §3.3 target URI, and `Tunnel` upgrades (`no_std`, no-alloc capable, panic-free) |
-| [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 (`no_std`, frames and HPACK also without `alloc`, panic-free; *scaffold*) |
-| [`h3-proto`](h3-proto) | Sans-I/O HTTP/3 Extended-CONNECT tunnel & request/response core — RFC 9114 / RFC 9204 / RFC 9220 (`no_std`, codecs also without `alloc`, panic-free) |
-| [`websocket-proto`](websocket-proto) | Sans-I/O WebSocket protocol state machines — RFC 6455 client & server, RFC 7692 permessage-deflate, RFC 8441 / RFC 9220 negotiation (`no_std`, no-alloc capable, panic-free) |
-| [`fulmar-h1`](fulmar-h1) | async HTTP/1.1 driver over [`h1-proto`] (*scaffold*) |
-| [`fulmar-h2`](fulmar-h2) | async HTTP/2 & RFC 8441 Extended-CONNECT driver over [`h2-proto`] (*scaffold*) |
-| [`fulmar-h3`](fulmar-h3) | async HTTP/3 & RFC 9220 Extended-CONNECT driver over [`h3-proto`] (*scaffold*) |
-| [`fulmar-proto`](fulmar-proto) | what the HTTP drivers share: requests, responses, fields, bodies, errors that say whether a repeat is safe, limits and timeouts, the same for every version (no I/O, no runtime) |
-| [`fulmar-net`](fulmar-net) | from a URI to a byte stream: name lookup, Happy Eyeballs, TCP options, TLS, `NetStream`, `Watch`, `LazyTimer`, and the connection-pool traits (proxies and the async pool come next) |
-| [`fulmar-http`](fulmar-http) | pooled async HTTP client and unified HTTP server (HTTP/1.1 and opt-in HTTP/2 with TLS, bounded response decompression, redirects, and safe single-retry semantics) over `fulmar-net`, `fulmar-h1`, and `fulmar-h2` |
-| [`fulmar-reactor`](fulmar-reactor) | runtime-agnostic async h1 WebSocket driver (`tokio` & `smol` via [`fulmar-net`] and [`agnostic`]) — split-transport full duplex, `tls` / `platform-roots` / `deflate` / `tracing` |
-| [`fulmar-compio`](fulmar-compio) | [compio] (thread-per-core: io_uring / IOCP / kqueue) async h1 WebSocket driver — client + server, `tls` / `deflate` / `tracing` |
-| [`fulmar-trace`](fulmar-trace) | zero-cost tracing shim (`no_std`) |
+| [`h2-proto`](h2-proto) | Sans-I/O HTTP/2 protocol core — RFC 9113 / RFC 7541 / RFC 8441 / RFC 9218 (`no_std`, frames and HPACK also without `alloc`, panic-free) |
+| [`websocket-proto`](websocket-proto) | Sans-I/O WebSocket protocol state machines — RFC 6455 client & server, RFC 7692 permessage-deflate, RFC 8441 negotiation, and buffered opening handshake helpers (`no_std`, no-alloc capable, panic-free) |
+| [`jsonrpc-proto`](jsonrpc-proto) | Sans-I/O JSON-RPC 2.0 wire layer — zero-DOM envelope classifier, request/success/error encoders, HTTP reply helpers, batch correlation, and pluggable codecs (`no_std` bare or `alloc`) |
+| [`fulmar-proto`](fulmar-proto) | shared HTTP driver types: requests, responses, fields, streaming bodies, errors with `RetryClass`, limits, timeouts, and the pure pool state machine (no I/O, no runtime) |
+| [`fulmar-tls`](fulmar-tls) | Sans-I/O TLS 1.2 / 1.3 record layer on rustls 0.24 (*waits for rustls 0.24 stable to publish*) |
+| [`fulmar-net`](fulmar-net) | name lookup, Happy Eyeballs, TCP options, HTTP `CONNECT`/forward proxies, TLS (`TlsClient`/`TlsServer`), async & blocking `NetStream`, and `ClientPool` (*waits for rustls 0.24 stable to publish*) |
+| [`fulmar-h1`](fulmar-h1) | Sans-I/O HTTP/1.1 connection engines plus caller-driven async (`tokio`/`smol`) and blocking client drivers over [`h1-proto`] |
+| [`fulmar-h2`](fulmar-h2) | Sans-I/O HTTP/2 connection engine plus async (`tokio`/`smol`) HTTP/2 and RFC 8441 Extended-CONNECT driver over [`h2-proto`] |
+| [`fulmar-http`](fulmar-http) | pooled async & blocking HTTP client and unified HTTP/1.1 + HTTP/2 server (`serve`, TLS, graceful drain, bounded decompression, redirects, safe single-retry semantics, and one-port WebSocket upgrade) (*waits for rustls 0.24 stable to publish*) |
+| [`fulmar-reactor`](fulmar-reactor) | runtime-agnostic caller-driven async HTTP/1.1 WebSocket driver (`tokio` & `smol`) — split full duplex, `tls` / `platform-roots` / `deflate` / `tracing` (*waits for rustls 0.24 stable to publish*) |
+| [`fulmar-compio`](fulmar-compio) | [compio] (thread-per-core: io_uring / IOCP / kqueue) async HTTP/1.1 WebSocket driver — client + server, `tls` / `deflate` / `tracing` |
+| [`fulmar-jsonrpc`](fulmar-jsonrpc) | JSON-RPC 2.0 entry point for Fulmar's drivers (re-exports core `jsonrpc-proto` vocabulary in this release) |
+| [`fulmar-trace`](fulmar-trace) | optional `tracing` shim (`no_std`, compiles out when disabled) |
 
 ## Features
 
 - **Shared HTTP semantics (`http-semantics`)**: RFC 9110 field grammar, media types and `Accept`
   weight selection, `HTTP-date`, `Retry-After`, RFC 9110 §9.2's safe and idempotent method
   properties, ETags and validators, conditional and range requests, authentication
-  challenges/credentials, and status vocabulary — implemented once and inherited by every wire
-  protocol.
-- **Complete Sans-I/O protocol cores**: `h1-proto` (full HTTP/1.1 connection FSM with atomic
-  upgrade handover, the request-target's parts and RFC 9112 §3.3's target URI), `websocket-proto`
-  (RFC 6455 framing and close handshake, RFC 7692 permessage-deflate, lending-iterator in-place
-  unmasking, bounded `Connection` slab sizing), and `h3-proto` (QUIC varints, static-table QPACK,
-  Extended-CONNECT tunnel and request/response streams).
-- **A `multipart/form-data` reader (`formdata-proto`)**: RFC 7578 over the incremental RFC 2046
-  framer in `http-semantics`. Each part's `name`, `filename` and `Content-Type` are read, with a
-  raw and a decoded view of names and filenames, under caller-set limits on parts, head bytes and
-  body bytes. A caller that keeps its input in one buffer and a caller whose inputs are separate
-  buffers each have a feed, and no payload byte is copied.
+  challenges/credentials, bounded `gzip`/`deflate` decoding, and status vocabulary — implemented
+  once and inherited by every wire protocol.
+- **Sans-I/O protocol cores**: `h1-proto` (HTTP/1.1 connection FSM with atomic upgrade handover,
+  request-target parts, and RFC 9112 §3.3 target URI), `h2-proto` (HTTP/2 framing, HPACK,
+  multiplexing, flow control, RFC 8441 Extended CONNECT, RFC 9218 Extensible Priority, and
+  caller-allocator memory budgets), `websocket-proto` (RFC 6455 framing and close handshake,
+  RFC 7692 permessage-deflate, lending-iterator in-place unmasking), `uri-proto` (strict RFC 3986
+  parsing, resolution, normalisation, and percent-encoding), `formdata-proto` (RFC 7578 reader),
+  and `jsonrpc-proto` (zero-DOM JSON-RPC 2.0 wire layer).
 - **Panic-free by construction**: `forbid(unsafe_code)` paired with a crate-wide panic-freedom
   clippy lint wall (`deny(clippy::panic, clippy::unwrap_used, clippy::indexing_slicing, ...)`) and
-  release-mode `no-panic` link-time proofs over opaque `black_box` inputs.
-- **Four portability tiers**: bare `no_std` (no allocator, stack-only; an HTTP/2 or HTTP/3
-  `Connection` needs one of the other three), `no_std + alloc`,
-  `no_std + no-atomic` (via `portable-atomic` for targets without native atomic CAS such as
-  Cortex-M0+ / `thumbv6m`), and `std`.
-- **Pluggable async drivers**: [`fulmar-reactor`](fulmar-reactor) (caller-driven split full-duplex
-  over `tokio` or `smol` with no background tasks) and [`fulmar-compio`](fulmar-compio)
-  (completion-I/O thread-per-core), both with optional `tls` (rustls) and `deflate`.
+  release-mode `no-panic` link-time proofs over opaque `black_box` inputs across the pure cores.
+- **Four portability tiers**: bare `no_std` (no allocator, stack-only; an HTTP/2 `Connection`
+  needs one of the heap tiers), `no_std + alloc`, `no_std + no-atomic` (via `portable-atomic` for
+  targets without native atomic CAS such as Cortex-M0+ / `thumbv6m`), and `std`.
+- **Pluggable async and blocking drivers**: unified HTTP/1.1 + HTTP/2 client and server
+  ([`fulmar-http`](fulmar-http)), blocking HTTP/1.1 client with no async runtime, caller-driven
+  split full-duplex WebSocket on `tokio`/`smol` ([`fulmar-reactor`](fulmar-reactor)), and
+  completion-I/O thread-per-core WebSocket ([`fulmar-compio`](fulmar-compio)).
 
 ## Correctness & Conformance
 
-Every protocol core is backed by automated conformance, differential, and documentation gates in CI:
+Every protocol core and driver is backed by automated conformance, differential, and documentation
+gates in CI:
 
-- **Autobahn TestSuite**: full client and server conformance runs (including sections 1–9 and the
-  §12/§13 permessage-deflate suites) in `.github/workflows/autobahn.yml`.
+- **Autobahn TestSuite**: full client and server WebSocket conformance runs (sections 1–9 and
+  §12/§13 permessage-deflate) across `websocket-proto`, `fulmar-reactor`, `fulmar-compio`,
+  `fulmar-h2`, and `fulmar-http` in `.github/workflows/autobahn.yml`.
+- **HTTP/2 Conformance & Interop**: `h2spec` and cross-implementation interoperability tests
+  against `curl`, `hyper`, and `nghttp2`.
 - **Differential & adversarial corpora**: `auth-corpus` (935,032 RFC 9110 §11 records with SHA-256
   verdict pinning), `coding-corpus` (245,049 transfer-coding records across independent readers),
   `handshake-corpus`, plus `h1-proto` `httparse` differential, request-smuggling, and
   arbitrary-split proptests.
-- **Link-time panic-freedom proofs**: release `no-panic` suites across all five pure cores (with
-  fat LTO where required), paired with must-fail `test-no-panic-lie` controls, `assert-contracts`
-  link verification, and `xtask shim-check`.
-- **Miri, fuzzing & cross-target checks**: `xtask miri-test` on all five pure cores, bounded
-  `cargo-fuzz` smoke suites for `websocket-proto` and `h3-proto`, and embedded/WASM `no_std`
-  target checks (`thumbv7em-none-eabihf`, `thumbv6m-none-eabi`, `wasm32-unknown-unknown`).
+- **Link-time panic-freedom proofs**: release `no-panic` suites across the pure cores (with fat
+  LTO where required), paired with must-fail `test-no-panic-lie` controls, `assert-contracts` link
+  verification, and `xtask shim-check`.
+- **Miri, Loom, fuzzing & cross-target checks**: `xtask miri-test` on the pure cores, Loom
+  concurrency models on `fulmar-proto`, `fulmar-net`, `fulmar-h1`, and `fulmar-h2`, bounded
+  `cargo-fuzz` smoke suites, and embedded/WASM `no_std` target checks (`thumbv7em-none-eabihf`,
+  `thumbv6m-none-eabi`, `wasm32-unknown-unknown`).
 - **Verbatim spec & documentation gates**: `xtask quote-check` checks every RFC quotation and ABNF
   production verbatim against cached RFC texts; `xtask doc-check --require-all` verifies private
   intra-doc links across every workspace crate and tracks documented-item continuity snapshots.
 
-## Example (shape of the API)
+## Examples & Guides
 
-Using the umbrella crate with the default `tokio` reactor driver:
+- [Coming from hyper and reqwest](guides/coming-from-hyper-and-reqwest.md): API mapping and
+  deliberate design differences.
+- Compiled examples in [`fulmar-http/examples/`](fulmar-http/examples):
+  - `http-client`: pooled async client with explicit timeouts, limits, and safe retry rules
+  - `http-blocking-client`: blocking HTTP/1.1 client with no async runtime
+  - `http-server`: unified HTTP/1.1 + HTTP/2 server using `serve` with limits and graceful drain
+  - `http-tls`: end-to-end TLS client and server with ALPN negotiation
+  - `http-pool`: configuring `PoolLimits`, `Lane::Urgent`, and inspecting `PoolStats`
+  - `http-streaming`: streaming uploads (`Body::channel`), streaming responses (`BodyWriter`), and trailers
+  - `http-websocket`: one-port HTTP + WebSocket server (`Responder::into_websocket`) and client
+  - `signed_api`: signed API client preserving exact target and header wire bytes
+
+## Quick Example (HTTP client)
 
 ```rust,no_run
-use fulmar::reactor::{ClientOptions, CloseCode, Message, tokio::connect};
+use fulmar::http::{ClientOptions, Request, tokio::ClientHandle};
+use std::time::Duration;
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-  let (mut ws, response) =
-    connect("ws://127.0.0.1:9001/chat", ClientOptions::new().with_subprotocols(["chat"])).await?;
-  println!("subprotocol: {:?}", response.subprotocol());
-
-  ws.send_text("hello").await?;
-  while let Some(message) = ws.next().await {
-    match message? {
-      Message::Text(text) => println!("text: {text}"),
-      Message::Binary(data) => println!("{} bytes", data.len()),
-    }
-    break;
-  }
-  ws.close(CloseCode::Normal, "done").await?;
+async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+  let client = ClientHandle::new(
+    ClientOptions::new().with_total_timeout(Duration::from_secs(10)),
+  )?;
+  let response = client
+    .send_request(Request::get("https://example.com/status")?)
+    .await?;
+  let status = response.status();
+  let body = response.into_body().collect(4 * 1024 * 1024).await?;
+  println!("{status}: {} bytes", body.len());
   Ok(())
 }
 ```
 
-Or embedding the Sans-I/O protocol cores directly (`fulmar::proto::*`):
+Or embed the Sans-I/O protocol cores directly (`fulmar::proto::*`):
 
 ```rust,ignore
 use fulmar::proto::websocket::{Connection, ConnectionConfig, connection::role};
@@ -167,27 +194,30 @@ let next_deadline = conn.poll_timeout();
 | `no-atomic` | `no_std` heap tier via `portable-atomic` for targets without native atomic CAS | no_std |
 | `http-semantics` | `proto::http_semantics` (RFC 9110 shared semantics) | no_std |
 | `h1-proto` | `proto::h1` + `http-semantics` (RFC 9110 / 9112) | no_std |
-| `h2-proto` | `proto::h2` + `http-semantics` (RFC 9113 / 7541 / 8441) | no_std |
-| `h3-proto` | `proto::h3` (RFC 9114 / 9204 / 9220) | no_std |
+| `h2-proto` | `proto::h2` + `http-semantics` (RFC 9113 / 7541 / 8441 / 9218) | no_std |
 | `formdata` | `proto::formdata` + `http-semantics` (RFC 7578 / 2046) | no_std |
+| `jsonrpc-proto` | `proto::jsonrpc` (JSON-RPC 2.0 wire layer) | no_std |
 | `uri` | `proto::uri` (`uri-proto`: RFC 3986 URIs, HTTP(S)/WS(S) endpoints, strict percent-encoding) | no_std |
-| `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
-| `trace` *(default)* | `trace` (`fulmar-trace` zero-cost shim) | no_std |
-| `net` | `net` (`fulmar-net` from a URI to a byte stream; implies `trace`, `std`) | std |
-| `http` | `http` (`fulmar-http` pooled HTTP client; implies `trace`, `std`) | std |
-| `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver; implies `h1-proto`, `trace`, `std`) | std |
-| `h2` | `h2` (`fulmar-h2` async HTTP/2 driver; implies `h2-proto`, `trace`, `std`, and enables `fulmar-http/h2` when `http` is enabled) | std |
-| `h3` | `h3` (`fulmar-h3` async HTTP/3 driver; implies `h3-proto`, `trace`, `std`) | std |
-| `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver; implies `websocket`, `trace`, `std`, and enables `websocket` on `fulmar-h1` and `fulmar-http` when enabled) | std |
-| `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio`, `fulmar-h1/tokio`, `fulmar-http/tokio` when enabled) | std |
-| `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol`, `fulmar-h1/smol`, `fulmar-http/smol` when enabled) | std |
-| `compio` | `compio` (`fulmar-compio` thread-per-core driver; implies `websocket`, `trace`, `std`) | std |
-| `tls` | `wss://` via rustls on enabled drivers (`fulmar-reactor`, `fulmar-compio`), and TLS for `fulmar-net` and `fulmar-http` | std |
-| `platform-roots` | the system's trust anchors for the clients of `fulmar-net`, `fulmar-http`, and `fulmar-reactor` | std |
+| `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441) | no_std |
+| `trace` *(default)* | `trace` (`fulmar-trace` optional tracing shim) | no_std |
+| `net` | `net` (`fulmar-net` dialling, TLS, proxies, and connection pool; implies `trace`, `std`) | std |
+| `http` | `http` (`fulmar-http` pooled HTTP client and server; implies `trace`, `std`) | std |
+| `h1` | `h1` (`fulmar-h1` HTTP/1.1 engine and driver; implies `h1-proto`, `trace`, `std`) | std |
+| `h2` | `h2` (`fulmar-h2` HTTP/2 driver; implies `h2-proto`, `trace`, `std`, and enables `fulmar-http/h2` when `http` is enabled) | std |
+| `reactor` | `reactor` (`fulmar-reactor` runtime-generic WebSocket driver; implies `websocket`, `trace`, `std`, and enables `websocket` on `fulmar-h1` and `fulmar-http` when enabled) | std |
+| `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` (and `fulmar-net/tokio`, `fulmar-h1/tokio`, `fulmar-h2/tokio`, `fulmar-http/tokio` when enabled) | std |
+| `smol` | `reactor` + `fulmar-reactor/smol` (and `fulmar-net/smol`, `fulmar-h1/smol`, `fulmar-h2/smol`, `fulmar-http/smol` when enabled) | std |
+| `blocking` | blocking HTTP/1.1 client and dialer (`fulmar-net/blocking`, `fulmar-h1/blocking`, `fulmar-http/blocking`) with no async runtime | std |
+| `compio` | `compio` (`fulmar-compio` thread-per-core WebSocket driver; implies `websocket`, `trace`, `std`) | std |
+| `tls` | rustls (`aws-lc-rs`) for enabled drivers, `fulmar-net`, and `fulmar-http` | std |
+| `tls-aws-lc-rs` | rustls with the `aws-lc-rs` crypto provider | std |
+| `tls-ring` | rustls with the `ring` crypto provider (with both enabled, `aws-lc-rs` wins) | std |
+| `platform-roots` | system trust anchors for `fulmar-net`, `fulmar-http`, and `fulmar-reactor` clients | std |
 | `deflate` | RFC 7692 permessage-deflate on `websocket-proto` and enabled drivers | no_std + alloc (core) / std (drivers) |
 | `decompress` | bounded streaming `gzip`/`deflate` response decompression in `http-semantics` and `fulmar-http` | no_std (core) / std (`fulmar-http`) |
 | `tracing` | forwards `tracing` instrumentation to `fulmar-trace` and enabled drivers | std |
 | `assert-contracts` | opt-in panic on caller-contract violations in `websocket-proto` | no_std |
+| `memspan` | SIMD scanning in `http-semantics` and `h1-proto` via `memspan` | no_std |
 
 MSRV: **1.100**.
 
@@ -206,18 +236,19 @@ Copyright (c) 2026 SlateTrade Authors.
 [`http-semantics`]: https://crates.io/crates/http-semantics
 [`uri-proto`]: https://crates.io/crates/uri-proto
 [`formdata-proto`]: https://crates.io/crates/formdata-proto
+[`jsonrpc-proto`]: https://crates.io/crates/jsonrpc-proto
 [`h1-proto`]: https://crates.io/crates/h1-proto
 [`h2-proto`]: https://crates.io/crates/h2-proto
-[`h3-proto`]: https://crates.io/crates/h3-proto
 [`websocket-proto`]: https://crates.io/crates/websocket-proto
 [`fulmar-h1`]: https://crates.io/crates/fulmar-h1
 [`fulmar-h2`]: https://crates.io/crates/fulmar-h2
-[`fulmar-h3`]: https://crates.io/crates/fulmar-h3
 [`fulmar-proto`]: https://crates.io/crates/fulmar-proto
+[`fulmar-tls`]: https://crates.io/crates/fulmar-tls
 [`fulmar-net`]: https://crates.io/crates/fulmar-net
 [`fulmar-http`]: https://crates.io/crates/fulmar-http
 [`fulmar-reactor`]: https://crates.io/crates/fulmar-reactor
 [`fulmar-compio`]: https://crates.io/crates/fulmar-compio
+[`fulmar-jsonrpc`]: https://crates.io/crates/fulmar-jsonrpc
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
 [github-badge]: https://img.shields.io/badge/github-slatetrade%2Ffulmar-1E3A5F?style=flat-square&logo=github&logoColor=38BDF8&labelColor=0E1520
 [crates-badge]: https://img.shields.io/crates/v/fulmar?style=flat-square&logo=rust&logoColor=38BDF8&label=crates.io&labelColor=0E1520&color=0EA5E9

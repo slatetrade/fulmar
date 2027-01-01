@@ -99,31 +99,172 @@ impl Utf8Validator {
   // the `no-panic` link test prove panic-freedom at the call site.
   #[inline]
   pub(crate) fn feed(&mut self, input: &[u8]) -> Result<usize, InvalidUtf8> {
-    let mut complete = 0;
-    for (i, &b) in input.iter().enumerate() {
+    const ASCII_MASK_16: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
+    const ASCII_MASK_8: u64 = 0x8080_8080_8080_8080;
+
+    let mut complete = 0usize;
+    let mut pos = 0usize;
+    let mut rest = input;
+
+    let mut need = self.need;
+    if need != 0 {
+      let mut lower = self.lower;
+      let mut upper = self.upper;
+      while let Some((&b, tail)) = rest.split_first() {
+        if b < lower || b > upper {
+          return Err(InvalidUtf8 { at: pos });
+        }
+        pos = pos.wrapping_add(1);
+        rest = tail;
+        need = need.saturating_sub(1);
+        lower = 0x80;
+        upper = 0xBF;
+        if need == 0 {
+          complete = pos;
+          break;
+        }
+      }
+      self.need = need;
+      self.lower = lower;
+      self.upper = upper;
+      if need != 0 {
+        return Ok(complete);
+      }
+    }
+
+    while let Some(&b0) = rest.first() {
+      if b0 < 0x80 {
+        while let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
+          if u128::from_ne_bytes(*chunk) & ASCII_MASK_16 == 0 {
+            pos = pos.wrapping_add(16);
+            rest = tail;
+          } else {
+            break;
+          }
+        }
+        if let Some((chunk, tail)) = rest.split_first_chunk::<8>()
+          && u64::from_ne_bytes(*chunk) & ASCII_MASK_8 == 0
+        {
+          pos = pos.wrapping_add(8);
+          rest = tail;
+        }
+        while let Some((&b, tail)) = rest.split_first() {
+          if b < 0x80 {
+            pos = pos.wrapping_add(1);
+            rest = tail;
+          } else {
+            break;
+          }
+        }
+        complete = pos;
+        continue;
+      }
+
+      match b0 {
+        0xC2..=0xDF => {
+          if let Some((&[_, b1], tail)) = rest.split_first_chunk::<2>() {
+            if b1 & 0xC0 != 0x80 {
+              return Err(InvalidUtf8 {
+                at: pos.wrapping_add(1),
+              });
+            }
+            pos = pos.wrapping_add(2);
+            complete = pos;
+            rest = tail;
+          } else {
+            self.start(1, 0x80, 0xBF);
+            return Ok(complete);
+          }
+        }
+        0xE0..=0xEF => {
+          let (lower, upper) = match b0 {
+            0xE0 => (0xA0, 0xBF),
+            0xED => (0x80, 0x9F),
+            _ => (0x80, 0xBF),
+          };
+          if let Some((&[_, b1, b2], tail)) = rest.split_first_chunk::<3>() {
+            if b1 < lower || b1 > upper {
+              return Err(InvalidUtf8 {
+                at: pos.wrapping_add(1),
+              });
+            }
+            if b2 & 0xC0 != 0x80 {
+              return Err(InvalidUtf8 {
+                at: pos.wrapping_add(2),
+              });
+            }
+            pos = pos.wrapping_add(3);
+            complete = pos;
+            rest = tail;
+          } else {
+            return self.feed_tail(rest, pos, complete);
+          }
+        }
+        0xF0..=0xF4 => {
+          let (lower, upper) = match b0 {
+            0xF0 => (0x90, 0xBF),
+            0xF4 => (0x80, 0x8F),
+            _ => (0x80, 0xBF),
+          };
+          if let Some((&[_, b1, b2, b3], tail)) = rest.split_first_chunk::<4>() {
+            if b1 < lower || b1 > upper {
+              return Err(InvalidUtf8 {
+                at: pos.wrapping_add(1),
+              });
+            }
+            if b2 & 0xC0 != 0x80 {
+              return Err(InvalidUtf8 {
+                at: pos.wrapping_add(2),
+              });
+            }
+            if b3 & 0xC0 != 0x80 {
+              return Err(InvalidUtf8 {
+                at: pos.wrapping_add(3),
+              });
+            }
+            pos = pos.wrapping_add(4);
+            complete = pos;
+            rest = tail;
+          } else {
+            return self.feed_tail(rest, pos, complete);
+          }
+        }
+        _ => return Err(InvalidUtf8 { at: pos }),
+      }
+    }
+    Ok(complete)
+  }
+
+  /// Validates the 1-to-3 trailing bytes of a truncated multibyte sequence at a
+  /// character boundary, preserving fail-fast offsets and carrying remaining
+  /// continuation bounds into `self`.
+  #[inline]
+  fn feed_tail(
+    &mut self,
+    tail: &[u8],
+    mut pos: usize,
+    complete: usize,
+  ) -> Result<usize, InvalidUtf8> {
+    for &b in tail {
       if self.need == 0 {
         match b {
-          0x00..=0x7F => complete = i.saturating_add(1),
-          0xC2..=0xDF => self.start(1, 0x80, 0xBF),
           0xE0 => self.start(2, 0xA0, 0xBF),
           0xE1..=0xEC | 0xEE..=0xEF => self.start(2, 0x80, 0xBF),
           0xED => self.start(2, 0x80, 0x9F),
           0xF0 => self.start(3, 0x90, 0xBF),
           0xF1..=0xF3 => self.start(3, 0x80, 0xBF),
           0xF4 => self.start(3, 0x80, 0x8F),
-          _ => return Err(InvalidUtf8 { at: i }),
+          _ => return Err(InvalidUtf8 { at: pos }),
         }
       } else {
         if b < self.lower || b > self.upper {
-          return Err(InvalidUtf8 { at: i });
+          return Err(InvalidUtf8 { at: pos });
         }
         self.need = self.need.saturating_sub(1);
         self.lower = 0x80;
         self.upper = 0xBF;
-        if self.need == 0 {
-          complete = i.saturating_add(1);
-        }
       }
+      pos = pos.wrapping_add(1);
     }
     Ok(complete)
   }

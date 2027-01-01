@@ -52,7 +52,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: h2spec-driver
+          save-if: false
 
       - name: Build h2spec-server (release)
         run: cargo build -p h2-proto --release --features std --example h2spec-server
@@ -121,6 +122,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: h2spec-driver
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build fulmar-h2 example server (release)
@@ -184,7 +186,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: h2spec-driver
+          save-if: false
 
       - name: Checkout pinned http2jp/hpack-test-case
         run: |

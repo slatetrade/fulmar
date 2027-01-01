@@ -19,14 +19,29 @@ The rules RFC 9110 states once and every wire format inherits: field grammar, me
 
 ## What it is
 
-`http-semantics` holds the version-independent half of HTTP: the rules RFC 9110
-states once and every wire format inherits.
+`http-semantics` holds the version-independent half of HTTP: the RFC 9110 rules
+for field grammar, media types, content negotiation, dates, `Retry-After`,
+validators, conditional and range requests, authentication syntax, redirect
+rules, and status codes that every HTTP wire format inherits. It owns no
+sockets, clocks, threads, or async runtime, and works on bare `no_std` without
+an allocator.
 
 This crate depends on no HTTP-version crate, which is the whole reason it exists:
-`h1-proto`, `h3-proto` and anything later reach the same rules without
+`h1-proto`, `h2-proto` and other wire-format crates reach the same rules without
 reaching through each other. A rule that is version-independent only until you
 import a version-specific crate to reach it is not version-independent, and the
 second wire format to need it would be made to depend on the first.
+
+## What it does not do
+
+- It does not parse or encode any HTTP wire format (`h1-proto` and `h2-proto` do
+  that), nor does it own sockets, clocks, or an async runtime.
+- It does not act as or enforce the prohibitions of an HTTP intermediary (see
+  *Which HTTP roles it serves* below).
+- Its optional `decompress` feature decodes `gzip` and `deflate` only; it does
+  not decode `br` (Brotli) or `zstd`, and it does not compress.
+- It does not verify credentials, store cache entries, pick a representation to
+  serve, or perform URI resolution (use `uri-proto`).
 
 ### What belongs here
 

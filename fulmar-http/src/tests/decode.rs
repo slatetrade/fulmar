@@ -935,3 +935,89 @@ async fn resubmitted_returned_request_still_decodes() {
   assert!(resp.fields().get("content-encoding").is_none());
   assert_eq!(resp.into_body().collect(1024).await.unwrap(), plain);
 }
+
+#[tokio::test(start_paused = true)]
+async fn resubmitted_returned_request_keeps_defaults_and_ua_without_duplicating() {
+  use fulmar_proto::Fields;
+  use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+  let plain = b"hello-resubmitted-with-defaults";
+  let (gz, _) = gzip_member(plain);
+  let wire = coded_response("gzip", &gz);
+
+  let mut defaults = Fields::new();
+  defaults.append("x-secret", "top-secret").unwrap();
+  defaults.mark_sensitive("x-secret").unwrap();
+
+  let opts = ClientOptions::new()
+    .with_default_fields(defaults)
+    .with_user_agent("my-agent/1.0")
+    .unwrap()
+    .with_decompress(true);
+
+  // First call fails on dial, returning the prepared request inside `SendError`.
+  let failing_client = make_client([], opts.clone());
+  let send_err = failing_client
+    .send_request(Request::get("http://h/retry-defaults").unwrap())
+    .await
+    .unwrap_err();
+  assert_eq!(send_err.error().kind(), ErrorKind::Connect);
+  let returned = send_err.into_parts().1.expect("request returned");
+
+  let secret_field = returned
+    .head()
+    .fields()
+    .iter()
+    .find(|f| f.name().eq_ignore_ascii_case("x-secret"))
+    .expect("default field must remain on returned request");
+  assert_eq!(secret_field.value(), b"top-secret");
+  assert!(
+    secret_field.is_sensitive(),
+    "sensitive mark on default field must survive into returned request"
+  );
+  assert_eq!(
+    returned.head().fields().get("user-agent"),
+    Some(b"my-agent/1.0".as_slice())
+  );
+  assert!(
+    returned.head().fields().get("accept-encoding").is_none(),
+    "auto-inserted accept-encoding must be stripped from returned request"
+  );
+
+  // Resubmit the returned request and capture the exact wire request head.
+  let (c, mut s) = http_sim::link(233, Plan::new());
+  let srv = tokio::spawn(async move {
+    let mut head = Vec::new();
+    let mut buf = [0u8; 512];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+      let n = s.read(&mut buf).await.unwrap();
+      assert!(n > 0, "unexpected EOF before request head");
+      head.extend_from_slice(&buf[..n]);
+    }
+    s.write_all(&wire).await.unwrap();
+    s.flush().await.unwrap();
+    String::from_utf8(head).unwrap()
+  });
+
+  let working_client = make_client([c], opts);
+  let resp = working_client.send_request(*returned).await.unwrap();
+  assert!(resp.fields().get("content-encoding").is_none());
+  assert_eq!(resp.into_body().collect(1024).await.unwrap(), plain);
+
+  let raw_req = srv.await.unwrap().to_ascii_lowercase();
+  assert_eq!(
+    raw_req.matches("x-secret:").count(),
+    1,
+    "x-secret must not duplicate on resubmit: {raw_req:?}"
+  );
+  assert_eq!(
+    raw_req.matches("user-agent:").count(),
+    1,
+    "user-agent must not duplicate on resubmit: {raw_req:?}"
+  );
+  assert_eq!(
+    raw_req.matches("accept-encoding:").count(),
+    1,
+    "accept-encoding must be sent once on resubmit: {raw_req:?}"
+  );
+}

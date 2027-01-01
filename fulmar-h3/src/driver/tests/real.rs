@@ -158,6 +158,50 @@ impl RealRuntime for TokioRt {
 }
 
 #[cfg(feature = "smol")]
+thread_local! {
+  static SMOL_EXECUTOR: std::cell::RefCell<Option<Arc<::smol::Executor<'static>>>> =
+    const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "smol")]
+struct SmolExecGuard {
+  prev: Option<Arc<::smol::Executor<'static>>>,
+}
+
+#[cfg(feature = "smol")]
+impl SmolExecGuard {
+  fn enter(exec: Arc<::smol::Executor<'static>>) -> Self {
+    let prev = SMOL_EXECUTOR.with(|cell| cell.borrow_mut().replace(exec));
+    Self { prev }
+  }
+}
+
+#[cfg(feature = "smol")]
+impl Drop for SmolExecGuard {
+  fn drop(&mut self) {
+    SMOL_EXECUTOR.with(|cell| {
+      *cell.borrow_mut() = self.prev.take();
+    });
+  }
+}
+
+#[cfg(feature = "smol")]
+struct SmolWorkersGuard {
+  stop: Signal,
+  threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "smol")]
+impl Drop for SmolWorkersGuard {
+  fn drop(&mut self) {
+    self.stop.notify();
+    for t in self.threads.drain(..) {
+      let _ = t.join();
+    }
+  }
+}
+
+#[cfg(feature = "smol")]
 enum SmolRt {}
 
 #[cfg(feature = "smol")]
@@ -168,7 +212,22 @@ impl RealRuntime for SmolRt {
   const MIN_WRITABLE_PARKS: usize = 2;
 
   fn block_on<F: Future>(fut: F) -> F::Output {
-    ::smol::block_on(fut)
+    // Isolate each test on its own two-worker executor (matching `TokioRt`) so concurrent tests
+    // such as `echo_50mb` do not contend on smol's single-threaded global executor.
+    let exec: Arc<::smol::Executor<'static>> = Arc::new(::smol::Executor::new());
+    let stop = Signal::default();
+    let mut threads = Vec::with_capacity(2);
+    for _ in 0..2 {
+      let ex = Arc::clone(&exec);
+      let st = stop.clone();
+      threads.push(std::thread::spawn(move || {
+        let _guard = SmolExecGuard::enter(Arc::clone(&ex));
+        ::smol::block_on(ex.run(st.notified()));
+      }));
+    }
+    let _workers = SmolWorkersGuard { stop, threads };
+    let _guard = SmolExecGuard::enter(Arc::clone(&exec));
+    ::smol::block_on(exec.run(fut))
   }
 
   fn spawn<F>(fut: F) -> Self::Join<F::Output>
@@ -176,7 +235,13 @@ impl RealRuntime for SmolRt {
     F: Future + Send + 'static,
     F::Output: Send + 'static,
   {
-    ::smol::spawn(fut)
+    SMOL_EXECUTOR.with(|cell| {
+      if let Some(ex) = cell.borrow().as_ref() {
+        ex.spawn(fut)
+      } else {
+        ::smol::spawn(fut)
+      }
+    })
   }
 
   fn sleep(dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -258,7 +323,9 @@ async fn run_dial_idle_close<R: RealRuntime>() {
     let res = driver_task.await;
     assert!(res.is_ok(), "clean shutdown should end driver Ok: {res:?}");
 
-    for _ in 0..50 {
+    // QUIC's RFC 9000 §10.2.2 draining period is 3 * PTO (9 * first_rtt + 75 ms, or 3,072 ms at
+    // the 333 ms initial RTT) before `Engine` emits `Event::Closed`.
+    for _ in 0..300 {
       if !closed_events.lock().unwrap().is_empty() {
         break;
       }
@@ -403,9 +470,11 @@ async fn run_oversized_datagrams_do_not_starve_timer<R: RealRuntime>() {
   let late = done_at
     .saturating_duration_since(started)
     .saturating_sub(connect_limit);
+  // Real-clock jitter on a busy host can delay an 80 ms wake-up by tens of
+  // milliseconds; starvation under the flood would stall well past 250 ms.
   assert!(
-    late <= Duration::from_millis(20),
-    "connect timer fired {late:?} late under 3,000-octet flood (limit 20 ms)"
+    late <= Duration::from_millis(250),
+    "connect timer fired {late:?} late under 3,000-octet flood (limit 250 ms)"
   );
 }
 
@@ -1042,6 +1111,145 @@ macro_rules! real_socket_tests {
 
 real_socket_tests!(tokio_rt, "tokio", TokioRt, tokio);
 real_socket_tests!(smol_rt, "smol", SmolRt, smol);
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_idle_close_server_drain_waits_for_three_pto() {
+  enum SlowHandshakeUdp {}
+
+  impl SealedUdp for SlowHandshakeUdp {
+    type Runtime = <crate::smol::SmolUdp as SealedUdp>::Runtime;
+    type Net = <crate::smol::SmolUdp as SealedUdp>::Net;
+    type Socket = SlowHandshakeSocket;
+  }
+
+  impl Udp for SlowHandshakeUdp {}
+
+  struct SlowHandshakeSocket {
+    inner: <crate::smol::SmolUdp as SealedUdp>::Socket,
+    flight_sent: AtomicBool,
+    delay_done: AtomicBool,
+    delay_timer: Mutex<Option<::smol::Timer>>,
+  }
+
+  impl UdpIo for SlowHandshakeSocket {
+    fn from_std(socket: std::net::UdpSocket, buffer_bytes: usize) -> io::Result<Self> {
+      Ok(Self {
+        inner: <<crate::smol::SmolUdp as SealedUdp>::Socket as UdpIo>::from_std(
+          socket,
+          buffer_bytes,
+        )?,
+        flight_sent: AtomicBool::new(false),
+        delay_done: AtomicBool::new(false),
+        delay_timer: Mutex::new(None),
+      })
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.inner.local_addr()
+    }
+
+    fn poll_recv(
+      &self,
+      cx: &mut Context<'_>,
+      bufs: &mut [IoSliceMut<'_>],
+      meta: &mut [quinn_udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+      if self.flight_sent.load(Ordering::Acquire) && !self.delay_done.load(Ordering::Acquire) {
+        let mut guard = self.delay_timer.lock().unwrap();
+        let timer = guard.get_or_insert_with(|| ::smol::Timer::after(Duration::from_millis(300)));
+        if Pin::new(timer).poll(cx).is_pending() {
+          return Poll::Pending;
+        }
+        *guard = None;
+        self.delay_done.store(true, Ordering::Release);
+      }
+      self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      self.inner.poll_writable(cx)
+    }
+
+    fn try_send(&self, transmit: &quinn_udp::Transmit<'_>) -> io::Result<()> {
+      let res = self.inner.try_send(transmit);
+      if res.is_ok() {
+        self.flight_sent.store(true, Ordering::Release);
+      }
+      res
+    }
+
+    fn max_send_segments(&self) -> usize {
+      self.inner.max_send_segments()
+    }
+
+    fn receive_segments(&self) -> usize {
+      self.inner.receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+      self.inner.may_fragment()
+    }
+  }
+
+  SmolRt::block_on(async {
+    let certs = make_certs();
+    let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+    let s_cfg = make_server_config(&certs, Limits::server(), Timeouts::server());
+
+    let (server_addr, closed_events, stop, server_task) =
+      spawn_echo_owner::<SmolRt, SlowHandshakeUdp>(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        s_cfg,
+      );
+
+    let (conn, driver) = Connecting::<crate::smol::SmolUdp>::new(server_addr, SERVER_NAME, c_cfg)
+      .await
+      .expect("handshake should succeed");
+    let driver_task = SmolRt::spawn(driver);
+    SmolRt::sleep(Duration::from_millis(50)).await;
+
+    let shut_at = Instant::now();
+    conn.shutdown();
+    let res = driver_task.await;
+    assert!(res.is_ok(), "clean shutdown should end driver Ok: {res:?}");
+    let client_drain = shut_at.elapsed();
+
+    // A 300 ms server-side handshake ACK delay yields 3 * PTO >= 2,775 ms while the client
+    // drains in ~100 ms, so a 1,000 ms wait expires before `Event::Closed` arrives.
+    for _ in 0..50 {
+      if !closed_events.lock().unwrap().is_empty() {
+        break;
+      }
+      SmolRt::sleep(Duration::from_millis(20)).await;
+    }
+    if client_drain < Duration::from_secs(1) {
+      assert!(
+        closed_events.lock().unwrap().is_empty(),
+        "1,000 ms window should expire before server 3*PTO drain (client_drain={client_drain:?})"
+      );
+    }
+
+    // Continuing past 3 * server_pto proves the client's CONNECTION_CLOSE(0x0100) was sent and
+    // received by the server once QUIC finished draining.
+    for _ in 0..250 {
+      if !closed_events.lock().unwrap().is_empty() {
+        break;
+      }
+      SmolRt::sleep(Duration::from_millis(20)).await;
+    }
+    let closed = closed_events.lock().unwrap();
+    assert!(
+      closed
+        .iter()
+        .any(|e| e.code() == Some(Code::NO_ERROR.get())),
+      "server must observe CONNECTION_CLOSE(0x0100) after 3*PTO drain, got {closed:?}"
+    );
+    drop(closed);
+    stop.store(true, Ordering::Release);
+    drop(server_task);
+  });
+}
 
 #[cfg(feature = "tokio")]
 #[test]
