@@ -413,4 +413,95 @@ mod idle {
       "expected both responses on wire, got: {wire:?}"
     );
   }
+
+  #[tokio::test]
+  async fn empty_send_fails_after_connection_goes_away() {
+    use fulmar_proto::{BodyLength, Bytes, ErrorKind, Response, StatusCode};
+    use futures_util::{AsyncRead, AsyncWrite};
+    use std::{
+      collections::VecDeque,
+      io,
+      pin::Pin,
+      sync::Arc,
+      task::{Context, Poll},
+    };
+
+    struct FailWriteDuplex {
+      rx: VecDeque<u8>,
+      fail_writes: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for FailWriteDuplex {
+      fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        if self.rx.is_empty() {
+          return Poll::Pending;
+        }
+        let n = self.rx.len().min(buf.len());
+        for slot in &mut buf[..n] {
+          *slot = self.rx.pop_front().unwrap();
+        }
+        Poll::Ready(Ok(n))
+      }
+    }
+
+    impl AsyncWrite for FailWriteDuplex {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+          return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer gone")));
+        }
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let duplex = FailWriteDuplex {
+      rx: b"GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        .iter()
+        .copied()
+        .collect(),
+      fail_writes: Arc::clone(&fail_writes),
+    };
+    let opts = ServerOptions::new();
+    let mut conn =
+      ServerConnection::<TokioNet>::new(NetStream::boxed(duplex, ConnectInfo::new(None)), &opts);
+    let ex = conn.next_request().await.unwrap().expect("request");
+    let (_, resp) = ex.into_parts();
+
+    let mut writer = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Unknown,
+      )
+      .await
+      .unwrap();
+    // Empty send succeeds while the connection is alive.
+    writer.send(Bytes::new()).await.unwrap();
+
+    // Break the transport on the next write, then verify an empty send reports the failure
+    // instead of returning Ok(()).
+    fail_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = writer.send(Bytes::copy_from_slice(b"x")).await.unwrap_err();
+    assert_eq!(first.kind(), ErrorKind::Closed);
+    let err = writer
+      .send(Bytes::new())
+      .await
+      .expect_err("empty send must fail once the connection is gone");
+    assert_eq!(err.kind(), ErrorKind::Closed);
+  }
 }

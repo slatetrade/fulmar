@@ -4983,7 +4983,7 @@ impl Headers for ShrinkingHeaders {
       f(crate::headers::HeaderField::new(":method", b"CONNECT"));
       f(crate::headers::HeaderField::new(
         ":authority",
-        b"example.com",
+        b"example.com:443",
       ));
     } else {
       // Any later traversal: a much larger section (would blow a tiny limit).
@@ -5032,7 +5032,7 @@ fn open_with_single_pass_sends_exactly_the_validated_field_section() {
   let second = lines.next().expect("ok").expect("two fields");
   assert_eq!(
     (second.name(), second.value()),
-    (":authority", b"example.com".as_slice())
+    (":authority", b"example.com:443".as_slice())
   );
   assert!(
     lines.next().expect("ok").is_none(),
@@ -5653,7 +5653,7 @@ impl Headers for RepeatedHeaders {
     f(crate::headers::HeaderField::new(":method", b"CONNECT"));
     f(crate::headers::HeaderField::new(
       ":authority",
-      b"example.com",
+      b"example.com:443",
     ));
     for _ in 0..self.count {
       f(crate::headers::HeaderField::new(
@@ -14387,15 +14387,11 @@ fn drop_drain_catches_protocol_errors_after_cached_headers_section() {
   // must still catch a trailing forbidden frame or premature DATA.
   let id = StreamId::new(0);
   let mut scratch = [0u8; 512];
-  let req_qpack = &[
-    0x00, 0x00, // prefix
-    0xcf, // :method: CONNECT
-    0x50, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
-  ];
-  let mut req_then_settings = headers_frame_from_qpack(req_qpack);
+  let req_fields = [(":method", "CONNECT"), (":authority", "example.com:443")];
+  let mut req_then_settings = request_headers_frame(&req_fields);
   req_then_settings.extend_from_slice(&[0x04, 0x00]); // SETTINGS on request stream -> FrameUnexpected
 
-  let mut req_then_premature_data = headers_frame_from_qpack(req_qpack);
+  let mut req_then_premature_data = request_headers_frame(&req_fields);
   req_then_premature_data.extend_from_slice(&[0x00, 0x02, b'o', b'k']); // premature tunnel DATA -> MessageError
 
   for (wire, expected) in [

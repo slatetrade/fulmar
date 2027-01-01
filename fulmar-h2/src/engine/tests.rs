@@ -3256,3 +3256,50 @@ fn expect_continue_final_response_with_batched_refused_stream_grants_zero_retrie
   engine.release(t1, k_b);
   engine.release(t1, k_retry);
 }
+
+#[test]
+fn trailers_only_request_omits_expect_continue() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let k = engine
+    .request(
+      t0,
+      post_head("https://a.example/trailers-only"),
+      BodyLength::Exact(0),
+      false,
+      RequestSettings::default().with_expects_continue(true),
+    )
+    .expect("req");
+  let mut tr = Fields::new();
+  tr.append("x-digest", "ok").unwrap();
+  engine.finish(t0, k, Some(tr)).expect("finish trailers");
+  flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+
+  let sid = StreamId::new(1).expect("s1");
+  let st = peer.streams.get(&sid).expect("peer received stream 1");
+  assert!(st.headers_complete, "request head must arrive");
+  assert!(
+    !st
+      .headers
+      .iter()
+      .any(|f| f.name.eq_ignore_ascii_case(b"expect")),
+    "trailers alone must not send Expect header: {:?}",
+    st.headers
+  );
+  assert!(
+    st.trailers_complete && st.end_stream,
+    "trailers must go out immediately without waiting for 100 Continue"
+  );
+  assert!(
+    st.trailers
+      .iter()
+      .any(|f| f.name == b"x-digest" && f.value == b"ok"),
+    "trailers must carry x-digest: ok: {:?}",
+    st.trailers
+  );
+  engine.release(t0, k);
+}

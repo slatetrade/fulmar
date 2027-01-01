@@ -3444,6 +3444,134 @@ async fn connect_ignores_expect_continue_and_transfers_100kb_both_ways() {
   drv.await.unwrap().unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn tunnel_drop_after_flush_delivers_bytes_and_eof_and_unflushed_resets() {
+  let (c_end, s_end) = link(1705, Plan::new());
+  let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+  let mut srv = H2Server::with_limits(
+    s_end,
+    CoreLimits::for_server().with_enable_connect_protocol(true),
+  );
+
+  // 1. Write, flush, then drop BEFORE the driver task runs: all octets and END_STREAM arrive.
+  let (sid1, mut tun1) = open_sim_tunnel(&mut srv, &conn, "/flushed-drop").await;
+  tun1.write_all(b"flushed-over-h2").await.unwrap();
+  tun1.flush().await.unwrap();
+  drop(tun1);
+
+  for _ in 0..30 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+  }
+  let st1 = srv.stream(sid1).unwrap();
+  assert_eq!(st1.reset_code, None, "flushed drop must not reset stream");
+  assert!(st1.end_stream, "flushed drop must send END_STREAM");
+  assert_eq!(st1.data, b"flushed-over-h2");
+  srv.push_data(sid1, Vec::new(), true);
+  step_server(&mut srv);
+
+  // 2. Write without flush, then drop: peer observes RST_STREAM(CANCEL) and no END_STREAM.
+  let (sid2, mut tun2) = open_sim_tunnel(&mut srv, &conn, "/unflushed-drop").await;
+  tun2.write_all(b"half-message").await.unwrap();
+  drop(tun2);
+
+  for _ in 0..30 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+  }
+  let st2 = srv.stream(sid2).unwrap();
+  assert_eq!(st2.reset_code, Some(H2Error::Cancel));
+  assert!(!st2.end_stream, "unflushed drop must not send END_STREAM");
+
+  conn.shutdown();
+  drop(conn);
+  for _ in 0..30 {
+    yield_rounds(3).await;
+    step_server(&mut srv);
+  }
+  drv.await.unwrap().unwrap();
+}
+
+#[cfg(feature = "websocket")]
+#[tokio::test(start_paused = true)]
+async fn websocket_over_h2_sink_close_and_drop_delivers_1000() {
+  use fulmar_reactor::{AcceptOptions, ClientOptions, CloseCode, Message};
+  use futures_util::SinkExt;
+
+  type TokioRt = agnostic_lite::tokio::TokioRuntime;
+
+  let (c_end, s_end) = link(1706, Plan::new());
+  let c_stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+  let s_stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+  let (conn, driver) = ClientConnection::new::<TokioNet>(c_stream, &Options::client()).unwrap();
+  let drv = tokio::spawn(driver);
+  let mut server =
+    ServerConnection::<TokioNet>::new(s_stream, &Options::server().with_extended_connect(true))
+      .unwrap();
+
+  let (close_code_tx, close_code_rx) = tokio::sync::oneshot::channel::<Option<CloseCode>>();
+  let srv_task = tokio::spawn(async move {
+    let ex = server.next_request().await.unwrap().unwrap();
+    let (_req, responder) = ex.into_parts();
+    let handler = tokio::spawn(async move {
+      let mut ws = responder
+        .into_websocket::<TokioRt>(AcceptOptions::new())
+        .await
+        .expect("server into_websocket");
+      let Some(Ok(Message::Text(text))) = ws.next().await else {
+        panic!("expected initial text frame");
+      };
+      assert_eq!(text, "hello");
+      ws.send_text("world").await.unwrap();
+      // Drain until the peer's Close frame arrives.
+      let mut saw_err = None;
+      while let Some(item) = ws.next().await {
+        if let Err(err) = item {
+          saw_err = Some(err);
+          break;
+        }
+      }
+      assert!(saw_err.is_none(), "unexpected server ws error: {saw_err:?}");
+      let _ = close_code_tx.send(ws.closed().map(|c| c.code()));
+    });
+    while server.next_request().await.unwrap().is_some() {}
+    handler.await.unwrap();
+  });
+
+  let (mut client_ws, _head) = conn
+    .connect_websocket::<TokioRt>("ws://sim.test/ws-close", ClientOptions::new())
+    .await
+    .expect("client connect_websocket");
+  client_ws.send_text("hello").await.unwrap();
+  let Some(Ok(Message::Text(reply))) = client_ws.next().await else {
+    panic!("expected text reply");
+  };
+  assert_eq!(reply, "world");
+
+  // `SinkExt::close` runs `WebSocket::poll_close` (encodes Close(1000) and flushes) without
+  // calling `AsyncWrite::poll_close` on the underlying `Tunnel`. Dropping `client_ws` right
+  // away must still deliver Close(1000) to the server.
+  SinkExt::close(&mut client_ws).await.unwrap();
+  drop(client_ws);
+
+  let server_code = tokio::time::timeout(Duration::from_secs(5), close_code_rx)
+    .await
+    .expect("server timed out waiting for WebSocket close")
+    .unwrap();
+  assert_eq!(
+    server_code,
+    Some(CloseCode::Normal),
+    "server must observe CloseCode::Normal (1000) when client closes and drops WebSocket"
+  );
+
+  conn.shutdown();
+  drop(conn);
+  drv.await.unwrap().unwrap();
+  srv_task.await.unwrap();
+}
+
 // =========================================================================
 // 24. connect_websocket_error_paths_and_bad_200_reset
 // =========================================================================

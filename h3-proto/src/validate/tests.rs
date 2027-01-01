@@ -361,7 +361,7 @@ fn plain_connect_ok() {
   assert!(
     check(
       MessageKind::Request,
-      &[(":method", "CONNECT"), (":authority", "x")]
+      &[(":method", "CONNECT"), (":authority", "example.com:443")]
     )
     .is_ok()
   );
@@ -1531,4 +1531,72 @@ fn lowercase_field_name_table_matches_tchar_without_uppercase() {
   assert!(!is_lowercase_field_name(b""));
   assert!(is_lowercase_field_name(b"content-length"));
   assert!(!is_lowercase_field_name(b"Content-Length"));
+}
+
+#[test]
+fn plain_connect_requires_valid_port() {
+  let check_both = |pairs: &[(&str, &str)]| -> (Result<(), H3Error>, Result<(), H3Error>) {
+    let inbound = check(MessageKind::Request, pairs);
+    let mut out = OutboundScan::new();
+    for &(k, v) in pairs {
+      out.observe(k, v.as_bytes());
+    }
+    let outbound = finish_outbound_request(&out, pairs);
+    (inbound, outbound)
+  };
+
+  for bad in [
+    "example.com",
+    "example.com:",
+    "example.com:0",
+    "[::1]",
+    "[::1]:",
+    "[::1]:0",
+    "example.com:65536",
+    ":443",
+    "user@example.com:443",
+  ] {
+    let pairs = [(":method", "CONNECT"), (":authority", bad)];
+    assert_eq!(
+      check_both(&pairs),
+      (Err(H3Error::MessageError), Err(H3Error::MessageError)),
+      "plain CONNECT with authority {bad:?} must fail on both inbound and outbound"
+    );
+  }
+  for good in ["[::1]:443", "example.com:443", "127.0.0.1:8080"] {
+    let pairs = [(":method", "CONNECT"), (":authority", good)];
+    assert_eq!(
+      check_both(&pairs),
+      (Ok(()), Ok(())),
+      "plain CONNECT with authority {good:?} must succeed on both inbound and outbound"
+    );
+  }
+}
+
+#[test]
+fn plain_connect_authority_before_method_with_port_ok() {
+  let pairs = [(":authority", "example.com:443"), (":method", "CONNECT")];
+  assert!(check(MessageKind::Request, &pairs).is_ok());
+  let mut out = OutboundScan::new();
+  for &(k, v) in &pairs {
+    out.observe(k, v.as_bytes());
+  }
+  assert!(finish_outbound_request(&out, &pairs).is_ok());
+}
+
+#[test]
+fn plain_connect_authority_before_method_without_port_is_error() {
+  let pairs = [(":authority", "example.com"), (":method", "CONNECT")];
+  assert_eq!(
+    check(MessageKind::Request, &pairs).unwrap_err(),
+    H3Error::MessageError
+  );
+  let mut out = OutboundScan::new();
+  for &(k, v) in &pairs {
+    out.observe(k, v.as_bytes());
+  }
+  assert_eq!(
+    finish_outbound_request(&out, &pairs).unwrap_err(),
+    H3Error::MessageError
+  );
 }
