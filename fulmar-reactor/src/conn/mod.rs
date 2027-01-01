@@ -513,6 +513,7 @@ impl<R, Ro, S> Inner<R, Ro, S> {
     if let Err(e) = self.drain_transmits() {
       return Err(self.fail(e));
     }
+    self.wake_reader();
     Ok(())
   }
 
@@ -722,8 +723,10 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
         debug!(code = ?closed.code(), clean = closed.clean(), "connection closed");
         if closed.clean() {
           // Both Closes are exchanged once ours has already left and theirs arrives
-          // (RFC 6455 §5.5.1): drop any unflushed post-Close Pong so nothing goes out
-          // behind our Close and a later write failure cannot turn a clean end into an error.
+          // (RFC 6455 §5.5.1): drop any unflushed post-Close Pong so nothing more is
+          // handed to the transport and a later write failure cannot turn a clean end
+          // into an error. What a buffering transport has taken goes out with its
+          // shutdown.
           if self.closing && !self.close_pending {
             self.write_buf.clear();
             self.write_cursor = 0;
@@ -1197,6 +1200,8 @@ impl<R: RuntimeLite, Ro: role::Role + Unpin, S: Duplex> Sink<Message> for WebSoc
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     self.get_mut().inner.poll_flush_writer(cx)
   }
+  /// Only writes our Close frame; use [`WebSocket::close`] to carry the closing
+  /// handshake to its end.
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     let inner = &mut self.get_mut().inner;
     // Idempotent: safe to call every poll; a poisoned connection surfaces via flush.
