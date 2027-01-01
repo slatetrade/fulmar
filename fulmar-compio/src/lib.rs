@@ -35,6 +35,10 @@ pub type ClientWebSocket = WebSocket<ClientRole, MaybeTls>;
 /// Connects to a `ws://` or `wss://` URL and completes the opening
 /// handshake.
 ///
+/// RFC 6455 §4.1 asks a client to open one connection at a time to a given
+/// address; `connect` does not serialize concurrent calls, so callers that
+/// open multiple connections to the same host must coordinate that themselves.
+///
 /// The dialed socket gets `TCP_NODELAY` as [`ClientOptions::with_nodelay`]
 /// says: on by default.
 ///
