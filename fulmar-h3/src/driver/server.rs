@@ -737,7 +737,7 @@ impl<S: Sharing> Future for RespondFuture<S> {
           return Poll::Ready(Err(closed_err()));
         }
         if let Some((source, sender)) = pump_parts {
-          let mut pump: ResponsePump = Box::pin(pump_source_to_sender(source, sender));
+          let mut pump: ResponsePump = Box::pin(pump_source_to_sender(source, sender, length));
           let mut guard = WriterGuard {
             hub,
             key,

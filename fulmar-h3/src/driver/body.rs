@@ -181,13 +181,16 @@ impl Drop for SourceGuard {
   }
 }
 
-/// Pumps chunks from `source` into `sender` until the source ends, fails, or the receiver closes.
+/// Pumps chunks from `source` into `sender` until the source ends, fails, violates `expected`, or
+/// the receiver closes.
 pub(crate) async fn pump_source_to_sender(
   source: Box<dyn BodySource>,
   mut sender: BodySender,
+  expected: BodyLength,
 ) -> Result<(), Error> {
   let mut source = SourceGuard::new(source);
   let mut empty_in_a_row: usize = 0;
+  let mut sent: u64 = 0;
   loop {
     let next = {
       let mut closed = pin!(sender.closed());
@@ -227,9 +230,28 @@ pub(crate) async fn pump_source_to_sender(
       }
       Some(Ok(chunk)) => {
         empty_in_a_row = 0;
+        let next_sent = if let BodyLength::Exact(max) = expected {
+          match u64::try_from(chunk.len())
+            .ok()
+            .and_then(|len| sent.checked_add(len))
+          {
+            Some(next_sent) if next_sent <= max => Some(next_sent),
+            _ => {
+              let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+              source.abandon_now();
+              sender.fail(err.clone());
+              return Err(err);
+            }
+          }
+        } else {
+          None
+        };
         if sender.send(chunk).await.is_err() {
           source.abandon_now();
           return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
+        }
+        if let Some(next_sent) = next_sent {
+          sent = next_sent;
         }
       }
       Some(Err(err)) => {
@@ -238,6 +260,14 @@ pub(crate) async fn pump_source_to_sender(
         return Err(err);
       }
       None => {
+        if let BodyLength::Exact(max) = expected
+          && sent < max
+        {
+          let err = Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown);
+          source.abandon_now();
+          sender.fail(err.clone());
+          return Err(err);
+        }
         let trailers = source.finish_complete();
         sender.finish(trailers);
         return Ok(());
@@ -249,7 +279,7 @@ pub(crate) async fn pump_source_to_sender(
 /// Creates a caller-polled pump forwarding chunks from `source` into `sender`.
 pub(crate) fn make_pump(source: Box<dyn BodySource>, sender: BodySender) -> Pump {
   Box::pin(async move {
-    let _ = pump_source_to_sender(source, sender).await;
+    let _ = pump_source_to_sender(source, sender, BodyLength::Unknown).await;
   })
 }
 
