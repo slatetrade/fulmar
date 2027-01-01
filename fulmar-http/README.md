@@ -27,6 +27,14 @@ routes to WebSocket in place (`websocket` feature).
 Coming from another Rust HTTP stack? See the [Coming from hyper and reqwest][coming-from] guide and
 the compiled examples in [`fulmar-http/examples/`][examples].
 
+For opt-in HTTP/3 (`h3` feature, with one of the TLS features): `ClientOptions::with_http3(true)`
+discovers HTTP/3 from `Alt-Svc` response headers (RFC 7838, same-host `h3` alternatives on any
+port, up to 256 learned origins, bounded to 7 days), sending `Alt-Used` on discovered alternatives
+and retrying a first-answer `421` once over TCP for idempotent requests, while
+`ClientOptions::with_http3_at` names `https` origins that speak HTTP/3 without waiting for a first
+TCP answer; `serve_with_http3` serves HTTP/3 beside HTTP/2 and HTTP/1.1 through the same handler
+and `ServerOptions::with_alt_svc` advertises `alt-svc` on HTTP/1.1 and HTTP/2 answers.
+
 ## What it does not do
 
 - **Not published yet:** its TLS stands on `fulmar-net` and `fulmar-tls` (rustls 0.24 pre-release),

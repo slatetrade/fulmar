@@ -282,3 +282,39 @@ fn ipv6_and_escaped_authorities() {
 
   assert!(walk.next().is_none());
 }
+
+#[test]
+fn brackets_only_around_ipv6_addresses() {
+  for bad in [
+    b"h3=\"[example.com]:8443\"".as_slice(),
+    b"h3=\"[127.0.0.1]:8443\"",
+    b"h3=\"[v1.fe80::1]:8443\"",
+    b"h3=\"[2001:db8::g]:8443\"",
+    b"h3=\"[1:2:3:4:5:6:7:8:9]:8443\"",
+    b"h3=\"[ex\\ample.com]:8443\"",
+  ] {
+    let mut walk = alt_svc([bad]);
+    assert_eq!(
+      walk.next().and_then(Result::err),
+      Some(AltSvcError::InvalidAuthority),
+      "expected InvalidAuthority for {:?}",
+      core::str::from_utf8(bad)
+    );
+    assert!(walk.next().is_none());
+  }
+
+  for good in [
+    (b"h3=\"[::1]:8443\"".as_slice(), "::1"),
+    (b"h3=\"[::ffff:192.0.2.1]:8443\"", "::ffff:192.0.2.1"),
+    (
+      b"h3=\"[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:8443\"",
+      "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",
+    ),
+  ] {
+    let mut walk = alt_svc([good.0]);
+    let svc = next_service(&mut walk);
+    assert!(svc.is_at(good.1), "expected match for {}", good.1);
+    assert_eq!(svc.port(), 8443);
+    assert!(walk.next().is_none());
+  }
+}

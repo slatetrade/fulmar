@@ -454,7 +454,7 @@ impl QuicDial<ClientConnection> for Stuck {
 }
 
 impl QuicDialer for StuckDialer {
-  fn dial(&self, _to: &Origin) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
+  fn dial(&self, _to: &Origin, _port: u16) -> Pin<Box<dyn QuicDial<ClientConnection>>> {
     self.dials.fetch_add(1, Ordering::Relaxed);
     Box::pin(Stuck {
       dial: Quic::new(*self.end.lock().unwrap(), None),
@@ -476,44 +476,60 @@ async fn one_attempt() {
   let at = || vec![one.clone(), two.clone()];
   let h3 = Http3::over(StuckDialer::new(End::Never), at(), None);
 
-  let first = h3.dial(&one).unwrap();
-  assert!(h3.dial(&one).is_none(), "one is under way");
-  let other = h3.dial(&two).expect("another origin has its own");
-  assert!(h3.dial(&unknown).is_none(), "nobody has named it");
+  let first = h3.dial::<TokioRuntime>(&one, false).unwrap();
+  assert!(
+    h3.dial::<TokioRuntime>(&one, false).is_none(),
+    "one is under way"
+  );
+  let other = h3
+    .dial::<TokioRuntime>(&two, false)
+    .expect("another origin has its own");
+  assert!(
+    h3.dial::<TokioRuntime>(&unknown, false).is_none(),
+    "nobody has named it"
+  );
 
   // It was never polled.
   drop(first);
-  let (mut second, _) = h3.dial(&one).expect("the entry is gone with the dial");
+  let (mut second, _, _, _) = h3
+    .dial::<TokioRuntime>(&one, false)
+    .expect("the entry is gone with the dial");
   assert!(poll_once(second.as_mut()).is_pending());
-  assert!(h3.dial(&one).is_none());
+  assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
   drop(second);
 
   // A race holds it, and is dropped under way.
   let start = || -> Dial<()> { Box::pin(pending()) };
-  let (quic, _) = h3.dial(&one).expect("the entry is gone with the dial");
+  let (quic, _, _, _) = h3
+    .dial::<TokioRuntime>(&one, false)
+    .expect("the entry is gone with the dial");
   let mut race = Box::pin(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
-  assert!(h3.dial(&one).is_none());
+  assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
   drop(race);
-  let last = h3.dial(&one).expect("the entry is gone with the race");
+  let last = h3
+    .dial::<TokioRuntime>(&one, false)
+    .expect("the entry is gone with the race");
   drop((other, last));
 
   // One that has failed ends its entry when the race drops it, and TCP goes on.
   let fails = StuckDialer::new(End::Fails(0, ErrorKind::Tls));
   let h3 = Arc::new(Http3::over(fails, at(), None));
-  let (quic, _) = h3.dial(&one).unwrap();
+  let (quic, _, _, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
-  let (late, _) = h3.dial(&one).expect("the entry is gone with the failure");
+  let (late, _, target, _permit) = h3
+    .dial::<TokioRuntime>(&one, false)
+    .expect("the entry is gone with the failure");
 
   // A late one has it until it is known what became of it. From then on nobody tries there.
-  let mut late = pin!(Arc::clone(&h3).late::<TokioRuntime>(late, one.clone()));
-  assert!(!h3.has_failed(&one));
-  assert!(h3.dial(&one).is_none());
+  let mut late = pin!(Arc::clone(&h3).late_for_test::<TokioRuntime>(late, one.clone(), target));
+  assert!(!h3.has_failed::<TokioRuntime>(&one));
+  assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
   assert!(poll_once(late.as_mut()).is_ready());
-  assert!(h3.has_failed(&one) && !h3.has_failed(&two));
-  assert!(h3.dial(&one).is_none());
-  assert!(h3.dial(&two).is_some());
+  assert!(h3.has_failed::<TokioRuntime>(&one) && !h3.has_failed::<TokioRuntime>(&two));
+  assert!(h3.dial::<TokioRuntime>(&one, false).is_none());
+  assert!(h3.dial::<TokioRuntime>(&two, false).is_some());
 }
 
 /// The start belongs to the origin. An attempt whose caller has given up leaves none for the next
@@ -527,34 +543,64 @@ async fn one_start() {
   let h3 = Arc::new(h3);
 
   // The first one is never polled.
-  let (attempt, has_start) = h3.dial(&one).unwrap();
+  let (attempt, has_start, _, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(has_start);
   drop(attempt);
   for _ in 0..2 {
-    let (mut attempt, has_start) = h3.dial(&one).unwrap();
+    let (mut attempt, has_start, _, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
     assert!(!has_start, "nobody has waited for the end");
     assert!(poll_once(attempt.as_mut()).is_pending());
   }
-  let (_, has_start) = h3.dial(&two).unwrap();
+  let (_, has_start, _, _) = h3.dial::<TokioRuntime>(&two, false).unwrap();
   assert!(has_start, "it is another origin");
 
   quic.set(End::Fails(0, ErrorKind::Connect));
-  let (mut attempt, has_start) = h3.dial(&one).unwrap();
+  let (mut attempt, has_start, _, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(!has_start, "nobody has waited for the end");
   assert!(poll_once(attempt.as_mut()).is_ready());
   drop(attempt);
 
   // One that goes on behind TCP has not been given up.
   quic.set(End::Fails(50, ErrorKind::Connect));
-  let (attempt, has_start) = h3.dial(&one).unwrap();
+  let (attempt, has_start, target, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(!has_start, "the last one has failed");
-  let late = Arc::clone(&h3).late::<TokioRuntime>(attempt, one.clone());
+  let late = Arc::clone(&h3).late_for_test::<TokioRuntime>(attempt, one.clone(), target);
   let late = tokio::spawn(late);
   sleep(ms(49)).await;
-  assert!(h3.dial(&one).is_none(), "it is under way");
+  assert!(
+    h3.dial::<TokioRuntime>(&one, false).is_none(),
+    "it is under way"
+  );
   late.await.unwrap();
-  let (_, has_start) = h3.dial(&one).unwrap();
+  let (_, has_start, _, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   assert!(!has_start, "the late one has failed");
+}
+
+/// Failed/dropped dials leave nothing in `Attempts` and stay bounded by `Known`'s 256-origin cap.
+#[tokio::test(start_paused = true)]
+async fn dropped_marks_stay_bounded_with_known() {
+  let quic = StuckDialer::new(End::Never);
+  let h3 = Http3::over(quic, Vec::new(), None);
+  let now = std::time::Instant::now();
+  let mut alt = fulmar_proto::Fields::new();
+  alt.append("alt-svc", r#"h3=":8443"; ma=604800"#).unwrap();
+
+  for i in 0..400usize {
+    let to = Origin::parse(&format!("https://o-{i}.example")).unwrap();
+    h3.known.learn(&to, &alt, now);
+    let (attempt, has_start, _, _) = h3.dial::<TokioRuntime>(&to, false).unwrap();
+    assert!(has_start);
+    assert_eq!(h3.in_flight_attempts(), 1);
+    drop(attempt);
+    assert_eq!(h3.in_flight_attempts(), 0);
+    // Still in `Known`: next dial to the same origin starts without HTTP/3 head start.
+    let (second, has_start_2, _, _) = h3.dial::<TokioRuntime>(&to, false).unwrap();
+    assert!(!has_start_2);
+    drop(second);
+    assert_eq!(h3.in_flight_attempts(), 0);
+  }
+  assert_eq!(h3.in_flight_attempts(), 0);
+  assert_eq!(h3.known.len(), 256);
 }
 
 const URL: &str = "https://one.example/";
@@ -736,10 +782,10 @@ async fn late_has_a_clock() {
 
     sleep(ms(limit - 1)).await;
     assert_eq!(quic.under_way(), 1, "{connect:?}");
-    assert!(!h3.has_failed(&origin), "{connect:?}");
+    assert!(!h3.has_failed::<TokioRuntime>(&origin), "{connect:?}");
     sleep(ms(2)).await;
     assert_eq!(quic.under_way(), 0, "{connect:?}");
-    assert!(h3.has_failed(&origin), "{connect:?}");
+    assert!(h3.has_failed::<TokioRuntime>(&origin), "{connect:?}");
   }
 }
 
@@ -809,4 +855,68 @@ async fn who_may_race() {
       }
     }
   }
+}
+
+/// A dial whose place vanishes while QUIC is slow turns into an uncounted Connect error in
+/// `WithAttempt::poll`, so the race starts TCP immediately, takes its connection, and records no
+/// failure against the origin.
+#[tokio::test(start_paused = true)]
+async fn place_gone_while_quic_slow_starts_tcp_at_once_and_notes_nothing() {
+  let to = Origin::parse("https://gone.example").unwrap();
+  let h3 = Http3::over(StuckDialer::new(End::Never), Vec::new(), None);
+  let mut alt = fulmar_proto::Fields::new();
+  alt.append("alt-svc", r#"h3=":8443"; ma=300"#).unwrap();
+  let t0 = fulmar_net::LazyTimer::<TokioRuntime>::now();
+  h3.known.learn(&to, &alt, t0);
+
+  // QUIC hears at 10 ms (pushing normal TCP start to 200 ms) and finishes at 50 ms.
+  let quic_raw: Pin<Box<dyn QuicDial<()>>> = Box::pin(Quic::new(End::Ready(50), Some(10)));
+  let (judged, _target) = h3.judge_dial::<TokioRuntime, ()>(&to, quic_raw).unwrap();
+
+  let tcp_started = Rc::new(Cell::new(None));
+  let tcp_started_c = Rc::clone(&tcp_started);
+  let start_instant = Instant::now();
+  let token = Arc::new(());
+  let mut race = pin!(Race::<TokioRuntime, (), (), _>::new(judged, move || {
+    tcp_started_c.set(Some((Instant::now() - start_instant).as_millis()));
+    tcp(End::Ready(10), Arc::clone(&token))
+  }));
+
+  // Poll at t=0: QUIC pending, TCP not yet started.
+  assert!(poll_once(race.as_mut()).is_pending());
+  assert_eq!(tcp_started.get(), None);
+
+  // Clear the advertised place at t=20 ms while QUIC is still slow.
+  sleep(ms(20)).await;
+  let mut clear = fulmar_proto::Fields::new();
+  clear.append("alt-svc", "clear").unwrap();
+  h3.known
+    .learn(&to, &clear, fulmar_net::LazyTimer::<TokioRuntime>::now());
+
+  // At t=50 ms QUIC finishes, WithAttempt rejects it as unwanted Connect (heard=false),
+  // Race starts TCP IMMEDIATELY at 50 ms (not 200 ms!), and TCP wins at 60 ms with Other::Nothing.
+  let won = timeout(ms(100), race)
+    .await
+    .expect("race must finish quickly via TCP")
+    .expect("TCP must win");
+  assert_eq!(
+    tcp_started.get(),
+    Some(50),
+    "TCP must begin at once when unwanted QUIC finishes at 50 ms"
+  );
+  assert_eq!(
+    (Instant::now() - start_instant).as_millis(),
+    60,
+    "TCP must finish 10 ms after starting"
+  );
+  match won {
+    Won::Tcp((), Other::Nothing) => {}
+    Won::Tcp((), Other::Failed) => panic!("unwanted dial must not count as a failure"),
+    Won::Tcp((), Other::UnderWay(_)) => panic!("QUIC had already finished"),
+    Won::Quic(()) => panic!("unwanted QUIC must not win"),
+  }
+  assert!(
+    !h3.has_failed::<TokioRuntime>(&to),
+    "nothing may be noted against the origin"
+  );
 }

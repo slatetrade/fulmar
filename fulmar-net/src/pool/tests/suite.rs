@@ -1188,10 +1188,8 @@ async fn nothing_is_closed_or_woken_under_a_lock() {
     });
   }
   s_rej.open.store(false, Ordering::SeqCst);
-  pool.offer(
-    &target,
-    Established::Shared(MockShared::new(Arc::clone(&s_rej))),
-  );
+  let res = pool.try_reserve().expect("free permit for rejected offer");
+  pool.offer(&target, MockShared::new(Arc::clone(&s_rej)), res);
   assert!(s_rej.is_closed());
 
   drop(pool);
@@ -1547,10 +1545,8 @@ async fn offers() {
   // Offer H3 on origin_a (permit 2/2): higher version is used at once.
   let h3 = MockSharedCtrl::new(Arc::clone(&counts), Version::H3, 4);
   let h3_id = h3.id;
-  pool.offer(
-    &origin_a,
-    Established::Shared(MockShared::new(Arc::clone(&h3))),
-  );
+  let res = pool.try_reserve().expect("second permit must be free");
+  pool.offer(&origin_a, MockShared::new(Arc::clone(&h3)), res);
   let Lease::Shared { connection, reused } = pool.checkout(&origin_a, Want::new()).await.unwrap()
   else {
     panic!("expected shared");
@@ -1570,34 +1566,36 @@ async fn offers() {
   assert_eq!(connection.id(), h2_id);
   drop(connection);
 
-  // Offer without a permit (2/2 permits in use): closed immediately.
-  let no_permit = MockSharedCtrl::new(Arc::clone(&counts), Version::H3, 4);
+  // No free permit (2/2 permits in use): `try_reserve` returns `None`.
+  assert!(pool.try_reserve().is_none());
+
+  // A reservation from another pool is rejected and its connection closed.
+  let other_pool = ClientPool::<TokioRuntime, MockProto>::new(
+    MockProto::shared(Arc::clone(&counts), Version::H2, 4),
+    limits,
+    &Timeouts::client(),
+  );
+  let foreign_res = other_pool.try_reserve().expect("other pool permit");
+  let foreign = MockSharedCtrl::new(Arc::clone(&counts), Version::H3, 4);
   pool.offer(
     &origin_b,
-    Established::Shared(MockShared::new(Arc::clone(&no_permit))),
+    MockShared::new(Arc::clone(&foreign)),
+    foreign_res,
   );
-  assert!(no_permit.is_closed());
+  assert!(foreign.is_closed());
+  drop(other_pool);
 
-  // End H2 so permit 2 is free again, then test surplus (too many H3) and exclusive offers.
+  // End H2 so permit 2 is free again, then test surplus (too many H3).
   h2.push_change(Change::Ended);
   flush_timers().await;
   assert!(h2.is_closed());
 
   let h3_surplus = MockSharedCtrl::new(Arc::clone(&counts), Version::H3, 4);
-  pool.offer(
-    &origin_a,
-    Established::Shared(MockShared::new(Arc::clone(&h3_surplus))),
-  );
+  let res = pool.try_reserve().expect("permit free after H2 ended");
+  pool.offer(&origin_a, MockShared::new(Arc::clone(&h3_surplus)), res);
   assert!(h3_surplus.is_closed());
 
-  let excl = MockExclusiveCtrl::new(Arc::clone(&counts));
-  pool.offer(
-    &origin_a,
-    Established::Exclusive(MockExclusive::new(Arc::clone(&excl))),
-  );
-  assert!(excl.is_closed());
-
-  // Offer when no permit is free even with an idle exclusive connection: idle is NOT evicted.
+  // `try_reserve` when no permit is free even with an idle exclusive connection: idle is NOT evicted.
   let idle_ctrl = MockExclusiveCtrl::new(Arc::clone(&counts));
   pool.protocol().push_exclusive(Arc::clone(&idle_ctrl));
   let Lease::Exclusive { connection, home } = pool
@@ -1608,12 +1606,7 @@ async fn offers() {
     panic!("expected exclusive");
   };
   home.park(connection, None);
-  let blocked_offer = MockSharedCtrl::new(Arc::clone(&counts), Version::H3, 4);
-  pool.offer(
-    &origin_b,
-    Established::Shared(MockShared::new(Arc::clone(&blocked_offer))),
-  );
-  assert!(blocked_offer.is_closed());
+  assert!(pool.try_reserve().is_none());
   assert!(!idle_ctrl.is_closed());
 
   // Retired slot is looked up again: close the idle connection on origin_b (retiring its slot),
@@ -1623,10 +1616,8 @@ async fn offers() {
   assert!(idle_ctrl.is_closed());
   let after_retire = MockSharedCtrl::new(Arc::clone(&counts), Version::H2, 4);
   let after_retire_id = after_retire.id;
-  pool.offer(
-    &origin_b,
-    Established::Shared(MockShared::new(Arc::clone(&after_retire))),
-  );
+  let res = pool.try_reserve().expect("permit free after idle spoiled");
+  pool.offer(&origin_b, MockShared::new(Arc::clone(&after_retire)), res);
   let Lease::Shared { connection, .. } = pool.checkout(&origin_b, Want::new()).await.unwrap()
   else {
     panic!("expected offered connection on fresh slot");
@@ -1646,10 +1637,8 @@ async fn offers() {
     pool_r.inner.try_retire(&slot_old);
     let offered = MockSharedCtrl::new(Arc::clone(&counts_r), Version::H3, 4);
     let offered_id = offered.id;
-    pool_r.offer(
-      &origin_c,
-      Established::Shared(MockShared::new(Arc::clone(&offered))),
-    );
+    let permit = pool_r.try_acquire_permit().expect("permit free");
+    pool_r.offer_with_permit(&origin_c, MockShared::new(Arc::clone(&offered)), permit);
     let Lease::Shared { connection, .. } = pool_r.checkout(&origin_c, Want::new()).await.unwrap()
     else {
       panic!("expected offered shared connection");

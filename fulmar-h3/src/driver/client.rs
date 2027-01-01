@@ -105,8 +105,7 @@ fn prepare_extended_connect(
       return Err(refuse(restored));
     }
     other => {
-      let restored =
-        Request::from_parts(orig_head, Body::from_source(other.into_source()), options);
+      let restored = Request::from_parts(orig_head, Body::from(other), options);
       return Err(refuse(restored));
     }
   }
@@ -496,6 +495,11 @@ impl<S: Sharing> Handle<S> {
     let _ = self.hub.inbox.push(Command::Shutdown, None);
   }
 
+  pub(crate) fn retire(&self) {
+    self.hub.open.set(false);
+    let _ = self.hub.inbox.push(Command::Retire, None);
+  }
+
   #[cfg(feature = "__interop")]
   pub(crate) fn force_key_update(&self) {
     let _ = self.hub.inbox.push(Command::ForceKeyUpdate, None);
@@ -710,13 +714,9 @@ where
                 } = *open;
                 let req_body = match (body, pending_pump) {
                   (OpenBody::Known { data, trailers }, _) => known_body(data, trailers),
-                  (OpenBody::Channel(rx), _) => {
-                    Body::from_source(BodyParts::Channel(rx).into_source())
-                  }
+                  (OpenBody::Channel(rx), _) => Body::from(BodyParts::Channel(rx)),
                   (OpenBody::Pumped(_), Some((_sender, source))) => Body::from_source(source),
-                  (OpenBody::Pumped(rx), None) => {
-                    Body::from_source(BodyParts::Channel(rx).into_source())
-                  }
+                  (OpenBody::Pumped(rx), None) => Body::from(BodyParts::Channel(rx)),
                   (OpenBody::Tunnel { .. }, _) => Body::empty(),
                 };
                 Some(Box::new(Request::from_parts(head, req_body, options)))
@@ -1119,6 +1119,13 @@ impl ClientConnection {
   /// Requests graceful connection shutdown.
   pub fn shutdown(&self) {
     self.inner.shutdown();
+  }
+
+  /// Takes no new request from now on: [`Shared::is_open`](fulmar_proto::pool::Shared::is_open)
+  /// is `false` when this returns. What the connection has is done, however long that takes, and
+  /// then it ends, as if its last handle had been dropped.
+  pub fn retire(&self) {
+    self.inner.retire();
   }
 
   /// Initiates at most one QUIC 1-RTT key update on this connection once established and

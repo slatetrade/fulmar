@@ -4496,3 +4496,132 @@ async fn client_stats_publishes_answers_dropped() {
   })
   .await;
 }
+
+#[::tokio::test(start_paused = true)]
+async fn dial_at_uses_alternative_port_and_origin_tls_name() {
+  struct RecordingResolver {
+    ip: IpAddr,
+    seen: Arc<Mutex<Vec<(String, u16)>>>,
+  }
+
+  impl Resolve for RecordingResolver {
+    fn resolve(
+      &self,
+      host: &str,
+      port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
+      self.seen.lock().unwrap().push((host.to_owned(), port));
+      Box::pin(std::future::ready(Ok(vec![SocketAddr::new(self.ip, port)])))
+    }
+  }
+
+  bounded(async {
+    // Issue a CA and two leaf certificates: one for `localhost` + `192.0.2.1`, one for `wrong.test`.
+    let provider = fast_provider();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(issuer.der().clone()).unwrap();
+
+    let make_leaf = |names: &[&str]| {
+      let params =
+        CertificateParams::new(names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap();
+      let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+      let cert: CertificateDer<'static> = params.signed_by(&key, &issuer).unwrap().into();
+      let mut cfg = RustlsServerConfig::builder(Arc::clone(&provider))
+        .with_no_client_auth()
+        .with_single_cert(
+          Arc::new(Identity::from_cert_chain(vec![cert]).unwrap()),
+          PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+      cfg.alpn_protocols = vec![ApplicationProtocol::Http3];
+      Arc::new(cfg)
+    };
+
+    let good_tls = make_leaf(&[SERVER_NAME, "192.0.2.1"]);
+    let wrong_tls = make_leaf(&["wrong.test"]);
+
+    let mut cli_tls = RustlsClientConfig::builder(Arc::clone(&provider))
+      .with_root_certificates(roots)
+      .with_no_client_auth()
+      .unwrap();
+    cli_tls.alpn_protocols = vec![ApplicationProtocol::Http3];
+    let cli_tls = Arc::new(cli_tls);
+
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(9_301, start);
+    let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+
+    let good_addr = sim_addr(1, 8_443);
+    let wrong_addr = sim_addr(1, 8_444);
+    let good_cfg = ServerConfig::new(
+      ServerOptions::new(good_tls).with_timeouts(Timeouts::server().with_idle(None)),
+    )
+    .unwrap();
+    let wrong_cfg = ServerConfig::new(
+      ServerOptions::new(wrong_tls).with_timeouts(Timeouts::server().with_idle(None)),
+    )
+    .unwrap();
+    let (_, _, good_stop, good_task) =
+      spawn_path_echo_server(Arc::clone(&world), good_addr, good_cfg);
+    let (_, _, wrong_stop, wrong_task) =
+      spawn_path_echo_server(Arc::clone(&world), wrong_addr, wrong_cfg);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let resolver = Arc::new(RecordingResolver {
+      ip: good_addr.ip(),
+      seen: Arc::clone(&seen),
+    });
+    let socks = SimSocketPool::new(Arc::clone(&world), 51_000);
+    let dial = DialOptions::new()
+      .with_tls(TlsClient::from_config(cli_tls))
+      .with_resolver(resolver);
+    let h3 = H3::<SimUdp>::new(dial, ClientOptions::default())
+      .unwrap()
+      .with_socket_factory(socks.make_factory());
+
+    // 1. Hostname origin dials the alternative port via resolver while verifying origin's TLS name.
+    let host_origin = Origin::parse("https://localhost:443").unwrap();
+    let conn = h3.dial_at(&host_origin, 8_443).await.unwrap();
+    let resp = conn
+      .send_request(Request::get("https://localhost/alt-host").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"/alt-host");
+    assert_eq!(*seen.lock().unwrap(), vec![("localhost".to_owned(), 8_443)]);
+    conn.shutdown();
+    drop(conn);
+
+    // 2. IP literal origin dials the alternative port directly (no resolver call).
+    let ip_origin = Origin::parse("https://192.0.2.1:443").unwrap();
+    let conn = h3.dial_at(&ip_origin, 8_443).await.unwrap();
+    let resp = conn
+      .send_request(Request::get("https://192.0.2.1/alt-ip").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"/alt-ip");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    conn.shutdown();
+    drop(conn);
+
+    // 3. Alternative port presenting a certificate for another host fails TLS verification.
+    let err = h3.dial_at(&host_origin, 8_444).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Tls);
+
+    // 4. Port 0 is rejected immediately without resolving.
+    let err = h3.dial_at(&host_origin, 0).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+
+    good_stop.store(true, Ordering::Release);
+    wrong_stop.store(true, Ordering::Release);
+    pump_stop.store(true, Ordering::Release);
+    good_task.abort();
+    wrong_task.abort();
+    pump_task.abort();
+  })
+  .await;
+}

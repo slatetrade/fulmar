@@ -15,6 +15,7 @@ struct Case {
   code: Option<u64>,
   version: Version,
   reused: bool,
+  lost: bool,
   is_idempotent: bool,
   retries: bool,
   lane: Lane,
@@ -30,6 +31,23 @@ fn expected_retry(c: Case) -> Option<Want> {
   }
 
   let base = Want::new().with_lane(c.lane);
+
+  // Lost HTTP/3 connection: fresh retry at a lower version.
+  if c.lost && matches!(c.kind, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Reset) {
+    let lower = match c.version {
+      Version::H3 => Some(Version::H2),
+      Version::H2 => Some(Version::Http11),
+      Version::Http11 | Version::Http10 => None,
+      _ => None,
+    };
+    let may =
+      c.class == RetryClass::Unprocessed || (c.class == RetryClass::IdleClosed && c.is_idempotent);
+    return if may {
+      lower.map(|l| base.with_fresh(true).with_at_most(l))
+    } else {
+      None
+    };
+  }
 
   // Row 3: peer stream refusal or GOAWAY left the request unprocessed.
   if matches!(c.kind, ErrorKind::Closed | ErrorKind::Reset)
@@ -125,51 +143,55 @@ fn the_retry_table() {
         }
         for &version in &versions {
           for reused in [false, true] {
-            for is_idempotent in [false, true] {
-              for retries in [false, true] {
-                for &lane in &lanes {
-                  let req = Request::post("http://h/")
-                    .unwrap()
-                    .with_idempotent(is_idempotent)
-                    .with_retry(retries)
-                    .with_lane(lane);
-                  let opts = req.options();
-                  for came_back in [false, true] {
-                    for attempt in [0u32, 1, 2] {
-                      for time_left in [false, true] {
-                        let expected = expected_retry(Case {
-                          kind,
-                          class,
-                          code,
-                          version,
-                          reused,
-                          is_idempotent,
-                          retries,
-                          lane,
-                          came_back,
-                          attempt,
-                          time_left,
-                        });
-                        let got = again(Attempt {
-                          error: &err,
-                          version,
-                          versions: &[Version::H3, Version::H2, Version::Http11],
-                          reused,
-                          options: opts,
-                          came_back,
-                          attempt,
-                          time_left,
-                        });
-                        assert_eq!(
-                          got, expected,
-                          "mismatch for kind={kind:?} class={class:?} code={code:?} \
-                           version={version:?} reused={reused} idempotent={is_idempotent} \
-                           retries={retries} lane={lane:?} came_back={came_back} \
-                           attempt={attempt} time_left={time_left}"
-                        );
-                        checked += 1;
-                        if got.is_some() {
-                          positive += 1;
+            for lost in [false, true] {
+              for is_idempotent in [false, true] {
+                for retries in [false, true] {
+                  for &lane in &lanes {
+                    let req = Request::post("http://h/")
+                      .unwrap()
+                      .with_idempotent(is_idempotent)
+                      .with_retry(retries)
+                      .with_lane(lane);
+                    let opts = req.options();
+                    for came_back in [false, true] {
+                      for attempt in [0u32, 1, 2] {
+                        for time_left in [false, true] {
+                          let expected = expected_retry(Case {
+                            kind,
+                            class,
+                            code,
+                            version,
+                            reused,
+                            lost,
+                            is_idempotent,
+                            retries,
+                            lane,
+                            came_back,
+                            attempt,
+                            time_left,
+                          });
+                          let got = again(Attempt {
+                            error: &err,
+                            version,
+                            versions: &[Version::H3, Version::H2, Version::Http11],
+                            reused,
+                            lost,
+                            options: opts,
+                            came_back,
+                            attempt,
+                            time_left,
+                          });
+                          assert_eq!(
+                            got, expected,
+                            "mismatch for kind={kind:?} class={class:?} code={code:?} \
+                             version={version:?} reused={reused} lost={lost} idempotent={is_idempotent} \
+                             retries={retries} lane={lane:?} came_back={came_back} \
+                             attempt={attempt} time_left={time_left}"
+                          );
+                          checked += 1;
+                          if got.is_some() {
+                            positive += 1;
+                          }
                         }
                       }
                     }
@@ -201,6 +223,7 @@ fn other_version_respects_configured_versions() {
       version: Version::H2,
       versions: &[Version::H2],
       reused: true,
+      lost: false,
       options: opts,
       came_back: true,
       attempt: 0,
@@ -214,6 +237,7 @@ fn other_version_respects_configured_versions() {
       version: Version::H2,
       versions: &[Version::H2],
       reused: true,
+      lost: false,
       options: opts,
       came_back: true,
       attempt: 0,
@@ -233,6 +257,7 @@ fn other_version_respects_configured_versions() {
         version: Version::H2,
         versions: list,
         reused: false,
+        lost: false,
         options: opts,
         came_back: true,
         attempt: 0,
@@ -249,6 +274,7 @@ fn other_version_respects_configured_versions() {
       version: Version::H3,
       versions: &[Version::H3, Version::Http11],
       reused: false,
+      lost: false,
       options: opts,
       came_back: true,
       attempt: 0,

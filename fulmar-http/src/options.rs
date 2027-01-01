@@ -92,6 +92,8 @@ pub struct ClientOptions {
   #[cfg(feature = "h2")]
   h2: fulmar_h2::Options,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  http3: bool,
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   http3_at: Vec<Origin>,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   h3: fulmar_h3::ClientOptions,
@@ -116,6 +118,8 @@ impl ClientOptions {
       h2_prior_knowledge: false,
       #[cfg(feature = "h2")]
       h2: fulmar_h2::Options::client(),
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      http3: false,
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       http3_at: Vec::new(),
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
@@ -189,6 +193,16 @@ impl ClientOptions {
   #[cfg_attr(docsrs, doc(cfg(feature = "h2")))]
   pub const fn h2(&self) -> &fulmar_h2::Options {
     &self.h2
+  }
+
+  /// Whether HTTP/3 is discovered where a server offers it in `Alt-Svc` (default: `false`).
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  pub const fn http3(&self) -> bool {
+    self.http3
   }
 
   /// The origins that this client tries over HTTP/3 (default: none).
@@ -343,6 +357,19 @@ impl ClientOptions {
     self
   }
 
+  /// HTTP/3 where a server offers it in `Alt-Svc`. Off by default. It stands beside
+  /// [`with_versions`](Self::with_versions), which says what is spoken over TCP.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[cfg_attr(
+    docsrs,
+    doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
+  )]
+  #[must_use]
+  pub fn with_http3(mut self, yes: bool) -> Self {
+    self.http3 = yes;
+    self
+  }
+
   /// Origins that speak HTTP/3, on the UDP port of the same number. Nobody has to wait for a first
   /// answer over TCP there.
   ///
@@ -373,8 +400,8 @@ impl ClientOptions {
   /// What only HTTP/3 has: windows, keep-alive, the local address.
   ///
   /// The limits on messages, the timeouts and `max_queued` are those of this client. TLS too, unless
-  /// `options` has one. `options` is checked only if [`with_http3_at`](Self::with_http3_at) names an
-  /// origin.
+  /// `options` has one. `options` is checked only if [`with_http3`](Self::with_http3) is on or
+  /// [`with_http3_at`](Self::with_http3_at) names an origin.
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   #[cfg_attr(
     docsrs,
@@ -480,6 +507,8 @@ impl ClientOptions {
       #[cfg(feature = "h2")]
       h2_prior_knowledge: self.h2_prior_knowledge,
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      http3: self.http3,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       http3_at: self.http3_at,
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       h3,
@@ -510,7 +539,8 @@ impl fmt::Debug for ClientOptions {
       .field("h2_prior_knowledge", &self.h2_prior_knowledge)
       .field("h2", &self.h2);
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-    s.field("http3_at", &self.http3_at.len())
+    s.field("http3", &self.http3)
+      .field("http3_at", &self.http3_at.len())
       .field("h3", &self.h3);
     s.finish()
   }
@@ -527,6 +557,8 @@ pub(crate) struct SplitClientOptions {
   pub(crate) h2: fulmar_h2::Options,
   #[cfg(feature = "h2")]
   pub(crate) h2_prior_knowledge: bool,
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  pub(crate) http3: bool,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   pub(crate) http3_at: Vec<Origin>,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]

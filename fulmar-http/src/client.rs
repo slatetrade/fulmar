@@ -7,7 +7,7 @@ use crate::{
   prepare::{self, PreparedRequest},
   redirect::{self, RedirectDecision},
   retry,
-  wire::Wire,
+  wire::{Beside, Ended, Wire},
 };
 use fulmar_net::{ClientPool, LazyTimer, Lease, Parking};
 #[cfg(feature = "decompress")]
@@ -87,12 +87,10 @@ impl<P: Wire> Client<P> {
     self.config.redirects
   }
 
-  /// Tells the protocol if a server does not serve a request over HTTP/3. It is called before the
-  /// request goes anywhere else, and before its caller hears of it.
-  fn note_other_version(&self, to: &Origin, over: Version, error: &Error) {
-    if over == Version::H3 && error.kind() == ErrorKind::OtherVersion {
-      self.pool.protocol().other_version(to);
-    }
+  /// Notifies the protocol that the operating system reported a network change.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  pub(crate) fn network_changed(&self) {
+    self.pool.protocol().network_changed();
   }
 
   /// Validates, prepares, executes, retries once per hop when safe, follows configured redirects,
@@ -125,20 +123,14 @@ impl<P: Wire> Client<P> {
     #[cfg(feature = "decompress")]
     let method_kind = PlanMethod::from_method(request.head().method());
     let lane = request.options().lane();
-
-    // Keep a copy for a single 417 retry when the request expects 100-continue with a known body
-    // and automatic retries are enabled.
-    let expect_backup = if request.options().expects_continue() && request.options().retries() {
-      request.try_clone().map(Box::new)
-    } else {
-      None
-    };
+    let speaks = self.pool.protocol().speaks(request.head());
 
     // Check out a connection bounded by `total`.
     let lease = match checkout_with_total(
       &self.pool,
       &prepared.origin,
       Want::new().with_lane(lane),
+      speaks,
       total,
     )
     .await
@@ -155,17 +147,34 @@ impl<P: Wire> Client<P> {
 
     // Record the lease's version and reuse flag before handing ownership to the exchange.
     let (version, reused) = lease_meta(&lease);
+    let beside = self
+      .pool
+      .protocol()
+      .begin(&prepared.origin, &lease, true, speaks);
+    let backup = take_response_backup(&request, beside.as_ref());
     let outcome = P::exchange(lease, request, total).await;
+    let ended = self
+      .pool
+      .protocol()
+      .end(&prepared.origin, beside, &outcome, speaks);
 
-    let (retry_req, retry_want, first_class) = match outcome {
+    let (retry_req, retry_want, first_class, held_response) = match outcome {
       Ok(response) => {
-        if let Some(retry_req) = maybe_retry_417::<P>(&response, total, expect_backup) {
-          drop(response);
-          (
-            retry_req,
-            Want::new().with_lane(lane),
-            RetryClass::Unprocessed,
-          )
+        if let Some((retry_req, retry_want, first_class)) = maybe_retry_response::<P>(
+          &response,
+          ended,
+          version,
+          self.config.versions.as_slice(),
+          total,
+          backup,
+        ) {
+          let held = if version == Version::Http11 {
+            drop(response);
+            None
+          } else {
+            Some(response)
+          };
+          (retry_req, retry_want, first_class, held)
         } else {
           #[cfg(feature = "decompress")]
           let response = if prepared.asked_decompress {
@@ -185,16 +194,16 @@ impl<P: Wire> Client<P> {
         }
       }
       Err(send_err) => {
-        self.note_other_version(&prepared.origin, version, send_err.error());
         let first_class = send_err.error().retry_class();
         match decide_retry::<P>(
           send_err,
           version,
           self.config.versions.as_slice(),
           reused,
+          ended == Ended::Lost,
           total,
         ) {
-          Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class),
+          Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class, None),
           Err(send_err) => {
             let (err, returned) = send_err.into_parts();
             return Err(finish_send_err(err, returned, prepared.asked_decompress));
@@ -204,15 +213,17 @@ impl<P: Wire> Client<P> {
     };
 
     self
-      .send_retry(
+      .send_retry(RetryAttempt {
         prepared,
         #[cfg(feature = "decompress")]
         method_kind,
+        speaks,
         total,
-        retry_want,
-        retry_req,
+        want: retry_want,
+        request: retry_req,
         first_class,
-      )
+        held_response,
+      })
       .await
   }
 
@@ -238,25 +249,24 @@ impl<P: Wire> Client<P> {
         #[cfg(feature = "decompress")]
         let method_kind = PlanMethod::from_method(request.head().method());
         let lane = request.options().lane();
+        let speaks = self.pool.protocol().speaks(request.head());
 
         let mut redirect_backup = Box::new(redirect::snapshot_async(&request, &origin));
 
-        // Keep a copy for a single 417 retry when the request expects 100-continue with a known
-        // body and automatic retries are enabled.
-        let mut expect_backup =
-          if request.options().expects_continue() && request.options().retries() {
-            request.try_clone().map(Box::new)
-          } else {
-            None
-          };
-
         let mut want = Want::new().with_lane(lane);
         let mut attempt: u32 = 0;
+        let mut held_response: Option<Response> = None;
 
         let response = loop {
-          let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
-            Ok(lease) => lease,
+          let lease = match checkout_with_total(&self.pool, &origin, want, speaks, total).await {
+            Ok(lease) => {
+              drop(held_response.take());
+              lease
+            }
             Err(err) => {
+              if let Some(prev) = held_response.take() {
+                break prev;
+              }
               let err = err.with_worse_class(worst_class);
               let returned = (followed == 0).then(|| Box::new(request));
               return Err(finish_send_err(err, returned, asked_decompress));
@@ -264,23 +274,46 @@ impl<P: Wire> Client<P> {
           };
 
           let (version, reused) = lease_meta(&lease);
-          match P::exchange(lease, request, total).await {
+          let beside = self
+            .pool
+            .protocol()
+            .begin(&origin, &lease, attempt == 0, speaks);
+          let backup = if attempt == 0 {
+            take_response_backup(&request, beside.as_ref())
+          } else {
+            None
+          };
+          let outcome = P::exchange(lease, request, total).await;
+          let ended = self.pool.protocol().end(&origin, beside, &outcome, speaks);
+          match outcome {
             Ok(response) => {
               if attempt == 0
-                && let Some(retry_req) =
-                  maybe_retry_417::<P>(&response, total, expect_backup.take())
+                && let Some((retry_req, retry_want, class)) = maybe_retry_response::<P>(
+                  &response,
+                  ended,
+                  version,
+                  self.config.versions.as_slice(),
+                  total,
+                  backup,
+                )
               {
-                drop(response);
+                // Keep the first answer until the retry obtains a connection; drop an exclusive
+                // HTTP/1.1 response first so it does not pin the only connection permit itself.
+                if version == Version::Http11 {
+                  drop(response);
+                } else {
+                  held_response = Some(response);
+                }
+                worst_class = worse_class(worst_class, class);
                 request = *retry_req;
                 redirect_backup.options = request.options().clone();
-                want = Want::new().with_lane(lane);
+                want = retry_want;
                 attempt = 1;
                 continue;
               }
               break response;
             }
             Err(send_err) => {
-              self.note_other_version(&origin, version, send_err.error());
               let send_err = if attempt == 0 {
                 let err_class = send_err.error().retry_class();
                 match decide_retry::<P>(
@@ -288,6 +321,7 @@ impl<P: Wire> Client<P> {
                   version,
                   self.config.versions.as_slice(),
                   reused,
+                  ended == Ended::Lost,
                   total,
                 ) {
                   Ok((retry_req, retry_want)) => {
@@ -356,37 +390,57 @@ impl<P: Wire> Client<P> {
   #[inline(never)]
   fn send_retry<'a>(
     &'a self,
-    prepared: PreparedRequest,
-    #[cfg(feature = "decompress")] method_kind: PlanMethod,
-    total: Option<Instant>,
-    want: Want,
-    request: Box<Request>,
-    first_class: RetryClass,
+    attempt: RetryAttempt,
   ) -> Pin<Box<dyn Future<Output = Result<Response, SendError>> + Send + 'a>> {
     Box::pin(async move {
-      let lease = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
-        Ok(lease) => lease,
-        Err(err) => {
-          return Err(finish_send_err(
-            err.with_worse_class(first_class),
-            Some(request),
-            prepared.asked_decompress,
-          ));
-        }
-      };
-      let (version, _) = lease_meta(&lease);
-      let response = match P::exchange(lease, *request, total).await {
-        Ok(response) => response,
-        Err(send_err) => {
-          self.note_other_version(&prepared.origin, version, send_err.error());
-          let (err, returned) = send_err.into_parts();
-          return Err(finish_send_err(
-            err.with_worse_class(first_class),
-            returned,
-            prepared.asked_decompress,
-          ));
-        }
-      };
+      let RetryAttempt {
+        prepared,
+        #[cfg(feature = "decompress")]
+        method_kind,
+        speaks,
+        total,
+        want,
+        request,
+        first_class,
+        mut held_response,
+      } = attempt;
+      let response =
+        match checkout_with_total(&self.pool, &prepared.origin, want, speaks, total).await {
+          Ok(lease) => {
+            drop(held_response.take());
+            let beside = self
+              .pool
+              .protocol()
+              .begin(&prepared.origin, &lease, false, speaks);
+            let outcome = P::exchange(lease, *request, total).await;
+            let _ = self
+              .pool
+              .protocol()
+              .end(&prepared.origin, beside, &outcome, speaks);
+            match outcome {
+              Ok(response) => response,
+              Err(send_err) => {
+                let (err, returned) = send_err.into_parts();
+                return Err(finish_send_err(
+                  err.with_worse_class(first_class),
+                  returned,
+                  prepared.asked_decompress,
+                ));
+              }
+            }
+          }
+          Err(err) => {
+            if let Some(prev) = held_response.take() {
+              prev
+            } else {
+              return Err(finish_send_err(
+                err.with_worse_class(first_class),
+                Some(request),
+                prepared.asked_decompress,
+              ));
+            }
+          }
+        };
       #[cfg(feature = "decompress")]
       let response = if prepared.asked_decompress {
         decode::maybe_decode(
@@ -406,6 +460,19 @@ impl<P: Wire> Client<P> {
   }
 }
 
+/// Bundled arguments for [`Client::send_retry`].
+struct RetryAttempt {
+  prepared: PreparedRequest,
+  #[cfg(feature = "decompress")]
+  method_kind: PlanMethod,
+  speaks: bool,
+  total: Option<Instant>,
+  want: Want,
+  request: Box<Request>,
+  first_class: RetryClass,
+  held_response: Option<Response>,
+}
+
 /// Cleans internal client state off a returned request before surfacing [`SendError`] to the
 /// caller: clears `after_refusal` and strips an auto-inserted `accept-encoding` header so
 /// resubmitting the returned request still performs automatic decompression.
@@ -423,21 +490,51 @@ fn finish_send_err(
   SendError::new(err, returned)
 }
 
-/// Returns the stripped retry request for a first-attempt `417 Expectation Failed` when a copy was
-/// saved (meaning the request expected `100-continue` with retries enabled) and time remains.
-fn maybe_retry_417<P: Wire>(
-  response: &Response,
-  total: Option<Instant>,
-  expect_backup: Option<Box<Request>>,
-) -> Option<Box<Request>> {
-  if response.status() == StatusCode::EXPECTATION_FAILED
-    && total.is_none_or(|deadline| LazyTimer::<P::Runtime>::now() < deadline)
-    && let Some(copy) = expect_backup
-  {
-    Some(Box::new((*copy).with_expect_continue(false)))
-  } else {
-    None
+/// Clones `request` when the first attempt qualifies for a `417 Expectation Failed` retry or an
+/// A1 `421 Misdirected Request` retry over an unanswered HTTP/3 alternative.
+fn take_response_backup(
+  request: &Request,
+  beside: Option<&Beside>,
+) -> Option<(Box<Request>, bool, bool)> {
+  if !request.options().retries() {
+    return None;
   }
+  let expect_417 = request.options().expects_continue();
+  let alt_421 = beside.is_some_and(Beside::may_retry_421) && request.options().is_idempotent();
+  (expect_417 || alt_421).then(|| {
+    request
+      .try_clone()
+      .map(|r| (Box::new(r), expect_417, alt_421))
+  })?
+}
+
+/// Returns the retry request, pool [`Want`], and first-attempt [`RetryClass`] for a first-attempt
+/// `417 Expectation Failed` or A1 alternative-`421 Misdirected Request` when time remains.
+fn maybe_retry_response<P: Wire>(
+  response: &Response,
+  ended: Ended,
+  version: Version,
+  versions: &[Version],
+  total: Option<Instant>,
+  backup: Option<(Box<Request>, bool, bool)>,
+) -> Option<(Box<Request>, Want, RetryClass)> {
+  let (req, expect_417, alt_421) = backup?;
+  if total.is_some_and(|d| LazyTimer::<P::Runtime>::now() >= d) {
+    return None;
+  }
+  let want = Want::new().with_lane(req.options().lane());
+  if expect_417 && response.status() == StatusCode::EXPECTATION_FAILED {
+    return Some((
+      Box::new((*req).with_expect_continue(false)),
+      want,
+      RetryClass::Unprocessed,
+    ));
+  }
+  if alt_421 && ended == Ended::Misdirected {
+    let lower = retry::lower_version(version, versions)?;
+    return Some((req, want.with_at_most(lower), RetryClass::Unknown));
+  }
+  None
 }
 
 /// Returns the more cautious of two [`RetryClass`] values (`Unprocessed < IdleClosed < Unknown`).
@@ -455,6 +552,7 @@ fn decide_retry<P: Wire>(
   version: Version,
   versions: &[Version],
   reused: bool,
+  lost: bool,
   total: Option<Instant>,
 ) -> Result<(Box<Request>, Want), SendError> {
   let (err, mut returned) = send_err.into_parts();
@@ -468,6 +566,7 @@ fn decide_retry<P: Wire>(
     version,
     versions,
     reused,
+    lost,
     options,
     came_back: returned.is_some(),
     attempt: 0,
@@ -501,9 +600,10 @@ async fn checkout_with_total<P: Wire>(
   pool: &ClientPool<P::Runtime, P>,
   origin: &Origin,
   want: Want,
+  speaks: bool,
   total: Option<Instant>,
 ) -> Result<Lease<P>, Error> {
-  let at_most = want.at_most().min(pool.protocol().highest(origin));
+  let at_most = want.at_most().min(pool.protocol().highest(origin, speaks));
   let want = want.with_at_most(at_most);
   let mut checkout = pin!(pool.checkout(origin, want));
   let mut timer = LazyTimer::<P::Runtime>::new();

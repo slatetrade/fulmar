@@ -63,7 +63,7 @@ impl<S: Sharing> Open<S> {
   pub(crate) fn into_request(self) -> Option<Request> {
     let body = match self.body {
       OpenBody::Known { data, trailers } => known_body(data, trailers),
-      OpenBody::Channel(rx) => Body::from_source(BodyParts::Channel(rx).into_source()),
+      OpenBody::Channel(rx) => Body::from(BodyParts::Channel(rx)),
       OpenBody::Pumped(_) => return None,
       OpenBody::Tunnel {
         extended,
@@ -321,7 +321,7 @@ impl<S: Sharing> Port<S, ClientPort<S>> {
       PortBody::Known { data, trailers } => known_body(data, trailers),
       PortBody::Channel => {
         let rx = self.receiver?;
-        Body::from_source(BodyParts::Channel(rx).into_source())
+        Body::from(BodyParts::Channel(rx))
       }
       PortBody::Pumped => return None,
       PortBody::Tunnel {

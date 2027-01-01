@@ -53,7 +53,7 @@ pub(super) struct Permits {
 
 /// RAII token representing one slot against [`PoolLimits::max_connections`].
 pub(super) struct Permit {
-  permits: Arc<Permits>,
+  pub(super) permits: Arc<Permits>,
 }
 
 impl Permits {
