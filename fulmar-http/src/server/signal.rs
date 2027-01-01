@@ -813,7 +813,7 @@ mod tests {
     let mut wait_e = pin!(state.wait_ended());
     assert_eq!(wait_t.as_mut().poll(&mut cx_tasks), Poll::Pending);
     assert_eq!(wait_e.as_mut().poll(&mut cx_ended), Poll::Pending);
-    assert_eq!(state.begin_over(), 0);
+    assert_eq!(state.begin_over(), (0, 0));
     drop(task_only);
     assert_eq!(wait_t.as_mut().poll(&mut cx_tasks), Poll::Ready(()));
     assert_eq!(wait_e.as_mut().poll(&mut cx_ended), Poll::Ready(()));
@@ -839,7 +839,7 @@ mod tests {
       // `end_waker` that `wait_t` relies on.
     }
 
-    assert_eq!(state.begin_over(), 1);
+    assert_eq!(state.begin_over(), (1, 0));
     drop(task);
     assert!(
       w.count() >= 1,
@@ -974,5 +974,32 @@ mod tests {
       "dropping a claiming place_for must wake wait_for_slot"
     );
     assert_eq!(slot_fut.as_mut().poll(&mut cx_slot), Poll::Ready(true));
+  }
+
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  #[test]
+  fn begin_over_counts_tcp_and_h3_places_separately() {
+    let state = ServeState::new(4, None);
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    let tcp = state.try_acquire(ip).expect("tcp place");
+    let h3_gate = match state.h3_gate(true) {
+      fulmar_h3::Entry::Place(place) => place,
+      _ => panic!("expected h3_gate place"),
+    };
+    let h3_accept = state.try_acquire_h3(ip).expect("h3 accept place");
+
+    assert_eq!(state.active_count(), 3);
+    assert_eq!(state.begin_over(), (1, 2));
+
+    drop(h3_gate);
+    assert_eq!(state.begin_over(), (1, 1));
+
+    drop(tcp);
+    assert_eq!(state.begin_over(), (0, 1));
+
+    drop(h3_accept);
+    assert_eq!(state.begin_over(), (0, 0));
+    assert_eq!(state.active_count(), 0);
   }
 }

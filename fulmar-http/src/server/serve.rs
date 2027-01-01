@@ -1762,7 +1762,7 @@ mod tests {
       stopped_at,
       Some(Duration::from_secs(10)),
       ready(()),
-      ready(0),
+      ready(None),
     )
     .await;
     let waited = tokio::time::Instant::now().duration_since(t0);
@@ -1772,6 +1772,57 @@ mod tests {
       Duration::from_secs(1) + UNPOLLED_GRACE,
       "drain must cut 1s after a stop moment that lies 9s behind a 10s limit (plus unpolled grace)"
     );
+  }
+
+  #[cfg(all(
+    feature = "tokio",
+    feature = "h3",
+    any(feature = "tls-aws-lc-rs", feature = "tls-ring")
+  ))]
+  #[tokio::test(start_paused = true)]
+  async fn drain_zero_combines_tcp_places_with_h3_max_or_places_fallback() {
+    use core::future::pending;
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let now = LazyTimer::<<TokioNet as Net>::Runtime>::now();
+
+    // 1. `at_once` reports more HTTP/3 connections than `h3_places` (e.g. pre-gate connections).
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let _h3 = state.try_acquire_h3(ip).expect("h3");
+      let open =
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(()), ready(Some(3))).await;
+      assert_eq!(open, 4);
+    }
+
+    // 2. `h3_places` is larger than `at_once` (e.g. handler outlived its retired QUIC transport).
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let _h3_a = state.try_acquire_h3(ip).expect("h3 a");
+      let _h3_b = state.try_acquire_h3(ip).expect("h3 b");
+      let open =
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(()), ready(Some(0))).await;
+      assert_eq!(open, 3);
+    }
+
+    // 3. `at_once` does not complete within `UNPOLLED_GRACE` -> `h3_places` stands in for it.
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let _h3_a = state.try_acquire_h3(ip).expect("h3 a");
+      let _h3_b = state.try_acquire_h3(ip).expect("h3 b");
+      let open = drain::<TokioNet>(
+        &state,
+        now,
+        Some(Duration::ZERO),
+        ready(()),
+        pending::<Option<usize>>(),
+      )
+      .await;
+      assert_eq!(open, 3);
+    }
   }
 
   #[cfg(all(feature = "h2", feature = "tokio"))]
