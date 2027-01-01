@@ -1128,6 +1128,7 @@ fn loom_first_read() {
       ServerHubExtra {
         left: core::sync::atomic::AtomicUsize::new(0),
         max_interim: 4,
+        max_request_streams: 100,
         send_high_water: 64 * 1024,
         drain: None,
         shard: crate::engine::ShardId::new(0),
@@ -1617,6 +1618,7 @@ fn loom_the_last_shard_ends_the_queue() {
           ServerHubExtra {
             left: core::sync::atomic::AtomicUsize::new(0),
             max_interim: 4,
+            max_request_streams: 100,
             send_high_water: 64 * 1024,
             drain: None,
             shard: ShardId::new(id),

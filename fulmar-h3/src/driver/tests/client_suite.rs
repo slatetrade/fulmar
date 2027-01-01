@@ -4889,3 +4889,82 @@ async fn force_key_update_through_driver() {
   pair.server_task.abort();
   pair.pump_task.abort();
 }
+
+#[::tokio::test(start_paused = true)]
+async fn client_driver_ends_when_connection_is_over_while_body_handle_is_held() {
+  let pair = spawn_sim_pair(
+    2702,
+    Limits::client(),
+    Timeouts::client(),
+    Limits::server(),
+    Timeouts::server(),
+    false,
+    |eng, key, req, now| {
+      if req.head().path() == "/kill" {
+        eng.abort(now, key.conn, Code::INTERNAL_ERROR);
+        ServerAction::Hold { read_body: false }
+      } else {
+        ServerAction::HeadThenHold {
+          head: ResponseHead::new(StatusCode::OK),
+          length: BodyLength::Unknown,
+          initial: vec![Bytes::copy_from_slice(b"part")],
+          read_body: false,
+        }
+      }
+    },
+  )
+  .await;
+
+  let resp = bounded(
+    pair
+      .conn
+      .send_request(Request::get("https://localhost/hold").unwrap()),
+  )
+  .await
+  .expect("initial response head arrives");
+  assert_eq!(resp.status(), StatusCode::OK);
+  let mut body = resp.into_body();
+
+  // Read the first chunk so the driver pulls again and leaves the stream waiting (`waits == true`).
+  let first = bounded(body.data()).await.unwrap().unwrap();
+  assert_eq!(&first[..], b"part");
+
+  let body_task = ::tokio::spawn(async move {
+    let err = body
+      .data()
+      .await
+      .expect("body error after connection close");
+    assert!(
+      err.is_err(),
+      "expected error after abrupt close, got {err:?}"
+    );
+    // Return the live `Body` handle without dropping it so `release` is not sent yet.
+    body
+  });
+
+  // Give the reader task time to block on `body.data()` so `read_body` marks `waits = true`.
+  ::tokio::time::sleep(Duration::from_millis(50)).await;
+
+  // Trigger an abrupt server connection close while the body stream is waiting.
+  let _ = bounded(
+    pair
+      .conn
+      .send_request(Request::get("https://localhost/kill").unwrap()),
+  )
+  .await;
+
+  // Keep the `Body` handle alive while dropping the connection handle; the driver must still end.
+  let held_body = bounded(body_task).await.unwrap();
+  drop(pair.conn);
+  let drv_res = bounded(pair.driver_task).await.unwrap();
+  assert!(
+    drv_res.is_err(),
+    "driver must finish with connection error while body handle is still held"
+  );
+  drop(held_body);
+
+  pair.server_stop.store(true, Ordering::Release);
+  pair.pump_stop.store(true, Ordering::Release);
+  pair.server_task.abort();
+  pair.pump_task.abort();
+}

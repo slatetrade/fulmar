@@ -1298,7 +1298,8 @@ async fn a_drop_is_a_reset() {
     .unwrap() else {
       panic!("expected Switched");
     };
-    let stun = bounded(tun_rx.recv()).await.unwrap();
+    let mut stun = bounded(tun_rx.recv()).await.unwrap();
+    stun.write_all(b"half").await.unwrap();
     drop(stun);
     let mut buf = [0u8; 32];
     let err = bounded(ctun.read(&mut buf))
@@ -5132,6 +5133,521 @@ async fn server_half_closed_tunnel_counts_as_one_place() {
   drop(cli);
   bounded(cli_drv).await.unwrap().unwrap();
   assert_eq!(bounded(handle.shutdown(None)).await, 0);
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  env.stop_pump();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn server_tunnel_answers_stop_sending_while_rx_open() {
+  let (mut env, mut ep, srv_drv) =
+    SimTunnelHarness::start(13_301, Plan::new().with_delay(ONE_WAY..ONE_WAY), |c| {
+      ServerOptions::new(c.server.clone()).with_extended_connect(true)
+    });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(srv_drv);
+
+  let (server_read_eof_tx, server_read_eof_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let (server_write_err_tx, server_write_err_rx) =
+    ::tokio::sync::oneshot::channel::<io::ErrorKind>();
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.expect("accept");
+    let ex = conn.next_request().await.unwrap().expect("connect request");
+    let (_req, responder) = ex.into_parts();
+    let mut tun = responder
+      .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+      .await
+      .expect("upgrade");
+
+    // Wait for the client's FIN while keeping the tunnel alive.
+    let mut buf = [0u8; 32];
+    let n = tun.read(&mut buf).await.expect("read peer FIN");
+    assert_eq!(n, 0);
+    let _ = server_read_eof_tx.send(());
+
+    // After STOP_SENDING, writing to the server side fails with ConnectionReset.
+    let err = tun
+      .write_all(b"late")
+      .await
+      .expect_err("write must fail after peer STOP_SENDING");
+    let _ = server_write_err_tx.send(err.kind());
+    drop(tun);
+    while conn.next_request().await.unwrap().is_some() {}
+  });
+
+  let c_addr = env.next_client_addr();
+  let mut bare = SimBarePeer::client(
+    env.world.clone(),
+    c_addr,
+    env.server_addr,
+    &env.certs,
+    Limits::client(),
+  );
+  bare
+    .pump_until(Duration::from_secs(5), |p| p.connected)
+    .await;
+  bare.peer.open_h3_critical(&[]);
+  bare.pump_for(Duration::from_millis(100)).await;
+
+  // Open an Extended CONNECT tunnel and keep the client send half OPEN (`rx == RxState::Body`).
+  let sid = bare.peer.open_bi().unwrap();
+  bare
+    .peer
+    .write(sid, &encode_extended_connect_headers(b"/stop-rx", b"echo"))
+    .unwrap();
+  bare
+    .pump_until(Duration::from_secs(5), |p| {
+      p.streams
+        .get(&sid)
+        .is_some_and(|st| decode_h3_stream(&st.recv).0)
+    })
+    .await;
+
+  // Client stops our sending side and waits for RESET_STREAM before ending its own sending half.
+  // Once `recv_stream.stop()` has been called, quinn-proto's `received_reset()` returns
+  // `ClosedStream`, so observe the incoming `RESET_STREAM` frame via connection frame counters.
+  let resets_before = bare
+    .peer
+    .conn
+    .as_ref()
+    .expect("peer conn")
+    .stats()
+    .frame_rx
+    .reset_stream;
+  bare.peer.stop(sid, Code::REQUEST_CANCELLED.get());
+  bare
+    .pump_until(Duration::from_secs(5), |p| {
+      p.conn
+        .as_ref()
+        .is_some_and(|c| c.stats().frame_rx.reset_stream > resets_before)
+    })
+    .await;
+  assert!(
+    bare
+      .peer
+      .conn
+      .as_ref()
+      .expect("peer conn")
+      .stats()
+      .frame_rx
+      .reset_stream
+      > resets_before,
+    "server must answer STOP_SENDING with RESET_STREAM while rx half is open"
+  );
+
+  // Now client ends its own half; server handler reads EOF and sees write reset.
+  bare.peer.finish(sid);
+  bare.pump_for(Duration::from_millis(200)).await;
+
+  bounded(server_read_eof_rx).await.unwrap();
+  assert_eq!(
+    bounded(server_write_err_rx).await.unwrap(),
+    io::ErrorKind::ConnectionReset
+  );
+
+  bare
+    .peer
+    .close_app(LazyTimer::<TokioRuntime>::now(), Code::NO_ERROR.get());
+  bare.pump_for(Duration::from_millis(200)).await;
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  env.stop_pump();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn client_driver_ends_with_kept_finished_tunnel_and_waits_for_unread_body() {
+  // Part A: tunnel ends cleanly on both sides, caller keeps one half of the split tunnel in scope,
+  // calls `shutdown()`, and awaits the client driver -> driver must finish cleanly.
+  {
+    let (mut env, mut ep, srv_drv) =
+      SimTunnelHarness::start(13_302, Plan::new().with_delay(ONE_WAY..ONE_WAY), |c| {
+        ServerOptions::new(c.server.clone()).with_extended_connect(true)
+      });
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(srv_drv);
+    let srv_task = ::tokio::spawn(async move {
+      let mut conn = ep.accept().await.expect("accept");
+      let ex = conn.next_request().await.unwrap().expect("connect");
+      let (_req, responder) = ex.into_parts();
+      let mut tun = responder
+        .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+        .await
+        .expect("upgrade");
+      let mut buf = Vec::new();
+      tun.read_to_end(&mut buf).await.unwrap();
+      tun.write_all(&buf).await.unwrap();
+      tun.close().await.unwrap();
+      drop(tun);
+      while conn.next_request().await.unwrap().is_some() {}
+    });
+
+    let (cli, cli_drv) = env
+      .connect_client(Limits::client(), Timeouts::client())
+      .await;
+    let Switch::Switched(_, ctun) = bounded(
+      cli.open_tunnel(
+        Request::get("https://localhost/kept")
+          .unwrap()
+          .with_upgrade("echo")
+          .unwrap(),
+      ),
+    )
+    .await
+    .unwrap() else {
+      panic!("expected Switched");
+    };
+    let (mut rx, mut tx) = ctun.split();
+    tx.write_all(b"ping").await.unwrap();
+    tx.close().await.unwrap();
+    let mut got = Vec::new();
+    bounded(rx.read_to_end(&mut got)).await.unwrap();
+    assert_eq!(got, b"ping");
+
+    // Keep the split tunnel halves alive while shutting down and awaiting the client driver.
+    cli.shutdown();
+    drop(cli);
+    let drv_res = ::tokio::time::timeout(Duration::from_secs(5), cli_drv)
+      .await
+      .expect("client driver hung while application kept a finished tunnel")
+      .unwrap();
+    assert!(
+      drv_res.is_ok(),
+      "expected clean client driver close: {drv_res:?}"
+    );
+
+    drop((rx, tx));
+    assert_eq!(
+      bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+      0
+    );
+    bounded(srv_task).await.unwrap();
+    bounded(drv_task).await.unwrap();
+    env.stop_pump();
+  }
+
+  // Part B: unread body bytes keep the client driver alive across connection close until either
+  // read completely or dropped.
+  let payload = pattern(0x55, 64 * 1024);
+  for (idx, read_rest) in [true, false].into_iter().enumerate() {
+    let body_for_srv = payload.clone();
+    let (mut env, mut ep, srv_drv) = SimTunnelHarness::start(
+      13_310 + idx as u64,
+      Plan::new().with_delay(ONE_WAY..ONE_WAY),
+      |c| ServerOptions::new(c.server.clone()),
+    );
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(srv_drv);
+    let srv_task = ::tokio::spawn(async move {
+      let mut conn = ep.accept().await.expect("accept");
+      let ex = conn.next_request().await.unwrap().expect("GET /big");
+      let (_req, responder) = ex.into_parts();
+      responder
+        .respond(Response::new(StatusCode::OK).with_body(body_for_srv))
+        .await
+        .unwrap();
+      conn.shutdown();
+      while conn.next_request().await.unwrap().is_some() {}
+    });
+
+    let (cli, cli_drv) = env
+      .connect_client(Limits::client().with_body_buffer(1024), Timeouts::client())
+      .await;
+    let resp = bounded(cli.send_request(Request::get("https://localhost/big").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Let the server finish sending and close its connection while the client leaves the body
+    // unread.
+    cli.shutdown();
+    drop(cli);
+    ::tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+      !cli_drv.is_finished(),
+      "client driver must stay alive while unread body octets remain (read_rest={read_rest})"
+    );
+
+    if read_rest {
+      let got = bounded(resp.into_body().collect(128 * 1024)).await.unwrap();
+      assert_eq!(got, payload);
+    } else {
+      drop(resp);
+    }
+
+    let _ = ::tokio::time::timeout(Duration::from_secs(5), cli_drv)
+      .await
+      .expect("client driver must finish once unread body is read or dropped")
+      .unwrap();
+
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(5)))).await;
+    bounded(srv_task).await.unwrap();
+    bounded(drv_task).await.unwrap();
+    env.stop_pump();
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn client_shutdown_preserves_unread_tunnel_eof_with_full_body_buffer() {
+  let (mut env, mut ep, srv_drv) =
+    SimTunnelHarness::start(13_322, Plan::new().with_delay(ONE_WAY..ONE_WAY), |c| {
+      ServerOptions::new(c.server.clone()).with_extended_connect(true)
+    });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(srv_drv);
+
+  let (send_fin_tx, send_fin_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.expect("accept");
+    let ex = conn.next_request().await.unwrap().expect("connect");
+    let (_req, responder) = ex.into_parts();
+    let mut tun = responder
+      .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+      .await
+      .expect("upgrade");
+    tun.write_all(b"x").await.unwrap();
+    tun.flush().await.unwrap();
+    send_fin_rx.await.unwrap();
+    tun.close().await.unwrap();
+    drop(tun);
+    while conn.next_request().await.unwrap().is_some() {}
+  });
+
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client().with_body_buffer(1), Timeouts::client())
+    .await;
+  let Switch::Switched(_, ctun) = bounded(
+    cli.open_tunnel(
+      Request::get("https://localhost/one-byte-fin")
+        .unwrap()
+        .with_upgrade("raw")
+        .unwrap(),
+    ),
+  )
+  .await
+  .unwrap() else {
+    panic!("expected Switched");
+  };
+  let (mut rx, mut tx) = ctun.split();
+  tx.close().await.unwrap();
+
+  // Let the single byte arrive and fill the 1-octet inbound cell so the cell stops reading.
+  ::tokio::time::sleep(Duration::from_millis(500)).await;
+  // Send the server's FIN by itself while the client's cell is full and unread.
+  send_fin_tx.send(()).unwrap();
+  ::tokio::time::sleep(Duration::from_millis(500)).await;
+
+  // Clean client shutdown while both the single byte and the standalone FIN remain unread.
+  cli.shutdown();
+  drop(cli);
+  ::tokio::time::sleep(Duration::from_millis(500)).await;
+  assert!(
+    !cli_drv.is_finished(),
+    "client driver must stay alive while unread byte and standalone FIN remain"
+  );
+
+  let mut got = Vec::new();
+  bounded(rx.read_to_end(&mut got))
+    .await
+    .expect("unread byte and standalone FIN must end cleanly, not reset");
+  assert_eq!(got, b"x");
+
+  drop((rx, tx));
+  let _ = bounded(cli_drv).await.unwrap();
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  env.stop_pump();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn tunnel_drop_after_flush_delivers_bytes_and_eof_and_unflushed_resets() {
+  let (mut env, mut ep, srv_drv) =
+    SimTunnelHarness::start(13_320, Plan::new().with_delay(ONE_WAY..ONE_WAY), |c| {
+      ServerOptions::new(c.server.clone()).with_extended_connect(true)
+    });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(srv_drv);
+
+  let (flushed_tx, flushed_rx) = ::tokio::sync::oneshot::channel::<io::Result<Vec<u8>>>();
+  let (unflushed_tx, unflushed_rx) = ::tokio::sync::oneshot::channel::<io::Result<Vec<u8>>>();
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.expect("accept");
+    let mut flushed_tx = Some(flushed_tx);
+    let mut unflushed_tx = Some(unflushed_tx);
+    let mut tasks = Vec::new();
+    while let Ok(Some(ex)) = conn.next_request().await {
+      let (req, responder) = ex.into_parts();
+      let path = req.head().path().to_owned();
+      let mut tun = responder
+        .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+        .await
+        .expect("upgrade");
+      if path == "/flushed" {
+        let tx = flushed_tx.take().unwrap();
+        tasks.push(::tokio::spawn(async move {
+          let mut buf = Vec::new();
+          let res = tun.read_to_end(&mut buf).await.map(|_| buf);
+          let _ = tx.send(res);
+          let _ = tun.close().await;
+        }));
+      } else {
+        let tx = unflushed_tx.take().unwrap();
+        tasks.push(::tokio::spawn(async move {
+          let mut buf = Vec::new();
+          let res = tun.read_to_end(&mut buf).await.map(|_| buf);
+          let _ = tx.send(res);
+        }));
+      }
+    }
+    for task in tasks {
+      task.await.unwrap();
+    }
+  });
+
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+
+  // 1. Write, flush, and drop immediately before the driver runs: all octets and EOF arrive.
+  let Switch::Switched(_, mut tun1) = bounded(
+    cli.open_tunnel(
+      Request::get("https://localhost/flushed")
+        .unwrap()
+        .with_upgrade("raw")
+        .unwrap(),
+    ),
+  )
+  .await
+  .unwrap() else {
+    panic!("expected Switched");
+  };
+  tun1.write_all(b"flushed-over-h3").await.unwrap();
+  tun1.flush().await.unwrap();
+  drop(tun1);
+
+  let got1 = bounded(flushed_rx)
+    .await
+    .unwrap()
+    .expect("flushed tunnel drop must deliver clean EOF");
+  assert_eq!(got1, b"flushed-over-h3");
+
+  // 2. Write without flush, then drop: peer observes reset.
+  let Switch::Switched(_, mut tun2) = bounded(
+    cli.open_tunnel(
+      Request::get("https://localhost/unflushed")
+        .unwrap()
+        .with_upgrade("raw")
+        .unwrap(),
+    ),
+  )
+  .await
+  .unwrap() else {
+    panic!("expected Switched");
+  };
+  tun2.write_all(b"half-message").await.unwrap();
+  drop(tun2);
+
+  let err2 = bounded(unflushed_rx)
+    .await
+    .unwrap()
+    .expect_err("unflushed tunnel drop must reset");
+  assert_eq!(err2.kind(), io::ErrorKind::ConnectionReset);
+
+  cli.shutdown();
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  env.stop_pump();
+}
+
+#[cfg(feature = "websocket")]
+#[::tokio::test(start_paused = true)]
+async fn websocket_over_h3_sink_close_and_drop_delivers_1000() {
+  use fulmar_reactor::{AcceptOptions, ClientOptions, CloseCode, Message};
+  use futures_util::SinkExt;
+
+  let (mut env, mut ep, srv_drv) =
+    SimTunnelHarness::start(13_321, Plan::new().with_delay(ONE_WAY..ONE_WAY), |c| {
+      ServerOptions::new(c.server.clone()).with_extended_connect(true)
+    });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(srv_drv);
+
+  let (close_code_tx, close_code_rx) = ::tokio::sync::oneshot::channel::<Option<CloseCode>>();
+  let srv_task = ::tokio::spawn(async move {
+    let mut conn = ep.accept().await.expect("accept");
+    let ex = conn.next_request().await.unwrap().expect("ws connect");
+    let (_req, responder) = ex.into_parts();
+    let handler = ::tokio::spawn(async move {
+      let mut ws = responder
+        .into_websocket::<TokioRuntime>(AcceptOptions::new())
+        .await
+        .expect("server into_websocket");
+      let Some(Ok(Message::Text(text))) = ws.next().await else {
+        panic!("expected text frame");
+      };
+      assert_eq!(text, "hello");
+      ws.send_text("world").await.unwrap();
+      let mut saw_err = None;
+      while let Some(item) = ws.next().await {
+        if let Err(err) = item {
+          saw_err = Some(err);
+          break;
+        }
+      }
+      assert!(saw_err.is_none(), "unexpected server ws error: {saw_err:?}");
+      let _ = close_code_tx.send(ws.closed().map(|c| c.code()));
+    });
+    while conn.next_request().await.unwrap().is_some() {}
+    handler.await.unwrap();
+  });
+
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let (mut client_ws, _head) = bounded(
+    cli.connect_websocket::<TokioRuntime>("wss://localhost/ws-close", ClientOptions::new()),
+  )
+  .await
+  .expect("client connect_websocket");
+  client_ws.send_text("hello").await.unwrap();
+  let Some(Ok(Message::Text(reply))) = bounded(client_ws.next()).await else {
+    panic!("expected text reply");
+  };
+  assert_eq!(reply, "world");
+
+  SinkExt::close(&mut client_ws).await.unwrap();
+  drop(client_ws);
+
+  let server_code = ::tokio::time::timeout(Duration::from_secs(5), close_code_rx)
+    .await
+    .expect("server timed out waiting for WebSocket close")
+    .unwrap();
+  assert_eq!(
+    server_code,
+    Some(CloseCode::Normal),
+    "server must observe CloseCode::Normal (1000) when client closes and drops WebSocket"
+  );
+
+  cli.shutdown();
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
   bounded(srv_task).await.unwrap();
   bounded(drv_task).await.unwrap();
   env.stop_pump();

@@ -1486,3 +1486,143 @@ async fn shutdown_reaches_all() {
     env.stop_pump();
   }
 }
+
+#[cfg(feature = "tokio")]
+#[test]
+fn shard_init_panic_does_not_hang_shutdown() {
+  let certs = make_certs();
+  let s1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+  let s2 = s1.try_clone().unwrap();
+  let (mut ep, mut drivers) = ServerEndpoint::new::<crate::tokio::TokioUdp>(
+    vec![s1, s2],
+    ServerOptions::new(certs.server.clone()),
+  )
+  .unwrap();
+  let handle = ep.handle();
+  let d1 = drivers.pop().unwrap();
+  let d0 = drivers.pop().unwrap();
+
+  // Build a Tokio runtime WITHOUT `.enable_io()` so `TokioUdp::from_std` panics inside `start()`.
+  let rt = ::tokio::runtime::Builder::new_current_thread()
+    .enable_time()
+    .build()
+    .unwrap();
+  rt.block_on(async move {
+    let h0 = ::tokio::spawn(d0);
+    let h1 = ::tokio::spawn(d1);
+    assert!(
+      h0.await.unwrap_err().is_panic(),
+      "shard 0 must panic in start() without I/O"
+    );
+    assert!(
+      h1.await.unwrap_err().is_panic(),
+      "shard 1 must panic in start() without I/O"
+    );
+
+    let left = ::tokio::time::timeout(Duration::from_secs(3), handle.shutdown(None))
+      .await
+      .expect("shutdown(None) hung after shards panicked during start()");
+    assert_eq!(left, 0);
+    let next = ::tokio::time::timeout(Duration::from_secs(3), ep.accept())
+      .await
+      .expect("accept() hung after shards panicked during start()");
+    assert!(next.is_none());
+  });
+}
+
+#[::tokio::test(start_paused = true)]
+async fn shutdown_counts_unread_forwarded_datagrams_as_foreign_dropped() {
+  let c_addr = sim_addr(90, 56_000);
+  let flood_addr = sim_addr(91, 56_001);
+  let (env, mut ep, mut drivers) = ShardedSim::start(
+    7_020,
+    2,
+    Plan::new().with_delay(ONE_WAY..ONE_WAY),
+    move |from, live| {
+      if from == flood_addr {
+        0
+      } else if live.contains(&1) {
+        1
+      } else {
+        live[0]
+      }
+    },
+    |c| ServerOptions::new(c.server.clone()).isolate_panics(false),
+  );
+  let handle = ep.handle();
+  let (drv1_pausable, shard1_paused, _shard1_waker) = PausableDriver::new(drivers.pop().unwrap());
+  let drv0 = drivers.pop().unwrap();
+  let drv0_task = ::tokio::spawn(drv0);
+  let (stop1_tx, stop1_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let drv1_task = ::tokio::spawn(async move {
+    ::tokio::select! {
+      _ = drv1_pausable => {}
+      _ = stop1_rx => {}
+    }
+  });
+
+  let srv_task = ::tokio::spawn(async move {
+    if let Some(mut sconn) = ep.accept().await {
+      assert_eq!(sconn.shard().get(), 1);
+      while let Ok(Some(ex)) = sconn.next_request().await {
+        let (_req, resp) = ex.into_parts();
+        let _ = resp
+          .respond(Response::new(StatusCode::OK).with_body("ok"))
+          .await;
+      }
+    }
+  });
+
+  let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+  let (cli, cli_drv) = env.connect_at(c_addr, c_cfg).await;
+
+  {
+    let mut w = env.world.lock().unwrap();
+    w.endpoints.get_mut(&c_addr).unwrap().record_sent = true;
+  }
+  let warm = bounded(cli.send_request(Request::get("https://localhost/warm").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(warm.status(), StatusCode::OK);
+  assert_eq!(warm.into_body().collect(64).await.unwrap(), b"ok");
+
+  let sample_datagram = {
+    let mut w = env.world.lock().unwrap();
+    let slot = w.endpoints.get_mut(&c_addr).unwrap();
+    slot.record_sent = false;
+    slot
+      .sent_log
+      .iter()
+      .rev()
+      .find(|(_, _, bytes)| bytes.first().is_some_and(|b| b & 0x80 == 0) && bytes.len() >= 20)
+      .expect("captured 1-RTT datagram")
+      .2
+      .clone()
+  };
+
+  // Pause shard 1 so forwarded datagrams stay unread in shard 1's foreign inbox.
+  shard1_paused.store(true, Ordering::Release);
+  for _ in 0..5usize {
+    sim_send_raw(&env.world, flood_addr, env.server_addr, &sample_datagram);
+  }
+  ::tokio::time::sleep(Duration::from_millis(80)).await;
+  assert_eq!(handle.stats().foreign(), 5);
+  assert_eq!(handle.stats().foreign_dropped(), 0);
+
+  // Drop shard 1 while those 5 forwarded datagrams sit unread in its foreign inbox.
+  let _ = stop1_tx.send(());
+  bounded(drv1_task).await.unwrap();
+
+  assert_eq!(
+    handle.stats().foreign_dropped(),
+    5,
+    "unread forwarded datagrams closed at shard shutdown must count in foreign_dropped"
+  );
+
+  drop(cli);
+  let _ = bounded(cli_drv).await;
+  let _ = bounded(handle.shutdown(Some(Duration::ZERO))).await;
+  bounded(srv_task).await.unwrap();
+  bounded(drv0_task).await.unwrap();
+  env.stop_pump();
+}
