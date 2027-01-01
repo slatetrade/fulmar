@@ -2,8 +2,9 @@
 """Select workspace crates whose tests must run for a pull request.
 
 Rules:
-1. Changed files come from `git diff --name-only HEAD^1 HEAD` (or `--base`/`--head`,
-   or `--files` for direct inspection).
+1. Changed files come from `git diff --no-renames --name-only HEAD^1 HEAD` (or
+   `--base`/`--head`, or `--files` for direct inspection), so a rename counts
+   under both its old and new paths.
 2. A file belongs to the workspace member (`cargo metadata --no-deps`) with the
    longest matching directory prefix.
 3. Transitive reverse dependents are added over all workspace dependency kinds
@@ -118,7 +119,16 @@ def changed_files_from_git(
     repo_root: Path, base: str = "HEAD^1", head: str = "HEAD"
 ) -> list[str]:
     out = subprocess.check_output(
-        ["git", "-c", "core.quotePath=false", "diff", "--name-only", base, head],
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            base,
+            head,
+        ],
         cwd=repo_root,
         text=True,
     )
@@ -406,7 +416,9 @@ def _make_pkg(
 
 
 def run_selftest() -> None:
-    # Rule 1: `git diff --name-only HEAD^1 HEAD` on a real merge commit (PR checkout shape).
+    # Rule 1: `git diff --no-renames --name-only HEAD^1 HEAD` on a real merge
+    # commit (PR checkout shape), including renames out of a crate and out of
+    # all crates.
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         git_env = {
@@ -429,12 +441,26 @@ def run_selftest() -> None:
         (repo / "base_only.txt").write_text("v1\n", encoding="utf-8")
         (repo / "keep.txt").write_text("v1\n", encoding="utf-8")
         (repo / "to_delete.txt").write_text("bye\n", encoding="utf-8")
+        (repo / "leaf" / "src").mkdir(parents=True)
+        (repo / "leaf" / "src" / "moved.rs").write_text(
+            "pub fn moved_between_crates() -> usize { 42 }\n", encoding="utf-8"
+        )
+        (repo / "mid" / "tests").mkdir(parents=True)
+        (repo / "mid" / "tests" / "fixture.txt").write_text(
+            "fixture payload moved out of all crates\n", encoding="utf-8"
+        )
         git("add", ".")
         git("commit", "-m", "base")
         git("checkout", "-b", "pr")
         (repo / "keep.txt").write_text("v2\n", encoding="utf-8")
         (repo / "added.txt").write_text("new\n", encoding="utf-8")
         (repo / "to_delete.txt").unlink()
+        (repo / "island" / "src").mkdir(parents=True)
+        (repo / "leaf" / "src" / "moved.rs").rename(repo / "island" / "src" / "moved.rs")
+        (repo / ".github" / "workflows").mkdir(parents=True)
+        (repo / "mid" / "tests" / "fixture.txt").rename(
+            repo / ".github" / "workflows" / "fixture.txt"
+        )
         git("add", "-A")
         git("commit", "-m", "pr change")
         git("checkout", "main")
@@ -443,8 +469,38 @@ def run_selftest() -> None:
         git("commit", "-m", "advance main")
         git("merge", "--no-ff", "pr", "-m", "merge pr")
         got = sorted(changed_files_from_git(repo))
-        expected = ["added.txt", "keep.txt", "to_delete.txt"]
+        expected = [
+            ".github/workflows/fixture.txt",
+            "added.txt",
+            "island/src/moved.rs",
+            "keep.txt",
+            "leaf/src/moved.rs",
+            "mid/tests/fixture.txt",
+            "to_delete.txt",
+        ]
         assert got == expected, f"Rule 1 failed: expected {expected}, got {got}"
+
+        # End-to-end rename check: moving a file out of a crate into another
+        # crate selects both; moving a file out of all crates into an ignored
+        # path still selects the crate it left.
+        rename_packages = [
+            _make_pkg(repo, "leaf", "leaf"),
+            _make_pkg(repo, "mid", "mid", [("leaf", None)]),
+            _make_pkg(repo, "top", "top", [("mid", None)]),
+            _make_pkg(repo, "island", "island"),
+        ]
+        sel_between, _ = select_crates(
+            [p for p in got if p.endswith("moved.rs")], repo, rename_packages
+        )
+        assert sel_between == ["island", "leaf", "mid", "top"], (
+            f"Rule 1 cross-crate rename failed: {sel_between}"
+        )
+        sel_out, _ = select_crates(
+            [p for p in got if p.endswith("fixture.txt")], repo, rename_packages
+        )
+        assert sel_out == ["mid", "top"], (
+            f"Rule 1 rename out of all crates failed: {sel_out}"
+        )
 
     # Rules 2-6 on synthetic workspaces.
     with tempfile.TemporaryDirectory() as tmp:
