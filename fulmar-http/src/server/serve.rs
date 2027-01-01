@@ -1783,6 +1783,8 @@ mod tests {
   async fn drain_zero_combines_tcp_places_with_h3_max_or_places_fallback() {
     use core::future::pending;
 
+    type TokioNet = agnostic_net::tokio::Net;
+
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let now = LazyTimer::<<TokioNet as Net>::Runtime>::now();
 
