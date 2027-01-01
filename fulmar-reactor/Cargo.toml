@@ -57,7 +57,7 @@ rustls_0_23 = { package = "rustls", version = "0.23", default-features = false, 
   "ring",
   "aws_lc_rs",
 ] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 smol = "2"
 rcgen.workspace = true
 
