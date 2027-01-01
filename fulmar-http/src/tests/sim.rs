@@ -1397,7 +1397,7 @@ async fn a_417_goes_again_without_expect() {
 
     let wire = SimWire::new(true);
     wire.push_h1(c1, h1_opts(&opts));
-    let (client, dials) = make_sim_client(wire, opts);
+    let (client, dials) = make_sim_client(wire, opts.clone());
 
     let (_tx, body) = Body::channel(64);
     let req = Request::post("http://h/stream")
@@ -1408,6 +1408,35 @@ async fn a_417_goes_again_without_expect() {
     assert_eq!(resp.status(), StatusCode::EXPECTATION_FAILED);
     assert_eq!(resp.into_body().collect(64).await.unwrap(), b"stream");
     assert_eq!(dials.load(Ordering::SeqCst), 1);
+  }
+
+  // Part 3: empty body never sends Expect: 100-continue -> 417 is NOT retried (with or without
+  // redirects enabled).
+  for redirects in [0u32, 3u32] {
+    let (c1, s1) = http_sim::link(83 + u64::from(redirects), Plan::new());
+    let trace1 = c1.trace();
+    let _srv1 = tokio::spawn(
+      Script::new(s1)
+        .answer(b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 5\r\n\r\nempty".to_vec())
+        .run(),
+    );
+
+    let wire = SimWire::new(true);
+    wire.push_h1(c1, h1_opts(&opts));
+    let (client, dials) = make_sim_client(wire, opts.clone().with_redirects(redirects));
+
+    let req = Request::post("http://h/empty")
+      .unwrap()
+      .with_expect_continue(true);
+    let resp = client.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::EXPECTATION_FAILED);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"empty");
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    let sent = String::from_utf8_lossy(&trace1.sent()).to_ascii_lowercase();
+    assert!(
+      !sent.contains("expect:"),
+      "empty POST must not emit expect header: {sent:?}"
+    );
   }
 }
 
