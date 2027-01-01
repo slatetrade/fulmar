@@ -820,14 +820,16 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       //    buffer: gating on app data would deadlock a symmetric large send (each side
       //    refusing to drain the other because its own send is backpressured); app sends
       //    are already bounded by the writer's own `poll_ready` gate.
-      //  - closing with an unflushed Close/echo: don't feed bytes to a terminal proto,
-      //    and don't miss the drain that lets us publish the close — the echo can be
-      //    well below the cap.
+      //  - peer's Close decoded (`staged_close`) with an unflushed Close echo: proto is
+      //    terminal once the peer's Close arrives, so don't feed more bytes and don't
+      //    miss the drain that lets us publish the close — the echo can be well below
+      //    the cap. After our own Close we must keep reading until the peer's Close
+      //    arrives (RFC 6455 §5.5.1), which lies behind any frames the peer sent first.
       // The buffer empties only on a full clear, which wakes the read slot via
       // `wake_reader`; the fan-out `transport_waker` also wakes us on transport progress.
       let flush_stalled = flush.is_pending();
       let protocol_flood = flush_stalled && self.protocol_unflushed >= WRITE_BUF_SOFT_CAP;
-      let closing_unflushed = self.closing && !self.write_buf.is_empty();
+      let closing_unflushed = self.staged_close.is_some() && !self.write_buf.is_empty();
       if protocol_flood || closing_unflushed {
         // Already registered in the read slot at the top of the loop; a writer drain
         // (`wake_reader` on clear) or transport readiness wakes us.
