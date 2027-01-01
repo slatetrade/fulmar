@@ -349,6 +349,7 @@ pub(super) struct State<P: Protocol> {
 
 /// One origin's pool slot in [`Inner::origins`].
 pub(super) struct Slot<P: Protocol> {
+  pub(super) id: usize,
   pub(super) state: Mutex<State<P>>,
   pub(super) inner: Weak<Inner<P>>,
   pub(super) origin: Origin,
@@ -362,6 +363,7 @@ pub(super) struct Slot<P: Protocol> {
 impl<P: Protocol> Slot<P> {
   /// Allocates a fresh slot for `origin`.
   pub(super) fn new(
+    id: usize,
     limits: PoolLimits,
     idle_time: Option<Duration>,
     only_exclusive: bool,
@@ -371,6 +373,7 @@ impl<P: Protocol> Slot<P> {
     Arc::new_cyclic(|weak| {
       let self_any: Weak<dyn Any + Send + Sync> = weak.clone();
       Self {
+        id,
         state: Mutex::new(State {
           pool: Pool::new(limits, idle_time, only_exclusive),
           entries: Slab::new(),
@@ -408,6 +411,7 @@ pub(super) struct Inner<P: Protocol> {
   pub(super) idle_time: Option<Duration>,
   pub(super) now: fn() -> Instant,
   pub(super) origins: RwLock<HashMap<Origin, Arc<Slot<P>>, MapState>>,
+  next_slot_id: AtomicUsize,
   pub(super) permits: Arc<Permits>,
   pub(super) idle: AtomicUsize,
   shared_epoch: AtomicUsize,
@@ -446,6 +450,7 @@ impl<P: Protocol> Inner<P> {
       idle_time,
       now,
       origins: RwLock::new(HashMap::default()),
+      next_slot_id: AtomicUsize::new(0),
       permits: Permits::new(limits.max_connections()),
       idle: AtomicUsize::new(0),
       shared_epoch: AtomicUsize::new(0),
@@ -492,7 +497,9 @@ impl<P: Protocol> Inner<P> {
     if let Some(slot) = map.get(to) {
       return Arc::clone(slot);
     }
+    let id = self.next_slot_id.fetch_add(1, Ordering::Relaxed);
     let slot = Slot::new(
+      id,
       self.limits,
       self.idle_time,
       self.protocol.only_exclusive(to),
@@ -560,12 +567,15 @@ impl<P: Protocol> Inner<P> {
       .with_waiting(waiting)
   }
 
-  /// Snapshots all slots currently in the origin map without holding the map lock afterwards.
+  /// Snapshots all slots currently in the origin map in creation order without holding the map
+  /// lock afterwards.
   pub(super) fn snapshot_slots(&self) -> Vec<Arc<Slot<P>>> {
     let map = sync::read(&self.origins);
     #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
     self.map_reads.fetch_add(1, Ordering::Relaxed);
-    map.values().cloned().collect()
+    let mut slots: Vec<Arc<Slot<P>>> = map.values().cloned().collect();
+    slots.sort_unstable_by_key(|slot| slot.id);
+    slots
   }
 
   /// Finds the slot holding the longest-idle connection across all origins, one lock at a time.
