@@ -3258,6 +3258,7 @@ async fn close_drops_unflushed_pong_behind_both_closes_even_when_writes_fail() {
     reads: VecDeque<Vec<u8>>,
     written: Vec<u8>,
     write_mode: WriteMode,
+    fail_on_next_read: bool,
     read_waker: Option<Waker>,
   }
 
@@ -3279,6 +3280,9 @@ async fn close_drops_unflushed_pong_behind_both_closes_even_when_writes_fail() {
       if n < front.len() {
         front.drain(..n);
         st.reads.push_front(front);
+      } else if st.fail_on_next_read {
+        st.fail_on_next_read = false;
+        st.write_mode = WriteMode::Fail;
       }
       Poll::Ready(Ok(n))
     }
@@ -3328,6 +3332,7 @@ async fn close_drops_unflushed_pong_behind_both_closes_even_when_writes_fail() {
       reads: VecDeque::new(),
       written: Vec::new(),
       write_mode: WriteMode::Normal,
+      fail_on_next_read: false,
       read_waker: None,
     }));
     let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
@@ -3366,6 +3371,7 @@ async fn close_drops_unflushed_pong_behind_both_closes_even_when_writes_fail() {
       reads: VecDeque::new(),
       written: Vec::new(),
       write_mode: WriteMode::Normal,
+      fail_on_next_read: false,
       read_waker: None,
     }));
     let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
@@ -3393,10 +3399,11 @@ async fn close_drops_unflushed_pong_behind_both_closes_even_when_writes_fail() {
       "stalled Pong must be buffered before peer Close arrives"
     );
 
-    // Now fail every subsequent write and deliver the peer's Close.
+    // Deliver the peer's Close while writes are still stalled, and fail every write once
+    // that Close has been read.
     {
       let mut st = state.lock().unwrap();
-      st.write_mode = WriteMode::Fail;
+      st.fail_on_next_read = true;
       st.reads.push_back(CLOSE_ONLY.to_vec());
       if let Some(w) = st.read_waker.take() {
         w.wake();
