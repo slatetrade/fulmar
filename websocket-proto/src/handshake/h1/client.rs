@@ -47,7 +47,7 @@ use h1_proto::{
   Client, ClientTunnelOutcome, Connection, HeadView, Headers, StatusLine, Target, Tunnel,
 };
 use http_semantics::grammar::{
-  is_token, is_valid_authority, is_valid_path_and_query, token_list_contains,
+  eq_ignore_ascii, is_token, is_valid_authority, is_valid_path_and_query, list_elements,
 };
 use rand_core::Rng as RngCore;
 
@@ -1064,17 +1064,20 @@ impl PendingClientHandshake {
     // behind it cannot disagree about occurrences or presence.
     let fields = ResponseFields::new(head);
 
-    // §4.1 step 2: an `Upgrade` field "equal to 'websocket'". h1-proto
-    // proved BOTH halves of RFC 9110 §7.8 are present and that the field names
-    // some protocol; WHICH protocol was offered is known only here, so §7.8
-    // delegates the match upward. RFC 9110 §5.3: repeated field lines are one
-    // comma-joined list, so the token may arrive in ANY occurrence (proxies
-    // split lists across lines).
-    if !fields
-      .upgrade()
-      .into_iter()
-      .any(|value| token_list_contains(value, "websocket"))
-    {
+    // RFC 6455 §4.1 step 2: every Upgrade member across all field lines must
+    // be an ASCII case-insensitive match for `websocket`, and at least one
+    // member must be present (unlike Connection, where any matching token
+    // suffices).
+    let mut saw_upgrade = false;
+    for value in fields.upgrade() {
+      for member in list_elements(value) {
+        if !eq_ignore_ascii(member, "websocket") {
+          return Err(ClientHandshakeError::NotAnUpgrade);
+        }
+        saw_upgrade = true;
+      }
+    }
+    if !saw_upgrade {
       return Err(ClientHandshakeError::NotAnUpgrade);
     }
 
