@@ -360,6 +360,7 @@ pub(crate) struct TunnelInner<S: Sharing> {
   offset: usize,
   read_end: Option<Result<(), (io::ErrorKind, Error)>>,
   closed: bool,
+  unflushed: bool,
   released: bool,
 }
 
@@ -402,6 +403,7 @@ impl<S: Sharing> TunnelInner<S> {
       offset: 0,
       read_end: None,
       closed: false,
+      unflushed: false,
       released: false,
     }
   }
@@ -490,6 +492,9 @@ impl<S: Sharing> TunnelInner<S> {
 
   pub(crate) fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
     let (poll, tell) = self.outbound.poll_write(cx, buf);
+    if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
+      self.unflushed = true;
+    }
     if tell {
       self.peer.push_wrote(self.key);
     }
@@ -502,6 +507,9 @@ impl<S: Sharing> TunnelInner<S> {
     bufs: &[IoSlice<'_>],
   ) -> Poll<io::Result<usize>> {
     let (poll, tell) = self.outbound.poll_write_vectored(cx, bufs);
+    if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
+      self.unflushed = true;
+    }
     if tell {
       self.peer.push_wrote(self.key);
     }
@@ -510,6 +518,9 @@ impl<S: Sharing> TunnelInner<S> {
 
   pub(crate) fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let (poll, tell) = self.outbound.poll_flush();
+    if matches!(poll, Poll::Ready(Ok(()))) {
+      self.unflushed = false;
+    }
     if tell {
       self.peer.push_wrote(self.key);
     }
@@ -520,6 +531,7 @@ impl<S: Sharing> TunnelInner<S> {
     let (poll, tell) = self.outbound.poll_close();
     if matches!(poll, Poll::Ready(Ok(()))) {
       self.closed = true;
+      self.unflushed = false;
     }
     if tell {
       self.peer.push_wrote(self.key);
@@ -593,15 +605,15 @@ impl<S: Sharing> TunnelInner<S> {
   }
 }
 
-// A drop before `poll_close` is a reset, and a drop behind it is a clean end that the engine
-// carries out alone.
+// A drop with nothing written since the last flush (or after `poll_close`) is a clean end that
+// the engine carries out alone; a drop with unflushed bytes is a reset.
 impl<S: Sharing> Drop for TunnelInner<S> {
   fn drop(&mut self) {
     if self.released {
       return;
     }
     self.released = true;
-    if self.closed {
+    if self.closed || !self.unflushed {
       self.peer.push_released(self.key, HowRead::Closed);
     } else {
       self.outbound.discard();
@@ -630,12 +642,15 @@ impl<S: Sharing> fmt::Debug for TunnelInner<S> {
 /// read the peer's reply without flushing will wait forever, and helpers such as
 /// `futures_util::io::copy` flush only at EOF. Flush after every message that expects a reply.
 ///
-/// Dropping a `Tunnel` before `poll_close` sends `RESET_STREAM` and `STOP_SENDING` with
-/// [`Code::REQUEST_CANCELLED`] and discards buffered outbound octets (RFC 9220 §3). Dropping it
-/// after `poll_close` lets queued outbound octets and our FIN drain (bounded by the connection's
-/// `write` timeout), discards remaining peer octets, and waits up to 5 s behind our FIN for the
-/// peer's FIN before sending `STOP_SENDING(H3_REQUEST_CANCELLED)`. The last octets written on a
-/// tunnel are with the peer only once the connection driver has resolved.
+/// Dropping a `Tunnel` with nothing written since the last `poll_flush` (or after `poll_close`)
+/// ends cleanly like a `TcpStream`: queued outbound octets and our FIN drain (bounded by the
+/// connection's `write` timeout), remaining peer octets are discarded, and the engine waits up to
+/// 5 s behind our FIN for the peer's FIN before sending `STOP_SENDING(H3_REQUEST_CANCELLED)`.
+/// Dropping a `Tunnel` while unflushed octets remain sends `RESET_STREAM` and `STOP_SENDING` with
+/// [`Code::REQUEST_CANCELLED`] and discards buffered outbound octets so the peer never mistakes a
+/// partial message for a complete one (RFC 9220 §3). What was flushed before may be lost with it,
+/// if the peer does not have it yet. The last octets written on a tunnel are with the peer only
+/// once the connection driver has resolved.
 pub struct Tunnel {
   inner: TunnelInner<Threads>,
 }

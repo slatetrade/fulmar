@@ -6,7 +6,7 @@ use crate::{
   driver::{
     body::pump_source_to_sender,
     datagrams::TunnelDatagrams,
-    owner::{Command, Hub, Owner, PollMode},
+    owner::{Command, Hub, HubStatsOps, Owner, PollMode},
     served::{Next, RespondBody, RespondCmd, ServerHubExtra, ServerState, Shards, UpgradeCmd},
     socket::MAX_SERVER_SHARDS,
     tunnel::{OutboundCell, Tunnel, TunnelInner},
@@ -15,7 +15,7 @@ use crate::{
       sealed::{Udp as SealedUdp, UdpIo},
     },
   },
-  engine::{self, Code, ConnId, Engine, Server, ServerConfig, ShardId, StreamKey},
+  engine::{self, Code, ConnId, Engine, Entry, Place, Server, ServerConfig, ShardId, StreamKey},
 };
 use core::{
   fmt,
@@ -203,6 +203,7 @@ pub(crate) struct ServerEp<S: Sharing> {
   pub(crate) shards: S::Ref<Shards<S>>,
   pub(crate) queue: Queue<ServerConn<S>, S>,
   pub(crate) local_addr: SocketAddr,
+  pub(crate) config: Option<Arc<ServerConfig>>,
 }
 
 impl<S: Sharing> ServerEp<S> {
@@ -216,6 +217,7 @@ impl<S: Sharing> ServerEp<S> {
       shards,
       queue: Queue::new(accepts),
       local_addr,
+      config: None,
     }
   }
 
@@ -314,6 +316,7 @@ pub(crate) struct ServerConn<S: Sharing> {
   conn: ConnId,
   queue: Queue<ServerExchange<S>, S>,
   info: Arc<ConnectInfo>,
+  place: Option<Arc<dyn Place>>,
   accepted: bool,
 }
 
@@ -329,8 +332,14 @@ impl<S: Sharing> ServerConn<S> {
       conn,
       queue: Queue::new(inbox),
       info,
+      place: None,
       accepted: false,
     }
+  }
+
+  pub(crate) fn with_place(mut self, place: Option<Arc<dyn Place>>) -> Self {
+    self.place = place;
+    self
   }
 
   pub(crate) fn mark_accepted(&mut self) {
@@ -780,7 +789,11 @@ impl<S: Sharing> ServerBodyWriter<S> {
 
   pub(crate) async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
     let sender = self.sender.as_mut().ok_or_else(closed_err)?;
-    sender.send(data.into()).await.map_err(|_| closed_err())
+    if sender.send(data.into()).await.is_err() {
+      self.sender = None;
+      return Err(closed_err());
+    }
+    Ok(())
   }
 
   pub(crate) async fn finish(mut self, trailers: Option<&Fields>) -> Result<(), Error> {
@@ -851,6 +864,7 @@ impl ServerEndpoint {
         ServerHubExtra {
           left: AtomicUsize::new(0),
           max_interim: common.max_interim(),
+          max_request_streams: config.limits().max_request_streams(),
           send_high_water: common.send_high_water(),
           drain,
           shard: ShardId::new(shard_num),
@@ -879,6 +893,7 @@ impl ServerEndpoint {
         shards,
         queue: Queue::new(accepts),
         local_addr,
+        config: Some(config),
       },
     };
     Ok((endpoint, drivers))
@@ -978,6 +993,18 @@ impl ServerEndpoint {
   /// Returns the local UDP socket address bound for this server.
   pub const fn local_addr(&self) -> SocketAddr {
     self.inner.local_addr
+  }
+
+  /// Installs a pre-handshake admission gate shared across all shards of this endpoint.
+  ///
+  /// Returns `false` if a gate was already installed.
+  #[doc(hidden)]
+  pub fn __count_with(&self, gate: Arc<dyn Fn(bool) -> Entry + Send + Sync>) -> bool {
+    self
+      .inner
+      .config
+      .as_ref()
+      .is_some_and(|config| config.set_gate(gate))
   }
 }
 
@@ -1102,50 +1129,57 @@ pub struct Driver<U: Udp> {
   state: DriverState<U>,
 }
 
-impl<U: Udp> Driver<U> {
-  fn finish_init(
-    hub: &Hub<Server, Threads>,
-    accepts: &Inbox<Next<ServerConn<Threads>>, Threads>,
-    shards: &Shards<Threads>,
-  ) {
-    hub.extra.left.store(0, Ordering::Release);
-    let mut wake = Vec::new();
-    let cmds = hub.inbox.close();
-    drop(hub.extra.foreign.close());
-    for cmd in cmds {
-      match cmd {
-        Command::Stop(stop) => {
-          if let Some(w) = stop.1.and_then(|r| r.put(())) {
-            wake.push(w);
-          }
-        }
-        Command::Watch(_, reply) => {
-          if let Some(w) = reply.put(()) {
-            wake.push(w);
-          }
-        }
-        Command::Collect(col) => {
-          if let Some(w) = col.reply.put(Err(closed_err())) {
-            wake.push(w);
-          }
-        }
-        Command::Upgrade(up) => {
-          if let Some(w) = up.out.fail() {
-            wake.push(w);
-          }
-          if let Some(dg) = up.datagrams
-            && let (_, _, Some(w)) = dg.end_both()
-          {
-            wake.push(w);
-          }
-        }
-        _ => {}
-      }
-    }
-    shards.leave(accepts);
-    wake.into_iter().for_each(std::task::Waker::wake);
+fn finish_init_shard(
+  hub: &Hub<Server, Threads>,
+  accepts: &Inbox<Next<ServerConn<Threads>>, Threads>,
+  shards: &Shards<Threads>,
+) {
+  hub.extra.left.store(0, Ordering::Release);
+  let dropped_foreign = hub.extra.foreign.close().len();
+  if dropped_foreign > 0 {
+    let mut stats = hub.load_stats();
+    stats.foreign_dropped = stats
+      .foreign_dropped
+      .saturating_add(u64::try_from(dropped_foreign).unwrap_or(u64::MAX));
+    hub.stats.publish(&stats);
   }
+  let mut wake = Vec::new();
+  let cmds = hub.inbox.close();
+  for cmd in cmds {
+    match cmd {
+      Command::Stop(stop) => {
+        if let Some(w) = stop.1.and_then(|r| r.put(())) {
+          wake.push(w);
+        }
+      }
+      Command::Watch(_, reply) => {
+        if let Some(w) = reply.put(()) {
+          wake.push(w);
+        }
+      }
+      Command::Collect(col) => {
+        if let Some(w) = col.reply.put(Err(closed_err())) {
+          wake.push(w);
+        }
+      }
+      Command::Upgrade(up) => {
+        if let Some(w) = up.out.fail() {
+          wake.push(w);
+        }
+        if let Some(dg) = up.datagrams
+          && let (_, _, Some(w)) = dg.end_both()
+        {
+          wake.push(w);
+        }
+      }
+      _ => {}
+    }
+  }
+  shards.leave(accepts);
+  wake.into_iter().for_each(std::task::Waker::wake);
+}
 
+impl<U: Udp> Driver<U> {
   fn start(&mut self) -> bool {
     let DriverState::Init {
       socket,
@@ -1160,6 +1194,30 @@ impl<U: Udp> Driver<U> {
       return false;
     };
 
+    // Guard against unwinds (e.g. a Tokio runtime without I/O panicking in `from_std`) now that
+    // `self.state` is already `Done` so `shutdown` and `accept` can never wait forever.
+    struct InitGuard {
+      hub: SharedRef<Hub<Server, Threads>>,
+      accepts: SharedRef<Inbox<Next<ServerConn<Threads>>, Threads>>,
+      shards: SharedRef<Shards<Threads>>,
+      armed: bool,
+    }
+
+    impl Drop for InitGuard {
+      fn drop(&mut self) {
+        if self.armed {
+          finish_init_shard(&self.hub, &self.accepts, &self.shards);
+        }
+      }
+    }
+
+    let mut init_guard = InitGuard {
+      hub: hub.clone(),
+      accepts: accepts.clone(),
+      shards: shards.clone(),
+      armed: true,
+    };
+
     let io_res = match socket {
       BoundSocket::Std(s, _) => U::Socket::from_std(s, SERVER_SOCKET_BUFFER_BYTES),
       #[cfg(test)]
@@ -1170,7 +1228,6 @@ impl<U: Udp> Driver<U> {
       Ok(io) => io,
       Err(err) => {
         fulmar_trace::error!(kind = ?err.kind(), "failed to initialize server UDP socket");
-        Self::finish_init(&hub, &accepts, &shards);
         return false;
       }
     };
@@ -1181,7 +1238,6 @@ impl<U: Udp> Driver<U> {
         Err(err) => {
           drop(io);
           fulmar_trace::error!(kind = ?err.kind(), "failed to initialize HTTP/3 server engine");
-          Self::finish_init(&hub, &accepts, &shards);
           return false;
         }
       };
@@ -1196,6 +1252,7 @@ impl<U: Udp> Driver<U> {
     )
     .with_datagram_buffer(config.limits().datagram_buffer());
     self.state = DriverState::Running(Box::new(Owner::new_server(engine, io, hub, state)));
+    init_guard.armed = false;
     true
   }
 }
@@ -1228,7 +1285,7 @@ impl<U: Udp> Drop for Driver<U> {
         ..
       } => {
         drop(socket);
-        Self::finish_init(&hub, &accepts, &shards);
+        finish_init_shard(&hub, &accepts, &shards);
       }
       DriverState::Running(mut owner) => owner.abort_on_drop(true),
       DriverState::Done => {}
@@ -1300,10 +1357,27 @@ impl ServerConnection {
     self.inner.hub.extra.shard
   }
 
+  /// Maximum number of concurrent peer-initiated request streams configured for this server.
+  pub fn max_request_streams(&self) -> u32 {
+    self.inner.hub.extra.max_request_streams
+  }
+
   /// Connection metadata, including peer address, local address, [`Version::H3`](fulmar_proto::Version::H3),
   /// and TLS details with client certificates if presented.
   pub fn info(&self) -> &Arc<ConnectInfo> {
     &self.inner.info
+  }
+
+  /// Clones the shared admission place carried by this connection, if any.
+  #[doc(hidden)]
+  pub fn __place(&self) -> Option<Arc<dyn Place>> {
+    self.inner.place.clone()
+  }
+
+  /// Hands a shared admission place to the engine so it stays held until this connection retires.
+  #[doc(hidden)]
+  pub fn __hold(&self, place: Arc<dyn Place>) {
+    let _ = tell(&self.inner.hub, Command::HoldPlace(self.inner.conn, place));
   }
 
   #[cfg(test)]

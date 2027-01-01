@@ -17,7 +17,9 @@ pub(crate) const MAX_SERVER_SHARDS: usize = 256;
 /// clients across the group via `SO_REUSEPORT`. Before creating the `SO_REUSEPORT` group, a
 /// single probe socket binds `address` without `SO_REUSEPORT` to obtain an unused address (or
 /// fail with [`io::ErrorKind::AddrInUse`] if another socket or group already holds it) and is
-/// immediately released.
+/// immediately released. Because the probe socket is released before the `SO_REUSEPORT` group is
+/// bound, two processes running under the same user that call `bind_shards` on the same address in
+/// the same microsecond can still race into one group.
 ///
 /// # Running the drivers
 ///

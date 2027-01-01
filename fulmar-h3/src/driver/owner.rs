@@ -27,8 +27,9 @@ use crate::{
     udp::sealed::{Udp, UdpIo},
   },
   engine::{
-    BodyRead, Client, ClientConfig, Code, ConnId, ConnView, Ecn, Engine, Event, MaySend, RecvMeta,
-    RequestSettings, Role, SendRefused, Server, Stage, Stats, StreamKey, Transmit, Unreachable,
+    BodyRead, Client, ClientConfig, Code, ConnId, ConnView, Ecn, Engine, Event, MaySend, Place,
+    RecvMeta, RequestSettings, Role, SendRefused, Server, Stage, Stats, StreamKey, Transmit,
+    Unreachable,
   },
 };
 use core::{
@@ -134,6 +135,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Watch(StreamKey, S::Ref<Reply<(), S>>),
   /// Graceful shutdown of one accepted server connection.
   ShutdownConn(ConnId),
+  /// Attach a shared admission place to a live connection so the engine holds it until retirement.
+  HoldPlace(ConnId, Arc<dyn Place>),
   /// A server connection was taken from `accept` or dropped before acceptance.
   ConnAccepted(ConnId),
   /// Stop the server endpoint, tightening `until` and answering `reply` on finish.
@@ -984,6 +987,7 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       ServerHubExtra {
         left: AtomicUsize::new(0),
         max_interim: 0,
+        max_request_streams: 100,
         send_high_water: 64 * 1024,
         drain: None,
         shard: crate::engine::ShardId::new(0),
@@ -1925,7 +1929,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       }
       Event::Closed(_id, err) => {
         let stats = self.engine.stats();
-        if stats.streams() > 0 || stats.queued() > 0 {
+        if self.engine.has_leaving_work(self.conn) || stats.queued() > 0 {
           self.set_flag(FLAG_HAD_OPEN_AT_END, true);
         }
         if !self.flag(FLAG_REFUSAL_STORED) {
@@ -2035,7 +2039,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
     let stage = self.engine.stage(conn);
     if matches!(stage, Stage::Closing | Stage::Closed) {
       let stats = self.engine.stats();
-      if stats.streams() > 0 || stats.queued() > 0 {
+      if self.engine.has_leaving_work(conn) || stats.queued() > 0 {
         self.set_flag(FLAG_HAD_OPEN_AT_END, true);
       }
     }
@@ -3467,6 +3471,9 @@ where
       Command::ShutdownConn(conn) => {
         self.engine.shutdown(now, conn);
       }
+      Command::HoldPlace(conn, place) => {
+        self.engine.hold_place(now, conn, place);
+      }
       Command::ConnAccepted(conn) => {
         self.engine.mark_conn_accepted(conn);
       }
@@ -3529,8 +3536,10 @@ where
             }
             let info = Arc::new(info);
             let queue = S::Ref::from(Inbox::new());
+            let place = self.engine.place(*id);
             let mut conn_handle =
-              ServerConn::new(self.hub.clone(), *id, queue.clone(), Arc::clone(&info));
+              ServerConn::new(self.hub.clone(), *id, queue.clone(), Arc::clone(&info))
+                .with_place(place);
             state.conns.insert(*id, Conn { queue, info });
             if state.stopping {
               conn_handle.mark_accepted();
@@ -3831,20 +3840,22 @@ where
     self.io = None;
     self.staged = None;
     self.set_flag(FLAG_WRITE_BACKOFF, false);
+    let dropped_foreign = self.hub.extra.foreign.close().len();
     let mut final_stats = if !panicking {
       self.engine.stats()
     } else {
       self.hub.load_stats()
     };
+    final_stats.foreign_dropped = final_stats
+      .foreign_dropped
+      .saturating_add(u64::try_from(dropped_foreign).unwrap_or(u64::MAX));
     final_stats.connections = 0;
     final_stats.streams = 0;
     final_stats.queued = 0;
     self.hub.stats.publish(&final_stats);
 
-    // Step 2: close inbox (and foreign forwarding queue) after the socket is gone; anything left
-    // goes behind `self.commands`.
+    // Step 2: close inbox after the socket is gone; anything left goes behind `self.commands`.
     let rest = self.hub.inbox.close();
-    drop(self.hub.extra.foreign.close());
     let queued = self.commands.take();
 
     // Step 3: drain `self.commands` followed by `rest`.
@@ -3936,6 +3947,9 @@ where
     }
     if !panicking {
       let mut final_stats = self.engine.stats();
+      final_stats.foreign_dropped = final_stats
+        .foreign_dropped
+        .saturating_add(u64::try_from(dropped_foreign).unwrap_or(u64::MAX));
       final_stats.connections = 0;
       final_stats.streams = 0;
       final_stats.queued = 0;

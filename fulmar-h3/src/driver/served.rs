@@ -114,6 +114,7 @@ impl<S: Sharing> Shards<S> {
 pub(crate) struct ServerHubExtra<S: Sharing> {
   pub(crate) left: AtomicUsize,
   pub(crate) max_interim: u32,
+  pub(crate) max_request_streams: u32,
   pub(crate) send_high_water: usize,
   pub(crate) drain: Option<Duration>,
   pub(crate) shard: ShardId,

@@ -31,6 +31,10 @@ pub use http_semantics::priority::Priority;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
 pub mod engine;
 
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+#[doc(hidden)]
+pub use engine::{Entry, Place};
+
 #[cfg(all(feature = "net", any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
 mod driver;
 
