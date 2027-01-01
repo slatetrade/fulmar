@@ -3249,3 +3249,86 @@ fn note_exposed_worsens_retry_class_and_never_improves() {
     assert_eq!(conn.retry_class(), RetryClass::Unknown);
   }
 }
+
+// RFC 9110 §15.1: a client MUST understand the class of any unrecognized status
+// code (1xx interim, 2xx..=5xx final) and treat it as equivalent to the x00
+// status code of that class.
+#[test]
+fn client_handles_unrecognized_status_codes_by_class() {
+  // 199 (unrecognized 1xx) is delivered as an interim head before the final 200.
+  let (events, reusable) = drive_answer(
+    "GET",
+    &[b"HTTP/1.1 199 Experimental\r\nX-Note: hi\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"],
+    None,
+  );
+  assert!(reusable);
+  assert_eq!(events.len(), 4);
+  assert!(matches!(
+    &events[0],
+    RecordedEvent::Interim { status: 199, .. }
+  ));
+  assert!(matches!(
+    &events[1],
+    RecordedEvent::Response {
+      status: 200,
+      length: BodyLength::Exact(2),
+      ..
+    }
+  ));
+  assert_eq!(events[2], RecordedEvent::Data(b"ok".to_vec()));
+  assert_eq!(events[3], RecordedEvent::End);
+
+  // Unrecognized 2xx, 3xx, 4xx, and 5xx codes complete as final responses with
+  // their bodies intact and preserve keep-alive reuse.
+  for (wire, expected_code, expected_body, expect_location) in [
+    (
+      b"HTTP/1.1 299 Custom\r\nContent-Length: 3\r\n\r\n299".as_slice(),
+      299u16,
+      b"299".as_slice(),
+      false,
+    ),
+    (
+      b"HTTP/1.1 399 Custom\r\nLocation: /next\r\nContent-Length: 3\r\n\r\n399".as_slice(),
+      399u16,
+      b"399".as_slice(),
+      true,
+    ),
+    (
+      b"HTTP/1.1 471 Custom\r\nContent-Length: 3\r\n\r\n471".as_slice(),
+      471u16,
+      b"471".as_slice(),
+      false,
+    ),
+    (
+      b"HTTP/1.1 599 Custom\r\nContent-Length: 3\r\n\r\n599".as_slice(),
+      599u16,
+      b"599".as_slice(),
+      false,
+    ),
+  ] {
+    let (events, reusable) = drive_answer("GET", &[wire], None);
+    assert!(reusable, "status {expected_code} must preserve keep-alive");
+    assert_eq!(events.len(), 3, "status {expected_code} events: {events:?}");
+    let RecordedEvent::Response {
+      status,
+      length,
+      headers,
+      ..
+    } = &events[0]
+    else {
+      panic!("expected Response for {expected_code}, got {:?}", events[0]);
+    };
+    assert_eq!(*status, expected_code);
+    assert_eq!(*length, BodyLength::Exact(expected_body.len() as u64));
+    if expect_location {
+      assert!(
+        headers
+          .iter()
+          .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == b"/next"),
+        "399 must preserve Location header: {headers:?}"
+      );
+    }
+    assert_eq!(events[1], RecordedEvent::Data(expected_body.to_vec()));
+    assert_eq!(events[2], RecordedEvent::End);
+  }
+}
