@@ -12,7 +12,7 @@ use super::{
   DynamicTable, EntryMeta, HeaderField, HpackError, HuffmanMode, IndexingPolicy, Tag,
   choose::{Choice, Seen},
   huffman,
-  index::{Indexed, Key, NoPlaces, Places},
+  index::{self, Indexed, Key, NoPlaces, Places},
   int,
   static_table::{self, STATIC_TABLE_LEN},
   table::{AnyTable, Memory, validate_buffers},
@@ -807,6 +807,26 @@ impl EncoderState {
     let field = HeaderField::new(name, value);
     let fits = field.encoded_size().is_some_and(|size| size <= most);
 
+    // Ample room with no pending size updates, Auto Huffman, and single-octet string
+    // lengths: check output capacity once for the whole field and fold field hashing
+    // into the Huffman pass.
+    if !self.has_updates()
+      && self.huffman == HuffmanMode::Auto
+      && name.len() < 127
+      && value.len() < 127
+      && out.len().saturating_sub(MOST_BESIDE_STRINGS) >= name.len().saturating_add(value.len())
+    {
+      let ctx = FastCtx {
+        policy,
+        known,
+        choice,
+        fits,
+        has_changed,
+        next,
+      };
+      return self.encode_literal_fast(table, field, ctx, out, check);
+    }
+
     let mut literal = Literal {
       flags: Literal::PLAIN,
       name_index: known.unwrap_or(0),
@@ -1106,5 +1126,331 @@ impl EncoderState {
     }
     int::encode(len as u64, 7, 0x80, out)?;
     Ok(Some(prefix.saturating_add(len)))
+  }
+
+  /// Writes a field under `HuffmanMode::Auto` when `out` has ample room, no table-size
+  /// updates are pending, and both `name` and `value` have lengths `< 127`. Checks
+  /// room once up front and folds `Key` hashing into the Huffman pass.
+  #[inline]
+  fn encode_literal_fast<M: Memory, P: Places>(
+    &mut self,
+    table: &mut Indexed<'_, M, P>,
+    field: HeaderField<'_>,
+    ctx: FastCtx,
+    out: &mut [u8],
+    check: impl FnOnce(Tag) -> Tag,
+  ) -> Result<usize, HpackError> {
+    let (name, value) = (field.name(), field.value());
+    let fail = || {
+      HpackError::Buffer(BufferTooSmallDetail::new(
+        out.len().saturating_add(1),
+        out.len(),
+      ))
+    };
+
+    if ctx.choice == Choice::Secret {
+      let name_index = match ctx.known {
+        Some(k) => k,
+        None if table.table().len() == 0 => 0,
+        None => {
+          let name_hash = index::hash(name);
+          table
+            .find_name_hash(name_hash, name)
+            .map_or(0, |(at, _)| hpack_index(at))
+        }
+      };
+      let _ = check(Tag::NONE);
+      let mut at = write_literal_index(name_index, Literal::NEVER_INDEXED, out).ok_or_else(fail)?;
+      if name_index == 0 {
+        let (n_len, _) = huffman::encode_auto::<false>(name, out, at).ok_or_else(fail)?;
+        at = at.saturating_add(n_len);
+      }
+      let (v_len, _) = huffman::encode_auto::<false>(value, out, at).ok_or_else(fail)?;
+      self.expected = ctx.next;
+      return Ok(at.saturating_add(v_len));
+    }
+
+    if (ctx.choice == Choice::Never && ctx.policy == IndexingPolicy::Auto && ctx.known.is_some())
+      || !(ctx.fits || table.table().len() > 0)
+    {
+      let name_index = ctx.known.unwrap_or(0);
+      let _ = check(Tag::NONE);
+      let mut at = write_literal_index(name_index, Literal::PLAIN, out).ok_or_else(fail)?;
+      if name_index == 0 {
+        let (n_len, _) = huffman::encode_auto::<false>(name, out, at).ok_or_else(fail)?;
+        at = at.saturating_add(n_len);
+      }
+      let (v_len, _) = huffman::encode_auto::<false>(value, out, at).ok_or_else(fail)?;
+      self.expected = ctx.next;
+      return Ok(at.saturating_add(v_len));
+    }
+
+    let table_non_empty = table.table().len() > 0;
+
+    // Resolve the name index and name hash; for custom names that are not at `expected`,
+    // Huffman-encode and hash `name` at offset 1 in a single pass so a miss writes `value`
+    // immediately behind it.
+    let (name_index, name_hash, last_seen, name_encoded_len) = if let Some(known) = ctx.known {
+      let name_hash = Key::known_name(known);
+      let last = if ctx.choice == Choice::ByUse && table_non_empty {
+        table
+          .find_name_hash(name_hash, name)
+          .map(|(at, entry)| (at, entry.seen()))
+      } else {
+        None
+      };
+      (known, name_hash, last, 0usize)
+    } else if ctx.has_changed {
+      let name_hash = index::hash(name);
+      let last = table
+        .find_name_hash(name_hash, name)
+        .map(|(at, entry)| (at, entry.seen()));
+      if let Some((at, seen)) = last {
+        (hpack_index(at), name_hash, Some((at, seen)), 0usize)
+      } else {
+        let (n_len, _) = huffman::encode_auto::<false>(name, out, 1).ok_or_else(fail)?;
+        (0, name_hash, None, n_len)
+      }
+    } else {
+      let (n_len, name_hash) = huffman::encode_auto::<true>(name, out, 1).ok_or_else(fail)?;
+      let last = if table_non_empty {
+        table
+          .find_name_hash(name_hash, name)
+          .map(|(at, entry)| (at, entry.seen()))
+      } else {
+        None
+      };
+      if let Some((at, seen)) = last {
+        (hpack_index(at), name_hash, Some((at, seen)), 0usize)
+      } else {
+        (0, name_hash, None, n_len)
+      }
+    };
+
+    let planned_flags = if ctx.fits
+      && !(ctx.choice == Choice::ByUse && last_seen.is_some_and(|(_, s)| s != Seen::USED))
+    {
+      Literal::INDEXED
+    } else {
+      Literal::PLAIN
+    };
+    let val_at = if name_index == 0 {
+      1usize.saturating_add(name_encoded_len)
+    } else {
+      literal_index_len(name_index, planned_flags)
+    };
+
+    let (v_len, value_hash) = huffman::encode_auto::<true>(value, out, val_at).ok_or_else(fail)?;
+    let key = Key::from_hashes(name_hash, value_hash);
+
+    if table_non_empty && let Some((at, entry)) = table.find_field(key, name, value) {
+      let seen = entry.seen();
+      check(entry.tag());
+      let next = if ctx.has_changed {
+        ctx.next
+      } else {
+        table.number_at(at).wrapping_add(1)
+      };
+      return self.write_entry(table, (at, seen), next, out);
+    }
+
+    let mut flags = Literal::PLAIN;
+    let mut refused = None;
+    let mut insert = false;
+    if ctx.choice == Choice::ByUse
+      && let Some((at, entry_seen)) = last_seen
+      && let Err(seen) = entry_seen.admits(key.field())
+    {
+      refused = Some((at, seen));
+    } else if ctx.fits {
+      flags = Literal::INDEXED;
+      insert = true;
+    }
+
+    let tag = check(Tag::NONE);
+    if insert && table.insert(name, value, tag, key).is_err() {
+      flags = Literal::PLAIN;
+    }
+
+    if let Some((at, seen)) = refused {
+      table.remember(at, seen);
+    }
+    self.expected = ctx.next;
+
+    if name_index == 0 {
+      *out.first_mut().ok_or_else(fail)? = flags;
+      return Ok(val_at.saturating_add(v_len));
+    }
+
+    let actual_idx_len = literal_index_len(name_index, flags);
+    if actual_idx_len == val_at {
+      let _ = write_literal_index(name_index, flags, out).ok_or_else(fail)?;
+      return Ok(actual_idx_len.saturating_add(v_len));
+    }
+
+    // Rare fallback when `ByUse` refusal or OOM changed the index prefix length
+    // after `value` was written at `val_at`.
+    let at = write_literal_index(name_index, flags, out).ok_or_else(fail)?;
+    let (v_len, _) = huffman::encode_auto::<false>(value, out, at).ok_or_else(fail)?;
+    Ok(at.saturating_add(v_len))
+  }
+}
+
+#[derive(Copy, Clone)]
+struct FastCtx {
+  policy: IndexingPolicy,
+  known: Option<usize>,
+  choice: Choice,
+  fits: bool,
+  has_changed: bool,
+  next: u16,
+}
+
+#[inline(always)]
+fn literal_index_len(index: usize, flags: u8) -> usize {
+  let max = if flags == Literal::INDEXED { 63 } else { 15 };
+  if index < max {
+    return 1;
+  }
+  let mut rem = index.wrapping_sub(max);
+  let mut len = 2usize;
+  while rem >= 128 {
+    rem = rem.wrapping_shr(7);
+    len = len.saturating_add(1);
+  }
+  len
+}
+
+#[inline(always)]
+fn write_literal_index(index: usize, flags: u8, out: &mut [u8]) -> Option<usize> {
+  let max = if flags == Literal::INDEXED { 63 } else { 15 };
+  if index < max {
+    *out.first_mut()? = flags | (index as u8);
+    return Some(1);
+  }
+  *out.first_mut()? = flags | (max as u8);
+  let mut rem = index.wrapping_sub(max);
+  let mut at = 1usize;
+  while rem >= 128 {
+    *out.get_mut(at)? = ((rem & 0x7f) as u8) | 0x80;
+    at = at.saturating_add(1);
+    rem = rem.wrapping_shr(7);
+  }
+  *out.get_mut(at)? = rem as u8;
+  Some(at.saturating_add(1))
+}
+
+#[cfg(all(test, any(feature = "alloc", feature = "std")))]
+mod fast_literal_tests {
+  use std::{vec, vec::Vec};
+
+  use super::*;
+  use crate::hpack::Decoder;
+
+  #[test]
+  fn fast_literal_matches_slow_path_wire_for_wire() {
+    let cases: &[(&[u8], &[u8], IndexingPolicy)] = &[
+      (b":method", b"GET", IndexingPolicy::Auto),
+      (
+        b":path",
+        b"/v1/orders?symbol=BTC-USD&seq=0001",
+        IndexingPolicy::Index,
+      ),
+      (
+        b":path",
+        b"/v1/orders?symbol=BTC-USD&seq=0002",
+        IndexingPolicy::Auto,
+      ),
+      (
+        b":path",
+        b"/v1/orders?symbol=BTC-USD&seq=0003",
+        IndexingPolicy::Auto,
+      ),
+      (b"user-agent", b"fulmar/0.1", IndexingPolicy::Auto),
+      (b"user-agent", b"fulmar/0.2", IndexingPolicy::Auto),
+      (b"user-agent", b"fulmar/0.2", IndexingPolicy::Auto),
+      (
+        b"cookie",
+        b"sid=abcdef1234567890",
+        IndexingPolicy::NeverIndex,
+      ),
+      (
+        b"authorization",
+        b"Bearer secret-token",
+        IndexingPolicy::Auto,
+      ),
+      (b"etag", b"\"abc123\"", IndexingPolicy::Auto),
+      (b"x-custom-a", b"value-one", IndexingPolicy::Index),
+      (b"x-custom-a", b"value-two", IndexingPolicy::Auto),
+      (b"x-custom-a", b"value-three", IndexingPolicy::Auto),
+      (b"x-custom-a", b"value-one", IndexingPolicy::Auto),
+      (b"x-secret", b"top-secret", IndexingPolicy::NeverIndex),
+      (b"x-empty", b"", IndexingPolicy::Index),
+      (b"", b"", IndexingPolicy::WithoutIndexing),
+      (
+        b"x-incompressible",
+        b"\x00\x01\x02\x03\xfe\xff",
+        IndexingPolicy::Index,
+      ),
+      (b"x-exact-len", b"A", IndexingPolicy::Auto),
+    ];
+
+    let mut fast_enc = Encoder::new(4_096).with_huffman_mode(HuffmanMode::Auto);
+    let mut slow_enc = Encoder::new(4_096).with_huffman_mode(HuffmanMode::Auto);
+    let mut dec = Decoder::new(4_096);
+
+    let mut fast_buf = vec![0u8; 4_096];
+    let mut slow_buf = vec![0u8; 4_096];
+
+    for (idx, &(name, value, policy)) in cases.iter().enumerate() {
+      let fast_n = fast_enc
+        .encode_field(name, value, policy, &mut fast_buf)
+        .unwrap();
+
+      // Exact-sized slice forces `!is_ample`, taking the reference non-fused path.
+      let mut tight = vec![0u8; fast_n];
+      let slow_n = slow_enc
+        .encode_field(name, value, policy, &mut tight)
+        .unwrap();
+      assert_eq!(fast_n, slow_n, "len mismatch on case {idx}");
+      assert_eq!(
+        &fast_buf[..fast_n],
+        &tight[..slow_n],
+        "wire mismatch on case {idx}"
+      );
+
+      let mut decoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+      dec
+        .decode(&fast_buf[..fast_n], |f| {
+          decoded.push((f.name().to_vec(), f.value().to_vec()));
+        })
+        .unwrap();
+      assert_eq!(
+        decoded,
+        vec![(name.to_vec(), value.to_vec())],
+        "decode mismatch on case {idx}"
+      );
+    }
+
+    // Starved encoder OOM fallback on both paths must also match byte-for-byte.
+    let mut fast_starved = OwnedEncoder::starved(4_096, 0);
+    let mut slow_starved = OwnedEncoder::starved(4_096, 0);
+    for &(name, value, policy) in &[
+      (
+        &b"user-agent"[..],
+        &b"fulmar-oom/1.0"[..],
+        IndexingPolicy::Index,
+      ),
+      (&b"x-oom"[..], &b"value"[..], IndexingPolicy::Index),
+    ] {
+      let fn_len = fast_starved
+        .encode_field(name, value, policy, &mut fast_buf, |t| t)
+        .unwrap();
+      let sn_len = slow_starved
+        .encode_field(name, value, policy, &mut slow_buf[..fn_len], |t| t)
+        .unwrap();
+      assert_eq!(fn_len, sn_len);
+      assert_eq!(&fast_buf[..fn_len], &slow_buf[..sn_len]);
+    }
   }
 }

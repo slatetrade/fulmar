@@ -102,7 +102,7 @@ cfg_heap! {
 }
 
 /// Any numbers with as many ones as zeros.
-const FACTORS: [u64; 3] = [
+pub(super) const FACTORS: [u64; 3] = [
   0x9e37_79b9_7f4a_7c15,
   0xe703_7ed1_a0b4_28db,
   0x8ebc_6af0_9c88_c6e3,
@@ -110,7 +110,7 @@ const FACTORS: [u64; 3] = [
 
 /// The product of both, folded in half.
 #[inline]
-const fn fold(a: u64, b: u64) -> u64 {
+pub(super) const fn fold(a: u64, b: u64) -> u64 {
   let product = (a as u128).wrapping_mul(b as u128);
   (product as u64) ^ (product.wrapping_shr(64) as u64)
 }
@@ -118,7 +118,7 @@ const fn fold(a: u64, b: u64) -> u64 {
 /// A hash of `octets`. No product waits for another one, so a long string takes hardly
 /// longer than a short one.
 #[inline]
-fn hash(octets: &[u8]) -> u64 {
+pub(super) fn hash(octets: &[u8]) -> u64 {
   let [mut first, second, step] = FACTORS;
   let mut sum = (octets.len() as u64).wrapping_mul(step);
   let (blocks, rest) = octets.as_chunks::<16>();
@@ -141,19 +141,32 @@ pub(super) struct Key {
 }
 
 impl Key {
+  /// The name hash for a static-table name index (`known > 0`).
+  #[inline]
+  pub(super) const fn known_name(known: usize) -> u64 {
+    let [first, _, _] = FACTORS;
+    (known as u64).wrapping_mul(first)
+  }
+
+  /// Combines precomputed name and value hashes identically to [`Key::new`].
+  #[inline]
+  pub(super) const fn from_hashes(name: u64, value_hash: u64) -> Self {
+    let [_, second, _] = FACTORS;
+    Self {
+      name,
+      field: fold(value_hash ^ name.rotate_left(32), second),
+    }
+  }
+
   /// `known` is the index of the name in the static table, or `0`.
   #[inline]
   pub(super) fn new(known: usize, name: &[u8], value: &[u8]) -> Self {
-    let [first, second, _] = FACTORS;
     let name = if known == 0 {
       hash(name)
     } else {
-      (known as u64).wrapping_mul(first)
+      Self::known_name(known)
     };
-    Self {
-      name,
-      field: fold(hash(value) ^ name.rotate_left(32), second),
-    }
+    Self::from_hashes(name, hash(value))
   }
 
   /// The hash of name and value.
@@ -298,6 +311,12 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   #[inline]
   pub(super) fn find_name(&self, key: Key, name: &[u8]) -> Option<(usize, &EntryMeta)> {
     self.find(key.name, |table, at| table.with_name(at, name))
+  }
+
+  /// Finds the newest entry with this name using a precomputed name hash.
+  #[inline]
+  pub(super) fn find_name_hash(&self, name_hash: u64, name: &[u8]) -> Option<(usize, &EntryMeta)> {
+    self.find(name_hash, |table, at| table.with_name(at, name))
   }
 
   #[inline]
