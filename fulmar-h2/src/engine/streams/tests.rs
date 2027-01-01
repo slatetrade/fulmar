@@ -31,6 +31,7 @@ fn an_old_key_finds_nothing() {
     assert_eq!(table.get_mut(stale), None);
     assert_eq!(table.id(stale), None);
     assert_eq!(table.remove(stale), None);
+    assert!(!table.vacate(stale));
     table.unbind(stale);
     table.bind(stale, sid(5));
     assert_eq!(table.find(sid(5)), None);
@@ -60,6 +61,7 @@ enum TableOp {
   BindStale(usize, u32),
   Unbind(usize),
   Remove(usize),
+  Vacate(usize),
   Mutate(usize, u64),
   Shrink,
 }
@@ -71,6 +73,7 @@ fn table_op_strategy() -> impl Strategy<Value = TableOp> {
     1 => (0usize..=20, (0u32..=24).prop_map(|k| k * 2 + 1)).prop_map(|(k, id)| TableOp::BindStale(k, id)),
     3 => (0usize..=40).prop_map(TableOp::Unbind),
     3 => (0usize..=40).prop_map(TableOp::Remove),
+    3 => (0usize..=40).prop_map(TableOp::Vacate),
     2 => (0usize..=40, any::<u64>()).prop_map(|(k, v)| TableOp::Mutate(k, v)),
     1 => Just(TableOp::Shrink),
   ]
@@ -128,13 +131,16 @@ proptest! {
             }
           }
         }
-        TableOp::Remove(pick) => {
+        TableOp::Remove(pick) | TableOp::Vacate(pick) => {
           if !live_keys.is_empty() {
             let idx = pick % live_keys.len();
             let key = live_keys.swap_remove(idx);
-            let removed = table.remove(key);
             let want = slots.remove(&key);
-            prop_assert_eq!(removed, want);
+            if matches!(op, TableOp::Vacate(_)) {
+              prop_assert!(table.vacate(key));
+            } else {
+              prop_assert_eq!(table.remove(key), want);
+            }
             if let Some(old_id) = key_to_id.remove(&key) {
               id_to_key.remove(&old_id);
             }

@@ -481,7 +481,7 @@ impl Headers for OwnedSensitiveHeaders {
 }
 
 /// Complete record of one response stream as observed by [`ClientPeer`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ClientStream {
   pub interims: Vec<Vec<DecodedField>>,
   pub headers: Vec<DecodedField>,
