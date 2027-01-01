@@ -5887,6 +5887,8 @@ async fn rfc6455_s5_1_client_rejects_masked_frame_and_server_rejects_unmasked_co
 /// (1005, 1006, 1015) and reasons longer than 123 bytes.
 #[compio::test]
 async fn rfc6455_s7_4_1_forbidden_close_codes_and_reason_cap_rejected() {
+  use websocket_proto::connection::EncodeError;
+
   for code in [
     CloseCode::NoStatusReceived,
     CloseCode::AbnormalClosure,
