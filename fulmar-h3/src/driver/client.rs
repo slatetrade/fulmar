@@ -495,6 +495,11 @@ impl<S: Sharing> Handle<S> {
     let _ = self.hub.inbox.push(Command::Shutdown, None);
   }
 
+  pub(crate) fn retire(&self) {
+    self.hub.open.set(false);
+    let _ = self.hub.inbox.push(Command::Retire, None);
+  }
+
   #[cfg(feature = "__interop")]
   pub(crate) fn force_key_update(&self) {
     let _ = self.hub.inbox.push(Command::ForceKeyUpdate, None);
@@ -1114,6 +1119,13 @@ impl ClientConnection {
   /// Requests graceful connection shutdown.
   pub fn shutdown(&self) {
     self.inner.shutdown();
+  }
+
+  /// Takes no new request from now on: [`Shared::is_open`](fulmar_proto::pool::Shared::is_open)
+  /// is `false` when this returns. What the connection has is done, however long that takes, and
+  /// then it ends, as if its last handle had been dropped.
+  pub fn retire(&self) {
+    self.inner.retire();
   }
 
   /// Initiates at most one QUIC 1-RTT key update on this connection once established and

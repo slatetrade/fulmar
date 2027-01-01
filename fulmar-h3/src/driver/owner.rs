@@ -102,6 +102,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Wrote(StreamKey),
   /// Graceful connection shutdown requested by a client handle.
   Shutdown,
+  /// Stop taking new requests on this client connection; finish in-flight streams and then shut down.
+  Retire,
   /// Interop-only request to initiate a QUIC 1-RTT key update on the client connection.
   #[cfg(feature = "__interop")]
   ForceKeyUpdate,
@@ -764,14 +766,15 @@ impl<Ro: Role> BodyReader for EngineBodyReader<'_, Ro> {
   }
 }
 
-const FLAG_WAS_CONNECTED: u8 = 1 << 0;
-const FLAG_HAD_OPEN_AT_END: u8 = 1 << 1;
-const FLAG_IO_ABORTED: u8 = 1 << 2;
-const FLAG_REFUSAL_STORED: u8 = 1 << 3;
-const FLAG_HANDLES_GONE: u8 = 1 << 4;
-const FLAG_SHUTDOWN_SENT_FOR_HANDLES: u8 = 1 << 5;
-const FLAG_FINISHED: u8 = 1 << 6;
-const FLAG_WRITE_BACKOFF: u8 = 1 << 7;
+const FLAG_WAS_CONNECTED: u16 = 1 << 0;
+const FLAG_HAD_OPEN_AT_END: u16 = 1 << 1;
+const FLAG_IO_ABORTED: u16 = 1 << 2;
+const FLAG_REFUSAL_STORED: u16 = 1 << 3;
+const FLAG_HANDLES_GONE: u16 = 1 << 4;
+const FLAG_SHUTDOWN_SENT_FOR_HANDLES: u16 = 1 << 5;
+const FLAG_FINISHED: u16 = 1 << 6;
+const FLAG_WRITE_BACKOFF: u16 = 1 << 7;
+const FLAG_RETIRED: u16 = 1 << 8;
 
 /// Heap-allocated overflow queue for commands deferred across owner rounds, kept `None` while idle.
 struct CommandQueue<Ro: Role, S: Sharing>(VecDeque<Command<Ro, S>>);
@@ -791,7 +794,7 @@ pub(crate) struct Owner<Ro: DriverRole<S>, U: Udp, S: Sharing> {
   published: Published,
   consecutive_recv_errors: u8,
   refusals: u8,
-  flags: u8,
+  flags: u16,
   #[cfg(test)]
   ignore_write_backoff: bool,
   #[cfg(test)]
@@ -812,12 +815,12 @@ impl<Ro: DriverRole<S>, U: Udp, S: Sharing> fmt::Debug for Owner<Ro, U, S> {
 
 impl<Ro: DriverRole<S>, U: Udp, S: Sharing> Owner<Ro, U, S> {
   #[inline]
-  fn flag(&self, bit: u8) -> bool {
+  fn flag(&self, bit: u16) -> bool {
     (self.flags & bit) != 0
   }
 
   #[inline]
-  fn set_flag(&mut self, bit: u8, on: bool) {
+  fn set_flag(&mut self, bit: u16, on: bool) {
     if on {
       self.flags |= bit;
     } else {
@@ -1711,7 +1714,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
           }
           self.engine.reset(now, key, code);
           self.engine.release(now, key);
-          self.maybe_shutdown_on_handles_gone(now);
+          self.shutdown_if_unused(now);
         }
       }
       Command::Released(key, how) => match how {
@@ -1736,12 +1739,16 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
             }
             port.reads = false;
             self.engine.release(now, key);
-            self.maybe_shutdown_on_handles_gone(now);
+            self.shutdown_if_unused(now);
           }
         }
       },
       Command::Shutdown => {
         self.engine.shutdown(now, self.conn);
+      }
+      Command::Retire => {
+        self.set_flag(FLAG_RETIRED, true);
+        self.shutdown_if_unused(now);
       }
       #[cfg(feature = "__interop")]
       Command::ForceKeyUpdate => {
@@ -1749,7 +1756,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       }
       Command::HandlesGone => {
         self.set_flag(FLAG_HANDLES_GONE, true);
-        self.maybe_shutdown_on_handles_gone(now);
+        self.shutdown_if_unused(now);
       }
       #[cfg(test)]
       Command::With(f) => {
@@ -2073,8 +2080,8 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
     }
   }
 
-  fn maybe_shutdown_on_handles_gone(&mut self, now: Instant) {
-    if self.flag(FLAG_HANDLES_GONE)
+  fn shutdown_if_unused(&mut self, now: Instant) {
+    if (self.flag(FLAG_HANDLES_GONE) || self.flag(FLAG_RETIRED))
       && !self.flag(FLAG_SHUTDOWN_SENT_FOR_HANDLES)
       && self.ports.as_ref().is_none_or(|p| p.is_empty())
       && let Some(conn) = self.conn_id()
@@ -2095,7 +2102,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       false
     };
     if removed {
-      self.maybe_shutdown_on_handles_gone(now);
+      self.shutdown_if_unused(now);
     }
   }
 
@@ -2110,7 +2117,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       false
     };
     if removed {
-      self.maybe_shutdown_on_handles_gone(now);
+      self.shutdown_if_unused(now);
     }
   }
 
@@ -2606,7 +2613,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       if let Some((reply, send_err)) = to_answer {
         self.answer(reply, OwnerAnswer::Err(send_err), lease);
       }
-      self.maybe_shutdown_on_handles_gone(now);
+      self.shutdown_if_unused(now);
       return;
     }
 
@@ -3030,7 +3037,7 @@ impl<U: Udp, S: Sharing> RoleOwnerOps<Client, S> for Owner<Client, U, S> {
 
   fn client_pool_numbers(&self) -> (bool, usize, usize) {
     (
-      self.engine.is_open(self.conn),
+      !self.flag(FLAG_RETIRED) && self.engine.is_open(self.conn),
       self.engine.free_streams(self.conn),
       self.engine.queued(self.conn),
     )
