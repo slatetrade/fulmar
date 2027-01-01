@@ -80,20 +80,12 @@ const ALLOWLIST: &[Allowed] = &[
     reason: "abandon may run on a plain OS thread without an active async runtime",
   },
   Allowed {
-    file: "fulmar-h2/src/driver/server.rs",
-    reason: "temporary: connection-age jitter uses RandomState until migrated to runtime randomness",
-  },
-  Allowed {
     file: "fulmar-http/src/blocking/client.rs",
     reason: "blocking HTTP client runs on caller OS threads without an async runtime",
   },
   Allowed {
     file: "fulmar-http/src/blocking/pool.rs",
     reason: "blocking connection pool runs on caller OS threads without an async runtime",
-  },
-  Allowed {
-    file: "fulmar-http/src/decode.rs",
-    reason: "temporary: checks Instant::now() against a deadline until migrated to the clock that created the deadline",
   },
   Allowed {
     file: "fulmar-net/src/blocking/dial.rs",
@@ -106,18 +98,6 @@ const ALLOWLIST: &[Allowed] = &[
   Allowed {
     file: "fulmar-net/src/pool/sync.rs",
     reason: "RandomState hashes the origin map outside fulmar_loom; map iteration order is not relied on",
-  },
-  Allowed {
-    file: "fulmar-proto/src/date.rs",
-    reason: "temporary: reads SystemTime::now() until callers pass runtime Unix time into with_date",
-  },
-  Allowed {
-    file: "fulmar-reactor/src/conn/mod.rs",
-    reason: "temporary: uses Instant::now() and rand::rng() until migrated to runtime clock and randomness",
-  },
-  Allowed {
-    file: "fulmar-reactor/src/handshake/mod.rs",
-    reason: "temporary: uses rand::rng() for the client key until migrated to runtime randomness",
   },
   Allowed {
     file: "fulmar-tls/src/clock.rs",
