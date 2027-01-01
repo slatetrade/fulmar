@@ -4320,15 +4320,6 @@ fn written_settling_last_reset_arms_idle_and_request_head_clocks() {
     engine.written(t12, exposed, exposed);
     assert!(engine.outbound().is_empty());
 
-    let t13 = t12 + Duration::from_secs(1);
-    assert_eq!(
-      engine.deadline(),
-      Some(t13),
-      "idle shrink timer must arm 1 s after last reset settles in written"
-    );
-    engine.handle_deadline(t13, |_| {}).expect("idle shrink");
-    assert_eq!(engine.stage(), Stage::Open);
-
     if with_partial_frame {
       let t17 = t12 + Duration::from_secs(5);
       assert_eq!(

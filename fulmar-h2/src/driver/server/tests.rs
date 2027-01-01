@@ -2,7 +2,7 @@ use super::{BodyWriter, Exchange, INLINE_BODY_LIMIT, Responder, ServerConnection
 use crate::Options;
 use fulmar_net::NetStream;
 use fulmar_proto::{
-  Body, BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Limit, Response, StatusCode,
+  Body, BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Limit, Response, StatusCode, Wait,
 };
 use h2_proto::{H2Error, StreamId};
 use http_sim::{
@@ -272,6 +272,42 @@ async fn burst_pause_burst_keeps_tables_warm_then_idle_second_shrinks() {
   assert!(server.inner.owner.engine.tables_shrunk);
   assert_eq!(server.inner.owner.ports().slots_capacity(), 0);
   assert_eq!(server.inner.owner.engine.streams.capacities(), (0, 0));
+}
+
+/// The lists of the driver go back as well where the engine's tables have stayed small: here
+/// behind many commands for one stream. Where nothing has grown no clock runs.
+#[tokio::test(start_paused = true)]
+async fn many_commands_for_one_stream_give_their_memory_back() {
+  use std::time::Duration;
+
+  let (mut server, mut client) = connect(73_024, &Options::server());
+  for commands in [1, 50] {
+    request(&mut client, "GET");
+    let mut exchange = pull(&mut server, &mut client);
+    for seconds in 0..commands {
+      exchange.set_limit_for(Wait::Body, Some(Duration::from_secs(60 + seconds)));
+    }
+    pump(&mut server, &mut client);
+    let (_, responder) = exchange.into_parts();
+    server
+      .respond(responder, Response::new(StatusCode::OK).with_body("ok"))
+      .unwrap();
+    pump(&mut server, &mut client);
+
+    let owner = &server.inner.owner;
+    assert!(owner.engine.streams.is_empty() && !owner.engine.has_grown());
+    let has_grown = owner.buffer_capacities().iter().any(|&room| room > 8);
+    assert_eq!(has_grown, commands == 50);
+    assert_eq!(owner.engine.shrink.runs(), commands == 50);
+  }
+
+  for _ in 0..3 {
+    tokio::time::advance(Duration::from_secs(1)).await;
+    pump(&mut server, &mut client);
+    let owner = &server.inner.owner;
+    assert!(owner.buffer_capacities().iter().all(|&room| room <= 8));
+    assert!(!owner.engine.shrink.runs());
+  }
 }
 
 /// Draining an omitted response body (`HEAD`, `204`, `304`) stops at 64 pieces or 32 KiB per
