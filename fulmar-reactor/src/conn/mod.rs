@@ -27,7 +27,7 @@ use std::{
   time::Instant,
 };
 
-use agnostic_lite::{LocalRuntimeLite as _, RuntimeLite};
+use agnostic_lite::RuntimeLite;
 use fulmar_net::LazyTimer;
 use fulmar_trace::{debug, trace, warn};
 use futures_util::{Sink, Stream, task::AtomicWaker};

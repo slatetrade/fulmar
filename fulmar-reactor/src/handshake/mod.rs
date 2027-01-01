@@ -1,6 +1,6 @@
 //! Async drivers for the h1 opening handshake over the poll-based duplex.
 
-use agnostic_lite::{LocalRuntimeLite as _, RuntimeLite};
+use agnostic_lite::RuntimeLite;
 use fulmar_trace::debug;
 use futures_util::{AsyncReadExt, AsyncWriteExt};
 use rand::SeedableRng as _;

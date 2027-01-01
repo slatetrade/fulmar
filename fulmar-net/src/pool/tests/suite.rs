@@ -2297,9 +2297,10 @@ async fn snapshot_slots_returns_origins_in_creation_order() {
     .map(|i| origin(&format!("slot-order-{i:02}.example")))
     .collect();
   for target in &expected {
-    let _ = pool.inner.lookup_slot(target);
+    let _ = pool.core.inner.lookup_slot(target);
   }
   let got: Vec<Origin> = pool
+    .core
     .inner
     .snapshot_slots()
     .into_iter()
