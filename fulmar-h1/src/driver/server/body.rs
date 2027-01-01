@@ -13,35 +13,69 @@ use fulmar_proto::{
 #[cfg(not(fulmar_loom))]
 use std::cell::Cell;
 use std::{
+  alloc::Global,
   sync::Arc,
   task::{Context, Poll},
 };
 
-/// Buffer size for reusable direct-read request body chunks; matches `BODY_READ_ROOM`.
-const CHUNK_BUF_SIZE: usize = 64 * 1024;
+/// Overhead of `Arc<[u8]>` reference counts (`strong` + `weak`) beside the slice payload.
+const ARC_OVERHEAD: usize = 2 * std::mem::size_of::<usize>();
+
+/// Steady-state buffer size for reusable direct-read request body chunks (`16 KiB`).
+/// Matches HTTP/1.1 initial body prefixes and 16 KiB TLS records, keeping every
+/// `>= 8,200`-byte piece within `2x` of its backing block (`16,400` bytes on 64-bit).
+const SMALL_CHUNK_BUF: usize = 16 * 1024;
+
+/// Promoted buffer size matching `BODY_READ_ROOM` (`64 KiB`), used after consecutive
+/// full `SMALL_CHUNK_BUF` reads without `Pending` on plain streams.
+const LARGE_CHUNK_BUF: usize = 64 * 1024;
+
+/// Minimum piece length that may share a `SMALL_CHUNK_BUF` `Arc<[u8]>` without keeping
+/// a backing block larger than `2x` the piece (`16,400 / 2 = 8,200` bytes on 64-bit).
+const SMALL_MIN_PIECE: usize = (SMALL_CHUNK_BUF + ARC_OVERHEAD).div_ceil(2);
+
+/// Minimum piece length that may share a `LARGE_CHUNK_BUF` `Arc<[u8]>` without keeping
+/// a backing block larger than `2x` the piece (`65,552 / 2 = 32,776` bytes on 64-bit).
+const LARGE_MIN_PIECE: usize = (LARGE_CHUNK_BUF + ARC_OVERHEAD).div_ceil(2);
+
+/// Consecutive full `SMALL_CHUNK_BUF` reads without `Pending` required before promoting
+/// to `LARGE_CHUNK_BUF`.
+const PROMOTE_STREAK: u8 = 3;
 
 /// Minimum declared request body length that uses the reusable direct-read chunk
-/// buffer. Smaller bodies keep the exact-sized `BodyBytes` path so retaining a
-/// small body chunk cannot pin a 64 KiB buffer.
+/// buffer. Smaller bodies keep the exact-sized `BodyBytes` path.
 const DIRECT_CHUNK_MIN: u64 = 16 * 1024;
 
-/// Number of reusable 64 KiB body chunk buffers cached per worker thread.
+/// Number of reusable body chunk buffers cached per size class per worker thread.
 #[cfg(not(fulmar_loom))]
 const KEPT_CHUNKS: usize = 4;
 
 #[cfg(not(fulmar_loom))]
 thread_local! {
-  /// Reusable uniquely-owned 64 KiB buffers for direct request body reads.
-  static CHUNK_BUFS: Cell<[Option<Arc<[u8]>>; KEPT_CHUNKS]> =
+  /// Reusable uniquely-owned `SMALL_CHUNK_BUF` (`16 KiB`) buffers for direct body reads.
+  static SMALL_CHUNK_BUFS: Cell<[Option<Arc<[u8]>>; KEPT_CHUNKS]> =
+    const { Cell::new([const { None }; KEPT_CHUNKS]) };
+  /// Reusable uniquely-owned `LARGE_CHUNK_BUF` (`64 KiB`) buffers for sustained large reads.
+  static LARGE_CHUNK_BUFS: Cell<[Option<Arc<[u8]>>; KEPT_CHUNKS]> =
     const { Cell::new([const { None }; KEPT_CHUNKS]) };
 }
 
-/// Borrows a uniquely-owned 64 KiB buffer from the current thread's cache, or
-/// allocates one if the cache is empty.
-fn lend_chunk_buf() -> Arc<[u8]> {
+/// Borrows a uniquely-owned buffer of the requested size class from the current
+/// thread's cache, or allocates one if the cache is empty.
+fn lend_chunk_buf(large: bool) -> Arc<[u8]> {
+  let size = if large {
+    LARGE_CHUNK_BUF
+  } else {
+    SMALL_CHUNK_BUF
+  };
   #[cfg(not(fulmar_loom))]
   {
-    let kept = CHUNK_BUFS.try_with(|bufs| {
+    let pool = if large {
+      &LARGE_CHUNK_BUFS
+    } else {
+      &SMALL_CHUNK_BUFS
+    };
+    let kept = pool.try_with(|bufs| {
       let mut list = bufs.take();
       let found = list.iter_mut().find_map(Option::take);
       bufs.set(list);
@@ -51,7 +85,7 @@ fn lend_chunk_buf() -> Arc<[u8]> {
       return buf;
     }
   }
-  std::iter::repeat_n(0u8, CHUNK_BUF_SIZE).collect()
+  std::iter::repeat_n(0u8, size).collect()
 }
 
 /// Returns `buf` to the current thread's cache only when no other owner holds it.
@@ -60,7 +94,12 @@ fn give_back_chunk_buf(mut buf: Arc<[u8]>) {
   if Arc::get_mut(&mut buf).is_none() {
     return;
   }
-  let _ = CHUNK_BUFS.try_with(|bufs| {
+  let pool = match buf.len() {
+    SMALL_CHUNK_BUF => &SMALL_CHUNK_BUFS,
+    LARGE_CHUNK_BUF => &LARGE_CHUNK_BUFS,
+    _ => return,
+  };
+  let _ = pool.try_with(|bufs| {
     let mut list = bufs.take();
     if let Some(place) = list.iter_mut().find(|place| place.is_none()) {
       *place = Some(buf);
@@ -82,6 +121,9 @@ pub(super) struct ServerBodySource<T: agnostic_net::TcpStream, C: Clock> {
   exchange_no: u64,
   begun: bool,
   large_body: bool,
+  allow_large: bool,
+  want_large: bool,
+  full_streak: u8,
   chunk_retained: bool,
   to_come: BodyLength,
   chunk_buf: Option<Arc<[u8]>>,
@@ -97,6 +139,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
       exchange_no,
       begun: false,
       large_body: matches!(length, BodyLength::Exact(n) if n >= DIRECT_CHUNK_MIN),
+      allow_large: true,
+      want_large: false,
+      full_streak: 0,
       chunk_retained: false,
       to_come: length,
       chunk_buf: None,
@@ -106,30 +151,47 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
     }
   }
 
-  /// Acquires a uniquely-owned 64 KiB buffer for a direct body read, reusing the
-  /// previous chunk's buffer once the caller drops it. If the caller retained an
-  /// earlier chunk across polls, pooling stops for the rest of this body so at
-  /// most one 64 KiB buffer can ever be retained per exchange.
+  /// Acquires a uniquely-owned buffer for a direct body read, reusing the
+  /// previous chunk's buffer once the caller drops it. If the remaining body is
+  /// too small to satisfy the `<= 2x` backing-size bound or the caller retained
+  /// an earlier chunk across polls, returns `None` so exact-sized `BodyBytes`
+  /// handles the read.
   fn take_reusable_buf(&mut self) -> Option<Arc<[u8]>> {
     if !self.large_body || self.chunk_retained {
       return None;
     }
+    let small_min = u64::try_from(SMALL_MIN_PIECE).unwrap_or(u64::MAX);
+    let large_min = u64::try_from(LARGE_MIN_PIECE).unwrap_or(u64::MAX);
+    let enough_for_small = matches!(self.to_come, BodyLength::Exact(rem) if rem >= small_min);
+    let use_large = self.allow_large
+      && self.want_large
+      && matches!(self.to_come, BodyLength::Exact(rem) if rem >= large_min);
+    let want_len = if use_large {
+      LARGE_CHUNK_BUF
+    } else {
+      SMALL_CHUNK_BUF
+    };
+
     if let Some(mut buf) = self.chunk_buf.take() {
       if Arc::get_mut(&mut buf).is_some() {
-        if self.to_come == BodyLength::Exact(0) {
+        if !enough_for_small {
           give_back_chunk_buf(buf);
           return None;
         }
-        return Some(buf);
+        if buf.len() == want_len {
+          return Some(buf);
+        }
+        give_back_chunk_buf(buf);
+      } else {
+        drop(buf);
+        self.chunk_retained = true;
+        return None;
       }
-      drop(buf);
-      self.chunk_retained = true;
+    }
+    if !enough_for_small {
       return None;
     }
-    if self.to_come == BodyLength::Exact(0) {
-      return None;
-    }
-    Some(lend_chunk_buf())
+    Some(lend_chunk_buf(use_large))
   }
 
   fn release_chunk_buf(&mut self) {
@@ -180,13 +242,21 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
         core.body_begun = true;
         let now = core.now_monotonic();
         core.engine.want_body(now);
-        Ok(())
+        // TLS records carry at most 16 KiB of plaintext, so stay on the 16 KiB class.
+        let is_tls = core
+          .io
+          .as_ref()
+          .is_some_and(|io| io.record_plaintext().is_some());
+        Ok(is_tls)
       }
     };
 
     match check {
-      Ok(()) => {
+      Ok(is_tls) => {
         self.begun = true;
+        if is_tls {
+          self.allow_large = false;
+        }
         Ok(())
       }
       Err(err) => {
@@ -258,19 +328,70 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
 
       return match outcome {
         Poll::Pending => {
+          self.full_streak = 0;
+          self.want_large = false;
           give_back_chunk_buf(buf);
           Poll::Pending
         }
         Poll::Ready((PumpOutcome::BodyDirect(n), _)) => {
-          let bytes = match Bytes::try_from_arc(Arc::clone(&buf)) {
-            Ok(mut bytes) => {
-              bytes.truncate(n);
-              bytes
-            }
-            Err(_) => Bytes::copy_from_slice(buf.get(..n).unwrap_or_default()),
+          let buf_len = buf.len();
+          let min_piece = if buf_len == LARGE_CHUNK_BUF {
+            LARGE_MIN_PIECE
+          } else {
+            SMALL_MIN_PIECE
           };
-          self.chunk_buf = Some(buf);
-          Poll::Ready(Some(Ok(bytes)))
+          if n >= min_piece {
+            if buf_len == SMALL_CHUNK_BUF {
+              if n == SMALL_CHUNK_BUF && self.allow_large {
+                self.full_streak = self.full_streak.saturating_add(1);
+                if self.full_streak >= PROMOTE_STREAK {
+                  self.want_large = true;
+                }
+              } else {
+                self.full_streak = 0;
+              }
+            }
+            let bytes = match Bytes::try_from_arc(Arc::clone(&buf)) {
+              Ok(mut bytes) => {
+                bytes.truncate(n);
+                bytes
+              }
+              Err(_) => {
+                match Bytes::try_copy_from_slice_in(buf.get(..n).unwrap_or_default(), Global) {
+                  Ok(bytes) => bytes,
+                  Err(_) => {
+                    give_back_chunk_buf(buf);
+                    let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+                    self.failed = Some(err.clone());
+                    return Poll::Ready(Some(Err(err)));
+                  }
+                }
+              }
+            };
+            self.chunk_buf = Some(buf);
+            Poll::Ready(Some(Ok(bytes)))
+          } else {
+            // Piece is smaller than half the backing block: copy into an exact-sized
+            // handle so a caller retaining a small piece never pins > 2x its size.
+            let copied = Bytes::try_copy_from_slice_in(buf.get(..n).unwrap_or_default(), Global);
+            self.full_streak = 0;
+            if buf_len == LARGE_CHUNK_BUF {
+              self.want_large = false;
+              self.allow_large = false;
+              give_back_chunk_buf(buf);
+            } else {
+              self.chunk_buf = Some(buf);
+            }
+            match copied {
+              Ok(bytes) => Poll::Ready(Some(Ok(bytes))),
+              Err(_) => {
+                self.release_chunk_buf();
+                let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+                self.failed = Some(err.clone());
+                Poll::Ready(Some(Err(err)))
+              }
+            }
+          }
         }
         Poll::Ready((PumpOutcome::BodyEnd, trailers)) => {
           give_back_chunk_buf(buf);
@@ -486,7 +607,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> DirectRead for ServerBodySource<T, C>
 
 #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
 mod tests {
-  use super::CHUNK_BUF_SIZE;
+  use super::{ARC_OVERHEAD, LARGE_CHUNK_BUF, LARGE_MIN_PIECE, SMALL_CHUNK_BUF, SMALL_MIN_PIECE};
   use crate::driver::server::{ServerConnection, ServerOptions};
   use fulmar_net::NetStream;
   use fulmar_proto::{Bytes, ConnectInfo, Response, StatusCode};
@@ -503,6 +624,7 @@ mod tests {
     input: Vec<u8>,
     pos: usize,
     step: usize,
+    steps: Vec<usize>,
     pause_after: Option<usize>,
     reads: usize,
   }
@@ -513,6 +635,18 @@ mod tests {
         input,
         pos: 0,
         step,
+        steps: Vec::new(),
+        pause_after: None,
+        reads: 0,
+      }
+    }
+
+    fn with_steps(input: Vec<u8>, steps: Vec<usize>, tail_step: usize) -> Self {
+      Self {
+        input,
+        pos: 0,
+        step: tail_step,
+        steps,
         pause_after: None,
         reads: 0,
       }
@@ -541,7 +675,8 @@ mod tests {
       if rem.is_empty() {
         return Poll::Ready(Ok(0));
       }
-      let n = rem.len().min(this.step).min(buf.len());
+      let limit = this.steps.get(this.reads).copied().unwrap_or(this.step);
+      let n = rem.len().min(limit).min(buf.len());
       if let (Some(src), Some(dst)) = (rem.get(..n), buf.get_mut(..n)) {
         dst.copy_from_slice(src);
       }
@@ -592,7 +727,7 @@ mod tests {
     let mut wire = post_wire(&body1);
     wire.extend_from_slice(&post_wire(&body2));
 
-    let stream = NetStream::boxed(PacedStream::new(wire, 16 * 1024), ConnectInfo::new(None));
+    let stream = NetStream::boxed(PacedStream::new(wire, 12 * 1024), ConnectInfo::new(None));
     let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
 
     for expected in [&body1, &body2] {
@@ -602,13 +737,16 @@ mod tests {
       let mut ptrs = Vec::new();
       while let Some(chunk) = body.data().await {
         let chunk = chunk.unwrap();
-        assert!(chunk.len() <= CHUNK_BUF_SIZE);
-        ptrs.push(chunk.as_ptr() as usize);
+        assert!(chunk.len() <= SMALL_CHUNK_BUF);
+        if chunk.len() >= SMALL_MIN_PIECE {
+          assert!(SMALL_CHUNK_BUF + ARC_OVERHEAD <= chunk.len() * 2);
+          ptrs.push(chunk.as_ptr() as usize);
+        }
         got.extend_from_slice(&chunk);
       }
       assert_eq!(got, *expected);
       assert!(
-        ptrs.len() >= 4,
+        ptrs.len() >= 10,
         "expected multiple chunks, got {}",
         ptrs.len()
       );
@@ -618,6 +756,156 @@ mod tests {
       );
       resp.respond(Response::new(StatusCode::OK)).await.unwrap();
     }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn sustained_large_reads_promote_to_64k_and_obey_two_x_bound() {
+    let expected = pattern(400 * 1024, 13);
+    let wire = post_wire(&expected);
+
+    let stream = NetStream::boxed(PacedStream::new(wire, 64 * 1024), ConnectInfo::new(None));
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+    let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+    let mut body = req.into_body();
+
+    let mut got = Vec::with_capacity(expected.len());
+    let mut large_ptrs = Vec::new();
+    let mut saw_small_tail = false;
+    while let Some(chunk) = body.data().await {
+      let chunk = chunk.unwrap();
+      got.extend_from_slice(&chunk);
+      if chunk.len() > SMALL_CHUNK_BUF {
+        assert!(chunk.len() >= LARGE_MIN_PIECE);
+        assert!(LARGE_CHUNK_BUF + ARC_OVERHEAD <= chunk.len() * 2);
+        large_ptrs.push(chunk.as_ptr() as usize);
+      } else if chunk.len() < SMALL_MIN_PIECE {
+        saw_small_tail = true;
+        let len = chunk.len();
+        let vec = chunk
+          .try_into_vec()
+          .unwrap_or_else(|_| panic!("expected exact-sized Vec for {len}-byte tail"));
+        assert!(vec.capacity() <= len * 2);
+      } else {
+        assert!(SMALL_CHUNK_BUF + ARC_OVERHEAD <= chunk.len() * 2);
+      }
+    }
+    assert_eq!(got, expected);
+    assert!(saw_small_tail, "expected exact-sized small tail");
+    assert!(
+      large_ptrs.len() >= 3,
+      "expected promotion to 64 KiB buffer, got {} large chunks",
+      large_ptrs.len()
+    );
+    assert!(
+      large_ptrs.windows(2).all(|pair| pair[0] == pair[1]),
+      "promoted 64 KiB chunks should reuse the same buffer: {large_ptrs:?}"
+    );
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn small_piece_from_large_body_never_pins_oversized_block() {
+    for step in [100usize, 4 * 1024, 8 * 1024] {
+      let expected = pattern(64 * 1024, (step & 0xff) as u8);
+      let wire = post_wire(&expected);
+
+      let stream = NetStream::boxed(PacedStream::new(wire, step), ConnectInfo::new(None));
+      let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+      let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+      let mut body = req.into_body();
+
+      let mut got = Vec::with_capacity(expected.len());
+      let mut kept_small = Vec::new();
+      while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        got.extend_from_slice(&chunk);
+        if chunk.len() < SMALL_MIN_PIECE {
+          // Small piece must be backed by an exact-sized Vec, never a 16/64 KiB Arc.
+          let len = chunk.len();
+          let vec = chunk
+            .try_into_vec()
+            .unwrap_or_else(|_| panic!("small {len}-byte piece (step={step}) pinned an Arc slab"));
+          assert!(
+            vec.capacity() <= len * 2,
+            "backing capacity {} > 2x len {} (step={step})",
+            vec.capacity(),
+            len
+          );
+          kept_small.push(vec);
+        }
+      }
+      assert_eq!(got, expected);
+      assert!(!kept_small.is_empty());
+      resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn large_mode_copies_and_demotes_when_piece_shrinks() {
+    let expected = pattern(300 * 1024, 29);
+    let wire = post_wire(&expected);
+    // Read 1 brings head + prefix; reads 2..=4 fill 16 KiB to promote to 64 KiB;
+    // read 5 fills 64 KiB; read 6 drops to 12 KiB (< LARGE_MIN_PIECE), read 7 drops
+    // to 100 B (< SMALL_MIN_PIECE), and remaining reads arrive in 12 KiB pieces.
+    let steps = vec![
+      16 * 1024,
+      16 * 1024,
+      16 * 1024,
+      16 * 1024,
+      64 * 1024,
+      12 * 1024,
+      100,
+    ];
+    let stream = NetStream::boxed(
+      PacedStream::with_steps(wire, steps, 12 * 1024),
+      ConnectInfo::new(None),
+    );
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+    let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+    let mut body = req.into_body();
+
+    let mut got = Vec::with_capacity(expected.len());
+    let mut saw_large = false;
+    let mut saw_demoted_12k = false;
+    let mut saw_100b = false;
+    let mut post_demote_small_ptrs = Vec::new();
+    while let Some(chunk) = body.data().await {
+      let chunk = chunk.unwrap();
+      let len = chunk.len();
+      got.extend_from_slice(&chunk);
+      if len > SMALL_CHUNK_BUF {
+        assert!(!saw_demoted_12k, "must not re-promote after demotion");
+        assert!(len >= LARGE_MIN_PIECE);
+        saw_large = true;
+      } else if saw_large && !saw_demoted_12k {
+        assert_eq!(len, 12 * 1024);
+        // Read occurred into a 64 KiB buffer, so it must have been copied to an exact Vec.
+        let vec = chunk
+          .try_into_vec()
+          .expect("12 KiB piece read into 64 KiB buffer must not pin 64 KiB Arc");
+        assert!(vec.capacity() <= len * 2);
+        saw_demoted_12k = true;
+      } else if len < SMALL_MIN_PIECE {
+        let vec = chunk
+          .try_into_vec()
+          .unwrap_or_else(|_| panic!("{len}-byte piece must not pin an Arc slab"));
+        assert!(vec.capacity() <= len * 2);
+        if len == 100 {
+          saw_100b = true;
+        }
+      } else if saw_demoted_12k && len >= SMALL_MIN_PIECE {
+        assert!(SMALL_CHUNK_BUF + ARC_OVERHEAD <= len * 2);
+        post_demote_small_ptrs.push(chunk.as_ptr() as usize);
+      }
+    }
+    assert_eq!(got, expected);
+    assert!(saw_large && saw_demoted_12k && saw_100b);
+    assert!(post_demote_small_ptrs.len() >= 4);
+    assert!(
+      post_demote_small_ptrs.windows(2).all(|p| p[0] == p[1]),
+      "post-demotion 12 KiB chunks should reuse 16 KiB buffer: {post_demote_small_ptrs:?}"
+    );
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
   }
 
   #[tokio::test(flavor = "current_thread")]
