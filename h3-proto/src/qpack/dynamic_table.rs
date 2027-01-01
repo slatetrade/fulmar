@@ -519,11 +519,10 @@ impl DynamicTable {
   }
 
   /// Byte length at which [`compact`](Self::compact) reclaims dead prefix bytes
-  /// left behind by evicted entries (at least 4× active capacity so compaction
-  /// runs once every ~3 full table turnovers).
+  /// left behind by evicted entries (at least 2× active capacity).
   #[inline]
   fn compact_threshold(&self) -> usize {
-    self.capacity.saturating_mul(4).max(MIN_ARENA_COMPACT_BYTES)
+    self.capacity.saturating_mul(2).max(MIN_ARENA_COMPACT_BYTES)
   }
 
   /// Compacts `self.buf` if appending `incoming_bytes` would push it past
