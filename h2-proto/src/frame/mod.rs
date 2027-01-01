@@ -220,12 +220,34 @@ impl Flags {
 }
 
 /// Decoded 9-octet HTTP/2 frame header (RFC 9113 §4.1).
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct FrameHeader {
-  length: u32,
-  frame_type: FrameType,
+  /// Upper 24 bits hold the payload length; low 8 bits hold the canonical
+  /// wire frame type code.
+  len_and_type: u32,
   flags: Flags,
   stream_id: StreamId,
+}
+
+impl fmt::Debug for FrameHeader {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("FrameHeader")
+      .field("length", &self.length())
+      .field("frame_type", &self.frame_type())
+      .field("flags", &self.flags)
+      .field("stream_id", &self.stream_id)
+      .finish()
+  }
+}
+
+impl core::hash::Hash for FrameHeader {
+  #[inline]
+  fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+    self.length().hash(state);
+    self.frame_type().hash(state);
+    self.flags.hash(state);
+    self.stream_id.hash(state);
+  }
 }
 
 impl FrameHeader {
@@ -249,23 +271,45 @@ impl FrameHeader {
       return Err(FrameError::ProtocolError);
     }
     Ok(Self {
-      length,
-      frame_type,
+      len_and_type: length.wrapping_shl(8) | (frame_type.code() as u32),
       flags,
       stream_id,
     })
   }
 
+  /// Constructs a frame header directly from its packed wire length/type word,
+  /// flags, and masked stream identifier.
+  #[inline]
+  pub(crate) const fn from_wire(len_and_type: u32, flags: Flags, stream_id: StreamId) -> Self {
+    Self {
+      len_and_type,
+      flags,
+      stream_id,
+    }
+  }
+
+  /// Returns the packed big-endian length/type word (`(length << 8) | type`).
+  #[inline]
+  pub(crate) const fn len_and_type(&self) -> u32 {
+    self.len_and_type
+  }
+
+  /// Returns the canonical 8-bit wire frame type code.
+  #[inline]
+  pub(crate) const fn frame_type_code(&self) -> u8 {
+    self.len_and_type as u8
+  }
+
   /// Returns the 24-bit payload length in octets.
   #[inline]
   pub const fn length(&self) -> u32 {
-    self.length
+    self.len_and_type.wrapping_shr(8)
   }
 
   /// Returns the frame type.
   #[inline]
   pub const fn frame_type(&self) -> FrameType {
-    self.frame_type
+    FrameType::from_code(self.frame_type_code())
   }
 
   /// Returns the raw frame flags.

@@ -5,13 +5,19 @@ use crate::{
   FRAME_HEADER_LEN,
   error::{FrameError, H2Error, TruncatedDetail},
   frame::{
-    ContinuationFrame, DataFrame, Flags, FrameHeader, FrameType, GoAwayFrame, HeadersFrame,
-    PING_PAYLOAD_LEN, PRIORITY_PAYLOAD_LEN, PingFrame, PriorityFrame, PrioritySpec,
-    PriorityUpdateFrame, PushPromiseFrame, RST_STREAM_PAYLOAD_LEN, RawFrame, RstStreamFrame,
-    SettingsFrame, UnknownFrame, WINDOW_UPDATE_PAYLOAD_LEN, WindowUpdateFrame,
+    ContinuationFrame, DataFrame, Flags, FrameHeader, GoAwayFrame, HeadersFrame, PING_PAYLOAD_LEN,
+    PRIORITY_PAYLOAD_LEN, PingFrame, PriorityFrame, PrioritySpec, PriorityUpdateFrame,
+    PushPromiseFrame, RST_STREAM_PAYLOAD_LEN, RawFrame, RstStreamFrame, SettingsFrame,
+    UnknownFrame, WINDOW_UPDATE_PAYLOAD_LEN, WindowUpdateFrame,
   },
   stream_id::StreamId,
 };
+
+#[cold]
+#[inline(never)]
+const fn truncated_header(have: usize) -> FrameError {
+  FrameError::Truncated(TruncatedDetail::new(FRAME_HEADER_LEN.saturating_sub(have)))
+}
 
 /// Decodes a 9-octet HTTP/2 frame header from the front of `input`
 /// (RFC 9113 §4.1).
@@ -22,16 +28,13 @@ use crate::{
 #[inline]
 pub fn decode_header(input: &[u8]) -> Result<FrameHeader, FrameError> {
   let Some((hdr, _)) = input.split_first_chunk::<FRAME_HEADER_LEN>() else {
-    return Err(FrameError::Truncated(TruncatedDetail::new(
-      FRAME_HEADER_LEN.saturating_sub(input.len()),
-    )));
+    return Err(truncated_header(input.len()));
   };
   let [l0, l1, l2, ty, fl, s0, s1, s2, s3] = *hdr;
-  let length = u32::from_be_bytes([0, l0, l1, l2]);
-  let frame_type = FrameType::from_code(ty);
+  let len_and_type = u32::from_be_bytes([l0, l1, l2, ty]);
   let flags = Flags::from_bits(fl);
   let stream_id = StreamId::from_wire(u32::from_be_bytes([s0, s1, s2, s3]));
-  FrameHeader::new(length, frame_type, flags, stream_id)
+  Ok(FrameHeader::from_wire(len_and_type, flags, stream_id))
 }
 
 /// Decodes one complete frame (header + payload) from the front of `input`,
@@ -55,14 +58,11 @@ pub fn decode_frame(
   let total = FRAME_HEADER_LEN
     .checked_add(payload_usize)
     .ok_or(FrameError::PayloadTooLarge(payload_len))?;
-  if input.len() < total {
+  let Some(payload) = input.get(FRAME_HEADER_LEN..total) else {
     return Err(FrameError::Truncated(TruncatedDetail::new(
       total.saturating_sub(input.len()),
     )));
-  }
-  let payload = input
-    .get(FRAME_HEADER_LEN..total)
-    .ok_or(FrameError::FrameSizeError)?;
+  };
   let frame = decode_payload(header, payload)?;
   Ok((total, frame))
 }
@@ -86,31 +86,24 @@ pub fn decode_payload(header: FrameHeader, payload: &[u8]) -> Result<RawFrame<'_
     return Err(FrameError::FrameSizeError);
   }
 
-  match header.frame_type() {
-    FrameType::Data => decode_data(header, payload).map(RawFrame::Data),
-    FrameType::Headers => decode_headers(header, payload).map(RawFrame::Headers),
-    FrameType::Priority => decode_priority(header, payload).map(RawFrame::Priority),
-    FrameType::RstStream => decode_rst_stream(header, payload).map(RawFrame::RstStream),
-    FrameType::Settings => decode_settings(header, payload).map(RawFrame::Settings),
-    FrameType::PushPromise => decode_push_promise(header, payload).map(RawFrame::PushPromise),
-    FrameType::Ping => decode_ping(header, payload).map(RawFrame::Ping),
-    FrameType::GoAway => decode_goaway(header, payload).map(RawFrame::GoAway),
-    FrameType::WindowUpdate => decode_window_update(header, payload).map(RawFrame::WindowUpdate),
-    FrameType::Continuation => decode_continuation(header, payload).map(RawFrame::Continuation),
-    FrameType::PriorityUpdate => {
-      decode_priority_update(header, payload).map(RawFrame::PriorityUpdate)
-    }
-    FrameType::Unknown(code) => {
-      if !FrameType::from_code(code).is_unknown() {
-        return Err(FrameError::ProtocolError);
-      }
-      Ok(RawFrame::Unknown(UnknownFrame::from_decoded(
-        code,
-        header.flags(),
-        header.stream_id(),
-        payload,
-      )))
-    }
+  match header.frame_type_code() {
+    0x00 => decode_data(header, payload).map(RawFrame::Data),
+    0x01 => decode_headers(header, payload).map(RawFrame::Headers),
+    0x02 => decode_priority(header, payload).map(RawFrame::Priority),
+    0x03 => decode_rst_stream(header, payload).map(RawFrame::RstStream),
+    0x04 => decode_settings(header, payload).map(RawFrame::Settings),
+    0x05 => decode_push_promise(header, payload).map(RawFrame::PushPromise),
+    0x06 => decode_ping(header, payload).map(RawFrame::Ping),
+    0x07 => decode_goaway(header, payload).map(RawFrame::GoAway),
+    0x08 => decode_window_update(header, payload).map(RawFrame::WindowUpdate),
+    0x09 => decode_continuation(header, payload).map(RawFrame::Continuation),
+    0x10 => decode_priority_update(header, payload).map(RawFrame::PriorityUpdate),
+    code => Ok(RawFrame::Unknown(UnknownFrame::from_decoded(
+      code,
+      header.flags(),
+      header.stream_id(),
+      payload,
+    ))),
   }
 }
 
