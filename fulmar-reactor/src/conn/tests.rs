@@ -3413,3 +3413,39 @@ async fn close_drops_unflushed_pong_behind_both_closes_even_when_writes_fail() {
     );
   }
 }
+
+#[test]
+fn websocket_created_outside_paused_runtime_never_feeds_backwards_time() {
+  use futures_util::AsyncWriteExt as _;
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .start_paused(true)
+    .build()
+    .unwrap();
+  // Anchor the runtime's paused clock at T0 before advancing the OS monotonic clock.
+  let paused_t0 = rt.block_on(async { LazyTimer::<TokioRuntime>::now() });
+
+  std::thread::sleep(Duration::from_millis(10));
+  let (c_pipe, mut s_pipe) = duplex();
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+    c_pipe,
+    &Negotiated::none(),
+    &ClientOptions::new(),
+  );
+  assert!(
+    ws.last_received() > paused_t0,
+    "WebSocket created outside paused runtime must start ahead of paused T0"
+  );
+
+  rt.block_on(async {
+    assert!(
+      LazyTimer::<TokioRuntime>::now() < ws.last_received(),
+      "inside the paused runtime, raw runtime time is behind construction time"
+    );
+    s_pipe.write_all(&[0x81, 0x02, b'o', b'k']).await.unwrap();
+    s_pipe.flush().await.unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    assert_eq!(msg, Message::text("ok"));
+  });
+}

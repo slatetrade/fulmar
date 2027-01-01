@@ -311,6 +311,9 @@ pub(crate) struct Inner<R, Ro, S> {
   poisoned: Option<std::io::ErrorKind>,
   /// True once the terminal transport shutdown (`poll_close`) has completed.
   shutdown_done: bool,
+  /// Last monotonic instant handed to `conn`, so the driver never feeds an earlier
+  /// instant if constructed outside a paused runtime and polled inside it.
+  last_now: Instant,
   /// Separately synchronized `last_received` and `last_pong` timestamps shared
   /// with split halves without acquiring the `Inner` mutex.
   pub(crate) liveness: Arc<Liveness>,
@@ -360,6 +363,7 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       closing: false,
       poisoned: None,
       shutdown_done: false,
+      last_now: now,
       liveness: Arc::new(Liveness::new(now)),
       reactor,
       transport_waker,
@@ -384,6 +388,7 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       closing,
       poisoned,
       shutdown_done,
+      last_now,
       liveness,
       reactor,
       transport_waker,
@@ -404,6 +409,7 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       closing,
       poisoned,
       shutdown_done,
+      last_now,
       liveness,
       reactor,
       transport_waker,
@@ -641,11 +647,20 @@ impl<R: RuntimeLite, Ro, S: Duplex> Inner<R, Ro, S> {
 }
 
 impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
+  #[inline]
+  fn now_monotonic(&mut self) -> Instant {
+    let now = LazyTimer::<R>::now();
+    if now > self.last_now {
+      self.last_now = now;
+    }
+    self.last_now
+  }
+
   /// Drains proto's queued transmits (pong/close echo / our Close) into the
   /// ordered write buffer. Pure CPU.
   fn drain_transmits(&mut self) -> Result<(), Error> {
     let mut scratch = [0u8; TRANSMIT_SCRATCH];
-    let now = LazyTimer::<R>::now();
+    let now = self.now_monotonic();
     loop {
       match self.conn.poll_transmit(now, &mut scratch) {
         Ok(Some(n)) => {
@@ -666,7 +681,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       return Ok(());
     }
     let mut input = std::mem::take(&mut self.pending_input);
-    let now = LazyTimer::<R>::now();
+    let now = self.now_monotonic();
     self.liveness.record_received(now);
     let mut stamped_pong = false;
     let mut became_closing = false;
