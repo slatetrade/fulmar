@@ -126,9 +126,13 @@ impl<P: Wire> Client<P> {
     let method_kind = PlanMethod::from_method(request.head().method());
     let lane = request.options().lane();
 
-    // Keep a copy for a single 417 retry when the request expects 100-continue with a known body
-    // and automatic retries are enabled.
-    let expect_backup = if request.options().expects_continue() && request.options().retries() {
+    // Keep a copy for a single 417 retry when the request expects 100-continue with a non-empty
+    // known body and automatic retries are enabled (RFC 9110 §10.1.1 sends Expect only with
+    // content).
+    let expect_backup = if request.options().expects_continue()
+      && !request.body().is_end()
+      && request.options().retries()
+    {
       request.try_clone().map(Box::new)
     } else {
       None
@@ -241,14 +245,16 @@ impl<P: Wire> Client<P> {
 
         let mut redirect_backup = Box::new(redirect::snapshot_async(&request, &origin));
 
-        // Keep a copy for a single 417 retry when the request expects 100-continue with a known
-        // body and automatic retries are enabled.
-        let mut expect_backup =
-          if request.options().expects_continue() && request.options().retries() {
-            request.try_clone().map(Box::new)
-          } else {
-            None
-          };
+        // Keep a copy for a single 417 retry when the request expects 100-continue with a
+        // non-empty known body and automatic retries are enabled.
+        let mut expect_backup = if request.options().expects_continue()
+          && !request.body().is_end()
+          && request.options().retries()
+        {
+          request.try_clone().map(Box::new)
+        } else {
+          None
+        };
 
         let mut want = Want::new().with_lane(lane);
         let mut attempt: u32 = 0;

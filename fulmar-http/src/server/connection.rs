@@ -347,6 +347,20 @@ impl<N: Net> ServerConnection<N> {
   }
 
   #[cfg(feature = "h2")]
+  pub(crate) fn max_concurrent_streams(&self) -> usize {
+    match &self.inner {
+      ServerConnInner::H2(conn) => {
+        usize::try_from(conn.max_concurrent_streams()).unwrap_or(usize::MAX)
+      }
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ServerConnInner::H3(conn) => {
+        usize::try_from(conn.max_request_streams()).unwrap_or(usize::MAX)
+      }
+      ServerConnInner::Http11(_) => 1,
+    }
+  }
+
+  #[cfg(feature = "h2")]
   pub(crate) fn poll_next_shared_request(
     &mut self,
     cx: &mut Context<'_>,
