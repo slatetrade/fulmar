@@ -6,7 +6,9 @@ Rules:
    `--base`/`--head`, or `--files` for direct inspection), so a rename counts
    under both its old and new paths.
 2. A file belongs to the workspace member (`cargo metadata --no-deps`) with the
-   longest matching directory prefix.
+   longest matching directory prefix, plus any workspace member that compiles it
+   across crate boundaries via `#[path = "..."]`, `include!(...)`,
+   `include_str!(...)`, or `include_bytes!(...)`.
 3. Transitive reverse dependents are added over all workspace dependency kinds
    (normal, dev, and build).
 4. Root manifests, lockfile, `.cargo/`, toolchain files, this script,
@@ -28,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -199,6 +202,53 @@ def owner_crate(path: str, sorted_dirs: list[tuple[str, str]]) -> str | None:
     return None
 
 
+_CROSS_CRATE_INCLUDE_RE = re.compile(
+    r'(?:#\s*\[\s*path\s*=\s*"([^"\\]+)"\s*\]'
+    r'|\binclude(?:_str|_bytes)?!\s*\(\s*"([^"\\]+)"\s*\))'
+)
+
+
+def scan_cross_crate_includes(
+    workspace_root: Path,
+    packages: list[dict],
+    sorted_dirs: list[tuple[str, str]],
+) -> dict[str, set[str]]:
+    """Find files compiled across crate boundaries via `#[path]` or `include*!`."""
+    root_real = Path(os.path.realpath(workspace_root))
+    extra_owners: dict[str, set[str]] = {}
+    for pkg in packages:
+        name = pkg["name"]
+        manifest_dir = Path(os.path.realpath(pkg["manifest_path"])).parent
+        if not manifest_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(manifest_dir):
+            rel_dir = os.path.relpath(dirpath, root_real)
+            rel_dir_norm = "" if rel_dir == "." else normalize_path(rel_dir)
+            if rel_dir_norm and owner_crate(rel_dir_norm, sorted_dirs) != name:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [d for d in dirnames if d not in ("target", "fuzz", ".git")]
+            for fname in filenames:
+                if not fname.endswith(".rs"):
+                    continue
+                rs_path = Path(dirpath) / fname
+                try:
+                    text = rs_path.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                cleaned = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+                for match in _CROSS_CRATE_INCLUDE_RE.finditer(cleaned):
+                    raw = match.group(1) or match.group(2)
+                    target = Path(os.path.normpath(rs_path.parent / raw))
+                    try:
+                        rel = normalize_path(target.relative_to(root_real).as_posix())
+                    except ValueError:
+                        continue
+                    if owner_crate(rel, sorted_dirs) != name:
+                        extra_owners.setdefault(rel, set()).add(name)
+    return extra_owners
+
+
 def reverse_closure(seeds: set[str], rev_deps: dict[str, set[str]]) -> list[str]:
     seen = set(seeds)
     stack = list(seeds)
@@ -286,6 +336,7 @@ def select_scope(
     sorted_dirs, rev_deps, top_level_dirs = build_workspace_graph(
         workspace_root, packages
     )
+    extra_owners = scan_cross_crate_includes(workspace_root, packages, sorted_dirs)
     all_names = sorted(pkg["name"] for pkg in packages)
     all_standalone = {key for key, _ in STANDALONE_WORKSPACES}
     direct: set[str] = set()
@@ -301,10 +352,15 @@ def select_scope(
         if standalone is not None:
             direct_standalone.add(standalone)
             continue
+        included_by = extra_owners.get(path)
+        if included_by:
+            direct.update(included_by)
         if is_ignored_path(path, top_level_dirs):
             continue
         owner = owner_crate(path, sorted_dirs)
         if owner is None:
+            if included_by:
+                continue
             return all_names, all_standalone, f"all crates (unknown path: {path})"
         direct.add(owner)
 
@@ -550,6 +606,32 @@ def run_selftest() -> None:
 
         sel, _ = select_crates(["tests/nested/src/lib.rs"], root, packages)
         assert sel == ["nested-test"], f"Rule 2 nested dir failed: {sel}"
+
+        # Rule 2 (cross-crate #[path] and include_str!): a file compiled out of
+        # another crate selects both its owning crate and the including crate(s)
+        # plus their dependents.
+        (root / "xtask" / "src").mkdir(parents=True, exist_ok=True)
+        (root / "xtask" / "src" / "shared.rs").write_text("pub fn h() {}\n", encoding="utf-8")
+        (root / "xtask" / "src" / "private.rs").write_text("pub fn p() {}\n", encoding="utf-8")
+        (root / "island" / "src").mkdir(parents=True, exist_ok=True)
+        (root / "island" / "src" / "main.rs").write_text(
+            '#[path = "../../xtask/src/shared.rs"]\nmod shared;\n',
+            encoding="utf-8",
+        )
+        (root / "island" / "data.txt").write_text("hello\n", encoding="utf-8")
+        (root / "mid" / "src").mkdir(parents=True, exist_ok=True)
+        (root / "mid" / "src" / "lib.rs").write_text(
+            'const DATA: &str = include_str!(\n  "../../island/data.txt"\n);\n',
+            encoding="utf-8",
+        )
+        sel, _ = select_crates(["xtask/src/shared.rs"], root, packages)
+        assert sel == ["island", "xtask"], f"Rule 2 #[path] cross-crate failed: {sel}"
+        sel, _ = select_crates(["xtask/src/private.rs"], root, packages)
+        assert sel == ["xtask"], f"Rule 2 un-included sibling failed: {sel}"
+        sel, _ = select_crates(["island/data.txt"], root, packages)
+        assert sel == ["island", "mid", "top"], (
+            f"Rule 2 include_str! cross-crate failed: {sel}"
+        )
 
         # Rule 3: transitive reverse-dependency closure including dev and build deps.
         sel, _ = select_crates(["leaf/src/lib.rs"], root, packages)
