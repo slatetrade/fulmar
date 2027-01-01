@@ -306,6 +306,10 @@ pub(crate) struct Inner<R, Ro, S> {
   /// the peer echo), this is what gates re-initiating the handshake and rejecting
   /// new sends, so a `timeout`-cancelled `close` is retryable mid-handshake.
   closing: bool,
+  /// Sticky: set once our Close (or Close echo) has been drained from `conn` into
+  /// `write_buf`. While `close_staged` and `write_buf` is non-empty, no further
+  /// protocol transmits (Pongs) are pulled from `conn` until the buffer empties.
+  close_staged: bool,
   /// First write-path failure: poisons the connection (a partial frame may be on
   /// the wire) so no later frame splices into a corrupt stream.
   poisoned: Option<std::io::ErrorKind>,
@@ -361,6 +365,7 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       staged_close: None,
       close_pending: false,
       closing: false,
+      close_staged: false,
       poisoned: None,
       shutdown_done: false,
       last_now: now,
@@ -386,6 +391,7 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       staged_close,
       close_pending,
       closing,
+      close_staged,
       poisoned,
       shutdown_done,
       last_now,
@@ -407,6 +413,7 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       staged_close,
       close_pending,
       closing,
+      close_staged,
       poisoned,
       shutdown_done,
       last_now,
@@ -658,7 +665,13 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
 
   /// Drains proto's queued transmits (pong/close echo / our Close) into the
   /// ordered write buffer. Pure CPU.
-  fn drain_transmits(&mut self) -> Result<(), Error> {
+  ///
+  /// Returns `Ok(true)` when draining was deferred because our Close is already
+  /// staged and the write buffer is still non-empty; otherwise `Ok(false)`.
+  fn drain_transmits(&mut self) -> Result<bool, Error> {
+    if self.close_staged && !self.write_buf.is_empty() {
+      return Ok(true);
+    }
     let mut scratch = [0u8; TRANSMIT_SCRATCH];
     let now = self.now_monotonic();
     loop {
@@ -669,7 +682,10 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
             .extend_from_slice(scratch.get(..n).unwrap_or(&[]));
           self.protocol_unflushed += n;
         }
-        Ok(None) => return Ok(()),
+        Ok(None) => {
+          self.close_staged |= self.closing;
+          return Ok(false);
+        }
         Err(e) => return Err(e.into()),
       }
     }
@@ -768,9 +784,10 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       if let Err(e) = self.decode_pending() {
         return Poll::Ready(Some(Err(self.fail(e))));
       }
-      if let Err(e) = self.drain_transmits() {
-        return Poll::Ready(Some(Err(self.fail(e))));
-      }
+      let held_back = match self.drain_transmits() {
+        Ok(held) => held,
+        Err(e) => return Poll::Ready(Some(Err(self.fail(e)))),
+      };
 
       // Flush the write buffer (pongs/echo/Close). A stalled flush is fine — we still
       // try to read below; the transport holds the fan-out waker, so its readiness
@@ -788,6 +805,11 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
           self.closed = self.staged_close.take();
           self.wake_writer(); // a parked writer should observe the close
         }
+      }
+      // If protocol transmits were deferred behind a non-empty buffer that just drained,
+      // loop immediately so any held Pong goes out without waiting for another peer read.
+      if held_back && self.write_buf.is_empty() && self.closed.is_none() {
+        continue;
       }
 
       // Deliver a completed message only after pongs/echo are out (RFC 6455 §5.5
@@ -855,7 +877,8 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       // The buffer empties only on a full clear, which wakes the read slot via
       // `wake_reader`; the fan-out `transport_waker` also wakes us on transport progress.
       let flush_stalled = flush.is_pending();
-      let protocol_flood = flush_stalled && self.protocol_unflushed >= WRITE_BUF_SOFT_CAP;
+      let protocol_flood =
+        !self.close_staged && flush_stalled && self.protocol_unflushed >= WRITE_BUF_SOFT_CAP;
       let closing_unflushed = self.staged_close.is_some() && !self.write_buf.is_empty();
       if protocol_flood || closing_unflushed {
         // Already registered in the read slot at the top of the loop; a writer drain
@@ -1167,7 +1190,7 @@ impl<R: RuntimeLite, Ro: role::Role + Unpin, S: Duplex> Sink<Message> for WebSoc
     let inner = &mut self.get_mut().inner;
     // Idempotent: safe to call every poll; a poisoned connection surfaces via flush.
     let _ = inner.start_close(CloseCode::Normal, "");
-    inner.drain_transmits()?;
+    let _ = inner.drain_transmits()?;
     inner.poll_flush_writer(cx)
   }
 }

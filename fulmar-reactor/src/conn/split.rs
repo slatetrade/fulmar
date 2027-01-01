@@ -250,7 +250,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WriteHalf<R, Ro, S> {
     self.inner.lock().unwrap().start_close(code, reason)?;
     futures_util::future::poll_fn(|cx| {
       let mut inner = self.inner.lock().unwrap();
-      inner.drain_transmits()?;
+      let _ = inner.drain_transmits()?;
       inner.poll_flush_writer(cx)
     })
     .await
@@ -283,7 +283,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Sink<Message> for WriteHalf<R, R
     let mut inner = self.get_mut().inner.lock().unwrap();
     // Idempotent: safe to call every poll; a poisoned connection surfaces via flush.
     let _ = inner.start_close(CloseCode::Normal, "");
-    inner.drain_transmits()?;
+    let _ = inner.drain_transmits()?;
     inner.poll_flush_writer(cx)
   }
 }
