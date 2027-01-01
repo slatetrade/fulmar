@@ -135,8 +135,6 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Watch(StreamKey, S::Ref<Reply<(), S>>),
   /// Graceful shutdown of one accepted server connection.
   ShutdownConn(ConnId),
-  /// Refuse one pre-queued server connection that exceeded the admission gate.
-  RefuseConn(ConnId),
   /// Attach a shared admission place to a live connection so the engine holds it until retirement.
   HoldPlace(ConnId, Arc<dyn Place>),
   /// A server connection was taken from `accept` or dropped before acceptance.
@@ -988,7 +986,6 @@ impl<U: Udp, S: Sharing> Owner<Server, U, S> {
       LazyTimer::<U::Runtime>::now,
       ServerHubExtra {
         left: AtomicUsize::new(0),
-        unplaced_left: AtomicUsize::new(0),
         max_interim: 0,
         max_request_streams: 100,
         send_high_water: 64 * 1024,
@@ -3474,9 +3471,6 @@ where
       Command::ShutdownConn(conn) => {
         self.engine.shutdown(now, conn);
       }
-      Command::RefuseConn(conn) => {
-        self.engine.refuse_conn(now, conn);
-      }
       Command::HoldPlace(conn, place) => {
         self.engine.hold_place(now, conn, place);
       }
@@ -3528,14 +3522,6 @@ where
       match &event {
         Event::Connected(id) => {
           if let Some(state) = self.extra.as_mut() {
-            let place = if state.stopping {
-              self.engine.place(*id)
-            } else {
-              match self.engine.admit_connected(now, *id) {
-                Ok(place) => place,
-                Err(()) => return,
-              }
-            };
             let view = self.engine.info(*id);
             let peer = view.as_ref().map(ConnView::remote);
             let local = match view.as_ref().and_then(ConnView::local_ip) {
@@ -3550,6 +3536,7 @@ where
             }
             let info = Arc::new(info);
             let queue = S::Ref::from(Inbox::new());
+            let place = self.engine.place(*id);
             let mut conn_handle =
               ServerConn::new(self.hub.clone(), *id, queue.clone(), Arc::clone(&info))
                 .with_place(place);
@@ -3834,13 +3821,7 @@ where
     // Step 1: publish remaining connection count, abort + flush close packets, drop socket.
     if !panicking {
       let left = usize::try_from(self.engine.stats().connections()).unwrap_or(usize::MAX);
-      let unplaced = self.engine.unplaced_connections();
       self.hub.extra.left.store(left, Ordering::Release);
-      self
-        .hub
-        .extra
-        .unplaced_left
-        .store(unplaced, Ordering::Release);
       self.engine.abort_all(now, Code::NO_ERROR);
       if let Some(io) = self.io.as_ref() {
         let mut buf = Vec::new();

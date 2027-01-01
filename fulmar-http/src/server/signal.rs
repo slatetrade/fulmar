@@ -62,6 +62,7 @@ impl AddressKey {
 struct StateInner {
   phase: Phase,
   places: usize,
+  h3_places: usize,
   tasks: usize,
   claim: usize,
   max_connections: usize,
@@ -89,6 +90,7 @@ impl ServeState {
       inner: Mutex::new(StateInner {
         phase: Phase::Running,
         places: 0,
+        h3_places: 0,
         tasks: 0,
         claim: 0,
         max_connections,
@@ -148,10 +150,10 @@ impl ServeState {
     }
   }
 
-  /// Transitions to [`Phase::Over`], returns how many connection places are still held at that
-  /// exact moment, and wakes every waiting connection task.
-  pub(crate) fn begin_over(&self) -> usize {
-    let (places, to_wake) = {
+  /// Transitions to [`Phase::Over`], returns how many TCP and HTTP/3 connection places are still
+  /// held at that exact moment `(tcp_places, h3_places)`, and wakes every waiting connection task.
+  pub(crate) fn begin_over(&self) -> (usize, usize) {
+    let (tcp_places, h3_places, to_wake) = {
       let mut inner = self.lock();
       if inner.phase < Phase::Over {
         inner.phase = Phase::Over;
@@ -160,12 +162,16 @@ impl ServeState {
           .store(Phase::Over as u8, Ordering::Release);
       }
       let to_wake = collect_signal_wakers(&mut inner);
-      (inner.places, to_wake)
+      (
+        inner.places.saturating_sub(inner.h3_places),
+        inner.h3_places,
+        to_wake,
+      )
     };
     for waker in to_wake {
       waker.wake();
     }
-    places
+    (tcp_places, h3_places)
   }
 
   /// Waits until a connection place is free (`places + claim < max_connections`), returning `false`
@@ -256,6 +262,7 @@ impl ServeState {
         inner.places = inner.places.saturating_add(1);
         return Poll::Ready(Some(ConnectionGuard {
           state: Arc::clone(self),
+          is_h3: false,
           #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
           address: OnceLock::from(address_key),
           #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
@@ -325,11 +332,7 @@ impl ServeState {
   /// Returns `None` if `max_connections` is full or `peer_ip` has reached `max_per_address`.
   #[cfg(test)]
   pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<ConnectionGuard> {
-    self.try_acquire_kind(
-      peer_ip,
-      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-      false,
-    )
+    self.try_acquire_kind(peer_ip, false)
   }
 
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
@@ -343,8 +346,10 @@ impl ServeState {
       return fulmar_h3::Entry::Prove;
     }
     inner.places = inner.places.saturating_add(1);
+    inner.h3_places = inner.h3_places.saturating_add(1);
     fulmar_h3::Entry::Place(Arc::new(ConnectionGuard {
       state: Arc::clone(self),
+      is_h3: true,
       address: OnceLock::new(),
     }))
   }
@@ -358,13 +363,8 @@ impl ServeState {
     test,
     all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))
   ))]
-  fn try_acquire_kind(
-    self: &Arc<Self>,
-    peer_ip: IpAddr,
-    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))] is_h3: bool,
-  ) -> Option<ConnectionGuard> {
+  fn try_acquire_kind(self: &Arc<Self>, peer_ip: IpAddr, is_h3: bool) -> Option<ConnectionGuard> {
     let mut inner = self.lock();
-    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     if is_h3 && inner.phase >= Phase::Stopping {
       return None;
     }
@@ -383,8 +383,12 @@ impl ServeState {
       None
     };
     inner.places = inner.places.saturating_add(1);
+    if is_h3 {
+      inner.h3_places = inner.h3_places.saturating_add(1);
+    }
     Some(ConnectionGuard {
       state: Arc::clone(self),
+      is_h3,
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       address: OnceLock::from(address_key),
       #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
@@ -514,6 +518,7 @@ impl Drop for WaitSignal<'_> {
 /// RAII guard holding one connection place (and optional per-address count).
 pub(crate) struct ConnectionGuard {
   state: Arc<ServeState>,
+  is_h3: bool,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   address: OnceLock<Option<AddressKey>>,
   #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
@@ -556,6 +561,9 @@ impl Drop for ConnectionGuard {
     let (claim_waker, slot_waker, end_waker) = {
       let mut inner = self.state.lock();
       inner.places = inner.places.saturating_sub(1);
+      if self.is_h3 {
+        inner.h3_places = inner.h3_places.saturating_sub(1);
+      }
       if let Some(key) = address_key
         && let Some(count) = inner.per_address.get_mut(&key)
       {

@@ -160,6 +160,10 @@ where
 /// limits, timeouts, TLS. Of `options` HTTP/3 knows the two limits on connections and `drain`.
 /// **No client finds HTTP/3 without [`ServerOptions::with_alt_svc`].**
 ///
+/// Gives the number of connections that were cut off: `0` means that nothing was. With HTTP/3
+/// the number may be a little too low, never `0` when something was, and a connection that has
+/// just closed still counts, for about three round trips.
+///
 /// If nobody runs the drivers of `endpoint`, shutdown waits until `drain` expires (and does not
 /// return when `drain` is `None`). A handler that computes without an `.await` holds the end up,
 /// also behind `drain`. Dropping this future drops `endpoint`, which stops it.
@@ -524,7 +528,7 @@ async fn drain<N: Net>(
   stopped_at: Instant,
   limit: Option<Duration>,
   gently: impl Future<Output = ()>,
-  at_once: impl Future<Output = usize>,
+  at_once: impl Future<Output = Option<usize>>,
 ) -> usize {
   let mut ended = pin!(join(state.wait_ended(), gently));
   match limit {
@@ -547,19 +551,28 @@ async fn drain<N: Net>(
     Some(_) => {}
   }
 
-  let still_open = state.begin_over();
-  let extra = AtomicUsize::new(0);
+  let (tcp_places, h3_places) = state.begin_over();
+  let has_h3_left = AtomicBool::new(false);
+  let h3_left = AtomicUsize::new(0);
   // A task of ours ends when the poll that it is in returns, however long that takes. What is left
   // of HTTP/3 ends only if somebody still polls its drivers, and that is not in our hands.
   let rest = async {
     let force = async {
-      extra.store(at_once.await, Ordering::Relaxed);
+      if let Some(left) = at_once.await {
+        h3_left.store(left, Ordering::Relaxed);
+        has_h3_left.store(true, Ordering::Release);
+      }
     };
     let all = pin!(join(force, ended));
     let _ = select(all, pin!(sleep_for::<N::Runtime>(UNPOLLED_GRACE))).await;
   };
   join(state.wait_tasks(), rest).await;
-  still_open.saturating_add(extra.load(Ordering::Relaxed))
+  let h3 = if has_h3_left.load(Ordering::Acquire) {
+    h3_places.max(h3_left.load(Ordering::Relaxed))
+  } else {
+    h3_places
+  };
+  tcp_places.saturating_add(h3)
 }
 
 #[cfg(all(
@@ -588,7 +601,7 @@ where
 fn serve_with_endpoint_inner<N, A, H, F, S>(
   listener: A,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  mut endpoint: Option<fulmar_h3::ServerEndpoint>,
+  endpoint: Option<fulmar_h3::ServerEndpoint>,
   options: ServeOptions<N>,
   handler: H,
   stop: S,
@@ -608,10 +621,10 @@ where
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     endpoint.as_ref().map(fulmar_h3::ServerEndpoint::handle),
   );
-  // Install the shared gate before the first poll so every HTTP/3 connection already queued on
-  // `endpoint` holds a place before shutdown can count or cut it off.
+  // Install the shared gate before the first poll so HTTP/3 handshakes arriving before `serve` is
+  // polled share the connection limit from the start.
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  let own_gate = if let Some(endpoint) = endpoint.as_mut() {
+  let own_gate = if let Some(endpoint) = endpoint.as_ref() {
     let gate_state = Arc::clone(&state);
     let own = endpoint.__count_with(Arc::new(move |proven| gate_state.h3_gate(proven)));
     if !own {
@@ -659,18 +672,11 @@ where
       let gently = async {
         let _ = shutdown_h3_endpoint(endpoint, None).await;
       };
-      let at_once = async {
-        if own_gate {
-          h3_handle.__shutdown_unplaced(Some(Duration::ZERO)).await
-        } else {
-          let _ = h3_handle.shutdown(Some(Duration::ZERO)).await;
-          0
-        }
-      };
+      let at_once = async { Some(h3_handle.shutdown(Some(Duration::ZERO)).await) };
       return drain::<N>(&state, stopped_at, drain_timeout, gently, at_once).await;
     }
 
-    drain::<N>(&state, stopped_at, drain_timeout, ready(()), ready(0)).await
+    drain::<N>(&state, stopped_at, drain_timeout, ready(()), ready(None)).await
   }
 }
 

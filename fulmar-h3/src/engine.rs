@@ -88,10 +88,10 @@ const GRO_PART_LIMIT: usize = 16_384;
 const SHORT_HEADER_CID_END: usize = CidKey::LEN.saturating_add(1);
 
 /// Marker returned when [`wall`] catches a panic.
-pub(crate) struct Fell;
+struct Fell;
 
 /// Runs `f`, returning `Err(Fell)` if it panicked. Any panic payload is dropped behind its own wall.
-pub(crate) fn wall<T>(isolate: bool, f: impl FnOnce() -> T) -> Result<T, Fell> {
+fn wall<T>(isolate: bool, f: impl FnOnce() -> T) -> Result<T, Fell> {
   if !isolate {
     return Ok(f());
   }
@@ -172,8 +172,6 @@ pub(crate) struct Conn<Ro> {
   pub(crate) was_connected: bool,
   #[cfg(feature = "net")]
   accepted_by_driver: bool,
-  #[cfg(feature = "net")]
-  refused: bool,
   #[cfg_attr(not(feature = "net"), allow(dead_code))]
   place: Option<Arc<dyn Place>>,
   pub(crate) lost: Option<(Error, End)>,
@@ -918,112 +916,6 @@ impl Engine<Server> {
       .get(id)
       .or_else(|| self.leaving.get(&id).map(Box::as_ref))
       .and_then(|conn| conn.place.clone())
-  }
-
-  /// Returns the shared admission place held by `id`, asking the installed gate if `id` began its
-  /// handshake before the gate was set.
-  ///
-  /// Returns `Ok(Some(place))` when `id` holds a place, `Ok(None)` when no gate is installed, or
-  /// `Err(())` when the gate or `Place::proven` refused or panicked (after closing `id` with
-  /// `H3_EXCESSIVE_LOAD` and marking it accepted).
-  #[cfg(feature = "net")]
-  pub(crate) fn admit_connected(
-    &mut self,
-    now: Instant,
-    id: ConnId,
-  ) -> Result<Option<Arc<dyn Place>>, ()> {
-    if let Some(place) = self.place(id) {
-      return Ok(Some(place));
-    }
-    let (gate, isolate) = match &self.state {
-      RoleState::Server { config, .. } => (config.gate.get().cloned(), config.isolate_panics),
-      RoleState::Client { .. } => return Ok(None),
-    };
-    let Some(gate) = gate else {
-      return Ok(None);
-    };
-    let Some(remote) = self
-      .get(id)
-      .filter(|conn| !matches!(conn.stage, Stage::Closing | Stage::Closed))
-      .map(|conn| conn.quic.remote_address())
-    else {
-      self.mark_conn_accepted(id);
-      return Err(());
-    };
-    self.now = now;
-    let place = match wall(isolate, || gate(true)) {
-      Ok(Entry::Place(place)) => place,
-      Ok(Entry::Full | Entry::Prove) => {
-        self.reject_unadmitted_connected(id);
-        return Err(());
-      }
-      Err(Fell) => {
-        fulmar_trace::error!(place = "admission", "admission gate panicked");
-        self.stats.panics = self.stats.panics.saturating_add(1);
-        self.reject_unadmitted_connected(id);
-        return Err(());
-      }
-    };
-    let allowed = match wall(isolate, || place.proven(remote)) {
-      Ok(ok) => ok,
-      Err(Fell) => {
-        fulmar_trace::error!(place = "admission", "admission place panicked in proven");
-        self.stats.panics = self.stats.panics.saturating_add(1);
-        false
-      }
-    };
-    if !allowed {
-      if wall(isolate, || drop(place)).is_err() {
-        fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
-        self.stats.panics = self.stats.panics.saturating_add(1);
-      }
-      self.reject_unadmitted_connected(id);
-      return Err(());
-    }
-    if let Some(conn) = self.get_mut(id) {
-      conn.place = Some(Arc::clone(&place));
-      Ok(Some(place))
-    } else {
-      if wall(isolate, || drop(place)).is_err() {
-        fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
-        self.stats.panics = self.stats.panics.saturating_add(1);
-      }
-      self.mark_conn_accepted(id);
-      Err(())
-    }
-  }
-
-  #[cfg(feature = "net")]
-  fn reject_unadmitted_connected(&mut self, id: ConnId) {
-    if let Some(conn) = self.conn_any_mut(id) {
-      conn.refused = true;
-    }
-    let _ = self.with_conn_wall(id, "admit_connected", true, |conn, sc| {
-      let why =
-        closed_error(ErrorKind::Closed, conn.was_connected).with_code(Code::EXCESSIVE_LOAD.get());
-      conn.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
-    });
-    self.mark_conn_accepted(id);
-  }
-
-  /// Marks `id` as explicitly refused by the admission gate, closes it with `H3_EXCESSIVE_LOAD`,
-  /// and marks it accepted so its unaccepted slot is released.
-  #[cfg(feature = "net")]
-  pub(crate) fn refuse_conn(&mut self, now: Instant, id: ConnId) {
-    self.now = now;
-    self.reject_unadmitted_connected(id);
-  }
-
-  /// Counts live connections currently open in `self.conns` that hold no admission place and were
-  /// not explicitly refused by the gate.
-  #[cfg(feature = "net")]
-  pub(crate) fn unplaced_connections(&self) -> usize {
-    self
-      .conns
-      .iter()
-      .filter_map(|(_, slot)| slot.as_deref())
-      .filter(|conn| conn.place.is_none() && !conn.refused)
-      .count()
   }
 
   /// Attaches an additional shared admission place to `id` so the engine holds it until `id`
@@ -2711,8 +2603,6 @@ impl<Ro: Role> Engine<Ro> {
       was_connected: false,
       #[cfg(feature = "net")]
       accepted_by_driver: false,
-      #[cfg(feature = "net")]
-      refused: false,
       place,
       lost: None,
       ended_local: false,
@@ -2847,10 +2737,6 @@ impl<Ro: Role> Engine<Ro> {
       // 1. Poll connection events before endpoint events so `ConnectionLost` records the reason
       // before `Drained` removes the connection.
       let step1 = {
-        let gate = match &self.state {
-          RoleState::Server { config, .. } => config.gate.get(),
-          RoleState::Client { .. } => None,
-        };
         let Some(conn) = conn_mut(&mut self.conns, id) else {
           return;
         };
@@ -2879,7 +2765,7 @@ impl<Ro: Role> Engine<Ro> {
               break;
             };
             did = true;
-            on_event_inner(conn, event, handshakes, gate, &mut sc);
+            on_event_inner(conn, event, handshakes, &mut sc);
           }
           did
         })
@@ -2960,10 +2846,6 @@ impl<Ro: Role> Engine<Ro> {
       if drained {
         // Poll step 1 once more so any event emitted alongside `Drained` is recorded before `gone`.
         let final_poll = {
-          let gate = match &self.state {
-            RoleState::Server { config, .. } => config.gate.get(),
-            RoleState::Client { .. } => None,
-          };
           let Some(conn) = conn_mut(&mut self.conns, id) else {
             return;
           };
@@ -2990,7 +2872,7 @@ impl<Ro: Role> Engine<Ro> {
               let Some(event) = conn.quic.poll() else {
                 break;
               };
-              on_event_inner(conn, event, handshakes, gate, &mut sc);
+              on_event_inner(conn, event, handshakes, &mut sc);
             }
           })
         };
@@ -3372,7 +3254,6 @@ fn on_event_inner<Ro: Role>(
   conn: &mut Conn<Ro>,
   event: QuicEvent,
   handshakes: &mut usize,
-  gate: Option<&config::Gate>,
   sc: &mut Scratch<'_>,
 ) {
   match event {
@@ -3384,32 +3265,15 @@ fn on_event_inner<Ro: Role>(
         conn.in_handshakes = false;
         *handshakes = handshakes.saturating_sub(1);
       }
-      if !Ro::IS_CLIENT {
-        if conn.place.is_none()
-          && let Some(gate) = gate
-        {
-          match gate(true) {
-            Entry::Place(place) => {
-              conn.place = Some(place);
-            }
-            Entry::Full | Entry::Prove => {
-              sc.stats.handshakes_failed = sc.stats.handshakes_failed.saturating_add(1);
-              let why = closed_error(ErrorKind::Closed, conn.was_connected)
-                .with_code(Code::EXCESSIVE_LOAD.get());
-              conn.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
-              return;
-            }
-          }
-        }
-        if let Some(place) = &conn.place
-          && !place.proven(conn.quic.remote_address())
-        {
-          sc.stats.handshakes_failed = sc.stats.handshakes_failed.saturating_add(1);
-          let why = closed_error(ErrorKind::Closed, conn.was_connected)
-            .with_code(Code::EXCESSIVE_LOAD.get());
-          conn.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
-          return;
-        }
+      if !Ro::IS_CLIENT
+        && let Some(place) = &conn.place
+        && !place.proven(conn.quic.remote_address())
+      {
+        sc.stats.handshakes_failed = sc.stats.handshakes_failed.saturating_add(1);
+        let why =
+          closed_error(ErrorKind::Closed, conn.was_connected).with_code(Code::EXCESSIVE_LOAD.get());
+        conn.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
+        return;
       }
       conn.setup = true;
       if Ro::IS_CLIENT {
