@@ -11,11 +11,30 @@
 
 **Sans-I/O HTTP/2 protocol core for the [Fulmar](https://github.com/slatetrade/fulmar) family.**
 
-`no_std`-capable (including targets without atomics), `#![forbid(unsafe_code)]`, panic-free (with fat-LTO `no-panic` link proofs), and owns no sockets, clocks, or async runtime. Implements RFC 9113 HTTP/2 framing, multiplexing, flow control, and semantic validation, RFC 7541 HPACK header compression, RFC 8441 Extended `CONNECT`, and RFC 9218 `PRIORITY_UPDATE`.
-
 </div>
 
 ---
+
+## What it is
+
+`h2-proto` is a Sans-I/O HTTP/2 protocol core implementing RFC 9113 framing, multiplexing, flow
+control, and header validation, RFC 7541 HPACK compression, RFC 8441 Extended `CONNECT`, and
+RFC 9218 Extensible Priority. It is `no_std`-capable (including targets without atomics),
+`#![forbid(unsafe_code)]`, and panic-free (with fat-LTO `no-panic` link proofs), and it owns no
+sockets, clocks, threads, or async runtime.
+
+## What it does not do
+
+- It performs no network I/O, TLS, ALPN negotiation, DNS resolution, or timer scheduling; use
+  `fulmar-h2` or `fulmar-http` for an async driver.
+- It does not provide `Connection` on the bare no-`alloc` tier (`--no-default-features` exposes
+  frame codecs, HPACK over caller buffers, and RFC 9218 priorities only).
+- It does not support HTTP/2 server push (`SETTINGS_ENABLE_PUSH` is disabled and inbound
+  `PUSH_PROMISE` frames are rejected as protocol errors).
+- It does not implement deprecated RFC 7540 priority trees (RFC 9113 deprecates them; inbound
+  `PRIORITY` frames are validated and ignored in favor of RFC 9218 `PRIORITY_UPDATE`).
+- It does not buffer request/response body payloads, follow redirects, pool connections, or
+  decompress HTTP content codings.
 
 ## Architecture
 

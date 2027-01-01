@@ -6,7 +6,8 @@
 mod server_common;
 
 use fulmar_h1::{
-  ConnectInfo, Error, ErrorKind, Limits, NetStream, ServerConnection, ServerOptions, Timeouts,
+  BodyWriter, ConnectInfo, Error, ErrorKind, Limits, NetStream, ServerConnection, ServerOptions,
+  Timeouts,
 };
 use fulmar_proto::{
   Body, BodyLength, BodySource, Bytes, Fields, Limit, Phase, Response, RetryClass, Scheme,
@@ -21,13 +22,29 @@ use std::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
   },
-  task::{Context, Poll, Waker},
+  task::{Context, Poll, Wake, Waker},
   thread,
   time::Duration,
 };
 use tokio::time::Instant as TokioInstant;
 
 type TokioNet = agnostic_net::tokio::Net;
+
+/// Counts how often it is woken, for tests that poll by hand.
+#[derive(Default)]
+struct Woken(AtomicUsize);
+
+impl Woken {
+  fn count(&self) -> usize {
+    self.0.load(Ordering::SeqCst)
+  }
+}
+
+impl Wake for Woken {
+  fn wake(self: Arc<Self>) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
 
 fn boxed_server(end: End, options: &ServerOptions) -> ServerConnection<TokioNet> {
   ServerConnection::new(NetStream::boxed(end, ConnectInfo::new(None)), options)
@@ -3229,6 +3246,221 @@ async fn peer_closed_with_lent_bytes_and_pipelined_trailers() {
   }
 }
 
+/// A body is whole in the poll that has read its end, whichever round of that poll it was. By the
+/// next poll the turn can belong to the next request, whose reader waits in the same place.
+#[tokio::test(start_paused = true)]
+async fn body_that_ends_in_the_last_round_is_whole_and_strands_no_other_reader() {
+  // A trailer takes one round of a poll, so one of these bodies ends in the last one.
+  for trailers in 0..=40u64 {
+    let (client, server) = link(23_100 + trailers, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    let mut wire =
+      b"POST /1 HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"
+        .to_vec();
+    for _ in 0..trailers {
+      wire.extend_from_slice(b"t: 1\r\n");
+    }
+    wire.extend_from_slice(b"\r\nPOST /2 HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n");
+    caller.send(&wire).await.unwrap();
+
+    let (request, responder) = conn.next_request().await.unwrap().unwrap().into_parts();
+    let mut first = request.into_body();
+    let mut into = [0; 8];
+    assert_eq!(first.read(&mut into).await.unwrap(), 5);
+    // The answer is whole before the body is, so the end of the body gives the turn back.
+    responder
+      .respond(Response::new(StatusCode::OK))
+      .await
+      .unwrap();
+
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut next = pin!(conn.next_request());
+    let (mut end, mut second) = (None, None);
+    for _ in 0..8 {
+      if end.is_none()
+        && let Poll::Ready(read) = first.poll_read(&mut cx, &mut into)
+      {
+        end = Some(read);
+      }
+      // The loop takes the next request as soon as it can, and its body is read at once.
+      if second.is_none()
+        && let Poll::Ready(exchange) = next.as_mut().poll(&mut cx)
+      {
+        let (request, responder) = exchange.unwrap().unwrap().into_parts();
+        let mut body = request.into_body();
+        let read = body.poll_read(&mut Context::from_waker(&waker), &mut into);
+        assert!(read.is_pending());
+        second = Some((body, responder));
+      }
+    }
+    assert!(
+      matches!(end, Some(Ok(0))),
+      "the first body came whole with {trailers} trailers, and its reader got {end:?}"
+    );
+
+    let (mut body, _responder) = second.expect("the second request");
+    let before = woken.count();
+    caller.send(b"pong").await.unwrap();
+    assert!(
+      woken.count() > before,
+      "the second body came, and its reader was not told ({trailers} trailers)"
+    );
+    let read = body.poll_read(&mut Context::from_waker(&waker), &mut into);
+    assert!(matches!(read, Poll::Ready(Ok(4))), "{read:?}");
+    assert_eq!(&into[..4], b"pong");
+  }
+}
+
+/// What a [`PanicsInDrop`] does with a write.
+#[derive(Clone, Copy)]
+enum Writes {
+  Taken,
+  Blocked,
+  Failed,
+}
+
+/// A transport that gives out `input`, then nothing more, and panics when it is dropped.
+struct PanicsInDrop {
+  input: &'static [u8],
+  writes: Arc<std::sync::Mutex<Writes>>,
+}
+
+impl Drop for PanicsInDrop {
+  fn drop(&mut self) {
+    if !thread::panicking() {
+      panic!("injected panic in the transport's drop");
+    }
+  }
+}
+
+impl AsyncRead for PanicsInDrop {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<std::io::Result<usize>> {
+    if self.input.is_empty() {
+      return Poll::Pending;
+    }
+    let input = self.input;
+    let (now, later) = input.split_at(input.len().min(buf.len()));
+    buf[..now.len()].copy_from_slice(now);
+    self.input = later;
+    Poll::Ready(Ok(now.len()))
+  }
+}
+
+impl AsyncWrite for PanicsInDrop {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    match *self.writes.lock().unwrap() {
+      Writes::Taken => Poll::Ready(Ok(buf.len())),
+      Writes::Blocked => Poll::Pending,
+      Writes::Failed => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+    }
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+/// A connection over a [`PanicsInDrop`] whose first answer has begun, with that request's body.
+async fn half_answered(
+  input: &'static [u8],
+) -> (
+  ServerConnection<TokioNet>,
+  Body,
+  BodyWriter<TokioNet>,
+  Arc<std::sync::Mutex<Writes>>,
+) {
+  let writes = Arc::new(std::sync::Mutex::new(Writes::Taken));
+  let stream = PanicsInDrop {
+    input,
+    writes: Arc::clone(&writes),
+  };
+  let mut conn = ServerConnection::<TokioNet>::new(
+    NetStream::boxed(stream, ConnectInfo::new(None)),
+    &ServerOptions::new(),
+  );
+  let (request, responder) = conn.next_request().await.unwrap().unwrap().into_parts();
+  let writer = responder
+    .start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Exact(8),
+    )
+    .await
+    .unwrap();
+  (conn, request.into_body(), writer, writes)
+}
+
+/// A writer that is dropped before its end ends the connection. The loop that waits for it has to
+/// hear of this, even if the transport panics while it is dropped.
+#[tokio::test(start_paused = true)]
+async fn unfinished_writer_wakes_the_loop_though_the_transport_panics_in_its_drop() {
+  let (mut conn, _body, writer, _writes) =
+    half_answered(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n").await;
+  let woken = Arc::new(Woken::default());
+  let waker = Waker::from(Arc::clone(&woken));
+  let mut next = pin!(conn.next_request());
+  let waits = next.as_mut().poll(&mut Context::from_waker(&waker));
+  assert!(waits.is_pending());
+
+  let before = woken.count();
+  let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(writer)));
+  assert!(dropped.is_err(), "an unfinished writer drops the transport");
+  assert!(
+    woken.count() > before,
+    "the connection is over, and the loop was not told"
+  );
+  let over = next.as_mut().poll(&mut Context::from_waker(&waker));
+  assert!(over.is_ready());
+}
+
+/// The same when the loop is the one that drops the transport, and a reader waits.
+#[tokio::test(start_paused = true)]
+async fn failed_write_wakes_the_reader_though_the_transport_panics_in_its_drop() {
+  let (mut conn, mut body, mut writer, writes) =
+    half_answered(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n").await;
+  // These octets have to wait, so that it is the loop whose write fails.
+  *writes.lock().unwrap() = Writes::Blocked;
+  writer.send(vec![b'z'; 8]).await.unwrap();
+
+  let woken = Arc::new(Woken::default());
+  let waker = Waker::from(Arc::clone(&woken));
+  let mut into = [0; 8];
+  let waits = body.poll_read(&mut Context::from_waker(&waker), &mut into);
+  assert!(waits.is_pending());
+
+  *writes.lock().unwrap() = Writes::Failed;
+  let before = woken.count();
+  let mut next = pin!(conn.next_request());
+  let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    next
+      .as_mut()
+      .poll(&mut Context::from_waker(Waker::noop()))
+      .is_ready()
+  }));
+  assert!(polled.is_err(), "the loop drops the transport in this poll");
+  assert!(
+    woken.count() > before,
+    "the body has failed, and its reader was not told"
+  );
+  let failed = body.poll_read(&mut Context::from_waker(&waker), &mut into);
+  assert!(matches!(failed, Poll::Ready(Err(_))), "{failed:?}");
+}
+
 /// `BodyWriter::send` over a stream that accepts small writes (forcing >32 pump
 /// rounds in one `send`) propagates `wake_self` and finishes writing all bytes
 /// without stranding.
@@ -3493,4 +3725,83 @@ async fn server_streamed_counted_finishes_at_last_byte_without_reasking() {
     assert_eq!(c2.load(Ordering::SeqCst), 1);
     assert_eq!(a2.load(Ordering::SeqCst), 0);
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_at_anchors_first_request_head_timeout_to_accepted_at() {
+  let (client, server) = link(23_100, Plan::new());
+  let mut caller = Caller::new(client);
+  let opts = ServerOptions::new()
+    .with_timeouts(Timeouts::server().with_request_head(Some(Duration::from_secs(10))));
+
+  let accepted_at = TokioInstant::now();
+  // Simulate 4 seconds spent in protocol detection before constructing `ServerConnection`.
+  tokio::time::advance(Duration::from_secs(4)).await;
+
+  let mut conn = ServerConnection::<TokioNet>::new_at(
+    NetStream::boxed(server, ConnectInfo::new(None)),
+    &opts,
+    accepted_at.into_std(),
+  );
+
+  // Send a partial request line so a half-head 408 timeout fires at `accepted_at + 10 s`.
+  caller.send(b"GET /slow ").await.unwrap();
+
+  let mut next = pin!(conn.next_request());
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  assert!(next.as_mut().poll(&mut cx).is_pending());
+
+  // At +9.9 s from `accepted_at` (5.9 s after `new_at`), the head timeout must not have fired yet.
+  tokio::time::advance(Duration::from_millis(5_900)).await;
+  tokio::task::yield_now().await;
+  assert!(next.as_mut().poll(&mut cx).is_pending());
+
+  // At +10.1 s from `accepted_at` (6.1 s after `new_at`), the 408 fires immediately and
+  // closing the client side ends staged close without waiting for the 5 s close linger.
+  tokio::time::advance(Duration::from_millis(200)).await;
+  let (next_res, ans) = tokio::join!(next, async {
+    let ans = caller.answer(false).await.unwrap();
+    drop(caller);
+    ans
+  });
+  let err = next_res.expect_err("head timeout must anchor to accepted_at");
+  assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
+  assert_eq!(accepted_at.elapsed(), Duration::from_millis(10_100));
+  assert_eq!(ans.status(), 408);
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_error_into_error_preserves_kind() {
+  let (client, server) = link(23_101, Plan::new());
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  let srv = tokio::spawn(async move {
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, responder) = ex.into_parts();
+    // Request offered no upgrade; `upgrade` must fail and `into_error()` returns the exact error.
+    let err = responder
+      .upgrade(
+        Response::new(StatusCode::SWITCHING_PROTOCOLS)
+          .with_field("upgrade", "echo")
+          .unwrap()
+          .map_body(|_| ()),
+      )
+      .await
+      .expect_err("upgrade without offer must fail");
+    let kind = err.error().kind();
+    assert_eq!(kind, ErrorKind::InvalidMessage);
+    assert_eq!(err.into_error().kind(), kind);
+    // Dropping the recovered responder inside `into_error()` sends 500 and closes.
+    assert!(conn.next_request().await.unwrap().is_none());
+  });
+
+  caller
+    .send(b"GET /plain HTTP/1.1\r\nHost: h\r\n\r\n")
+    .await
+    .unwrap();
+  let ans = caller.answer(false).await.unwrap();
+  assert_eq!(ans.status(), 500);
+  srv.await.unwrap();
 }

@@ -116,6 +116,34 @@ required-features = ["tokio"]
 name = "http-autobahn-server"
 required-features = ["tokio", "websocket"]
 
+[[example]]
+name = "http-client"
+required-features = ["tokio"]
+
+[[example]]
+name = "http-blocking-client"
+required-features = ["blocking"]
+
+[[example]]
+name = "http-server"
+required-features = ["tokio"]
+
+[[example]]
+name = "http-tls"
+required-features = ["tokio", "tls"]
+
+[[example]]
+name = "http-pool"
+required-features = ["tokio"]
+
+[[example]]
+name = "http-streaming"
+required-features = ["tokio"]
+
+[[example]]
+name = "http-websocket"
+required-features = ["tokio", "websocket"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

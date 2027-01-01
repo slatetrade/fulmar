@@ -336,6 +336,16 @@ impl<N: Net> ServerConnection<N> {
     &self.info
   }
 
+  pub(crate) fn h1_parts_mut(&mut self) -> Option<(&mut fulmar_h1::ServerConnection<N>, &AltSvc)> {
+    match &mut self.inner {
+      ServerConnInner::Http11(conn) => Some((conn, &self.alt_svc)),
+      #[cfg(feature = "h2")]
+      ServerConnInner::H2(_) => None,
+      #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      ServerConnInner::H3(_) => None,
+    }
+  }
+
   #[cfg(feature = "h2")]
   pub(crate) fn poll_next_shared_request(
     &mut self,
@@ -425,7 +435,7 @@ pub struct Exchange<N: Net> {
 }
 
 impl<N: Net> Exchange<N> {
-  fn from_h1(inner: fulmar_h1::Exchange<N>, alt_svc: AltSvc) -> Self {
+  pub(crate) fn from_h1(inner: fulmar_h1::Exchange<N>, alt_svc: AltSvc) -> Self {
     Self {
       inner: ExchangeInner::Http11(inner),
       alt_svc,
@@ -497,7 +507,8 @@ impl<N: Net> Exchange<N> {
 
   /// Overrides the request body size limit for this exchange only.
   ///
-  /// Must be called before the request body is first read.
+  /// Must be called before the request body is first read, taken out or replaced. The last limit
+  /// counts.
   pub fn set_max_body(&mut self, bytes: Option<u64>) {
     match &mut self.inner {
       ExchangeInner::Http11(exchange) => exchange.set_max_body(bytes),

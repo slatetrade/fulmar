@@ -19,9 +19,25 @@
 
 ## What it is
 
-`jsonrpc-proto` is the Sans-I/O JSON-RPC 2.0 layer of fulmar. It owns no
-socket, thread or clock. JSON frames are read and written only with `alloc` (or
-`std`).
+`jsonrpc-proto` is the Sans-I/O JSON-RPC 2.0 wire layer for Fulmar: it
+classifies inbound JSON-RPC envelopes and batches, encodes calls, notifications,
+and success or error responses, decodes HTTP JSON-RPC replies, and correlates
+batches without building a `serde_json::Value` DOM tree. It owns no sockets,
+threads, clocks, or async runtime, and its core vocabulary compiles on bare
+`no_std` without an allocator.
+
+## What it does not do
+
+- It performs no network I/O, transport framing, retries, timeouts, or async
+  session management.
+- It does not parse streaming partial JSON chunks: the caller passes complete,
+  size-bounded UTF-8 frames (and frames are read or written only with `alloc`
+  or `std`).
+- It does not automatically reply to inbound server requests (`Message::Request`)
+  and does not enforce the reserved `rpc.` method prefix.
+- It does not implement JSON-RPC 1.0.
+- It carries no link-time `no-panic` proof in v1 (and cannot cover `serde_json`
+  or the global allocator).
 
 ### Zero-DOM envelope walking and payload codecs
 
@@ -39,7 +55,7 @@ The `std` and `alloc` features are independent (`std` does not imply `alloc`):
 | Tier | Enables |
 |------|---------|
 | Bare (`--no-default-features`) | `no_std`, zero allocation: `ErrorCode`, `ErrorCodeKind`, `Id`, `IdNumber`, `IdAllocator`, `Limits`, `RpcMethod`, `RawStr`, `RawJson`, `StatusClass`, `classify_status`, and re-exported `serde` |
-| `alloc` (`--no-default-features --features alloc`) | `no_std` + allocator (`serde_json/alloc`): `classify` (`Inbound`, `Message`, `Outcome`, `ErrorObject`, `Member`, `Refusal`), encoders (`encode_call`, `encode_notification`, `encode_error_response`), HTTP helpers (`decode_response`, `decode_http_response`, `decode_notification_reply`, `Reply`, `ResponseError`), batches (`BatchBuilder`, `Ticket`, `Correlator`, `Correlated`, `BatchError`, `BatchReplyError`, `CallError`), `JsonCodec`, `SerdeJson`, and `RawJsonBuf` |
+| `alloc` (`--no-default-features --features alloc`) | `no_std` + allocator (`serde_json/alloc`): `classify` (`Inbound`, `Message`, `Outcome`, `ErrorObject`, `Member`, `Refusal`), encoders (`encode_call`, `encode_notification`, `begin_success_response`, `SuccessResponse`, `encode_error_response`), HTTP helpers (`decode_response`, `decode_http_response`, `decode_notification_reply`, `Reply`, `ResponseError`), batches (`BatchBuilder`, `Ticket`, `Correlator`, `Correlated`, `BatchError`, `BatchReplyError`, `CallError`), `JsonCodec`, `SerdeJson`, and `RawJsonBuf` |
 | `std` (default) | All `alloc`-tier APIs above (`classify`, encoders, HTTP helpers, batches, `JsonCodec`, `SerdeJson`, `RawJsonBuf`), plus `serde/std`, `serde_json/std`, `thiserror/std`, and writer-based encoding in `SerdeJson::encode` |
 
 ```rust

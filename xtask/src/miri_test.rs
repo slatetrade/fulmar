@@ -222,11 +222,9 @@ type Error = Box<dyn std::error::Error>;
 /// two carried an exemption in this census. Both do now: with them the crate
 /// reached [`CRATE_BUDGET`].
 ///
-/// **The slowest non-exempt test in the job is 1028.1 s**, and it landed two
-/// commits before this gate did (#78). That is the issue's own prediction
-/// arriving: three exemptions in this workspace were all added after somebody
-/// noticed a slow job, and here was a fourth test of the same shape with
-/// nobody having noticed yet.
+/// **The slowest non-exempt test in the job is 1028.1 s.** Without a per-test
+/// budget, a test that is cheap natively and expensive under Miri can land
+/// unnoticed until the whole job slows down.
 ///
 /// The measurement is a shared aarch64 laptop's. `websocket-proto` carries two
 /// caveats the other three do not, and both push its figures UP rather than
@@ -329,12 +327,13 @@ const BUDGET_ENV: &str = "XTASK_MIRI_BUDGET";
 /// `formdata-proto` joined after that run, so none of those test figures
 /// counts it.
 ///
-/// The eight pure crates are divided across the eight jobs in [`MIRI_JOBS`]:
+/// The eight pure crates are divided across the eleven jobs in [`MIRI_JOBS`]:
 /// `miri` and `miri-2` split `h1-proto` (`tests` vs `--skip tests`), `miri-3`
 /// and `miri-4` split `websocket-proto` (`connection` vs `--skip connection`),
-/// `miri-5` runs `http-semantics`, `miri-6` runs `h3-proto`, `miri-7` runs
-/// `h2-proto`, and `miri-8` runs `formdata-proto`, `jsonrpc-proto` and
-/// `uri-proto`.
+/// `miri-5` and `miri-9` split `http-semantics` (`and` vs `--skip and`),
+/// `miri-6` and `miri-10` split `h3-proto` (`connection` vs `--skip connection`),
+/// `miri-7` and `miri-11` split `h2-proto` (`connection` vs `--skip connection`),
+/// and `miri-8` runs `formdata-proto`, `jsonrpc-proto` and `uri-proto`.
 ///
 /// # What it is a budget ON
 ///
@@ -374,6 +373,9 @@ const MIRI_JOBS: &[(&str, usize)] = &[
   ("miri-6", 1),
   ("miri-7", 1),
   ("miri-8", 3),
+  ("miri-9", 1),
+  ("miri-10", 1),
+  ("miri-11", 1),
 ];
 
 /// The most crates one `miri` job may hold at [`CRATE_BUDGET`] each inside
@@ -1414,7 +1416,13 @@ jobs:
     }
     assert_eq!(
       split_crates,
-      BTreeSet::from(["h1-proto", "websocket-proto"])
+      BTreeSet::from([
+        "h1-proto",
+        "h2-proto",
+        "h3-proto",
+        "http-semantics",
+        "websocket-proto",
+      ])
     );
   }
 

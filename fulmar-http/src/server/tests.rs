@@ -1704,3 +1704,41 @@ async fn first_request_interrupted_by_stopping_completes_via_probe() {
   );
   assert!(resp.ends_with("\r\n\r\nok"), "{resp:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn accept_unsupported_alpn_returns_protocol_error() {
+  use super::ServerConnection;
+  use fulmar_proto::{ErrorKind, RetryClass, TlsInfo, TlsVersion, Version};
+  use std::error::Error as _;
+
+  let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+  let unsupported: &[Version] = {
+    #[cfg(feature = "h2")]
+    {
+      &[Version::H3]
+    }
+    #[cfg(not(feature = "h2"))]
+    {
+      &[Version::H2, Version::H3]
+    }
+  };
+
+  for (idx, &version) in unsupported.iter().enumerate() {
+    let (_client, server_end) = link(705 + idx as u64, Plan::new());
+    let info = ConnectInfo::new(None)
+      .with_tls(TlsInfo::new(TlsVersion::Tls13, 0x1301))
+      .with_version(version);
+    let stream = NetStream::<TokioTcp>::boxed(server_end, info);
+    let err = match ServerConnection::from_stream(stream, &options).await {
+      Ok(_) => panic!("unsupported ALPN version {version} must be rejected"),
+      Err(err) => err,
+    };
+    assert_eq!(err.kind(), ErrorKind::Protocol);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert!(
+      err.source().is_some(),
+      "unsupported ALPN error must attach UnsupportedAlpn source"
+    );
+  }
+}

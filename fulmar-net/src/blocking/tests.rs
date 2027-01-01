@@ -641,3 +641,479 @@ fn blocking_dial_names_over_real_socket() {
     assert_eq!(err.retry_class(), RetryClass::Unprocessed);
   }
 }
+
+#[test]
+fn blocking_proxy_connect_forward_no_proxy_refused_and_timeout() {
+  use crate::ProxyOptions;
+  use fulmar_proto::{Bytes, StatusCode};
+
+  // 1. `dial` through a CONNECT proxy sends Proxy-Authorization, preserves pipelined tunnel bytes,
+  //    and routes data end-to-end.
+  {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = proxy.accept().unwrap();
+      let mut req = Vec::new();
+      let mut buf = [0u8; 512];
+      while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = sock.read(&mut buf).unwrap();
+        assert!(n > 0);
+        req.extend_from_slice(&buf[..n]);
+      }
+      let head = String::from_utf8(req).unwrap();
+      assert!(
+        head.starts_with("CONNECT target.example:80 HTTP/1.1\r\n"),
+        "{head}"
+      );
+      assert!(
+        head.contains("proxy-authorization: Bearer blocking-connect-secret\r\n"),
+        "{head}"
+      );
+      sock
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nPIPE")
+        .unwrap();
+      sock.flush().unwrap();
+      let mut echo = [0u8; 4];
+      sock.read_exact(&mut echo).unwrap();
+      assert_eq!(&echo, b"PING");
+      sock.write_all(b"PONG").unwrap();
+      sock.flush().unwrap();
+    });
+
+    let proxy_opts = ProxyOptions::new(&format!("http://{proxy_addr}"))
+      .unwrap()
+      .with_authorization("Bearer blocking-connect-secret")
+      .unwrap();
+    let dialer = Dialer::new(DialOptions::new().with_proxy(proxy_opts)).unwrap();
+    let origin = Origin::parse("http://target.example:80").unwrap();
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+    let mut stream = dialer.dial(&origin, &[], deadline).unwrap();
+
+    // Pipelined bytes behind 200 survive in the stream buffer.
+    let mut pipe = [0u8; 4];
+    assert_eq!(stream.read(&mut pipe, deadline).unwrap(), Some(4));
+    assert_eq!(&pipe, b"PIPE");
+    assert_eq!(
+      stream.write(&[IoSlice::new(b"PING")], deadline).unwrap(),
+      Some(4)
+    );
+    let mut pong = [0u8; 4];
+    assert_eq!(stream.read(&mut pong, deadline).unwrap(), Some(4));
+    assert_eq!(&pong, b"PONG");
+    stream.close();
+    srv.join().unwrap();
+  }
+
+  // 2. `407 Proxy Authentication Required` surfaces as `ProxyRefused` + `Unprocessed` with head.
+  {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = proxy.accept().unwrap();
+      let mut buf = [0u8; 256];
+      let _ = sock.read(&mut buf);
+      sock
+        .write_all(
+          b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"corp\"\r\n\r\n",
+        )
+        .unwrap();
+      sock.flush().unwrap();
+    });
+
+    let dialer = Dialer::new(
+      DialOptions::new().with_proxy(ProxyOptions::new(&format!("http://{proxy_addr}")).unwrap()),
+    )
+    .unwrap();
+    let origin = Origin::parse("http://target.example").unwrap();
+    let err = dialer
+      .dial(&origin, &[], Some(Instant::now() + Duration::from_secs(5)))
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ProxyRefused);
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    let head = err.head().expect("407 response head");
+    assert_eq!(head.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+    assert_eq!(
+      head.fields().get("proxy-authenticate"),
+      Some(b"Basic realm=\"corp\"".as_slice())
+    );
+    srv.join().unwrap();
+  }
+
+  // 3. Silent proxy honours `proxy` timeout (`Timeout(Proxy)`) and earlier `until` (`Timeout(Total)`).
+  {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let srv = thread::spawn(move || {
+      let mut held = Vec::new();
+      for _ in 0..2 {
+        let (sock, _) = proxy.accept().unwrap();
+        held.push(sock);
+      }
+      let _ = done_rx.recv();
+    });
+
+    let proxy_limit = Duration::from_millis(200);
+    let dialer = Dialer::new(
+      DialOptions::new()
+        .with_proxy(ProxyOptions::new(&format!("http://{proxy_addr}")).unwrap())
+        .with_timeouts(Timeouts::client().with_proxy(Some(proxy_limit))),
+    )
+    .unwrap();
+    let origin = Origin::parse("http://target.example").unwrap();
+    let t0 = Instant::now();
+    let err = dialer.dial(&origin, &[], None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Proxy));
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert_wait_window("blocking proxy timeout", t0.elapsed(), proxy_limit);
+
+    let total_dialer = Dialer::new(
+      DialOptions::new()
+        .with_proxy(ProxyOptions::new(&format!("http://{proxy_addr}")).unwrap())
+        .with_timeouts(Timeouts::client().with_proxy(Some(Duration::from_secs(5)))),
+    )
+    .unwrap();
+    let total_limit = Duration::from_millis(200);
+    let t0 = Instant::now();
+    let err = total_dialer
+      .dial(&origin, &[], Some(t0 + total_limit))
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+    assert_eq!(err.retry_class(), RetryClass::Unprocessed);
+    assert_wait_window("blocking proxy total timeout", t0.elapsed(), total_limit);
+
+    let _ = done_tx.send(());
+    srv.join().unwrap();
+  }
+
+  // 4. `dial_forward`: returns `None` for https, no-proxy, and direct; `Some(Forward)` with
+  //    redacted Debug and `into_parts()` for proxied http; and `dial` bypasses proxy on `no_proxy`.
+  {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct_addr = direct.local_addr().unwrap();
+
+    let proxy_srv = thread::spawn(move || {
+      let (mut sock, _) = proxy.accept().unwrap();
+      let mut got = [0u8; 3];
+      sock.read_exact(&mut got).unwrap();
+      assert_eq!(&got, b"FWD");
+    });
+    let direct_srv = thread::spawn(move || {
+      let (_sock, _) = direct.accept().unwrap();
+    });
+
+    let no_proxy_dialer = Dialer::new(DialOptions::new()).unwrap();
+    assert!(
+      no_proxy_dialer
+        .dial_forward(&Origin::parse("http://any.example").unwrap(), None)
+        .unwrap()
+        .is_none()
+    );
+
+    let proxy_opts = ProxyOptions::new(&format!("http://{proxy_addr}"))
+      .unwrap()
+      .with_authorization("Bearer fwd-blocking-secret")
+      .unwrap()
+      .with_no_proxy("127.0.0.1")
+      .unwrap();
+    let dialer = Dialer::new(DialOptions::new().with_proxy(proxy_opts)).unwrap();
+
+    // `https` origin -> Ok(None).
+    assert!(
+      dialer
+        .dial_forward(&Origin::parse("https://secure.example").unwrap(), None)
+        .unwrap()
+        .is_none()
+    );
+    // `no_proxy` origin -> Ok(None) on `dial_forward`, and direct connect on `dial`.
+    let direct_origin = Origin::parse(&format!("http://{direct_addr}")).unwrap();
+    assert!(dialer.dial_forward(&direct_origin, None).unwrap().is_none());
+    let direct_stream = dialer
+      .dial(
+        &direct_origin,
+        &[],
+        Some(Instant::now() + Duration::from_secs(5)),
+      )
+      .unwrap();
+    assert_eq!(direct_stream.info().peer(), Some(direct_addr));
+    drop(direct_stream);
+
+    // Proxied `http` origin -> Ok(Some(Forward)) with redacted Debug and preserved auth.
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+    let forward = dialer
+      .dial_forward(&Origin::parse("http://proxied.example").unwrap(), deadline)
+      .unwrap()
+      .expect("proxied http origin must yield Forward");
+    for rendered in [format!("{forward:?}"), format!("{forward:#?}")] {
+      assert!(rendered.contains("has_authorization: true"), "{rendered}");
+      assert!(
+        !rendered.contains("fwd-blocking-secret"),
+        "blocking::Forward::Debug leaked secret: {rendered}"
+      );
+    }
+    let (mut stream, auth) = forward.into_parts();
+    assert_eq!(
+      auth,
+      Some(Bytes::copy_from_slice(b"Bearer fwd-blocking-secret"))
+    );
+    assert_eq!(
+      stream.write(&[IoSlice::new(b"FWD")], deadline).unwrap(),
+      Some(3)
+    );
+    stream.close();
+    proxy_srv.join().unwrap();
+    direct_srv.join().unwrap();
+  }
+}
+
+#[test]
+fn blocking_net_stream_window_progress_and_abort_contracts() {
+  use fulmar_proto::{InputEnd, buf::Window};
+
+  // 1. Plain NetStream: `fill(0)` -> Internal, windowed `filled`/`consume`/`settle`, `input_end`,
+  //    `reads_directly`, `record_plaintext`, `waiting`, `progress`, and `abort`.
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      sock.write_all(b"hello world").unwrap();
+      sock.flush().unwrap();
+      let mut got = [0u8; 3];
+      sock.read_exact(&mut got).unwrap();
+      assert_eq!(&got, b"abc");
+      sock.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let mut stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+
+    assert!(stream.reads_directly());
+    assert_eq!(stream.record_plaintext(), None);
+    assert_eq!(stream.waiting(), 0);
+    assert_eq!(stream.input_end(), None);
+    assert_eq!(stream.progress().taken(), 0);
+    assert_eq!(stream.progress().exposed(), 0);
+    assert_eq!(stream.progress().wire(), 0);
+
+    // `room == 0` -> ErrorKind::Internal.
+    assert_eq!(
+      stream.fill(0, deadline).unwrap_err().kind(),
+      ErrorKind::Internal
+    );
+
+    // Fill 5 bytes, inspect `filled`, consume 3, compact via `settle`, then drain remainder + EOF.
+    let mut received = Vec::new();
+    while stream.filled().len() < 5 {
+      let need = 5 - stream.filled().len();
+      let n = stream.fill(need, deadline).unwrap().unwrap();
+      assert!(n > 0);
+    }
+    assert_eq!(stream.filled(), b"hello");
+    received.extend_from_slice(&stream.filled()[..3]);
+    stream.consume(3);
+    assert_eq!(stream.filled(), b"lo");
+    stream.settle();
+    assert_eq!(stream.filled(), b"lo");
+
+    // Write 3 bytes and verify monotonic `Progress` accounting.
+    assert_eq!(
+      stream.write(&[IoSlice::new(b"abc")], deadline).unwrap(),
+      Some(3)
+    );
+    assert_eq!(stream.progress().taken(), 3);
+    assert_eq!(stream.progress().exposed(), 3);
+    assert_eq!(stream.progress().wire(), 3);
+
+    loop {
+      let n = stream.fill(64, deadline).unwrap().unwrap();
+      if n == 0 {
+        break;
+      }
+      received.extend_from_slice(stream.filled());
+      let len = stream.filled().len();
+      stream.consume(len);
+    }
+    assert_eq!(received, b"hello world");
+    assert_eq!(stream.input_end(), Some(InputEnd::Clean));
+
+    // `abort()` makes every subsequent operation return `ErrorKind::Closed`.
+    stream.abort();
+    assert_eq!(
+      stream.fill(16, deadline).unwrap_err().kind(),
+      ErrorKind::Closed
+    );
+    let mut tmp = [0u8; 8];
+    assert_eq!(
+      stream.read(&mut tmp, deadline).unwrap_err().kind(),
+      ErrorKind::Closed
+    );
+    assert_eq!(
+      stream
+        .write(&[IoSlice::new(b"x")], deadline)
+        .unwrap_err()
+        .kind(),
+      ErrorKind::Closed
+    );
+    assert_eq!(
+      stream.flush(deadline).unwrap_err().kind(),
+      ErrorKind::Closed
+    );
+    srv.join().unwrap();
+  }
+
+  // 2. Full receive window: once `Window::LARGEST` bytes sit unconsumed, `fill` returns `Internal`.
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload_len = Window::LARGEST + 64;
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      let chunk = vec![b'z'; 8192];
+      let mut left = payload_len;
+      while left > 0 {
+        let take = left.min(chunk.len());
+        if sock.write_all(&chunk[..take]).is_err() {
+          break;
+        }
+        left -= take;
+      }
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let mut stream = NetStream::plain(tcp, ConnectInfo::new(Some(addr)));
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+    while stream.filled().len() < Window::LARGEST {
+      let n = stream.fill(usize::MAX, deadline).unwrap().unwrap();
+      assert!(n > 0);
+    }
+    assert_eq!(stream.filled().len(), Window::LARGEST);
+    assert_eq!(
+      stream.fill(1, deadline).unwrap_err().kind(),
+      ErrorKind::Internal
+    );
+    stream.abort();
+    srv.join().unwrap();
+  }
+
+  // 3. TLS blocking NetStream: `reads_directly() == false`, `record_plaintext().is_some()`,
+  //    `InputEnd::Truncated` on peer drop without `close_notify`, and `InputEnd::CloseNotify` on
+  //    clean shutdown.
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  {
+    use crate::{TlsClient, TlsServer};
+    use fulmar_tls::{
+      RecordIo, RxEvent, SystemClock, VecRx,
+      rustls::{
+        ClientConfig, RootCertStore,
+        crypto::Identity,
+        pki_types::{CertificateDer, PrivateKeyDer},
+      },
+    };
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+      .distinguished_name
+      .push(DnType::CommonName, "blocking stream CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+    let leaf_params = CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert: CertificateDer<'static> =
+      leaf_params.signed_by(&leaf_key, &issuer).unwrap().into();
+    let leaf_key_der = leaf_key.serialize_der();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(issuer.der().clone()).unwrap();
+    let client_cfg =
+      ClientConfig::builder_with_details(fulmar_tls::default_provider(), Arc::new(SystemClock))
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+        .unwrap();
+    let dialer =
+      Dialer::new(DialOptions::new().with_tls(TlsClient::from_config(Arc::new(client_cfg))))
+        .unwrap();
+
+    for send_close_notify in [false, true] {
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let addr = listener.local_addr().unwrap();
+      let id = Identity::from_cert_chain(vec![leaf_cert.clone()]).unwrap();
+      let key = PrivateKeyDer::try_from(leaf_key_der.clone()).unwrap();
+      let server_cfg = fulmar_tls::server_config_builder()
+        .with_no_client_auth()
+        .with_single_cert(Arc::new(id), key)
+        .unwrap();
+      let tls_server = TlsServer::from_config_names(server_cfg, &[]).unwrap();
+
+      let srv = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut io = RecordIo::server(tls_server.config()).unwrap();
+        let mut rx = VecRx::new();
+        let mut out = Vec::new();
+        loop {
+          match io.process(&mut rx, &mut out).unwrap() {
+            RxEvent::Established => {
+              let _ = io.seal(&[b"hi"], &mut out).unwrap();
+              if send_close_notify {
+                io.send_close_notify(&mut out).unwrap();
+              }
+              sock.write_all(&out).unwrap();
+              sock.flush().unwrap();
+              out.clear();
+              break;
+            }
+            RxEvent::NeedInput(_) => {
+              if !out.is_empty() {
+                sock.write_all(&out).unwrap();
+                sock.flush().unwrap();
+                out.clear();
+              }
+              if rx.fill_from(&mut sock).unwrap() == 0 {
+                break;
+              }
+            }
+            _ => {}
+          }
+        }
+      });
+
+      let origin = Origin::parse(&format!("https://{addr}")).unwrap();
+      let deadline = Some(Instant::now() + Duration::from_secs(5));
+      let mut stream = dialer.dial(&origin, &[], deadline).unwrap();
+      assert!(!stream.reads_directly());
+      assert!(stream.record_plaintext().is_some());
+      assert_eq!(stream.waiting(), 0);
+
+      let mut got = Vec::new();
+      loop {
+        let n = stream.fill(64, deadline).unwrap().unwrap();
+        if n == 0 {
+          break;
+        }
+        got.extend_from_slice(stream.filled());
+        let len = stream.filled().len();
+        stream.consume(len);
+      }
+      assert_eq!(got, b"hi");
+      let want_end = if send_close_notify {
+        InputEnd::Clean
+      } else {
+        InputEnd::Truncated
+      };
+      assert_eq!(stream.input_end(), Some(want_end));
+      stream.abort();
+      assert_eq!(
+        stream.fill(16, deadline).unwrap_err().kind(),
+        ErrorKind::Closed
+      );
+      srv.join().unwrap();
+    }
+  }
+}

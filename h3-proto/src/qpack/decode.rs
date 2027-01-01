@@ -16,7 +16,7 @@ use crate::error::TruncatedDetail;
 /// (no-alloc) or an internally-owned buffer.
 enum Scratch<'a> {
   Borrowed(&'a mut [u8]),
-  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
   Owned(std::vec::Vec<u8>),
 }
 
@@ -25,7 +25,7 @@ impl Scratch<'_> {
   fn buf(&mut self) -> &mut [u8] {
     match self {
       Self::Borrowed(b) => b,
-      #[cfg(any(feature = "std", feature = "alloc"))]
+      #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       Self::Owned(v) => v.as_mut_slice(),
     }
   }
@@ -367,7 +367,7 @@ enum FieldLinesInner<'a> {
 /// scanning for later wire errors.
 ///
 /// The owned-scratch constructor is named in plain code rather than linked: it
-/// exists only under `alloc`/`std`, and an intra-doc link to a gated item is a
+/// exists only under `alloc`/`std`/`no-atomic`, and an intra-doc link to a gated item is a
 /// rustdoc error in every build without it. This type is not gated.
 pub struct FieldLines<'a> {
   inner: FieldLinesInner<'a>,
@@ -1197,7 +1197,7 @@ pub fn decode_field_section_into<'a>(
 /// Decodes a field section, Huffman-decoding into an internally-owned buffer.
 ///
 /// Errors if the 2-byte prefix is malformed or references the dynamic table.
-#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub fn decode_field_section(input: &[u8]) -> Result<FieldLines<'_>, QpackError> {
   let pos = read_prefix(input)?;
   let cap = input.len().saturating_mul(2).saturating_add(16);

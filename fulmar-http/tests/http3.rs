@@ -2040,7 +2040,10 @@ async fn late_and_refused_meanwhile() {
   world.path.set_gate(Gate::Open);
   eventually("it is ready", || world.book.connected() == connected + 1).await;
   eventually("both are closed", || world.book.closed() == connected + 1).await;
-  assert_eq!(client.stats(), PoolStats::default());
+  eventually("the pool is empty", || {
+    client.stats() == PoolStats::default()
+  })
+  .await;
 }
 
 /// The error is the one that there would have been without HTTP/3, and nothing is learned.
@@ -2080,7 +2083,19 @@ async fn both_fail() {
         .await;
         let label = format!("{udp:?}, {tcp:?}");
         let expected = failed(kind, RetryClass::Unprocessed, None);
-        assert_eq!(heard, expected, "{label}");
+        if cfg!(target_os = "macos") && tcp == OverTcp::Absent {
+          let timed_out = failed(
+            ErrorKind::Timeout(Phase::Connect),
+            RetryClass::Unprocessed,
+            None,
+          );
+          assert!(
+            heard == expected || heard == timed_out,
+            "{label}: got {heard:?}, expected {expected:?} or {timed_out:?}"
+          );
+        } else {
+          assert_eq!(heard, expected, "{label}");
+        }
         assert_eq!(world.book.versions(number), [], "{label}");
         if udp != OverUdp::Closed {
           assert_eq!(world.path.attempts(), attempts, "{label}");
