@@ -148,10 +148,16 @@ pub enum CapsuleItem<'a> {
   /// capacity.
   Capsule(Capsule<'a>),
   /// An incoming RFC 9297 §3.5 `DATAGRAM` capsule (`0x00`) whose declared
-  /// payload length exceeded the decoder's capacity. Its payload bytes are
-  /// skipped in O(1) memory without poisoning the decoder, and the declared
-  /// length is reported here.
-  OversizedDatagram(u64),
+  /// payload length exceeded the decoder's capacity. Its octets are skipped.
+  #[non_exhaustive]
+  OversizedDatagram {
+    /// Declared payload byte length.
+    length: u64,
+    /// The variable-length integer in front of the payload, whatever its form:
+    /// for `connect-udp` the Context ID, and 0 is a payload of UDP (RFC 9298 §4).
+    /// `None` if the payload is shorter than that integer says.
+    context: Option<u64>,
+  },
 }
 
 impl<'a> CapsuleItem<'a> {
@@ -160,7 +166,7 @@ impl<'a> CapsuleItem<'a> {
   pub const fn as_capsule(&self) -> Option<Capsule<'a>> {
     match *self {
       Self::Capsule(c) => Some(c),
-      Self::OversizedDatagram(_) => None,
+      Self::OversizedDatagram { .. } => None,
     }
   }
 
@@ -170,7 +176,7 @@ impl<'a> CapsuleItem<'a> {
   pub const fn oversized_datagram_len(&self) -> Option<u64> {
     match *self {
       Self::Capsule(_) => None,
-      Self::OversizedDatagram(len) => Some(len),
+      Self::OversizedDatagram { length, .. } => Some(length),
     }
   }
 }
@@ -709,6 +715,9 @@ enum CapsuleCur {
   },
   /// Discarding an unrecognized capsule's payload in O(1) memory.
   Skip { remaining: u64 },
+  /// Reading the variable-length integer in front of an oversized `DATAGRAM`
+  /// capsule's payload (bytes accumulated in `hdr_buf[..hdr_len]`).
+  Oversized { length: u64 },
 }
 
 /// Incremental Sans-I/O RFC 9297 Capsule Protocol decoder over chunked `DATA`
@@ -816,8 +825,12 @@ impl<'a, B> CapsuleDecoder<'a, B> {
       CapsuleCur::Payload { remaining, .. } => Err(CapsuleError::Truncated(TruncatedDetail::new(
         remaining.max(1),
       ))),
-      CapsuleCur::Skip { remaining } => {
-        let need = usize::try_from(remaining).unwrap_or(usize::MAX).max(1);
+      CapsuleCur::Skip { remaining } | CapsuleCur::Oversized { length: remaining } => {
+        // `hdr_buf` holds the first octets of an oversized capsule, and nothing while one is skipped.
+        let held = u64::try_from(self.hdr_len).unwrap_or(u64::MAX);
+        let need = usize::try_from(remaining.saturating_sub(held))
+          .unwrap_or(usize::MAX)
+          .max(1);
         Err(CapsuleError::Truncated(TruncatedDetail::new(need)))
       }
     }
@@ -903,15 +916,8 @@ where
             Ok(n) if n <= cap => n,
             _ => {
               if hdr.ty == CAPSULE_TYPE_DATAGRAM {
-                // RFC 9297 §3.5 / RFC 9298 §5: discard an oversized DATAGRAM
-                // capsule without buffering its payload or poisoning the stream,
-                // and report its declared length to the caller.
-                if hdr.length > 0 {
-                  self.decoder.cur = CapsuleCur::Skip {
-                    remaining: hdr.length,
-                  };
-                }
-                return Ok(Some(CapsuleItem::OversizedDatagram(hdr.length)));
+                self.decoder.cur = CapsuleCur::Oversized { length: hdr.length };
+                continue;
               }
               self.decoder.failed = Some(CapsuleError::PayloadTooLarge);
               return Err(CapsuleError::PayloadTooLarge);
@@ -986,6 +992,38 @@ where
             self.decoder.cur = CapsuleCur::Skip { remaining: rem };
             return Ok(None);
           }
+        }
+        CapsuleCur::Oversized { length } => {
+          let Some(&octet) = self.input.get(self.pos) else {
+            return Ok(None);
+          };
+          self.pos = self.pos.saturating_add(1);
+          if let Some(slot) = self.decoder.hdr_buf.get_mut(self.decoder.hdr_len) {
+            *slot = octet;
+          }
+          self.decoder.hdr_len = self.decoder.hdr_len.saturating_add(1);
+          let held = self
+            .decoder
+            .hdr_buf
+            .get(..self.decoder.hdr_len)
+            .unwrap_or(&[]);
+          let left = length.saturating_sub(u64::try_from(held.len()).unwrap_or(u64::MAX));
+          let context = match varint::decode(held) {
+            Ok((_, context)) => Some(context),
+            Err(VarintError::Truncated(t))
+              if u64::try_from(t.needed()).is_ok_and(|needed| needed <= left) =>
+            {
+              continue;
+            }
+            Err(_) => None,
+          };
+          self.decoder.hdr_len = 0;
+          self.decoder.cur = if left == 0 {
+            CapsuleCur::Header
+          } else {
+            CapsuleCur::Skip { remaining: left }
+          };
+          return Ok(Some(CapsuleItem::OversizedDatagram { length, context }));
         }
       }
     }
