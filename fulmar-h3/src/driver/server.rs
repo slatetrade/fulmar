@@ -4,7 +4,7 @@
 use crate::{
   ServerOptions,
   driver::{
-    body::pump_source_to_sender,
+    body::{HowRead, pump_source_to_sender},
     datagrams::TunnelDatagrams,
     owner::{Command, Hub, Owner, PollMode},
     served::{Next, RespondBody, RespondCmd, ServerHubExtra, ServerState, Shards, UpgradeCmd},
@@ -153,15 +153,22 @@ impl<T: 'static, S: Sharing> Drop for Queue<T, S> {
   }
 }
 
-/// Shared RAII guard sending `WriterReleased(key)` when a [`BodyWriter`] or pump finishes/drops.
+/// Shared RAII guard sending `WriterReleased(key, how)` when a [`BodyWriter`] or pump finishes or
+/// drops.
 struct WriterGuard<S: Sharing> {
   hub: S::Ref<Hub<Server, S>>,
   key: StreamKey,
+  clean: bool,
 }
 
 impl<S: Sharing> Drop for WriterGuard<S> {
   fn drop(&mut self) {
-    let _ = tell(&self.hub, Command::WriterReleased(self.key));
+    let how = if self.clean {
+      HowRead::Whole
+    } else {
+      HowRead::Cut
+    };
+    let _ = tell(&self.hub, Command::WriterReleased(self.key, how));
   }
 }
 
@@ -650,9 +657,9 @@ enum RespondState<S: Sharing> {
     response: Response,
   },
   Pumping {
-    // Field order matters: dropping `pump` ends `BodySender` before `_guard` posts `WriterReleased`.
+    // Field order matters: dropping `pump` ends `BodySender` before `guard` posts `WriterReleased`.
     pump: ResponsePump,
-    _guard: WriterGuard<S>,
+    guard: WriterGuard<S>,
   },
   Done,
 }
@@ -724,18 +731,20 @@ impl<S: Sharing> Future for RespondFuture<S> {
         }
         if let Some((source, sender)) = pump_parts {
           let mut pump: ResponsePump = Box::pin(pump_source_to_sender(source, sender));
-          let guard = WriterGuard { hub, key };
+          let mut guard = WriterGuard {
+            hub,
+            key,
+            clean: false,
+          };
           match pump.as_mut().poll(cx) {
             Poll::Ready(res) => {
+              guard.clean = res.is_ok();
               drop(pump);
               drop(guard);
               Poll::Ready(res)
             }
             Poll::Pending => {
-              this.0 = RespondState::Pumping {
-                pump,
-                _guard: guard,
-              };
+              this.0 = RespondState::Pumping { pump, guard };
               Poll::Pending
             }
           }
@@ -743,8 +752,9 @@ impl<S: Sharing> Future for RespondFuture<S> {
           Poll::Ready(Ok(()))
         }
       }
-      RespondState::Pumping { pump, .. } => {
+      RespondState::Pumping { pump, guard } => {
         let res = ready!(pump.as_mut().poll(cx));
+        guard.clean = res.is_ok();
         this.0 = RespondState::Done;
         Poll::Ready(res)
       }
@@ -808,7 +818,11 @@ impl<S: Sharing> Future for StartFuture<S> {
       sent: 0,
       watch,
       peer_gone,
-      guard: WriterGuard { hub, key },
+      guard: WriterGuard {
+        hub,
+        key,
+        clean: false,
+      },
     }))
   }
 }
@@ -853,7 +867,7 @@ impl<S: Sharing> Future for InformFuture<'_, S> {
 
 /// Generic internal streaming response body writer paired with one server exchange.
 pub(crate) struct ServerBodyWriter<S: Sharing> {
-  // Field order matters: `sender` drops before `guard` posts `WriterReleased(key)`.
+  // Field order matters: `sender` drops before `guard` posts `WriterReleased(key, how)`.
   sender: Option<BodySender>,
   expected: BodyLength,
   sent: u64,
@@ -880,6 +894,7 @@ impl<S: Sharing> ServerBodyWriter<S> {
       // the owner's `feed` to reset the stream with `Code::INTERNAL_ERROR`.
       sender.fail(err.clone());
     }
+    self.guard.clean = true;
     err
   }
 
@@ -927,6 +942,7 @@ impl<S: Sharing> ServerBodyWriter<S> {
     if let Some(sender) = self.sender.take() {
       sender.finish(trailers.cloned());
     }
+    self.guard.clean = true;
     Ok(())
   }
 }

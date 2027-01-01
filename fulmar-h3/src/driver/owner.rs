@@ -116,8 +116,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Respond(Box<RespondCmd>),
   /// Accept a server `CONNECT` stream as a tunnel with a `2xx` response head and outbound cell.
   Upgrade(Box<UpgradeCmd<S>>),
-  /// A server `BodyWriter` or `BodySource` pump finished or dropped.
-  WriterReleased(StreamKey),
+  /// A server `BodyWriter` or `BodySource` pump finished (`Whole`) or dropped early (`Cut`).
+  WriterReleased(StreamKey, HowRead),
   /// A seen `Responder` dropped without answering, or a 2xx answer was attempted for `CONNECT`.
   Unanswered(StreamKey),
   /// Reset a stream with `Code` (tunnel `reset`/drop, server explicit `reset`, or dropped unseen `Responder`).
@@ -3318,13 +3318,15 @@ where
           flush_outbound_datagrams(key, &dg, &mut self.engine, now);
         }
       }
-      Command::WriterReleased(key) => {
+      Command::WriterReleased(key, how) => {
         if let Some(ports) = self.ports.as_mut() {
           let mut ops = EngineServerOps {
             engine: &mut self.engine,
             now,
           };
-          served::writer_released(key, ports, &mut ops);
+          with_wake(lease, |wake| {
+            served::writer_released(key, how, ports, &mut ops, wake)
+          });
         }
       }
       Command::Unanswered(key) => {

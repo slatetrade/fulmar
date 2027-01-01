@@ -4,8 +4,8 @@
 use crate::{
   driver::{
     body::{
-      BodyReader, Received, SMALL_BODY_LIMIT, known_body, make_pull_waker, parse_content_length,
-      yield_now,
+      BodyReader, HowRead, Received, SMALL_BODY_LIMIT, known_body, make_pull_waker,
+      parse_content_length, yield_now,
     },
     datagrams::TunnelDatagrams,
     owner::Hub,
@@ -880,22 +880,22 @@ pub(crate) fn whole<S: Sharing, E: ServerEngine>(
   wake: &mut Vec<Waker>,
 ) {
   let mut stop_rx = false;
-  if let Some(port) = ports.get_mut(key)
-    && !port.role.begun
-    && port.cell.is_some()
-  {
-    port.arrived.clear();
-    port.end = None;
-    if let Some(cell) = port.cell.take()
-      && !port.cell_ended
-    {
-      if let Some(w) = cell.end(Err(closed_err())) {
-        wake.push(w);
+  if let Some(port) = ports.get_mut(key) {
+    port.role.send_ended = true;
+    if !port.role.begun && port.cell.is_some() {
+      port.arrived.clear();
+      port.end = None;
+      if let Some(cell) = port.cell.take()
+        && !port.cell_ended
+      {
+        if let Some(w) = cell.end(Err(closed_err())) {
+          wake.push(w);
+        }
+        port.cell_ended = true;
       }
-      port.cell_ended = true;
+      port.reads = false;
+      stop_rx = true;
     }
-    port.reads = false;
-    stop_rx = true;
   }
   if stop_rx {
     engine.stop_reading(key);
@@ -1038,15 +1038,29 @@ pub(crate) fn released_closed<S: Sharing, E: ServerEngine>(
   }
 }
 
-/// Handles `Command::WriterReleased(key)`.
-pub(crate) fn writer_released<S: Sharing, E: BodyReader>(
+/// Handles `Command::WriterReleased(key, how)`.
+pub(crate) fn writer_released<S: Sharing, E: ServerEngine>(
   key: StreamKey,
+  how: HowRead,
   ports: &mut Ports<S, ServerPort<S>>,
   engine: &mut E,
+  wake: &mut Vec<Waker>,
 ) {
-  if let Some(port) = ports.get_mut(key) {
-    port.role.ours = false;
-    port.role.watch = None;
+  let Some(port) = ports.get_mut(key) else {
+    return;
+  };
+  port.role.ours = false;
+  port.role.watch = None;
+  let (send_ended, failed) = (port.role.send_ended, port.role.failed);
+  if send_ended {
+    ports.drop_receiver(key);
+  } else if how == HowRead::Cut && !failed {
+    ports.drop_receiver(key);
+    engine.reset(key, Code::INTERNAL_ERROR);
+    fail(key, closed_err(), ports, wake);
+    whole(key, ports, engine, wake);
+  } else {
+    let _ = feed(key, ports, engine, wake);
   }
   settle(key, ports, engine);
 }

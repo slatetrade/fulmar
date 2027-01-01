@@ -1201,7 +1201,9 @@ fn loom_first_read() {
           did = true;
           match cmd {
             Command::Respond(r) => served::respond(*r, &mut ports, &mut fake, &mut wake),
-            Command::WriterReleased(k) => served::writer_released(k, &mut ports, &mut fake),
+            Command::WriterReleased(k, how) => {
+              served::writer_released(k, how, &mut ports, &mut fake, &mut wake);
+            }
             Command::Unanswered(k) => served::unanswered(k, &mut ports, &mut fake, &mut wake),
             Command::Reset(k, c) => served::reset(k, c, &mut ports, &mut fake, &mut wake),
             Command::Begin(k) => served::begin(k, &mut ports, &mut fake, false),
