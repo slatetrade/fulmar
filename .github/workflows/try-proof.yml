@@ -1,0 +1,54 @@
+name: try-proof
+on:
+  push:
+    branches: [try/211-proof]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 1
+jobs:
+  no-panic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: shims are written opaque and are linked
+        run: cargo run -p xtask -- shim-check
+      - name: h3-proto proof (one codegen unit)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+        run: cargo test -p h3-proto --release --features test-no-panic --test no_panic
+      - name: h2-proto and http-semantics proofs (fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: |
+          cargo test -p h2-proto --release --features test-no-panic --test no_panic
+          cargo test -p http-semantics --release --features test-no-panic --test no_panic
+      - name: lie-checks for changed crates (MUST FAIL)
+        run: |
+          lie_check() {
+            local crate="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            ! env "$@" cargo test -p "$crate" --release --features test-no-panic-lie \
+              --test no_panic >"$log" 2>&1 || {
+              echo "::error::$crate's lie-check BUILT"
+              exit 1
+            }
+            grep -q 'ERROR\[no-panic\]: detected panic in function `shim_lie`' "$log" || {
+              echo "::error::$crate's lie-check failed for another reason"
+              cat "$log"
+              exit 1
+            }
+            echo "$crate: lie-check refused to link, for the right reason"
+          }
+          lie_check h3-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          lie_check h2-proto CARGO_PROFILE_RELEASE_LTO=fat
+          lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
