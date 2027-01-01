@@ -584,7 +584,7 @@ where
 fn serve_with_endpoint_inner<N, A, H, F, S>(
   listener: A,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  endpoint: Option<fulmar_h3::ServerEndpoint>,
+  mut endpoint: Option<fulmar_h3::ServerEndpoint>,
   options: ServeOptions<N>,
   handler: H,
   stop: S,
@@ -604,6 +604,21 @@ where
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     endpoint.as_ref().map(fulmar_h3::ServerEndpoint::handle),
   );
+  // Install the shared gate before the first poll so every HTTP/3 connection already queued on
+  // `endpoint` holds a place before shutdown can count or cut it off.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  let own_gate = if let Some(endpoint) = endpoint.as_mut() {
+    let gate_state = Arc::clone(&state);
+    let own = endpoint.__count_with(Arc::new(move |proven| gate_state.h3_gate(proven)));
+    if !own {
+      fulmar_trace::warn!(
+        "HTTP/3 endpoint already has a counting gate; counting connections on accept"
+      );
+    }
+    own
+  } else {
+    false
+  };
 
   async move {
     let _drop_guard = drop_guard;
@@ -611,13 +626,6 @@ where
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     let (stopped_at, h3_endpoint) = match endpoint {
       Some(endpoint) => {
-        let gate_state = Arc::clone(&state);
-        let own_gate = endpoint.__count_with(Arc::new(move |proven| gate_state.h3_gate(proven)));
-        if !own_gate {
-          fulmar_trace::warn!(
-            "HTTP/3 endpoint already has a counting gate; counting connections on accept"
-          );
-        }
         let (stopped_at, endpoint) = join(
           run_tcp_accept_loop(
             listener,

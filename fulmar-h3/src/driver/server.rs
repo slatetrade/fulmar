@@ -23,7 +23,7 @@ use core::{
   mem,
   pin::Pin,
   sync::atomic::{AtomicUsize, Ordering},
-  task::{Context, Poll, ready},
+  task::{Context, Poll, Waker, ready},
   time::Duration,
 };
 use fulmar_net::LazyTimer;
@@ -137,6 +137,40 @@ impl<T: 'static, S: Sharing> Queue<T, S> {
         ready!(self.inbox.poll_park(cx));
       }
     }
+  }
+
+  /// Inspects every item already waiting in arrival order, dropping any `Next::One` for which
+  /// `keep` returns `false` while preserving remaining items and any `Next::End` sentinel.
+  pub(crate) fn retain_ready(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+    if self.over {
+      return;
+    }
+    let mut fresh = Vec::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    if self.inbox.poll_park(&mut cx).is_ready() {
+      self.inbox.take(&mut fresh);
+    }
+    if self.taken.is_empty() && fresh.is_empty() {
+      return;
+    }
+    let mut ordered = Vec::with_capacity(self.taken.len().saturating_add(fresh.len()));
+    while let Some(item) = self.taken.pop() {
+      ordered.push(item);
+    }
+    ordered.extend(fresh);
+    let mut kept = Vec::with_capacity(ordered.len());
+    for mut item in ordered {
+      match &mut item {
+        Next::One(value) => {
+          if keep(value) {
+            kept.push(item);
+          }
+        }
+        Next::End(_) => kept.push(item),
+      }
+    }
+    kept.reverse();
+    self.taken = kept;
   }
 
   /// Closes the underlying inbox and drops all remaining items before any follow-up command.
@@ -995,16 +1029,62 @@ impl ServerEndpoint {
     self.inner.local_addr
   }
 
-  /// Installs a pre-handshake admission gate shared across all shards of this endpoint.
+  /// Installs a pre-handshake admission gate shared across all shards of this endpoint and claims
+  /// a place through `gate` for every connection already waiting in the accept queue.
   ///
   /// Returns `false` if a gate was already installed.
   #[doc(hidden)]
-  pub fn __count_with(&self, gate: Arc<dyn Fn(bool) -> Entry + Send + Sync>) -> bool {
-    self
-      .inner
-      .config
-      .as_ref()
-      .is_some_and(|config| config.set_gate(gate))
+  pub fn __count_with(&mut self, gate: Arc<dyn Fn(bool) -> Entry + Send + Sync>) -> bool {
+    let Some(config) = self.inner.config.as_ref() else {
+      return false;
+    };
+    if !config.set_gate(Arc::clone(&gate)) {
+      return false;
+    }
+    let isolate = config.isolate_panics;
+    self.inner.queue.retain_ready(|conn| {
+      if conn.place.is_some() {
+        return true;
+      }
+      let place = match engine::wall(isolate, || gate(true)) {
+        Ok(Entry::Place(place)) => place,
+        Ok(Entry::Full | Entry::Prove) => return false,
+        Err(engine::Fell) => {
+          fulmar_trace::error!(place = "admission", "admission gate panicked");
+          return false;
+        }
+      };
+      let allowed = match conn.info.peer() {
+        Some(addr) => match engine::wall(isolate, || place.proven(addr)) {
+          Ok(ok) => ok,
+          Err(engine::Fell) => {
+            fulmar_trace::error!(place = "admission", "admission place panicked in proven");
+            false
+          }
+        },
+        None => true,
+      };
+      if !allowed {
+        if engine::wall(isolate, || drop(place)).is_err() {
+          fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
+        }
+        return false;
+      }
+      conn.place = Some(Arc::clone(&place));
+      if let Err(err) = tell(&conn.hub, Command::HoldPlace(conn.conn, place)) {
+        if engine::wall(isolate, || drop(err)).is_err() {
+          fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
+        }
+        if let Some(old) = conn.place.take()
+          && engine::wall(isolate, || drop(old)).is_err()
+        {
+          fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
+        }
+        return false;
+      }
+      true
+    });
+    true
   }
 }
 

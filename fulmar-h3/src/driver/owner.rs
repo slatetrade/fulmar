@@ -3522,6 +3522,14 @@ where
       match &event {
         Event::Connected(id) => {
           if let Some(state) = self.extra.as_mut() {
+            let place = if state.stopping {
+              self.engine.place(*id)
+            } else {
+              match self.engine.admit_connected(now, *id) {
+                Ok(place) => place,
+                Err(()) => return,
+              }
+            };
             let view = self.engine.info(*id);
             let peer = view.as_ref().map(ConnView::remote);
             let local = match view.as_ref().and_then(ConnView::local_ip) {
@@ -3536,7 +3544,6 @@ where
             }
             let info = Arc::new(info);
             let queue = S::Ref::from(Inbox::new());
-            let place = self.engine.place(*id);
             let mut conn_handle =
               ServerConn::new(self.hub.clone(), *id, queue.clone(), Arc::clone(&info))
                 .with_place(place);
