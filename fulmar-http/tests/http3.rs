@@ -1547,11 +1547,12 @@ mod every_row {
     let runs = [true, false].into_iter().flat_map(|resets| {
       MARKS.map(|mark| async move {
         let world = World::new(Setup::default());
-        // Our own side closes a connection that has been idle for half of it.
-        let idle = clocks().with_idle(Some(Duration::from_secs(4)));
+        // Our own side closes an idle connection 2 s before the idle timeout (at 6 s here), while
+        // `IdleClosed` requires 1 s of silence; sleeping 3 s leaves room on both sides.
+        let idle = clocks().with_idle(Some(Duration::from_secs(8)));
         let client = ClientHandle::new(world.options().with_timeouts(idle)).unwrap();
         world.warm(&client).await;
-        sleep(ms(1_200)).await;
+        sleep(ms(3_000)).await;
         if resets {
           world.quic().order(Order::Forget);
         } else {
