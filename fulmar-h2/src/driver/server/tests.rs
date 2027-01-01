@@ -363,3 +363,173 @@ async fn omit_feed_bounds_pieces_and_bytes_per_round_and_requeues_in_pulls() {
     pump(&mut server, &mut client);
   }
 }
+
+#[test]
+fn jitter_max_age_follows_runtime_randomness_and_falls_back_without_it() {
+  use agnostic_lite::{LocalRuntimeLite, RandomError};
+  use std::sync::atomic::{AtomicU64, Ordering};
+
+  type BaseRt = <agnostic_net::tokio::Net as agnostic_net::Net>::Runtime;
+
+  static SAMPLE: AtomicU64 = AtomicU64::new(0);
+
+  #[derive(Debug, Clone, Copy)]
+  struct FixedRandomRt;
+
+  impl LocalRuntimeLite for FixedRandomRt {
+    type LocalSpawner = <BaseRt as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <BaseRt as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <BaseRt as LocalRuntimeLite>::Instant;
+    type LocalInterval = <BaseRt as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <BaseRt as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <BaseRt as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: Future;
+    type LocalTimeout<F>
+      = <BaseRt as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "fixed-random"
+    }
+
+    fn fqname() -> &'static str {
+      "fixed-random"
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+      BaseRt::block_on(f)
+    }
+
+    fn fill_random(out: &mut [u8]) -> Result<(), RandomError> {
+      let bytes = SAMPLE.load(Ordering::SeqCst).to_le_bytes();
+      for (i, b) in out.iter_mut().enumerate() {
+        *b = bytes[i % bytes.len()];
+      }
+      Ok(())
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      BaseRt::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      BaseRt::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      BaseRt::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      BaseRt::sleep_local_until(instant)
+    }
+
+    fn delay_local<F: Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+      BaseRt::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F: Future>(deadline: Self::Instant, fut: F) -> Self::LocalDelay<F> {
+      BaseRt::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F: Future>(duration: Duration, future: F) -> Self::LocalTimeout<F> {
+      BaseRt::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F: Future>(deadline: Self::Instant, future: F) -> Self::LocalTimeout<F> {
+      BaseRt::timeout_local_at(deadline, future)
+    }
+  }
+
+  #[derive(Debug, Clone, Copy)]
+  struct NoRandomRt;
+
+  impl LocalRuntimeLite for NoRandomRt {
+    type LocalSpawner = <BaseRt as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <BaseRt as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <BaseRt as LocalRuntimeLite>::Instant;
+    type LocalInterval = <BaseRt as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <BaseRt as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <BaseRt as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: Future;
+    type LocalTimeout<F>
+      = <BaseRt as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "no-random"
+    }
+
+    fn fqname() -> &'static str {
+      "no-random"
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+      BaseRt::block_on(f)
+    }
+
+    fn fill_random(_out: &mut [u8]) -> Result<(), RandomError> {
+      Err(RandomError::unavailable())
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      BaseRt::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      BaseRt::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      BaseRt::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      BaseRt::sleep_local_until(instant)
+    }
+
+    fn delay_local<F: Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+      BaseRt::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F: Future>(deadline: Self::Instant, fut: F) -> Self::LocalDelay<F> {
+      BaseRt::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F: Future>(duration: Duration, future: F) -> Self::LocalTimeout<F> {
+      BaseRt::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F: Future>(deadline: Self::Instant, future: F) -> Self::LocalTimeout<F> {
+      BaseRt::timeout_local_at(deadline, future)
+    }
+  }
+
+  let base = Duration::from_secs(100);
+  SAMPLE.store(0x0123_4567_89ab_cdef, Ordering::SeqCst);
+  let first = jitter_max_age::<FixedRandomRt>(base);
+  let second = jitter_max_age::<FixedRandomRt>(base);
+  assert_eq!(first, second);
+  assert!(first >= Duration::from_secs(90) && first <= base);
+
+  SAMPLE.store(0xfedc_ba98_7654_3210, Ordering::SeqCst);
+  let third = jitter_max_age::<FixedRandomRt>(base);
+  assert_ne!(first, third);
+  assert!(third >= Duration::from_secs(90) && third <= base);
+
+  assert_eq!(jitter_max_age::<NoRandomRt>(base), base);
+}
