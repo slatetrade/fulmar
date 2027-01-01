@@ -11,6 +11,8 @@ mod pool;
 #[cfg(any(feature = "tokio", feature = "smol"))]
 mod real;
 #[cfg(feature = "tokio")]
+mod rfc_musts;
+#[cfg(feature = "tokio")]
 mod server;
 #[cfg(feature = "tokio")]
 mod shards;

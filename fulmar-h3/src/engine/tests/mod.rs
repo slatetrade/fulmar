@@ -6,6 +6,7 @@ mod h3_clocks;
 mod h3_conformance;
 mod h3_rows;
 pub(crate) mod peer;
+mod rfc_musts;
 mod seam;
 
 use super::*;

@@ -216,7 +216,7 @@ pub(crate) struct BarePeer {
   pub(crate) conn: Option<Connection>,
   pub(crate) local: SocketAddr,
   pub(crate) connected: bool,
-  pub(in crate::engine) lost: Option<ConnectionError>,
+  pub(crate) lost: Option<ConnectionError>,
   pub(in crate::engine) drained: bool,
   pub(crate) opened_bi: VecDeque<StreamId>,
   pub(in crate::engine) opened_uni: VecDeque<StreamId>,
