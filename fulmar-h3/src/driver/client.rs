@@ -11,8 +11,9 @@ use crate::{
       CLIENT_SOCKET_BUFFER_BYTES, Udp,
       sealed::{Udp as SealedUdp, UdpIo},
     },
+    udp_tunnel::{UdpTunnel, build_connect_udp_request},
   },
-  engine::{self, Client, ClientConfig, Engine},
+  engine::{self, Client, ClientConfig, Code, Engine, is_datagram_protocol},
 };
 use core::{
   fmt,
@@ -841,12 +842,14 @@ where
       }
 
       let max_queued = this.hub.config.limits().max_queued();
+      let takes_datagrams = is_datagram_protocol(head.protocol());
       let reply = Reply::<OwnerAnswer<S>, S>::waiting(cx.waker());
       let cmd = Command::Open(Box::new(Open {
         head,
         length: BodyLength::Unknown,
         body: OpenBody::Tunnel {
           extended: true,
+          takes_datagrams,
           orig_head: Some(Box::new(orig_head)),
         },
         options,
@@ -951,6 +954,7 @@ impl<S: Sharing> Future for ConnectTo<S> {
         length: BodyLength::Unknown,
         body: OpenBody::Tunnel {
           extended: false,
+          takes_datagrams: false,
           orig_head: None,
         },
         options: RequestOptions::default(),
@@ -1108,6 +1112,50 @@ impl ClientConnection {
   ) -> Result<(ResponseHead, Tunnel), Error> {
     let (head, inner) = self.inner.connect_to(authority, &fields).await?;
     Ok((head, Tunnel::from_inner(inner)))
+  }
+
+  /// Asks the proxy to which this connection leads (`authority`) for UDP forwarding to
+  /// `host:port` using the default URI template of RFC 9298 §2.
+  ///
+  /// For a custom URI template, build the request yourself, open it with
+  /// [`open_tunnel`](Self::open_tunnel), and wrap the tunnel in [`UdpTunnel::new`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ErrorKind::InvalidMessage`] (`RetryClass::Unprocessed`) without sending anything if
+  /// [`Limits::datagram_buffer`](crate::Limits::datagram_buffer) is `0`, `fields` contains
+  /// `capsule-protocol`, or `authority`/`host`/`port` are invalid; [`ErrorKind::ProxyRefused`]
+  /// with the response head in [`Error::head`] on a non-`2xx` answer; [`ErrorKind::InvalidMessage`]
+  /// (`RetryClass::Unknown`) with the response head if the proxy answers `2xx` without supporting
+  /// HTTP datagrams; or the underlying error of [`open_tunnel`](Self::open_tunnel).
+  pub async fn connect_udp(
+    &self,
+    authority: &str,
+    host: &str,
+    port: u16,
+    fields: Fields,
+  ) -> Result<UdpTunnel, Error> {
+    if self.inner.hub.config.limits().datagram_buffer() == 0 {
+      return Err(Error::new(
+        ErrorKind::InvalidMessage,
+        RetryClass::Unprocessed,
+      ));
+    }
+    let req = build_connect_udp_request(authority, host, port, fields)?;
+    match self.open_tunnel(req).await.map_err(Error::from)? {
+      Switch::Refused(response) => {
+        let (head, body, _) = response.into_parts();
+        drop(body);
+        Err(Error::new(ErrorKind::ProxyRefused, RetryClass::Unknown).with_head(head))
+      }
+      Switch::Switched(head, tunnel) => {
+        if !tunnel.datagrams_agreed() {
+          tunnel.reset(Code::REQUEST_CANCELLED);
+          return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown).with_head(head));
+        }
+        Ok(UdpTunnel::new(tunnel))
+      }
+    }
   }
 
   /// Returns connection metadata: peer address, local address, HTTP/3 version, and TLS details
