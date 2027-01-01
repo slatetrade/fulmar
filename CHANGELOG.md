@@ -1,5 +1,27 @@
 # UNRELEASED
 
+## `h2-proto` and `fulmar-h2` — small answers cost an HTTP/2 server less
+
+### Added
+
+- **`Connection::<Server>::send_whole_response`** of `h2-proto` sends a final response whose whole body is in hand:
+  `HEADERS`, and one `DATA` frame behind it that ends the stream. Nothing of it is queued in the connection: a closure of
+  the caller takes the octets. An error has sent nothing, so `send_response` can follow.
+- **`max_head_len`** of `h2-proto` is the most octets that a head can take, known before it is encoded.
+  `send_whole_response` gets its memory by that number before it encodes anything, and the caller sees by it whether the
+  transport has room: a head that is encoded and then stays behind costs the encoder's table entries.
+
+### Changed
+
+- **A server sends an answer that is in hand in one step.** Its `DATA` goes out directly behind its `HEADERS`, and not
+  behind the `HEADERS` of all answers of that turn. That is so if nothing else waits to go out, no request of a more
+  urgent priority is open, and the answer fits into the batch, the windows and one frame, however long its head becomes.
+  Every other answer goes out as before. A batch of which the transport has taken a part gets no more `DATA`, as before.
+- **The HPACK encoder looks first for the field that stood in the same place of the block before.** Heads that differ in
+  one value, such as the `date` of answers, are encoded with fewer comparisons.
+- **The clock of one second behind the last stream,** after which a connection gives memory back, runs only if it has
+  grown beyond what an idle connection keeps.
+
 ## `fulmar-h3` — HTTP datagrams, and UDP through a proxy
 
 ### Added
