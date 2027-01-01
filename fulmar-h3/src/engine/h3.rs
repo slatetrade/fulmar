@@ -11,6 +11,7 @@ use crate::{
   Limits,
   engine::{
     Conn, class, closed_error,
+    datagrams::{MaySend, is_datagram_protocol},
     facts::{End, Facts},
     headers::{
       AutoResponseHeaders, DecodeHeadError, RequestHeaders, ResponseHeaders, TrailerHeaders,
@@ -18,10 +19,10 @@ use crate::{
       response_priority_override, validate_request_head,
     },
     stream::{
-      COALESCE_LIMIT, CRITICAL_LIMIT, EV_BODY_LATE, EV_FAILED, EV_HEAD, EV_READABLE, EV_SENT,
-      EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS, Piece, RxState,
-      SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream, TUNNEL_END_TIMEOUT,
-      TxState, WRITE_PROGRESS_THRESHOLD,
+      COALESCE_LIMIT, CRITICAL_LIMIT, EV_BODY_LATE, EV_DATAGRAM, EV_FAILED, EV_HEAD, EV_READABLE,
+      EV_SENT, EV_STOPPED, EV_WRITABLE, GoAwayStep, IDLE_THRESHOLD, MAX_PREOPENED_IDS, Piece,
+      RxState, SEND_HIGH_WATER, STREAM_CHUNK_LIMIT, SchedMember, SchedPlace, Stream,
+      TUNNEL_END_TIMEOUT, TxState, WRITE_PROGRESS_THRESHOLD,
     },
     types::{
       BodyRead, BodyRule, Code, Event, InboundRequest, InboundResponse, InvalidHead, OpenRefused,
@@ -332,6 +333,14 @@ impl<Ro: Role> Conn<Ro> {
       };
       self.was_connected = true;
       self.clk_connect = None;
+      self.note_streams_have();
+      if self
+        .datagrams
+        .as_deref()
+        .is_some_and(|d| !d.ring.is_empty())
+      {
+        self.fresh = true;
+      }
       sc.events.push_back(Event::Connected(self.id));
     }
   }
@@ -559,6 +568,8 @@ impl<Ro: Role> Conn<Ro> {
       s.tunnel_end = None;
     }
 
+    note(s.ending_until);
+
     if renotify_body_late {
       self.told.push_back(slot);
     }
@@ -755,7 +766,7 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     self.look(slot, sc.now, sc.timeouts);
-    self.reclaim_freed();
+    self.reclaim_freed(sc.stats);
   }
 
   /// Begins graceful shutdown on an `Open` or `Draining` connection.
@@ -797,7 +808,7 @@ impl<Ro: Role> Conn<Ro> {
       self.fresh = true;
       self.sync_goaway_last_call(sc.now);
     }
-    self.reclaim_freed();
+    self.reclaim_freed(sc.stats);
   }
 
   /// Starts the pending server `last_call` timer once QUIC has accepted the queued GOAWAY bytes.
@@ -884,7 +895,7 @@ impl<Ro: Role> Conn<Ro> {
         self.mark_stream(slot, EV_STOPPED);
       }
     }
-    self.reclaim_freed();
+    self.reclaim_freed(sc.stats);
   }
 
   /// Closes a draining connection once no exchange, queued request, pending QUIC ack, or
@@ -1183,7 +1194,9 @@ impl<Ro: Role> Conn<Ro> {
       }
     }
 
-    self.reclaim_freed();
+    self.settle_endings(sc);
+
+    self.reclaim_freed(sc.stats);
     self.sync_keep_alive(sc.now, sc.timeouts, sc.keep_alive);
     self.recompute_next(sc.timeouts, sc.keep_alive);
   }
@@ -1236,6 +1249,11 @@ impl<Ro: Role> Conn<Ro> {
         .zip(self.quiet_limit(timeouts.idle()))
         .and_then(|(s, d)| s.checked_add(d)),
     );
+    if let Some(cdg) = self.datagrams.as_deref() {
+      for &slot in &cdg.endings {
+        note(self.streams.get(slot).and_then(|s| s.ending_until));
+      }
+    }
 
     for s in self.streams.iter() {
       if !s.total_ended() {
@@ -1424,6 +1442,8 @@ impl<Ro: Role> Conn<Ro> {
         (EV_STOPPED, Event::Stopped(key))
       } else if (mask & EV_BODY_LATE) != 0 {
         (EV_BODY_LATE, Event::BodyLate(key))
+      } else if (mask & EV_DATAGRAM) != 0 {
+        (EV_DATAGRAM, Event::Datagram(key))
       } else {
         (EV_FAILED, Event::Failed(key))
       };
@@ -1538,19 +1558,34 @@ impl<Ro: Role> Conn<Ro> {
       return;
     }
 
+    let mut drained_dg = false;
     loop {
-      let (rx, blocked, released, id) = {
+      let (rx, blocked, released, takes_datagrams, id) = {
         let Some(s) = self.streams.get(slot) else {
           return;
         };
         let Some(id) = s.id else {
           return;
         };
-        (s.rx, s.blocked, s.released, id)
+        (s.rx, s.blocked, s.released, s.takes_datagrams, id)
       };
 
       if matches!(rx, RxState::End | RxState::Over) {
         return;
+      }
+
+      if !drained_dg
+        && rx == RxState::Body
+        && takes_datagrams
+        && !matches!(self.stage, Stage::Closing | Stage::Closed)
+      {
+        drained_dg = true;
+        self.sync_datagrams(sc);
+        self.drain_datagrams_in(sc);
+        if matches!(self.stage, Stage::Closing | Stage::Closed) {
+          return;
+        }
+        continue;
       }
 
       #[cfg(test)]
@@ -1628,6 +1663,9 @@ impl<Ro: Role> Conn<Ro> {
               }
               self.look(slot, sc.now, sc.timeouts);
               self.mark_stream(slot, EV_READABLE);
+              if takes_datagrams {
+                self.mark_stream(slot, EV_DATAGRAM);
+              }
               if Ro::IS_CLIENT {
                 self.one_may_go();
               }
@@ -1639,6 +1677,9 @@ impl<Ro: Role> Conn<Ro> {
               }
               self.look(slot, sc.now, sc.timeouts);
               self.mark_stream(slot, EV_READABLE);
+              if takes_datagrams {
+                self.mark_stream(slot, EV_DATAGRAM);
+              }
               if Ro::IS_CLIENT {
                 self.one_may_go();
               }
@@ -1951,6 +1992,7 @@ impl<Ro: Role> Conn<Ro> {
       if let Some((req_head, expects_continue, prio_override)) = decoded_req {
         s.req_is_head = req_head.method() == &Method::HEAD;
         s.connect = req_head.method() == &Method::CONNECT;
+        s.takes_datagrams = s.connect && is_datagram_protocol(req_head.protocol());
         if s.connect {
           s.max_body = None;
         }
@@ -2143,6 +2185,8 @@ impl<Ro: Role> Conn<Ro> {
       );
       return;
     }
+    self.drop_out_datagrams(slot, sc);
+
     let started = self.core.start_data(h3_id, 0, true);
     self.flush(sc);
     if started.is_err() {
@@ -2239,39 +2283,48 @@ impl<Ro: Role> Conn<Ro> {
       (None, None)
     };
 
-    let (had_stream, server_rejected, rx_already_ended) = match self.streams.get_mut(slot) {
-      Some(s) => {
-        let already = matches!(s.rx, RxState::End | RxState::Over);
-        s.rx = RxState::Over;
-        s.clear_body_clock();
-        s.blocked = false;
-        s.rest = QuicBytes::new();
-        if s.end_reason.is_none() {
-          s.end_reason = Some(chosen_end);
-        }
-        let resolved_err = if let Some(existing) = s.rx_error.clone() {
-          existing
-        } else {
-          let built =
-            judged_err.unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
-          s.rx_error = Some(built.clone());
-          built
-        };
-        if Ro::IS_CLIENT && !by_application {
-          if s.failure.is_none() {
-            s.failure = Some(resolved_err);
+    let (had_stream, server_rejected, rx_already_ended, takes_datagrams) =
+      match self.streams.get_mut(slot) {
+        Some(s) => {
+          let already = matches!(s.rx, RxState::End | RxState::Over);
+          s.rx = RxState::Over;
+          s.clear_body_clock();
+          s.blocked = false;
+          s.rest = QuicBytes::new();
+          if s.end_reason.is_none() {
+            s.end_reason = Some(chosen_end);
           }
-          if s.facts.is_none() {
-            s.facts = facts;
+          let resolved_err = if let Some(existing) = s.rx_error.clone() {
+            existing
+          } else {
+            let built =
+              judged_err.unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
+            s.rx_error = Some(built.clone());
+            built
+          };
+          if Ro::IS_CLIENT && !by_application {
+            if s.failure.is_none() {
+              s.failure = Some(resolved_err);
+            }
+            if s.facts.is_none() {
+              s.facts = facts;
+            }
           }
+          (
+            s.id.is_some(),
+            s.server_rejected,
+            already,
+            s.takes_datagrams,
+          )
         }
-        (s.id.is_some(), s.server_rejected, already)
-      }
-      None => return,
-    };
+        None => return,
+      };
 
     self.look(slot, sc.now, sc.timeouts);
     self.mark_stream(slot, EV_READABLE);
+    if takes_datagrams {
+      self.mark_stream(slot, EV_DATAGRAM);
+    }
     if Ro::IS_CLIENT && !by_application {
       self.mark_failed_once(slot, sc);
     }
@@ -2900,6 +2953,7 @@ impl<Ro: Role> Conn<Ro> {
             }
             moved = true;
             crit_wrote = true;
+            self.note_streams_have();
             crit_written = crit_written.saturating_add(written.bytes);
             if !ignore_critical_givers {
               self.given = self.given.saturating_add(written.bytes as u64);
@@ -3196,6 +3250,7 @@ impl<Ro: Role> Conn<Ro> {
             return Offer::Refused { wrote: wrote_any };
           }
           wrote_any = true;
+          self.note_streams_have();
           left = left.saturating_sub(n);
           self.given = self.given.saturating_add(n as u64);
 
@@ -3263,8 +3318,17 @@ impl<Ro: Role> Conn<Ro> {
       .get(slot)
       .is_some_and(|s| s.tx == TxState::Ending)
     {
+      if self
+        .streams
+        .get(slot)
+        .is_some_and(|s| s.ending_until.is_some())
+      {
+        self.look(slot, sc.now, sc.timeouts);
+        return Offer::Held { wrote: wrote_any };
+      }
       match self.quic.send_stream(id).finish() {
         Ok(()) => {
+          self.note_streams_have();
           if let Some(s) = self.streams.get_mut(slot) {
             s.tx = TxState::Sent;
             s.given = true;
@@ -3336,10 +3400,12 @@ impl<Ro: Role> Conn<Ro> {
     if let Some(s) = self.streams.get_mut(slot) {
       s.clear_queue();
       s.held_back = false;
+      s.ending_until = None;
       s.raw.chunks.clear();
       s.raw.trailers = None;
       s.raw.end = false;
     }
+    self.drop_out_datagrams(slot, sc);
     self.remove_from_sched(slot, place);
 
     #[cfg(test)]
@@ -3427,6 +3493,7 @@ impl<Ro: Role> Conn<Ro> {
       self.wait_queue.remove_slot(slot);
       if let Some(s) = self.streams.get_mut(slot) {
         s.in_wait_queue = false;
+        s.ending_until = None;
         s.raw.chunks.clear();
         s.raw.trailers = None;
         s.rx = RxState::Over;
@@ -3434,6 +3501,7 @@ impl<Ro: Role> Conn<Ro> {
         s.blocked = false;
         s.rest = QuicBytes::new();
       }
+      self.drop_out_datagrams(slot, sc);
       self.look(slot, sc.now, sc.timeouts);
       self.free(slot, sc);
       return;
@@ -3450,6 +3518,7 @@ impl<Ro: Role> Conn<Ro> {
   /// Fails all streams on local close.
   pub(crate) fn fail_all_with_end(&mut self, error: Error, end: End, sc: &mut Scratch<'_>) {
     self.ended_local = true;
+    self.count_gone(true, sc.stats);
     self.clear_clocks();
     self.record_closed_end(end);
     self.ids.clear();
@@ -3486,6 +3555,7 @@ impl<Ro: Role> Conn<Ro> {
           if tx != TxState::Done {
             s.clear_queue();
             s.held_back = false;
+            s.ending_until = None;
             s.tx = TxState::Done;
           }
           if let Some(err) = server_err
@@ -3495,6 +3565,7 @@ impl<Ro: Role> Conn<Ro> {
           }
         }
         if tx != TxState::Done {
+          self.drop_out_datagrams(slot, sc);
           self.remove_from_sched(slot, place);
         }
         if !Ro::IS_CLIENT {
@@ -3505,7 +3576,7 @@ impl<Ro: Role> Conn<Ro> {
       }
       self.free(slot, sc);
     }
-    self.reclaim_freed();
+    self.reclaim_freed(sc.stats);
   }
 
   /// Handles QUIC `ConnectionLost`: preserves already-buffered inbound bodies.
@@ -3522,6 +3593,7 @@ impl<Ro: Role> Conn<Ro> {
     }
 
     self.record_closed_end(end);
+    self.count_gone(true, sc.stats);
     self.lost = Some((error.clone(), end));
     self.stage = Stage::Closing;
     self.clear_clocks();
@@ -3562,6 +3634,7 @@ impl<Ro: Role> Conn<Ro> {
           if tx != TxState::Done {
             s.clear_queue();
             s.held_back = false;
+            s.ending_until = None;
             s.tx = TxState::Done;
           }
           if let Some(err) = server_err
@@ -3571,6 +3644,7 @@ impl<Ro: Role> Conn<Ro> {
           }
         }
         if tx != TxState::Done {
+          self.drop_out_datagrams(slot, sc);
           self.remove_from_sched(slot, place);
         }
         if !Ro::IS_CLIENT {
@@ -3591,9 +3665,12 @@ impl<Ro: Role> Conn<Ro> {
       } else if rx == RxState::Body {
         self.pump_in(slot, None, sc);
       }
+      if self.streams.get(slot).is_some_and(|s| s.takes_datagrams) {
+        self.mark_stream(slot, EV_DATAGRAM);
+      }
       self.free(slot, sc);
     }
-    self.reclaim_freed();
+    self.reclaim_freed(sc.stats);
   }
 
   /// Releases application ownership of stream `slot`.
@@ -3605,9 +3682,13 @@ impl<Ro: Role> Conn<Ro> {
     }) else {
       return;
     };
+    self.drop_in_datagrams(slot, sc);
 
     if self.lost.is_some() || self.ended_local || self.drained_from_quic {
+      self.drop_out_datagrams(slot, sc);
       if let Some(s) = self.streams.get_mut(slot) {
+        s.ending_until = None;
+        s.datagrams = None;
         s.clear_body_clock();
         if matches!(rx, RxState::Head | RxState::Body) {
           s.rx = RxState::Over;
@@ -3616,8 +3697,16 @@ impl<Ro: Role> Conn<Ro> {
         }
       }
       self.free(slot, sc);
-      self.reclaim_freed();
+      self.reclaim_freed(sc.stats);
       return;
+    }
+
+    if tx != TxState::Ending {
+      self.drop_out_datagrams(slot, sc);
+      if let Some(s) = self.streams.get_mut(slot) {
+        s.ending_until = None;
+        s.datagrams = None;
+      }
     }
 
     if tunnel && matches!(tx, TxState::Ending | TxState::Sent | TxState::Done) {
@@ -3686,7 +3775,7 @@ impl<Ro: Role> Conn<Ro> {
 
     self.look(slot, sc.now, sc.timeouts);
     self.free(slot, sc);
-    self.reclaim_freed();
+    self.reclaim_freed(sc.stats);
   }
 
   /// Handles QUIC `StreamEvent::Finished`.
@@ -3708,12 +3797,18 @@ impl<Ro: Role> Conn<Ro> {
     }
   }
 
-  /// Reclaims all slots scheduled by `free`.
-  pub(crate) fn reclaim_freed(&mut self) {
+  /// Reclaims all slots scheduled by `free`, charging any unread inbound datagrams before removal.
+  pub(crate) fn reclaim_freed(&mut self, stats: &mut Stats) {
     let pending = mem::take(&mut self.to_free);
     for slot in pending {
       if self.streams.get(slot).is_some_and(Stream::can_free) {
         let place = self.streams.get(slot).map_or(SchedPlace::None, |s| s.sched);
+        let unread = self
+          .streams
+          .get(slot)
+          .and_then(|s| s.datagrams.as_deref())
+          .map_or(0u64, |sdg| sdg.in_q.len() as u64);
+        stats.http_datagrams_dropped_in = stats.http_datagrams_dropped_in.saturating_add(unread);
         self.remove_from_sched(slot, place);
         self.wait_queue.remove_slot(slot);
         let _ = self.streams.remove(slot);
@@ -3920,17 +4015,22 @@ impl<Ro: Role> Conn<Ro> {
         Ok(()) => {
           self.wait_queue.remove_slot(slot);
           self.streams.bind_id(slot, id);
-          let (waits_100, pending_prio) = if let Some(s) = self.streams.get_mut(slot) {
-            s.id = Some(id);
-            s.tx = TxState::Open;
-            s.in_wait_queue = false;
-            (
-              s.req_settings.expects_continue() && !s.req_end,
-              s.pending_priority_update.take(),
-            )
-          } else {
-            (false, None)
-          };
+          let (waits_100, pending_prio, takes_datagrams) =
+            if let Some(s) = self.streams.get_mut(slot) {
+              s.id = Some(id);
+              s.tx = TxState::Open;
+              s.in_wait_queue = false;
+              (
+                s.req_settings.expects_continue() && !s.req_end,
+                s.pending_priority_update.take(),
+                s.takes_datagrams,
+              )
+            } else {
+              (false, None, false)
+            };
+          if takes_datagrams && matches!(self.may_send_datagram(slot), MaySend::Max(_)) {
+            self.mark_stream(slot, EV_DATAGRAM);
+          }
           let bytes = mem::take(sc.out_buf);
           self.queue_piece(slot, Piece::from_owned(bytes, true), sc);
           if let Some(prio) = pending_prio {
@@ -3978,12 +4078,14 @@ impl<Ro: Role> Conn<Ro> {
             s.raw.chunks.clear();
             s.raw.end = false;
             s.raw.trailers = None;
+            s.ending_until = None;
             s.tx = TxState::Done;
             s.end_reason = Some(facts.end);
             s.rx_error = Some(err.clone());
             s.failure = Some(err);
             s.facts = Some(facts);
           }
+          self.drop_out_datagrams(slot, sc);
           self.over_with_end(slot, End::HeadRefused, None, false, sc);
           moved = true;
         }
@@ -4068,6 +4170,7 @@ impl<Ro: Role> Conn<Ro> {
     let (facts, err) = judge_not_sent(end, source);
     if let Some(s) = self.streams.get_mut(slot) {
       s.in_wait_queue = false;
+      s.ending_until = None;
       s.raw.chunks.clear();
       s.raw.end = false;
       s.raw.trailers = None;
@@ -4077,6 +4180,7 @@ impl<Ro: Role> Conn<Ro> {
       s.failure = Some(err);
       s.facts = Some(facts);
     }
+    self.drop_out_datagrams(slot, sc);
     self.over_with_end(slot, facts.end, None, false, sc);
   }
 
@@ -4243,7 +4347,33 @@ impl<Ro: Role> Conn<Ro> {
       self.queue_piece(slot, Piece::from_owned(bytes, true), sc);
     }
 
-    let started = self.core.start_data(h3_id, 0, true);
+    if let Some(s) = self.streams.get_mut(slot) {
+      s.tx = TxState::Ending;
+    }
+    if self.waits_for_datagrams(slot) {
+      let deadline = sc
+        .now
+        .checked_add(super::datagrams::DATAGRAM_FINISH_TIMEOUT)
+        .unwrap_or(sc.now);
+      if let Some(s) = self.streams.get_mut(slot) {
+        s.ending_until = Some(deadline);
+      }
+      if let Some(d) = self.datagrams.as_deref_mut() {
+        d.endings.push(slot);
+      }
+      self.note_next_opt(Some(deadline));
+      self.fresh = true;
+      return Ok(());
+    }
+    self.end_now(slot, sc)
+  }
+
+  /// Tells `h3-proto` the sending half of `slot` has ended and schedules `STREAM(FIN)`.
+  pub(crate) fn end_now(&mut self, slot: u32, sc: &mut Scratch<'_>) -> Result<(), SendRefused> {
+    let Some(id) = self.streams.get(slot).and_then(|s| s.id) else {
+      return Err(SendRefused::Gone);
+    };
+    let started = self.core.start_data(h3_stream_id(id), 0, true);
     self.flush(sc);
     if self.stage == Stage::Closing {
       return Err(SendRefused::Gone);
@@ -4385,6 +4515,12 @@ impl<Ro: Role> Conn<Ro> {
     if is_tunnel && let Some(prio) = prio {
       self.apply_stream_priority(slot, prio);
     }
+    if is_tunnel
+      && self.streams.get(slot).is_some_and(|s| s.takes_datagrams)
+      && matches!(self.may_send_datagram(slot), MaySend::Max(_))
+    {
+      self.mark_stream(slot, EV_DATAGRAM);
+    }
     if end || omit {
       let _ = self.finish(slot, None, sc);
     }
@@ -4415,7 +4551,7 @@ impl<Ro: Role> Conn<Ro> {
       }
     }
     self.cancel_with_end(slot, code, end, sc);
-    self.reclaim_freed();
+    self.reclaim_freed(sc.stats);
   }
 
   /// Closes the QUIC connection on a terminal `Event::ConnError` or critical-stream overflow.
