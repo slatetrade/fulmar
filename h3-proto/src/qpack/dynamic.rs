@@ -2126,6 +2126,8 @@ impl QpackEncoder {
         return Err(err);
       }
     };
+    drop(journal);
+    self.table.maybe_compact(0);
 
     // Commit reference counts and unacked-section tracking ONLY after the full
     // field section fit into `out`.

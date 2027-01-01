@@ -528,7 +528,7 @@ impl DynamicTable {
   /// Compacts `self.buf` if appending `incoming_bytes` would push it past
   /// [`compact_threshold`](Self::compact_threshold).
   #[inline]
-  fn maybe_compact(&mut self, incoming_bytes: usize) {
+  pub(crate) fn maybe_compact(&mut self, incoming_bytes: usize) {
     if self.buf.len().saturating_add(incoming_bytes) > self.compact_threshold() {
       self.compact();
     }
