@@ -15,6 +15,7 @@ use crate::{
   },
   engine::{BodyRule, Engine, Fault, Inbound, SendRefused, Server, Stage, Stats, StreamKey},
 };
+use agnostic_lite::LocalRuntimeLite;
 use agnostic_net::Net;
 use fulmar_net::{LazyTimer, NetStream};
 use fulmar_proto::{
@@ -28,7 +29,6 @@ use std::{
   error::Error as StdError,
   fmt,
   future::{Future, poll_fn},
-  hash::{BuildHasher, RandomState},
   mem,
   pin::pin,
   sync::Arc,
@@ -51,15 +51,24 @@ const OMIT_ROUND_BYTES: usize = 32 * 1024;
 /// Maximum omitted response body pieces drained from one stream in one owner round.
 const OMIT_ROUND_PIECES: usize = 64;
 
+/// Current Unix time in whole seconds from the runtime's calendar, or `None` when absent.
+fn unix_seconds<R: LocalRuntimeLite>() -> Option<u64> {
+  R::unix_time().map(|d| d.as_secs())
+}
+
 /// Takes off up to 10 % of `max_age` at random so many connections do not end together.
-fn jitter_max_age(max_age: Duration) -> Duration {
+fn jitter_max_age<R: LocalRuntimeLite>(max_age: Duration) -> Duration {
   let total_nanos = max_age.as_nanos();
   let max_take = total_nanos.checked_div(10).unwrap_or(0);
   if max_take == 0 {
     return max_age;
   }
+  let mut bytes = [0u8; 8];
+  if R::fill_random(&mut bytes).is_err() {
+    return max_age;
+  }
   let span = max_take.saturating_add(1);
-  let sample = u128::from(RandomState::new().hash_one(0u64));
+  let sample = u128::from(u64::from_le_bytes(bytes));
   let take = sample.checked_rem(span).unwrap_or(0);
   let keep = total_nanos.saturating_sub(take);
   let secs = u64::try_from(keep.checked_div(1_000_000_000).unwrap_or(0)).unwrap_or(u64::MAX);
@@ -2138,8 +2147,8 @@ impl<S: Sharing> DriverRole<S> for Server {
   type Command = ServerCommand<S>;
   type Ports = ServerPorts<S>;
 
-  fn before_round(engine: &mut Engine<Self, Bytes>) {
-    date::with_date(|d| engine.set_date(*d));
+  fn before_round(engine: &mut Engine<Self, Bytes>, unix_seconds: Option<u64>) {
+    date::with_date(unix_seconds, |d| engine.set_date(d.copied()));
   }
 
   fn begin_cmd(key: StreamKey) -> Option<Self::Command> {
@@ -2478,10 +2487,11 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       .clone()
       .with_limits(options.limits().with_max_body_bytes(None));
     if let Some(age) = engine_opts.max_age() {
-      engine_opts = engine_opts.with_max_age(Some(jitter_max_age(age)));
+      engine_opts = engine_opts.with_max_age(Some(jitter_max_age::<N::Runtime>(age)));
     }
 
     let clock: fn() -> Instant = LazyTimer::<N::Runtime>::now;
+    let unix_seconds: fn() -> Option<u64> = unix_seconds::<N::Runtime>;
     let now = clock();
     let mut engine = Engine::<Server, Bytes>::new(&engine_opts, now)?;
     let scheme = if stream.info().tls().is_some() {
@@ -2490,7 +2500,7 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       Scheme::Http
     };
     engine.set_scheme(scheme);
-    date::with_date(|d| engine.set_date(*d));
+    date::with_date(unix_seconds(), |d| engine.set_date(d.copied()));
 
     let info = if stream.info().version().is_none() {
       Arc::new((**stream.info()).clone().with_version(Version::H2))
@@ -2511,6 +2521,7 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       stats,
       info,
       clock,
+      unix_seconds,
     ));
     let ports = ServerPorts::new(
       options.stream_window(),
@@ -2637,10 +2648,10 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       let OwnerParts {
         engine,
         ports,
+        hub,
         wake,
-        ..
       } = self.owner.parts_mut();
-      date::with_date(|d| engine.set_date(*d));
+      date::with_date((hub.unix_seconds)(), |d| engine.set_date(d.copied()));
       ports.handle_unanswered(responder.key, false, now, engine, wake);
       for waker in wake.drain(..) {
         waker.wake();
@@ -2662,10 +2673,10 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
         let OwnerParts {
           engine,
           ports,
+          hub,
           wake,
-          ..
         } = self.owner.parts_mut();
-        date::with_date(|d| engine.set_date(*d));
+        date::with_date((hub.unix_seconds)(), |d| engine.set_date(d.copied()));
         ports.handle_unanswered(responder.key, false, now, engine, wake);
         for waker in wake.drain(..) {
           waker.wake();
@@ -2684,7 +2695,7 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       hub,
       wake,
     } = self.owner.parts_mut();
-    date::with_date(|d| engine.set_date(*d));
+    date::with_date((hub.unix_seconds)(), |d| engine.set_date(d.copied()));
     ports.handle_respond(
       RespondCmd {
         key: responder.key,

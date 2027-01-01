@@ -598,7 +598,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
             .with_body(expected)
             .with_trailers(has_trailers);
 
-          let head_res = date::with_date(|d| {
+          let head_res = date::with_date(core.unix_seconds(), |d| {
             core
               .output
               .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))
@@ -999,7 +999,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> ResponderInner<T, C> {
             .with_fields(FieldList::from(response.fields()))
             .with_body(length);
 
-          let head_res = date::with_date(|d| {
+          let head_res = date::with_date(core.unix_seconds(), |d| {
             core
               .output
               .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))
@@ -1914,7 +1914,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Future for RespondFuture<T, C> {
                   .with_body(body_len)
                   .with_trailers(has_trailers);
 
-                let head_res = date::with_date(|d| {
+                let head_res = date::with_date(core.unix_seconds(), |d| {
                   core
                     .output
                     .write_with(|buf| core.engine.respond(now, start.with_date(d), buf))

@@ -268,7 +268,7 @@ fuzz_target!(|data: &[u8]| {
           .with_trailers(trailers)
           .with_fields(FieldList::from(fields));
         if with_date {
-          start = start.with_date(DATE);
+          start = start.with_date(Some(DATE));
         }
         let slice = &mut out_buf[..usize::from(buf_len)];
         if conn.respond(now, start, slice).is_ok() && !conn.takes_body() {
@@ -319,7 +319,7 @@ fuzz_target!(|data: &[u8]| {
       FuzzOp::BeginShutdown => conn.begin_shutdown(now),
       FuzzOp::Transmit { buf_len } => {
         let slice = &mut out_buf[..usize::from(buf_len)];
-        let _ = conn.transmit(now, DATE, slice);
+        let _ = conn.transmit(now, Some(DATE), slice);
       }
     }
 

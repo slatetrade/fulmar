@@ -399,6 +399,10 @@ impl Clock for FixedClock {
     self.0
   }
 
+  fn unix_seconds(&self) -> Option<u64> {
+    Some(0)
+  }
+
   fn poll(&mut self, _cx: &mut Context<'_>, _now: Instant, _deadline: Option<Instant>) -> Poll<()> {
     Poll::Pending
   }
@@ -458,6 +462,10 @@ impl LoomClockHandle {
 impl Clock for LoomClock {
   fn now(&self) -> Instant {
     self.state.lock().unwrap().now
+  }
+
+  fn unix_seconds(&self) -> Option<u64> {
+    Some(0)
   }
 
   fn poll(&mut self, cx: &mut Context<'_>, now: Instant, deadline: Option<Instant>) -> Poll<()> {

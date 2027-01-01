@@ -5,7 +5,7 @@ use crate::duplex::{
   duplex_with_write_fault,
 };
 use agnostic_lite::tokio::TokioRuntime;
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 /// A waker that counts how many times it was woken — for poll-level wakeup tests.
 struct CountWaker(std::sync::atomic::AtomicUsize);
@@ -478,11 +478,11 @@ async fn split_close_retry_after_reader_cleared_pending() {
 
 #[test]
 fn closing_with_unflushed_echo_parks_reader_durably() {
-  // No lost reader wakeup at close: while closing with an
-  // unflushed Close/echo BELOW the soft cap, the read pump must park durably (store
+  // No lost reader wakeup at close: after decoding a peer Close with an
+  // unflushed Close echo BELOW the soft cap, the read pump must park durably (store
   // read_waker) so a concurrent writer draining the echo wakes it to publish the close
   // — it must not fall through to poll_read relying on the steal-prone transport slot.
-  use futures_util::AsyncRead;
+  use futures_util::{AsyncRead, AsyncWrite};
   use std::{
     pin::Pin,
     sync::{
@@ -492,25 +492,27 @@ fn closing_with_unflushed_echo_parks_reader_durably() {
     task::{Context, Waker},
   };
 
-  let cap = 8; // tiny transport so a small staged frame can't flush in one go
-  let (c, s) = duplex_with_capacity(cap);
-  let mut s = s;
+  let cap = 4; // fits the 4-byte unmasked server Close, smaller than the 8-byte masked client echo
+  let (c, mut s) = duplex_with_capacity(cap);
   let mut inner = client_over(c).inner;
-  // Reproduce "closing with a small unflushed Close/echo": stage a sub-cap frame, then
-  // mark the connection closing (as decode_pending does when a peer Close arrives).
-  let payload = [0u8; 64]; // < WRITE_BUF_SOFT_CAP but > the transport window
-  inner
-    .encode_into_buf(payload.len(), |conn, o| conn.encode_binary(&payload, o))
-    .unwrap();
-  inner.closing = true;
+  let noop = futures_util::task::noop_waker();
+  // Deliver a real peer Close(1000 Normal) so `decode_pending` sets `staged_close`
+  // and queues the masked Close echo (8 bytes > `cap`) in `write_buf`.
+  assert!(matches!(
+    Pin::new(&mut s).poll_write(&mut Context::from_waker(&noop), &[0x88, 0x02, 0x03, 0xe8]),
+    Poll::Ready(Ok(4))
+  ));
 
-  // The read pump parks at the closing-unflushed gate, storing a durable read_waker.
+  // The read pump decodes the peer Close, writes 4 bytes of the echo, and parks at the
+  // closing-unflushed gate with 4 bytes left in `write_buf`, storing a durable read_waker.
   let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
   let rw = Waker::from(reader.clone());
   assert!(
     inner.poll_next(&mut Context::from_waker(&rw)).is_pending(),
     "closing with an unflushed echo must park the reader, not read on"
   );
+  assert!(inner.staged_close.is_some());
+  assert!(!inner.write_buf.is_empty());
   assert_eq!(reader.0.load(Ordering::SeqCst), 0, "not woken yet");
 
   // A writer steals the transport slot, then drains the echo to completion. Clearing
@@ -522,7 +524,6 @@ fn closing_with_unflushed_echo_parks_reader_durably() {
       .is_pending(),
     "the transport is full, so the writer parks too (stealing the slot)"
   );
-  let noop = futures_util::task::noop_waker();
   let mut buf = vec![0u8; cap];
   let mut cleared = false;
   for _ in 0..64 {
@@ -2636,6 +2637,251 @@ async fn the_wrapping_changes_nothing() {
   }
 }
 
+#[tokio::test(start_paused = true)]
+async fn liveness_accessors_follow_paused_runtime_clock() {
+  use futures_util::AsyncWriteExt as _;
+
+  let (client_pipe, mut raw_server) = duplex();
+  let mut ws = client_over(client_pipe);
+  let initial = ws.last_received();
+  assert_eq!(ws.last_pong(), None);
+
+  // Advance Tokio's paused virtual clock by 120 s while wall time barely moves.
+  tokio::time::advance(Duration::from_secs(120)).await;
+  raw_server.write_all(&[0x8A, 0x00]).await.unwrap();
+  raw_server.flush().await.unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+
+  let after = ws.last_received();
+  assert!(
+    after.duration_since(initial) >= Duration::from_secs(120),
+    "liveness must use the runtime clock, got {:?}",
+    after.duration_since(initial)
+  );
+  assert_eq!(ws.last_pong(), Some(after));
+  drop(raw_server);
+}
+
+#[tokio::test]
+async fn same_seed_client_handshake_and_masked_frames_are_byte_identical() {
+  use agnostic_lite::{LocalRuntimeLite, RandomError, RuntimeLite};
+  use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+  use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+  use std::sync::Mutex;
+  use websocket_proto::handshake::{
+    ExtraHeaders,
+    h1::{Accept, ServerHandshake, ServerProgress},
+  };
+
+  static SEEDED_RNG: Mutex<Option<StdRng>> = Mutex::new(None);
+
+  #[derive(Debug, Clone, Copy)]
+  struct SeededRuntime;
+
+  impl LocalRuntimeLite for SeededRuntime {
+    type LocalSpawner = <TokioRuntime as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <TokioRuntime as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <TokioRuntime as LocalRuntimeLite>::Instant;
+    type LocalInterval = <TokioRuntime as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <TokioRuntime as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: std::future::Future;
+    type LocalTimeout<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: std::future::Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "seeded"
+    }
+
+    fn fqname() -> &'static str {
+      "seeded"
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+      TokioRuntime::block_on(f)
+    }
+
+    fn fill_random(out: &mut [u8]) -> Result<(), RandomError> {
+      let mut guard = SEEDED_RNG.lock().unwrap();
+      let rng = guard.as_mut().ok_or_else(RandomError::unavailable)?;
+      rng.fill_bytes(out);
+      Ok(())
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      TokioRuntime::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      TokioRuntime::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      TokioRuntime::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      TokioRuntime::sleep_local_until(instant)
+    }
+
+    fn delay_local<F: std::future::Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+      TokioRuntime::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F: std::future::Future>(
+      deadline: Self::Instant,
+      fut: F,
+    ) -> Self::LocalDelay<F> {
+      TokioRuntime::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F: std::future::Future>(
+      duration: Duration,
+      future: F,
+    ) -> Self::LocalTimeout<F> {
+      TokioRuntime::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F: std::future::Future>(
+      deadline: Self::Instant,
+      future: F,
+    ) -> Self::LocalTimeout<F> {
+      TokioRuntime::timeout_local_at(deadline, future)
+    }
+  }
+
+  impl RuntimeLite for SeededRuntime {
+    type Spawner = <TokioRuntime as RuntimeLite>::Spawner;
+    type AfterSpawner = <TokioRuntime as RuntimeLite>::AfterSpawner;
+    type Interval = <TokioRuntime as RuntimeLite>::Interval;
+    type Sleep = <TokioRuntime as RuntimeLite>::Sleep;
+    type Delay<F>
+      = <TokioRuntime as RuntimeLite>::Delay<F>
+    where
+      F: std::future::Future + Send;
+    type Timeout<F>
+      = <TokioRuntime as RuntimeLite>::Timeout<F>
+    where
+      F: std::future::Future + Send;
+
+    fn yield_now() -> impl std::future::Future<Output = ()> + Send {
+      TokioRuntime::yield_now()
+    }
+
+    fn interval(interval: Duration) -> Self::Interval {
+      TokioRuntime::interval(interval)
+    }
+
+    fn interval_at(start: Self::Instant, period: Duration) -> Self::Interval {
+      TokioRuntime::interval_at(start, period)
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+      TokioRuntime::sleep(duration)
+    }
+
+    fn sleep_until(instant: Self::Instant) -> Self::Sleep {
+      TokioRuntime::sleep_until(instant)
+    }
+
+    fn delay<F: std::future::Future + Send>(duration: Duration, fut: F) -> Self::Delay<F> {
+      TokioRuntime::delay(duration, fut)
+    }
+
+    fn delay_at<F: std::future::Future + Send>(deadline: Self::Instant, fut: F) -> Self::Delay<F> {
+      TokioRuntime::delay_at(deadline, fut)
+    }
+
+    fn timeout<F: std::future::Future + Send>(duration: Duration, future: F) -> Self::Timeout<F> {
+      TokioRuntime::timeout(duration, future)
+    }
+
+    fn timeout_at<F: std::future::Future + Send>(
+      deadline: Self::Instant,
+      future: F,
+    ) -> Self::Timeout<F> {
+      TokioRuntime::timeout_at(deadline, future)
+    }
+  }
+
+  async fn run_once(seed: u64) -> (Vec<u8>, Vec<u8>) {
+    *SEEDED_RNG.lock().unwrap() = Some(StdRng::seed_from_u64(seed));
+    let (client_pipe, mut server_pipe) = duplex();
+
+    let client_side = async {
+      let (mut ws, _resp) = crate::client::<SeededRuntime, _>(
+        client_pipe,
+        "example.com",
+        "/chat",
+        ClientOptions::new(),
+      )
+      .await
+      .unwrap();
+      ws.send_text("hello deterministic").await.unwrap();
+      drop(ws);
+    };
+
+    let server_side = async {
+      let mut hs = ServerHandshake::new();
+      let mut req_bytes = Vec::new();
+      let mut buf = [0u8; 4096];
+      let head_len = loop {
+        let n = server_pipe.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        req_bytes.extend_from_slice(&buf[..n]);
+        match hs.handle(&req_bytes).unwrap() {
+          ServerProgress::NeedMore => {}
+          ServerProgress::Upgrade(mut pending) => {
+            pending.validate_accept(&Accept::new()).unwrap();
+            break req_bytes.len();
+          }
+          other => panic!("expected upgrade, got {other:?}"),
+        }
+      };
+      let mut resp = [0u8; 4096];
+      let (n, _) = hs.encode_response(&ExtraHeaders::new(), &mut resp).unwrap();
+      server_pipe.write_all(&resp[..n]).await.unwrap();
+      server_pipe.flush().await.unwrap();
+
+      let mut frame_bytes = Vec::new();
+      server_pipe.read_to_end(&mut frame_bytes).await.unwrap();
+      (req_bytes[..head_len].to_vec(), frame_bytes)
+    };
+
+    let ((), captured) = futures_util::join!(client_side, server_side);
+    captured
+  }
+
+  let (req_a, frame_a) = run_once(42).await;
+  let (req_b, frame_b) = run_once(42).await;
+  let (req_c, frame_c) = run_once(43).await;
+  assert_eq!(
+    req_a, req_b,
+    "same seed must produce identical handshake bytes"
+  );
+  assert_eq!(
+    frame_a, frame_b,
+    "same seed must produce identical masked frame bytes"
+  );
+  assert!(!frame_a.is_empty());
+  assert_ne!(
+    req_a, req_c,
+    "different seeds must produce distinct handshake keys"
+  );
+  assert_ne!(
+    frame_a, frame_c,
+    "different seeds must produce distinct frame masks"
+  );
+}
+
 #[cfg(feature = "deflate")]
 #[tokio::test]
 async fn split_write_half_compressed_sends_and_unnegotiated_errors() {
@@ -2747,4 +2993,1188 @@ async fn split_write_half_compressed_sends_and_unnegotiated_errors() {
     assert!(cread.next().await.is_none());
     echo.await.unwrap();
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn split_forward_large_messages_and_close_completes_cleanly() {
+  use futures_util::StreamExt as _;
+
+  // Tiny pipes both ways: `forward` stages two large messages (< WRITE_BUF_SOFT_CAP each,
+  // > pipe capacity) and queues our Close at once, while the echo server blocks inside its
+  // first `send` before reading the second message. Our read half must keep reading until
+  // the peer's Close arrives instead of parking behind our own unflushed Close.
+  let (ca, sb) = duplex_with_capacity(4096);
+  let client = client_over(ca);
+  let mut server = server_over(sb);
+
+  let echo_task = tokio::spawn(async move {
+    let mut echoed = 0usize;
+    while let Some(res) = server.next().await {
+      let msg = res.unwrap();
+      server.send(msg).await.unwrap();
+      echoed += 1;
+    }
+    let closed = server.closed().expect("server closed");
+    assert!(closed.clean(), "server must observe a clean close");
+    echoed
+  });
+
+  let (mut cread, cwrite) = client.split();
+  // Each masked binary frame has an 8-byte header (2 + 2 ext len + 4 mask), so a 32760-byte
+  // payload frames to 32768 B (8 * 4096 B). Aligning on the 4 KiB pipe boundary keeps the
+  // trailing Close frame out of the same read chunk as `m2` so the echo server echoes both.
+  let m1 = vec![0xAAu8; 32 * 1024 - 8];
+  let m2 = vec![0xBBu8; 32 * 1024 - 8];
+  let to_send = vec![
+    Ok(Message::Binary(m1.clone().into())),
+    Ok(Message::Binary(m2.clone().into())),
+  ];
+
+  let forward_task =
+    tokio::spawn(async move { futures_util::stream::iter(to_send).forward(cwrite).await });
+  let reader_task = tokio::spawn(async move {
+    let mut got = Vec::new();
+    while let Some(res) = cread.next().await {
+      got.push(res.unwrap());
+    }
+    let closed = cread.closed().expect("client closed");
+    assert!(closed.clean(), "client must observe a clean close");
+    got
+  });
+
+  let (fwd_res, got, echoed) = tokio::time::timeout(Duration::from_secs(5), async {
+    let fwd_res = forward_task.await.unwrap();
+    let got = reader_task.await.unwrap();
+    let echoed = echo_task.await.unwrap();
+    (fwd_res, got, echoed)
+  })
+  .await
+  .expect("forward + immediate close against blocking echo server must not deadlock");
+
+  fwd_res.unwrap();
+  assert_eq!(echoed, 2);
+  assert_eq!(
+    got,
+    vec![Message::Binary(m1.into()), Message::Binary(m2.into())]
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_after_timed_out_send_completes_cleanly() {
+  // Tiny pipes both ways: after a timed-out `send` leaves an unflushed large message in
+  // `write_buf` while the echo server is blocked sending the prior echo back, `close()`
+  // queues our Close behind that message and must still read incoming messages until the
+  // peer's Close completes the handshake.
+  let (ca, sb) = duplex_with_capacity(4096);
+  let mut client = client_over(ca);
+  let mut server = server_over(sb);
+
+  let echo_task = tokio::spawn(async move {
+    let mut echoed = 0usize;
+    while let Some(res) = server.next().await {
+      let msg = res.unwrap();
+      server.send(msg).await.unwrap();
+      echoed += 1;
+    }
+    let closed = server.closed().expect("server closed");
+    assert!(closed.clean(), "server must observe a clean close");
+    echoed
+  });
+
+  // Align masked binary frames (8-byte header + 32760-byte payload = 32768 B = 8 * 4096 B)
+  // on the 4 KiB pipe boundary so Close does not coalesce into the final read chunk of `m2`.
+  let m1 = vec![0x11u8; 32 * 1024 - 8];
+  let m2 = vec![0x22u8; 32 * 1024 - 8];
+
+  // Server reads `m1` completely and immediately blocks inside `server.send(m1)` because
+  // the client has not read the `sb -> ca` pipe yet.
+  client.send_binary(&m1).await.unwrap();
+
+  // Client stages `m2` into `write_buf`, fills the 4 KiB `ca -> sb` pipe, and times out
+  // leaving the rest of `m2` buffered.
+  assert!(
+    tokio::time::timeout(Duration::from_millis(50), client.send_binary(&m2))
+      .await
+      .is_err(),
+    "second large send must time out while echo server is blocked writing the first echo"
+  );
+
+  let closed = tokio::time::timeout(
+    Duration::from_secs(5),
+    client.close(CloseCode::Normal, "done"),
+  )
+  .await
+  .expect("close after timed-out send must not deadlock")
+  .unwrap();
+  assert!(closed.clean(), "client must observe a clean close");
+
+  let echoed = tokio::time::timeout(Duration::from_secs(5), echo_task)
+    .await
+    .expect("echo server must complete cleanly")
+    .unwrap();
+  assert_eq!(echoed, 2);
+}
+
+/// Transport that returns one unmasked 1-byte server text frame per read up to `remaining`
+/// frames without ever yielding `Pending`, then EOF.
+struct FloodStream {
+  remaining: usize,
+  read_frames: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl futures_util::AsyncRead for FloodStream {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<std::io::Result<usize>> {
+    if self.remaining == 0 {
+      return Poll::Ready(Ok(0));
+    }
+    const FRAME: [u8; 3] = [0x81, 0x01, b'x'];
+    let n = FRAME.len().min(buf.len());
+    buf[..n].copy_from_slice(&FRAME[..n]);
+    self.remaining -= 1;
+    self
+      .read_frames
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Poll::Ready(Ok(n))
+  }
+}
+
+impl futures_util::AsyncWrite for FloodStream {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    Poll::Ready(Ok(buf.len()))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn close_yields_under_message_flood_tokio() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let read_frames = Arc::new(AtomicUsize::new(0));
+  let stream = FloodStream {
+    remaining: 100_000,
+    read_frames: Arc::clone(&read_frames),
+  };
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+    stream,
+    &Negotiated::none(),
+    &ClientOptions::new(),
+  );
+
+  let peer_turns = Arc::new(AtomicUsize::new(0));
+  let peer_turns_t = Arc::clone(&peer_turns);
+  let peer = tokio::spawn(async move {
+    peer_turns_t.fetch_add(1, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(5)).await;
+  });
+
+  let res = tokio::time::timeout(Duration::from_secs(1), ws.close(CloseCode::Normal, "")).await;
+  assert!(
+    res.is_err(),
+    "timeout around close() must fire under continuous flood"
+  );
+  assert!(
+    peer_turns.load(Ordering::SeqCst) >= 1,
+    "another task on the same thread must get a turn while close() discards messages"
+  );
+  let frames = read_frames.load(Ordering::SeqCst);
+  assert!(
+    frames < 1_000,
+    "close() must yield well before draining 100,000 messages; read {frames}"
+  );
+  peer.await.unwrap();
+}
+
+#[test]
+fn close_yields_under_message_flood_smol() {
+  use agnostic_lite::smol::SmolRuntime;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ex = smol::LocalExecutor::new();
+  smol::block_on(ex.run(async {
+    let read_frames = Arc::new(AtomicUsize::new(0));
+    let stream = FloodStream {
+      remaining: 100_000,
+      read_frames: Arc::clone(&read_frames),
+    };
+    let mut ws = WebSocket::<SmolRuntime, ClientRole, _>::after_handshake(
+      stream,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    let peer_turns = Arc::new(AtomicUsize::new(0));
+    let peer_turns_t = Arc::clone(&peer_turns);
+    let peer = ex.spawn(async move {
+      peer_turns_t.fetch_add(1, Ordering::SeqCst);
+      // Advance real time past the 1 ms timeout on the first yield so the next poll observes it.
+      std::thread::sleep(Duration::from_millis(5));
+    });
+
+    let res = SmolRuntime::timeout(Duration::from_millis(1), ws.close(CloseCode::Normal, "")).await;
+    assert!(
+      res.is_err(),
+      "timeout around close() must fire under continuous flood on smol"
+    );
+    assert!(
+      peer_turns.load(Ordering::SeqCst) >= 1,
+      "another task on the same thread must get a turn on smol"
+    );
+    let frames = read_frames.load(Ordering::SeqCst);
+    assert!(
+      frames < 1_000,
+      "close() must yield well before draining 100,000 messages on smol; read {frames}"
+    );
+    peer.await;
+  }));
+}
+
+#[tokio::test]
+async fn close_drops_unflushed_pong_behind_both_closes_even_when_writes_fail() {
+  use std::sync::Mutex;
+
+  #[derive(Clone, Copy)]
+  enum WriteMode {
+    Normal,
+    Stall,
+    Fail,
+  }
+
+  struct CloseRaceState {
+    reads: VecDeque<Vec<u8>>,
+    written: Vec<u8>,
+    write_mode: WriteMode,
+    fail_on_next_read: bool,
+    read_waker: Option<Waker>,
+  }
+
+  struct CloseRaceStream(Arc<Mutex<CloseRaceState>>);
+
+  impl futures_util::AsyncRead for CloseRaceStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      let Some(mut front) = st.reads.pop_front() else {
+        st.read_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      };
+      let n = front.len().min(buf.len());
+      buf[..n].copy_from_slice(&front[..n]);
+      if n < front.len() {
+        front.drain(..n);
+        st.reads.push_front(front);
+      } else if st.fail_on_next_read {
+        st.fail_on_next_read = false;
+        st.write_mode = WriteMode::Fail;
+      }
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl futures_util::AsyncWrite for CloseRaceStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      match st.write_mode {
+        WriteMode::Normal => {
+          st.written.extend_from_slice(buf);
+          Poll::Ready(Ok(buf.len()))
+        }
+        WriteMode::Stall => Poll::Pending,
+        WriteMode::Fail => Poll::Ready(Err(std::io::Error::other("write failed after close"))),
+      }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      let st = self.0.lock().unwrap();
+      match st.write_mode {
+        WriteMode::Normal => Poll::Ready(Ok(())),
+        WriteMode::Stall => Poll::Pending,
+        WriteMode::Fail => Poll::Ready(Err(std::io::Error::other("flush failed after close"))),
+      }
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  const PING_AND_CLOSE: &[u8] = &[
+    0x89, 0x02, b'h', b'i', // unmasked server Ping "hi"
+    0x88, 0x02, 0x03, 0xE8, // unmasked server Close 1000 Normal
+  ];
+  const PING_ONLY: &[u8] = &[0x89, 0x02, b'p', b'1'];
+  const CLOSE_ONLY: &[u8] = &[0x88, 0x02, 0x03, 0xE8];
+
+  // 1. Ping and Close arriving in one read behind our own Close while every later write fails.
+  {
+    let state = Arc::new(Mutex::new(CloseRaceState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_mode: WriteMode::Normal,
+      fail_on_next_read: false,
+      read_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      CloseRaceStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    // Send and flush our Close; parks waiting for the peer's Close.
+    assert!(futures_util::poll!(Box::pin(ws.close(CloseCode::Normal, "bye"))).is_pending());
+    let close_len = state.lock().unwrap().written.len();
+    assert!(close_len > 0, "our Close frame must have flushed");
+
+    {
+      let mut st = state.lock().unwrap();
+      st.write_mode = WriteMode::Fail;
+      st.reads.push_back(PING_AND_CLOSE.to_vec());
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+
+    let closed = ws.close(CloseCode::Normal, "bye").await.unwrap();
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    assert_eq!(
+      state.lock().unwrap().written.len(),
+      close_len,
+      "no Pong bytes may be written behind our Close"
+    );
+  }
+
+  // 2. Stalled Pong already staged in `write_buf` when the peer's Close arrives behind ours.
+  {
+    let state = Arc::new(Mutex::new(CloseRaceState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_mode: WriteMode::Normal,
+      fail_on_next_read: false,
+      read_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      CloseRaceStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    assert!(futures_util::poll!(Box::pin(ws.close(CloseCode::Normal, "bye"))).is_pending());
+    let close_len = state.lock().unwrap().written.len();
+    assert!(close_len > 0);
+
+    // Feed a Ping while writes stall so its Pong sits unflushed in `write_buf`.
+    {
+      let mut st = state.lock().unwrap();
+      st.write_mode = WriteMode::Stall;
+      st.reads.push_back(PING_ONLY.to_vec());
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    assert!(
+      !ws.inner.write_buf.is_empty(),
+      "stalled Pong must be buffered before peer Close arrives"
+    );
+
+    // Deliver the peer's Close while writes are still stalled, and fail every write once
+    // that Close has been read.
+    {
+      let mut st = state.lock().unwrap();
+      st.fail_on_next_read = true;
+      st.reads.push_back(CLOSE_ONLY.to_vec());
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+
+    let closed = ws.close(CloseCode::Normal, "bye").await.unwrap();
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    assert_eq!(
+      state.lock().unwrap().written.len(),
+      close_len,
+      "staged Pong must be dropped once both Closes are exchanged"
+    );
+  }
+}
+
+#[test]
+fn websocket_created_outside_paused_runtime_never_feeds_backwards_time() {
+  use futures_util::AsyncWriteExt as _;
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .start_paused(true)
+    .build()
+    .unwrap();
+  // Anchor the runtime's paused clock at T0 before advancing the OS monotonic clock.
+  let paused_t0 = rt.block_on(async { LazyTimer::<TokioRuntime>::now() });
+
+  std::thread::sleep(Duration::from_millis(10));
+  let (c_pipe, mut s_pipe) = duplex();
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+    c_pipe,
+    &Negotiated::none(),
+    &ClientOptions::new(),
+  );
+  assert!(
+    ws.last_received() > paused_t0,
+    "WebSocket created outside paused runtime must start ahead of paused T0"
+  );
+
+  rt.block_on(async {
+    assert!(
+      LazyTimer::<TokioRuntime>::now() < ws.last_received(),
+      "inside the paused runtime, raw runtime time is behind construction time"
+    );
+    s_pipe.write_all(&[0x81, 0x02, b'o', b'k']).await.unwrap();
+    s_pipe.flush().await.unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    assert_eq!(msg, Message::text("ok"));
+  });
+}
+
+#[tokio::test]
+async fn close_staging_defers_pongs_survives_ping_flood_and_preserves_order() {
+  struct GatedCloseState {
+    reads: VecDeque<Vec<u8>>,
+    written: Vec<u8>,
+    write_blocked: bool,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+  }
+
+  struct GatedCloseStream(Arc<Mutex<GatedCloseState>>);
+
+  impl futures_util::AsyncRead for GatedCloseStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      let Some(mut front) = st.reads.pop_front() else {
+        st.read_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      };
+      let n = front.len().min(buf.len());
+      buf[..n].copy_from_slice(&front[..n]);
+      if n < front.len() {
+        front.drain(..n);
+        st.reads.push_front(front);
+      }
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl futures_util::AsyncWrite for GatedCloseStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      if st.write_blocked {
+        st.write_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      }
+      st.written.extend_from_slice(buf);
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      let mut st = self.0.lock().unwrap();
+      if st.write_blocked {
+        st.write_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      }
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  fn parse_wire_frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut frames = Vec::new();
+    while !bytes.is_empty() {
+      let opcode = bytes[0] & 0x0F;
+      let masked = (bytes[1] & 0x80) != 0;
+      let mut len = usize::from(bytes[1] & 0x7F);
+      let mut pos = 2usize;
+      if len == 126 {
+        len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+        pos = 4;
+      } else if len == 127 {
+        len = usize::try_from(u64::from_be_bytes(bytes[2..10].try_into().unwrap())).unwrap();
+        pos = 10;
+      }
+      let mask = if masked {
+        let m = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+        pos += 4;
+        Some(m)
+      } else {
+        None
+      };
+      let mut payload = bytes[pos..pos + len].to_vec();
+      if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+          *b ^= m[i & 3];
+        }
+      }
+      frames.push((opcode, payload));
+      bytes = &bytes[pos + len..];
+    }
+    frames
+  }
+
+  const PEER_CLOSE: &[u8] = &[0x88, 0x02, 0x03, 0xE8];
+
+  // 1. Writes are blocked, our Close lies in the buffer, a Ping comes in a read of its own,
+  //    then the peer's Close; then writes are let go. Nothing follows our Close on the wire,
+  //    and `close()` gives `Ok`.
+  {
+    let state = Arc::new(Mutex::new(GatedCloseState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_blocked: true,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      GatedCloseStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    // Stage our Close while writes are blocked.
+    assert!(futures_util::poll!(Box::pin(ws.close(CloseCode::Normal, "bye"))).is_pending());
+    assert!(state.lock().unwrap().written.is_empty());
+
+    // Deliver a Ping in its own read, then the peer's Close in a second read while blocked.
+    {
+      let mut st = state.lock().unwrap();
+      st.reads.push_back(vec![0x89, 0x04, b'p', b'i', b'n', b'g']);
+      st.reads.push_back(PEER_CLOSE.to_vec());
+    }
+    assert!(futures_util::poll!(Box::pin(ws.close(CloseCode::Normal, "bye"))).is_pending());
+    assert!(
+      state.lock().unwrap().reads.is_empty(),
+      "both Ping and peer Close must be read while our Close waits"
+    );
+
+    // Unblock writes: only our Close goes out on the wire, and `close()` finishes cleanly.
+    {
+      let mut st = state.lock().unwrap();
+      st.write_blocked = false;
+      if let Some(w) = st.write_waker.take() {
+        w.wake();
+      }
+    }
+    let closed = ws.close(CloseCode::Normal, "bye").await.unwrap();
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      1,
+      "nothing may follow our Close on the wire: {frames:?}"
+    );
+    assert_eq!(frames[0].0, 0x8);
+  }
+
+  // 2. Our Close has left, then writes are blocked; 600 Pings of 125 octets come, each in a
+  //    read of its own, then the peer's Close. It is read, and the WebSocket comes to its end.
+  {
+    let state = Arc::new(Mutex::new(GatedCloseState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_blocked: false,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      GatedCloseStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    assert!(futures_util::poll!(Box::pin(ws.close(CloseCode::Normal, "bye"))).is_pending());
+    let close_len = state.lock().unwrap().written.len();
+    assert!(close_len > 0, "our Close must have left the buffer");
+
+    {
+      let mut st = state.lock().unwrap();
+      st.write_blocked = true;
+      for i in 0..600u16 {
+        let mut ping = Vec::with_capacity(127);
+        ping.push(0x89);
+        ping.push(125);
+        ping.resize(127, (i & 0xFF) as u8);
+        st.reads.push_back(ping);
+      }
+      st.reads.push_back(PEER_CLOSE.to_vec());
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), ws.close(CloseCode::Normal, "bye"))
+      .await
+      .expect("600 Pings behind our Close must not block reading the peer Close")
+      .unwrap();
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    assert_eq!(
+      state.lock().unwrap().written.len(),
+      close_len,
+      "no Pong bytes may be written behind both Closes"
+    );
+  }
+
+  // 3. As 1, but the peer's Close does not come yet: the Pong goes out behind our Close as soon
+  //    as the write is free, without waiting for another octet from the peer.
+  {
+    let state = Arc::new(Mutex::new(GatedCloseState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_blocked: true,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      GatedCloseStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    assert!(futures_util::poll!(Box::pin(ws.close(CloseCode::Normal, "bye"))).is_pending());
+    {
+      let mut st = state.lock().unwrap();
+      st.reads.push_back(vec![0x89, 0x04, b'p', b'i', b'n', b'g']);
+    }
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    assert!(state.lock().unwrap().reads.is_empty());
+    assert!(state.lock().unwrap().written.is_empty());
+
+    // Free writes with no further peer input: our Close AND the held Pong must both flush now.
+    {
+      let mut st = state.lock().unwrap();
+      st.write_blocked = false;
+      if let Some(w) = st.write_waker.take() {
+        w.wake();
+      }
+    }
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      2,
+      "Close followed by the deferred Pong must flush once writes unblock: {frames:?}"
+    );
+    assert_eq!(frames[0].0, 0x8);
+    assert_eq!(frames[1], (0xA, b"ping".to_vec()));
+  }
+
+  // 4. The peer's Close comes first, while data of ours still waits: the echo goes out behind
+  //    the data.
+  {
+    use futures_util::SinkExt as _;
+
+    let state = Arc::new(Mutex::new(GatedCloseState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_blocked: true,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      GatedCloseStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    // Stage app data into `write_buf` while writes are blocked.
+    ws.feed(Message::text("queued-data")).await.unwrap();
+    assert!(state.lock().unwrap().written.is_empty());
+
+    // Peer's Close arrives first while our data still waits in `write_buf`.
+    {
+      let mut st = state.lock().unwrap();
+      st.reads.push_back(PEER_CLOSE.to_vec());
+    }
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    assert!(state.lock().unwrap().reads.is_empty());
+    assert!(state.lock().unwrap().written.is_empty());
+
+    // Unblock writes: our data must leave first, followed by our Close echo.
+    {
+      let mut st = state.lock().unwrap();
+      st.write_blocked = false;
+      if let Some(w) = st.write_waker.take() {
+        w.wake();
+      }
+    }
+    assert!(ws.next().await.is_none());
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      2,
+      "queued data followed by Close echo must both flush: {frames:?}"
+    );
+    assert_eq!(frames[0], (0x1, b"queued-data".to_vec()));
+    assert_eq!(frames[1].0, 0x8);
+  }
+}
+
+#[tokio::test]
+async fn close_with_leftover_ping_from_upgrade_flushes_only_close_on_exact_budget() {
+  struct ExactBudgetState {
+    reads: VecDeque<Vec<u8>>,
+    written: Vec<u8>,
+    write_budget: usize,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+  }
+
+  struct ExactBudgetStream(Arc<Mutex<ExactBudgetState>>);
+
+  impl futures_util::AsyncRead for ExactBudgetStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      let Some(mut front) = st.reads.pop_front() else {
+        st.read_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      };
+      let n = front.len().min(buf.len());
+      buf[..n].copy_from_slice(&front[..n]);
+      if n < front.len() {
+        front.drain(..n);
+        st.reads.push_front(front);
+      }
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl futures_util::AsyncWrite for ExactBudgetStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      if st.write_budget == 0 {
+        st.write_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      }
+      let n = buf.len().min(st.write_budget);
+      st.write_budget -= n;
+      st.written.extend_from_slice(&buf[..n]);
+      Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  fn parse_wire_frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut frames = Vec::new();
+    while !bytes.is_empty() {
+      let opcode = bytes[0] & 0x0F;
+      let masked = (bytes[1] & 0x80) != 0;
+      let mut len = usize::from(bytes[1] & 0x7F);
+      let mut pos = 2usize;
+      if len == 126 {
+        len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+        pos = 4;
+      } else if len == 127 {
+        len = usize::try_from(u64::from_be_bytes(bytes[2..10].try_into().unwrap())).unwrap();
+        pos = 10;
+      }
+      let mask = if masked {
+        let m = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+        pos += 4;
+        Some(m)
+      } else {
+        None
+      };
+      let mut payload = bytes[pos..pos + len].to_vec();
+      if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+          *b ^= m[i & 3];
+        }
+      }
+      frames.push((opcode, payload));
+      bytes = &bytes[pos + len..];
+    }
+    frames
+  }
+
+  // Masked client Close(Normal, "bye") is 2 hdr + 4 mask + 2 code + 3 reason = 11 octets.
+  const CLOSE_WIRE_LEN: usize = 11;
+  const LEFTOVER_PING: &[u8] = &[0x89, 0x04, b'p', b'i', b'n', b'g'];
+  const PEER_CLOSE: &[u8] = &[0x88, 0x02, 0x03, 0xE8];
+
+  // 1. Undivided WebSocket: upgrade left a Ping in the buffer, close() comes at once, transport
+  //    accepts exactly our Close octets and no more, and the peer's Close arrives.
+  {
+    let state = Arc::new(Mutex::new(ExactBudgetState {
+      reads: VecDeque::from([PEER_CLOSE.to_vec()]),
+      written: Vec::new(),
+      write_budget: CLOSE_WIRE_LEN,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::client(
+      ExactBudgetStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+      LEFTOVER_PING.to_vec(),
+    );
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), ws.close(CloseCode::Normal, "bye"))
+      .await
+      .expect("close must not hang on a Pong queued behind our Close from upgrade leftover")
+      .unwrap();
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      1,
+      "only our Close may go out on the wire: {frames:?}"
+    );
+    assert_eq!(frames[0].0, 0x8);
+  }
+
+  // 2. Split halves: upgrade left a Ping in the buffer, write.close() comes at once with exact
+  //    Close write budget, and peer's Close arrives on read half.
+  {
+    let state = Arc::new(Mutex::new(ExactBudgetState {
+      reads: VecDeque::from([PEER_CLOSE.to_vec()]),
+      written: Vec::new(),
+      write_budget: CLOSE_WIRE_LEN,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let ws = WebSocket::<TokioRuntime, ClientRole, _>::client(
+      ExactBudgetStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+      LEFTOVER_PING.to_vec(),
+    );
+    let (mut read, mut write) = ws.split();
+
+    let (w_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+      futures_util::future::join(write.close(CloseCode::Normal, "bye"), async {
+        while let Some(item) = read.next().await {
+          item.expect("no read error during split close");
+        }
+      })
+      .await
+    })
+    .await
+    .expect("split close must not hang on a Pong queued from upgrade leftover");
+    w_res.unwrap();
+    let closed = read.closed().expect("read half must record clean close");
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      1,
+      "only our Close may go out on the wire through split halves: {frames:?}"
+    );
+    assert_eq!(frames[0].0, 0x8);
+  }
+
+  // 3. Split halves with blocked write during initial close poll, read decoding the leftover Ping
+  //    before writes open to exact Close budget + peer's Close arriving.
+  {
+    let state = Arc::new(Mutex::new(ExactBudgetState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_budget: 0,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let ws = WebSocket::<TokioRuntime, ClientRole, _>::client(
+      ExactBudgetStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+      LEFTOVER_PING.to_vec(),
+    );
+    let (mut read, mut write) = ws.split();
+
+    assert!(futures_util::poll!(Box::pin(write.close(CloseCode::Normal, "bye"))).is_pending());
+    assert!(futures_util::poll!(Box::pin(read.next())).is_pending());
+
+    {
+      let mut st = state.lock().unwrap();
+      st.write_budget = CLOSE_WIRE_LEN;
+      st.reads.push_back(PEER_CLOSE.to_vec());
+      if let Some(w) = st.write_waker.take() {
+        w.wake();
+      }
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+
+    let (w_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+      futures_util::future::join(write.close(CloseCode::Normal, "bye"), async {
+        while let Some(item) = read.next().await {
+          item.expect("no read error during split close");
+        }
+      })
+      .await
+    })
+    .await
+    .expect("blocked split close with leftover Ping must finish cleanly");
+    w_res.unwrap();
+    let closed = read.closed().expect("read half must record clean close");
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      1,
+      "only our Close may go out after split close unblocks: {frames:?}"
+    );
+    assert_eq!(frames[0].0, 0x8);
+  }
+}
+
+#[tokio::test]
+async fn split_close_wakes_reader_parked_at_protocol_flood_gate() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct FloodCloseState {
+    reads: VecDeque<Vec<u8>>,
+    written: Vec<u8>,
+    write_blocked: bool,
+    write_waker: Option<Waker>,
+  }
+
+  struct FloodCloseStream(Arc<Mutex<FloodCloseState>>);
+
+  impl futures_util::AsyncRead for FloodCloseStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      let Some(mut front) = st.reads.pop_front() else {
+        return Poll::Pending;
+      };
+      let n = front.len().min(buf.len());
+      buf[..n].copy_from_slice(&front[..n]);
+      if n < front.len() {
+        front.drain(..n);
+        st.reads.push_front(front);
+      }
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl futures_util::AsyncWrite for FloodCloseStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      if st.write_blocked {
+        st.write_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      }
+      st.written.extend_from_slice(buf);
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      let mut st = self.0.lock().unwrap();
+      if st.write_blocked {
+        st.write_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      }
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  const MASK: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+
+  // One masked client Ping with 125-octet payload (131 octets on the wire);
+  // the server's unmasked Pong is 127 octets.
+  let mut one_ping = Vec::with_capacity(131);
+  one_ping.push(0x89);
+  one_ping.push(0x80 | 125);
+  one_ping.extend_from_slice(&MASK);
+  for i in 0..125usize {
+    one_ping.push(b'p' ^ MASK[i & 3]);
+  }
+  assert_eq!(one_ping.len(), 131);
+
+  // One read batch holds 17 Pings (2,227 octets < READ_CHUNK).
+  let mut batch = Vec::with_capacity(17 * one_ping.len());
+  for _ in 0..17 {
+    batch.extend_from_slice(&one_ping);
+  }
+
+  // Masked client Close(Normal = 1000 = 0x03E8).
+  let peer_close = vec![
+    0x88,
+    0x80 | 2,
+    MASK[0],
+    MASK[1],
+    MASK[2],
+    MASK[3],
+    0x03 ^ MASK[0],
+    0xE8 ^ MASK[1],
+  ];
+
+  // 31 ready batches of 17 Pings (527 unmasked Pongs = 66,929 octets >= WRITE_BUF_SOFT_CAP)
+  // followed immediately by the peer's Close so the transport always has bytes ready to read.
+  let mut reads = VecDeque::with_capacity(32);
+  for _ in 0..31 {
+    reads.push_back(batch.clone());
+  }
+  reads.push_back(peer_close);
+
+  let state = Arc::new(Mutex::new(FloodCloseState {
+    reads,
+    written: Vec::new(),
+    write_blocked: true,
+    write_waker: None,
+  }));
+
+  let ws = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+    FloodCloseStream(Arc::clone(&state)),
+    &Negotiated::none(),
+    &AcceptOptions::new(),
+  );
+  let (mut read, mut write) = ws.split();
+
+  // First poll: consumes 31 Ping batches (under READ_BUDGET = 32), builds 66,929 octets of
+  // unflushed Pongs against the blocked transport, and parks at the protocol-flood gate
+  // before reading the already-queued peer Close.
+  let reader_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(Arc::clone(&reader_wakes));
+  let mut rcx = Context::from_waker(&rw);
+  assert!(
+    Pin::new(&mut read).poll_next(&mut rcx).is_pending(),
+    "reader must park at the protocol-flood gate while writes are blocked"
+  );
+  assert_eq!(
+    read.inner.lock().unwrap().protocol_unflushed,
+    66_929,
+    "31 * 17 unmasked 127-octet Pongs must equal 66,929 octets"
+  );
+  assert_eq!(
+    state.lock().unwrap().reads.len(),
+    1,
+    "peer Close must remain unread while the reader stands at the gate"
+  );
+  assert_eq!(
+    reader_wakes.0.load(Ordering::SeqCst),
+    0,
+    "reader stopped at the flood gate before READ_BUDGET, so it did not self-wake"
+  );
+
+  // Poll WriteHalf::close() once while writes remain blocked: staging our Close opens
+  // the protocol-flood gate and must wake the parked reader.
+  let writer_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let ww = Waker::from(Arc::clone(&writer_wakes));
+  let mut wcx = Context::from_waker(&ww);
+  let mut close_fut = Box::pin(write.close(CloseCode::Normal, "bye"));
+  assert!(
+    close_fut.as_mut().poll(&mut wcx).is_pending(),
+    "write close must remain pending while transport writes are blocked"
+  );
+  assert!(
+    reader_wakes.0.load(Ordering::SeqCst) >= 1,
+    "staging our Close opens the protocol-flood gate and must wake the parked reader"
+  );
+
+  // With the gate open, polling the reader while writes are still blocked reads on to
+  // the peer's Close.
+  assert!(
+    Pin::new(&mut read).poll_next(&mut rcx).is_pending(),
+    "reader parks at closing_unflushed until our Close leaves the buffer"
+  );
+  assert!(
+    state.lock().unwrap().reads.is_empty(),
+    "reader must have read on to the peer's Close once woken"
+  );
+  assert!(
+    state.lock().unwrap().written.is_empty(),
+    "writes are still blocked"
+  );
+
+  // Unblock writes: both halves must end cleanly with Ok.
+  {
+    let mut st = state.lock().unwrap();
+    st.write_blocked = false;
+    if let Some(w) = st.write_waker.take() {
+      w.wake();
+    }
+  }
+
+  let (write_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+    futures_util::future::join(close_fut, async {
+      while let Some(item) = read.next().await {
+        item.expect("no read error while completing split close");
+      }
+    })
+    .await
+  })
+  .await
+  .expect("both halves must complete cleanly once writes unblock");
+  write_res.unwrap();
+  let closed = read.closed().expect("read half must record clean close");
+  assert!(closed.clean());
+  assert_eq!(closed.code(), CloseCode::Normal);
+  assert_eq!(
+    state.lock().unwrap().written.len(),
+    66_929 + 7,
+    "527 unmasked Pongs (66,929) followed by our unmasked Close(Normal, \"bye\") (7)"
+  );
 }

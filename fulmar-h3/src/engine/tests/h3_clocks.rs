@@ -1235,7 +1235,7 @@ fn every_wait_has_an_end() {
       start,
     )
     .unwrap();
-    server.set_date(*b"Sun, 06 Nov 1994 08:49:37 GMT");
+    server.set_date(Some(*b"Sun, 06 Nov 1994 08:49:37 GMT"));
     let mut net = SimNet::new(3013, start);
     let ca = client_addr(13);
     let mut t = BarePeer::transport_from_limits(Limits::client());

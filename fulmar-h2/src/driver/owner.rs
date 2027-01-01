@@ -207,6 +207,7 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) change: S::Lock<Told>,
   pub(crate) info: Arc<ConnectInfo>,
   pub(crate) clock: fn() -> Instant,
+  pub(crate) unix_seconds: fn() -> Option<u64>,
 }
 
 impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
@@ -217,6 +218,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
     stats: Stats,
     info: Arc<ConnectInfo>,
     clock: fn() -> Instant,
+    unix_seconds: fn() -> Option<u64>,
   ) -> Self {
     Self {
       inbox: Inbox::new(),
@@ -231,6 +233,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
       change: Lock::new(Told::new()),
       info,
       clock,
+      unix_seconds,
     }
   }
 }
@@ -251,7 +254,7 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   type Ports;
 
   /// Per-round engine maintenance (for example, refreshing the HTTP `date` header on a server).
-  fn before_round(engine: &mut Engine<Self, Bytes>);
+  fn before_round(engine: &mut Engine<Self, Bytes>, unix_seconds: Option<u64>);
 
   /// Builds a server body-begin command for `key`, or `None` on a client.
   fn begin_cmd(key: StreamKey) -> Option<Self::Command>;
@@ -622,7 +625,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.last_now = now;
     self.take_inbox();
     if !self.commands.is_empty() {
-      Ro::before_round(&mut self.engine);
+      Ro::before_round(&mut self.engine, (self.hub.unix_seconds)());
     }
     while let Some(cmd) = self.commands.pop_front() {
       let _ = Ro::handle_command(
@@ -672,7 +675,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     for round in 0..MAX_ROUNDS {
       let now = (self.hub.clock)();
       self.last_now = now;
-      Ro::before_round(&mut self.engine);
+      Ro::before_round(&mut self.engine, (self.hub.unix_seconds)());
       let stage_before = self.engine.stage();
       let mut did_work = false;
 
@@ -1390,6 +1393,7 @@ mod overrun_tests {
       engine.stats(),
       Arc::new(ConnectInfo::new(None)),
       clock,
+      || None,
     ));
     let ports = Ports::new(opts.stream_window(), opts.timeouts().body());
     let mut owner =

@@ -33,17 +33,21 @@ fn a_second_is_formatted_once() {
 }
 
 #[test]
-fn the_present_is_lent() {
-  let now = || {
-    SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .unwrap()
-      .as_secs()
-  };
-  let from = now();
+fn the_given_second_is_lent() {
   // A call inside of the closure is fine.
-  let (outer, inner) = with_date(|outer| (*outer, with_date(|inner| *inner)));
-  let to = now();
-  let between: Vec<_> = (from..=to).map(date_of).collect();
-  assert!(between.contains(&outer) && between.contains(&inner));
+  let (outer, inner) = with_date(Some(784_111_777), |outer| {
+    (
+      *outer.expect("date"),
+      with_date(Some(784_111_778), |inner| *inner.expect("date")),
+    )
+  });
+  assert_eq!(
+    str::from_utf8(&outer).unwrap(),
+    "Sun, 06 Nov 1994 08:49:37 GMT"
+  );
+  assert_eq!(
+    str::from_utf8(&inner).unwrap(),
+    "Sun, 06 Nov 1994 08:49:38 GMT"
+  );
+  assert_eq!(with_date(None, |date| date.copied()), None);
 }

@@ -70,7 +70,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
   let mut now = Instant::now();
   let mut server =
     Engine::<Server>::new(SERVER_CFG.clone(), ShardId::new(0), u.arbitrary()?, now).unwrap();
-  server.set_date(*b"Sun, 06 Nov 1994 08:49:37 GMT");
+  server.set_date(Some(*b"Sun, 06 Nov 1994 08:49:37 GMT"));
 
   let ca: SocketAddr = "192.0.2.1:50000".parse().unwrap();
   let mut conns: Vec<ConnId> = Vec::new();

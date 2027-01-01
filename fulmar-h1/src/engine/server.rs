@@ -212,12 +212,12 @@ impl<'a> ResponseStart<'a> {
     self
   }
 
-  /// Supplies an IMF-fixdate value (29 bytes) written as the first `date` line
+  /// Supplies an optional IMF-fixdate value (29 bytes) written as the first `date` line
   /// unless the caller's field list already contains a `date` field.
   #[must_use]
   #[inline]
-  pub const fn with_date(mut self, date: &'a [u8; 29]) -> Self {
-    self.date = Some(date);
+  pub const fn with_date(mut self, date: Option<&'a [u8; 29]>) -> Self {
+    self.date = date;
     self
   }
 
@@ -1411,7 +1411,7 @@ impl ServerConnection {
   pub fn transmit(
     &mut self,
     now: Instant,
-    date: &[u8; 29],
+    date: Option<&[u8; 29]>,
     out: &mut [u8],
   ) -> Result<usize, OutError> {
     let written = match self.owed {
@@ -1421,24 +1421,41 @@ impl ServerConnection {
         .send_interim(StatusCode::CONTINUE.code(), NO_HEADERS, out)
         .map_err(map_out_error)?,
       OwedOutput::CoreError(status) => {
-        let headers: &[(&str, &[u8])] = &[("date", date.as_slice()), ("content-length", b"0")];
+        let mut headers = [("content-length", b"0".as_slice()); 2];
+        let slice: &[(&str, &[u8])] = match date {
+          Some(date) => {
+            headers[0] = ("date", date.as_slice());
+            headers[1] = ("content-length", b"0");
+            &headers
+          }
+          None => &headers[..1],
+        };
         self
           .core
-          .send_error_response(status.code(), status.reason().as_bytes(), headers, out)
+          .send_error_response(status.code(), status.reason().as_bytes(), slice, out)
           .map_err(map_out_error)?
       }
       OwedOutput::CoreResponse(status) => {
-        let headers: &[(&str, &[u8])] = &[
-          ("date", date.as_slice()),
-          ("content-length", b"0"),
-          ("connection", b"close"),
+        let mut headers = [
+          ("content-length", b"0".as_slice()),
+          ("connection", b"close".as_slice()),
+          ("", b"".as_slice()),
         ];
+        let slice: &[(&str, &[u8])] = match date {
+          Some(date) => {
+            headers[0] = ("date", date.as_slice());
+            headers[1] = ("content-length", b"0");
+            headers[2] = ("connection", b"close");
+            &headers
+          }
+          None => &headers[..2],
+        };
         self
           .core
           .send_response(
             status.code(),
             status.reason().as_bytes(),
-            headers,
+            slice,
             BodyPlan::None,
             out,
           )
@@ -2222,38 +2239,59 @@ fn head_limit_status(head_bytes: &[u8]) -> StatusCode {
   }
 }
 
-/// Writes a fixed bare refusal (`408`, `414`, or `431`) with `date`,
+/// Writes a fixed bare refusal (`408`, `414`, or `431`) with optional `date`,
 /// `content-length: 0`, and `connection: close` into `out` without allocation,
 /// returning `OutError::Full(need)` without touching `out` if too short.
 fn write_fixed_refusal(
   status: StatusCode,
-  date: &[u8; 29],
+  date: Option<&[u8; 29]>,
   out: &mut [u8],
 ) -> Result<usize, OutError> {
-  let prefix: &[u8] = match status {
-    StatusCode::URI_TOO_LONG => b"HTTP/1.1 414 URI Too Long\r\ndate: ",
+  let status_line: &[u8] = match status {
+    StatusCode::URI_TOO_LONG => b"HTTP/1.1 414 URI Too Long\r\n",
     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE => {
-      b"HTTP/1.1 431 Request Header Fields Too Large\r\ndate: "
+      b"HTTP/1.1 431 Request Header Fields Too Large\r\n"
     }
-    _ => b"HTTP/1.1 408 Request Timeout\r\ndate: ",
+    _ => b"HTTP/1.1 408 Request Timeout\r\n",
   };
-  const SUFFIX: &[u8] = b"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-  let need = prefix
+  const DATE_NAME: &[u8] = b"date: ";
+  const CRLF: &[u8] = b"\r\n";
+  const SUFFIX: &[u8] = b"content-length: 0\r\nconnection: close\r\n\r\n";
+  let date_len = date.map_or(0, |d| {
+    DATE_NAME
+      .len()
+      .saturating_add(d.len())
+      .saturating_add(CRLF.len())
+  });
+  let need = status_line
     .len()
-    .saturating_add(date.len())
+    .saturating_add(date_len)
     .saturating_add(SUFFIX.len());
   let Some(dst) = out.get_mut(..need) else {
     return Err(OutError::Full(need));
   };
-  let Some((p_dst, rest)) = dst.split_at_mut_checked(prefix.len()) else {
+  let Some((p_dst, rest)) = dst.split_at_mut_checked(status_line.len()) else {
     return Err(OutError::Full(need));
   };
-  let Some((d_dst, s_dst)) = rest.split_at_mut_checked(date.len()) else {
-    return Err(OutError::Full(need));
+  p_dst.copy_from_slice(status_line);
+  let tail = if let Some(date) = date {
+    let Some((dn_dst, rest)) = rest.split_at_mut_checked(DATE_NAME.len()) else {
+      return Err(OutError::Full(need));
+    };
+    let Some((d_dst, rest)) = rest.split_at_mut_checked(date.len()) else {
+      return Err(OutError::Full(need));
+    };
+    let Some((cr_dst, rest)) = rest.split_at_mut_checked(CRLF.len()) else {
+      return Err(OutError::Full(need));
+    };
+    dn_dst.copy_from_slice(DATE_NAME);
+    d_dst.copy_from_slice(date);
+    cr_dst.copy_from_slice(CRLF);
+    rest
+  } else {
+    rest
   };
-  p_dst.copy_from_slice(prefix);
-  d_dst.copy_from_slice(date);
-  s_dst.copy_from_slice(SUFFIX);
+  tail.copy_from_slice(SUFFIX);
   Ok(need)
 }
 

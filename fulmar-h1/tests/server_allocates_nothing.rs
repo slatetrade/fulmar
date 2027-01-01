@@ -62,7 +62,7 @@ fn run_all_kinds(
           t0,
           ResponseStart::new(StatusCode::OK)
             .with_fields(FieldList::from(prebuilt_fields))
-            .with_date(DATE),
+            .with_date(Some(DATE)),
           &mut out,
         )
         .expect("get respond");
@@ -86,7 +86,7 @@ fn run_all_kinds(
           t0,
           ResponseStart::new(StatusCode::CREATED)
             .with_body(BodyLength::Exact(4))
-            .with_date(DATE),
+            .with_date(Some(DATE)),
           &mut out,
         )
         .expect("counted respond");
@@ -117,7 +117,7 @@ fn run_all_kinds(
           ResponseStart::new(StatusCode::OK)
             .with_body(BodyLength::Unknown)
             .with_trailers(true)
-            .with_date(DATE),
+            .with_date(Some(DATE)),
           &mut out,
         )
         .expect("chunked respond");
@@ -142,13 +142,15 @@ fn run_all_kinds(
       conn.want_body(t0);
       let _ = conn.handle(t0, b"").expect("probe 100");
       assert!(conn.owes_output());
-      let n100 = conn.transmit(t0, DATE, &mut out).expect("transmit 100");
+      let n100 = conn
+        .transmit(t0, Some(DATE), &mut out)
+        .expect("transmit 100");
       conn.handle_sent(t0, n100, 0);
       read_request_body(&mut conn, t0, b"data");
       let n = conn
         .respond(
           t0,
-          ResponseStart::new(StatusCode::OK).with_date(DATE),
+          ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
           &mut out,
         )
         .expect("exp respond");
@@ -171,7 +173,7 @@ fn run_all_kinds(
       let n = conn
         .respond(
           t0,
-          ResponseStart::new(StatusCode::OK).with_date(DATE),
+          ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
           &mut out,
         )
         .expect("hints respond");
@@ -189,7 +191,7 @@ fn run_all_kinds(
       let n = conn
         .respond(
           t0,
-          ResponseStart::new(StatusCode::OK).with_date(DATE),
+          ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
           &mut out,
         )
         .expect("drain respond");
@@ -212,7 +214,7 @@ fn run_all_kinds(
           t0,
           ResponseStart::new(StatusCode::OK)
             .with_body(BodyLength::Exact(2))
-            .with_date(DATE),
+            .with_date(Some(DATE)),
           &mut out,
         )
         .expect("1.0 ka respond");
@@ -234,7 +236,7 @@ fn run_all_kinds(
           t0,
           ResponseStart::new(StatusCode::OK)
             .with_body(BodyLength::Unknown)
-            .with_date(DATE),
+            .with_date(Some(DATE)),
           &mut out,
         )
         .expect("1.0 cd respond");
@@ -253,7 +255,7 @@ fn run_all_kinds(
     for _ in 0..rounds {
       let mut conn = ServerConnection::new(limits, timeouts, t0);
       let _ = conn.handle(t0, b"GET / HTTP/2.0\r\nhost: h\r\n\r\n");
-      let n = conn.transmit(t0, DATE, &mut out).expect("505");
+      let n = conn.transmit(t0, Some(DATE), &mut out).expect("505");
       conn.handle_sent(t0, n, 0);
       conn.handle_eof(t0, InputEnd::Clean);
       assert_eq!(conn.closing(), Some(Close::Now));
@@ -265,7 +267,7 @@ fn run_all_kinds(
         Some(Phase::RequestHead)
       );
       let n = conn408
-        .transmit(t0 + Duration::from_secs(30), DATE, &mut out)
+        .transmit(t0 + Duration::from_secs(30), Some(DATE), &mut out)
         .expect("408");
       conn408.handle_sent(t0 + Duration::from_secs(30), n, 0);
       assert_eq!(conn408.closing(), Some(Close::Staged));
@@ -275,7 +277,7 @@ fn run_all_kinds(
         .handle(t0, b"GET / HTTP/1.1\r\nhost: h\r\n\r\n")
         .expect("head");
       conn500.give_up(t0);
-      let n = conn500.transmit(t0, DATE, &mut out).expect("500");
+      let n = conn500.transmit(t0, Some(DATE), &mut out).expect("500");
       conn500.handle_sent(t0, n, 0);
       assert_eq!(conn500.closing(), Some(Close::Staged));
     }

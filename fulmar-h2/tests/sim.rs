@@ -1058,7 +1058,7 @@ fn run_pair_seed(seed: u64) -> u64 {
   let mut client = Engine::<Client, Bytes>::new(&c_opts, now).expect("client");
   let mut server = Engine::<Server, Bytes>::new(&s_opts, now).expect("server");
   if rng.chance(50) {
-    server.set_date(*b"Sun, 06 Nov 1994 08:49:37 GMT");
+    server.set_date(Some(*b"Sun, 06 Nov 1994 08:49:37 GMT"));
   }
   if rng.chance(50) {
     let rec = [1_024usize, 4_096, 16_367][rng.below(3)];

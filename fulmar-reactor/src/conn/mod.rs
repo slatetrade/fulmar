@@ -28,6 +28,7 @@ use std::{
 };
 
 use agnostic_lite::RuntimeLite;
+use fulmar_net::LazyTimer;
 use fulmar_trace::{debug, trace, warn};
 use futures_util::{Sink, Stream, task::AtomicWaker};
 use websocket_proto::{
@@ -46,7 +47,7 @@ use crate::{
 mod split;
 pub use split::{ReadHalf, WriteHalf};
 
-/// The masking client role, seeded from OS entropy.
+/// The masking client role, seeded from the runtime's randomness.
 pub type ClientRole = role::Client<rand::rngs::StdRng>;
 /// The server role.
 pub type ServerRole = role::Server;
@@ -74,6 +75,10 @@ const WRITE_BUF_RETAIN_CAP: usize = 4 * WRITE_BUF_SOFT_CAP;
 /// of control frames or sub-message fragments cannot hold the split connection
 /// mutex indefinitely against [`WriteHalf`] sends or `close`.
 const READ_BUDGET: usize = 32;
+/// Maximum discarded messages in a single [`WebSocket::close`] call between
+/// cooperative yields, so a continuous stream of small messages cannot keep the
+/// executor thread from running peer tasks or firing a caller's `timeout`.
+const CLOSE_DISCARD_YIELD_INTERVAL: usize = 32;
 
 #[cfg(target_has_atomic = "64")]
 mod liveness_store {
@@ -301,11 +306,18 @@ pub(crate) struct Inner<R, Ro, S> {
   /// the peer echo), this is what gates re-initiating the handshake and rejecting
   /// new sends, so a `timeout`-cancelled `close` is retryable mid-handshake.
   closing: bool,
+  /// Sticky: set once our Close (or Close echo) has been drained from `conn` into
+  /// `write_buf`. While `close_staged` and `write_buf` is non-empty, no further
+  /// protocol transmits (Pongs) are pulled from `conn` until the buffer empties.
+  close_staged: bool,
   /// First write-path failure: poisons the connection (a partial frame may be on
   /// the wire) so no later frame splices into a corrupt stream.
   poisoned: Option<std::io::ErrorKind>,
   /// True once the terminal transport shutdown (`poll_close`) has completed.
   shutdown_done: bool,
+  /// Last monotonic instant handed to `conn`, so the driver never feeds an earlier
+  /// instant if constructed outside a paused runtime and polled inside it.
+  last_now: Instant,
   /// Separately synchronized `last_received` and `last_pong` timestamps shared
   /// with split halves without acquiring the `Inner` mutex.
   pub(crate) liveness: Arc<Liveness>,
@@ -353,8 +365,10 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       staged_close: None,
       close_pending: false,
       closing: false,
+      close_staged: false,
       poisoned: None,
       shutdown_done: false,
+      last_now: now,
       liveness: Arc::new(Liveness::new(now)),
       reactor,
       transport_waker,
@@ -377,8 +391,10 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       staged_close,
       close_pending,
       closing,
+      close_staged,
       poisoned,
       shutdown_done,
+      last_now,
       liveness,
       reactor,
       transport_waker,
@@ -397,8 +413,10 @@ impl<R, Ro, S> Inner<R, Ro, S> {
       staged_close,
       close_pending,
       closing,
+      close_staged,
       poisoned,
       shutdown_done,
+      last_now,
       liveness,
       reactor,
       transport_waker,
@@ -474,7 +492,12 @@ impl<R, Ro, S> Inner<R, Ro, S> {
   /// buffer FIFO, after any queued data); the caller drives
   /// [`poll_next`](Self::poll_next) / [`poll_flush`](Self::poll_flush) to put it on the
   /// wire and read the echo.
-  fn start_close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error> {
+  fn start_close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error>
+  where
+    R: RuntimeLite,
+    Ro: role::Role,
+    S: Duplex,
+  {
     if let Some(kind) = self.poisoned {
       return Err(Error::Io(kind.into()));
     }
@@ -487,6 +510,10 @@ impl<R, Ro, S> Inner<R, Ro, S> {
     self.conn.close(code, reason)?;
     self.closing = true;
     self.close_pending = true;
+    if let Err(e) = self.drain_transmits() {
+      return Err(self.fail(e));
+    }
+    self.wake_reader();
     Ok(())
   }
 
@@ -564,6 +591,9 @@ impl<R: RuntimeLite, Ro, S: Duplex> Inner<R, Ro, S> {
         self.write_buf.clear();
         self.write_cursor = 0;
         self.protocol_unflushed = 0;
+        if self.close_staged {
+          self.close_pending = false;
+        }
         // Don't retain a ballooned buffer after a single oversized send drains.
         if self.write_buf.capacity() > WRITE_BUF_RETAIN_CAP {
           self.write_buf.shrink_to(WRITE_BUF_RETAIN_CAP);
@@ -636,11 +666,26 @@ impl<R: RuntimeLite, Ro, S: Duplex> Inner<R, Ro, S> {
 }
 
 impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
+  #[inline]
+  fn now_monotonic(&mut self) -> Instant {
+    let now = LazyTimer::<R>::now();
+    if now > self.last_now {
+      self.last_now = now;
+    }
+    self.last_now
+  }
+
   /// Drains proto's queued transmits (pong/close echo / our Close) into the
   /// ordered write buffer. Pure CPU.
-  fn drain_transmits(&mut self) -> Result<(), Error> {
+  ///
+  /// Returns `Ok(true)` when draining was deferred because our Close is already
+  /// staged and the write buffer is still non-empty; otherwise `Ok(false)`.
+  fn drain_transmits(&mut self) -> Result<bool, Error> {
+    if self.close_staged && !self.write_buf.is_empty() {
+      return Ok(true);
+    }
     let mut scratch = [0u8; TRANSMIT_SCRATCH];
-    let now = Instant::now();
+    let now = self.now_monotonic();
     loop {
       match self.conn.poll_transmit(now, &mut scratch) {
         Ok(Some(n)) => {
@@ -649,7 +694,10 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
             .extend_from_slice(scratch.get(..n).unwrap_or(&[]));
           self.protocol_unflushed += n;
         }
-        Ok(None) => return Ok(()),
+        Ok(None) => {
+          self.close_staged |= self.closing;
+          return Ok(false);
+        }
         Err(e) => return Err(e.into()),
       }
     }
@@ -661,7 +709,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       return Ok(());
     }
     let mut input = std::mem::take(&mut self.pending_input);
-    let now = Instant::now();
+    let now = self.now_monotonic();
     self.liveness.record_received(now);
     let mut stamped_pong = false;
     let mut became_closing = false;
@@ -674,6 +722,16 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       if let Event::Closed(closed) = &event {
         debug!(code = ?closed.code(), clean = closed.clean(), "connection closed");
         if closed.clean() {
+          // Both Closes are exchanged once ours has already left and theirs arrives
+          // (RFC 6455 §5.5.1): drop any unflushed post-Close Pong so nothing more is
+          // handed to the transport and a later write failure cannot turn a clean end
+          // into an error. What a buffering transport has taken goes out with its
+          // shutdown.
+          if self.closing && !self.close_pending {
+            self.write_buf.clear();
+            self.write_cursor = 0;
+            self.protocol_unflushed = 0;
+          }
           // Graceful close: stage, don't publish — our echo needs the wire first.
           self.staged_close = Some(*closed);
           self.close_pending = true;
@@ -740,9 +798,10 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       if let Err(e) = self.decode_pending() {
         return Poll::Ready(Some(Err(self.fail(e))));
       }
-      if let Err(e) = self.drain_transmits() {
-        return Poll::Ready(Some(Err(self.fail(e))));
-      }
+      let held_back = match self.drain_transmits() {
+        Ok(held) => held,
+        Err(e) => return Poll::Ready(Some(Err(self.fail(e)))),
+      };
 
       // Flush the write buffer (pongs/echo/Close). A stalled flush is fine — we still
       // try to read below; the transport holds the fan-out waker, so its readiness
@@ -754,12 +813,17 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
         return Poll::Ready(Some(Err(e)));
       }
       // The owed Close is on the wire once the buffer drains: publish the outcome.
-      if self.close_pending && self.write_buf.is_empty() {
+      if (self.close_pending || self.staged_close.is_some()) && self.write_buf.is_empty() {
         self.close_pending = false;
         if self.closed.is_none() {
           self.closed = self.staged_close.take();
           self.wake_writer(); // a parked writer should observe the close
         }
+      }
+      // If protocol transmits were deferred behind a non-empty buffer that just drained,
+      // loop immediately so any held Pong goes out without waiting for another peer read.
+      if held_back && self.write_buf.is_empty() && self.closed.is_none() {
+        continue;
       }
 
       // Deliver a completed message only after pongs/echo are out (RFC 6455 §5.5
@@ -819,14 +883,17 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       //    buffer: gating on app data would deadlock a symmetric large send (each side
       //    refusing to drain the other because its own send is backpressured); app sends
       //    are already bounded by the writer's own `poll_ready` gate.
-      //  - closing with an unflushed Close/echo: don't feed bytes to a terminal proto,
-      //    and don't miss the drain that lets us publish the close — the echo can be
-      //    well below the cap.
+      //  - peer's Close decoded (`staged_close`) with an unflushed Close echo: proto is
+      //    terminal once the peer's Close arrives, so don't feed more bytes and don't
+      //    miss the drain that lets us publish the close — the echo can be well below
+      //    the cap. After our own Close we must keep reading until the peer's Close
+      //    arrives (RFC 6455 §5.5.1), which lies behind any frames the peer sent first.
       // The buffer empties only on a full clear, which wakes the read slot via
       // `wake_reader`; the fan-out `transport_waker` also wakes us on transport progress.
       let flush_stalled = flush.is_pending();
-      let protocol_flood = flush_stalled && self.protocol_unflushed >= WRITE_BUF_SOFT_CAP;
-      let closing_unflushed = self.closing && !self.write_buf.is_empty();
+      let protocol_flood =
+        !self.close_staged && flush_stalled && self.protocol_unflushed >= WRITE_BUF_SOFT_CAP;
+      let closing_unflushed = self.staged_close.is_some() && !self.write_buf.is_empty();
       if protocol_flood || closing_unflushed {
         // Already registered in the read slot at the top of the loop; a writer drain
         // (`wake_reader` on clear) or transport readiness wakes us.
@@ -892,11 +959,13 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ClientRole, S> {
   ) -> Self {
     use rand::SeedableRng;
     let (config, cap) = build_config(opts.max_message_size);
-    let now = Instant::now();
+    let now = LazyTimer::<R>::now();
+    let mut seed = [0u8; 32];
+    R::fill_random(&mut seed).expect("runtime failed to supply random bytes");
     let conn = Connection::new(
       negotiated,
       config,
-      role::Client::new(rand::rngs::StdRng::from_rng(&mut rand::rng())),
+      role::Client::new(rand::rngs::StdRng::from_seed(seed)),
       now,
     );
     Self {
@@ -919,7 +988,7 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ServerRole, S> {
     leftover: Vec<u8>,
   ) -> Self {
     let (config, cap) = build_config(opts.max_message_size);
-    let now = Instant::now();
+    let now = LazyTimer::<R>::now();
     let conn = Connection::new(negotiated, config, role::Server::new(), now);
     Self {
       inner: Inner::new(conn, cap, leftover, stream, now),
@@ -1092,9 +1161,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
     // (even one cancelled after our Close flushed) resumes driving the handshake
     // rather than re-initiating it.
     self.inner.start_close(code, reason)?;
+    let mut discarded = 0usize;
     loop {
       match self.next().await {
-        Some(Ok(_discarded)) => continue,
+        Some(Ok(_discarded)) => {
+          discarded += 1;
+          if discarded.is_multiple_of(CLOSE_DISCARD_YIELD_INTERVAL) {
+            R::yield_now().await;
+          }
+        }
         Some(Err(e)) => return Err(e),
         None => break,
       }
@@ -1125,11 +1200,19 @@ impl<R: RuntimeLite, Ro: role::Role + Unpin, S: Duplex> Sink<Message> for WebSoc
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     self.get_mut().inner.poll_flush_writer(cx)
   }
+  /// Only writes our Close frame; use [`WebSocket::close`] to carry the closing
+  /// handshake to its end.
   fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
     let inner = &mut self.get_mut().inner;
     // Idempotent: safe to call every poll; a poisoned connection surfaces via flush.
     let _ = inner.start_close(CloseCode::Normal, "");
-    inner.drain_transmits()?;
+    if let Some(kind) = inner.poisoned {
+      return Poll::Ready(Err(Error::Io(kind.into())));
+    }
+    if !inner.close_pending {
+      return Poll::Ready(Ok(()));
+    }
+    let _ = inner.drain_transmits()?;
     inner.poll_flush_writer(cx)
   }
 }

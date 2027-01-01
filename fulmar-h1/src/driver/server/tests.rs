@@ -194,6 +194,558 @@ mod idle {
   }
 
   #[tokio::test(start_paused = true)]
+  async fn response_date_follows_runtime_calendar() {
+    use agnostic_lite::{LocalRuntimeLite, RuntimeLite};
+    use std::{
+      convert::Infallible,
+      fmt,
+      future::Future,
+      io,
+      net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+      pin::Pin,
+      task::{Context, Poll},
+      time::Duration,
+    };
+
+    type BaseRt = <TokioNet as agnostic_net::Net>::Runtime;
+    type BaseTcp = <TokioNet as agnostic_net::Net>::TcpStream;
+
+    #[derive(Clone, Copy)]
+    struct FixedDateRt<const SECS: u64>;
+
+    impl<const SECS: u64> LocalRuntimeLite for FixedDateRt<SECS> {
+      type LocalSpawner = <BaseRt as LocalRuntimeLite>::LocalSpawner;
+      type BlockingSpawner = <BaseRt as LocalRuntimeLite>::BlockingSpawner;
+      type Instant = <BaseRt as LocalRuntimeLite>::Instant;
+      type LocalInterval = <BaseRt as LocalRuntimeLite>::LocalInterval;
+      type LocalSleep = <BaseRt as LocalRuntimeLite>::LocalSleep;
+      type LocalDelay<F>
+        = <BaseRt as LocalRuntimeLite>::LocalDelay<F>
+      where
+        F: Future;
+      type LocalTimeout<F>
+        = <BaseRt as LocalRuntimeLite>::LocalTimeout<F>
+      where
+        F: Future;
+
+      fn new() -> Self {
+        Self
+      }
+
+      fn name() -> &'static str {
+        "fixed-date"
+      }
+
+      fn fqname() -> &'static str {
+        "fixed-date"
+      }
+
+      fn block_on<F: Future>(f: F) -> F::Output {
+        BaseRt::block_on(f)
+      }
+
+      fn unix_time() -> Option<Duration> {
+        (SECS != u64::MAX).then_some(Duration::from_secs(SECS))
+      }
+
+      fn interval_local(interval: Duration) -> Self::LocalInterval {
+        BaseRt::interval_local(interval)
+      }
+
+      fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+        BaseRt::interval_local_at(start, period)
+      }
+
+      fn sleep_local(duration: Duration) -> Self::LocalSleep {
+        BaseRt::sleep_local(duration)
+      }
+
+      fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+        BaseRt::sleep_local_until(instant)
+      }
+
+      fn delay_local<F: Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+        BaseRt::delay_local(duration, fut)
+      }
+
+      fn delay_local_at<F: Future>(deadline: Self::Instant, fut: F) -> Self::LocalDelay<F> {
+        BaseRt::delay_local_at(deadline, fut)
+      }
+
+      fn timeout_local<F: Future>(duration: Duration, future: F) -> Self::LocalTimeout<F> {
+        BaseRt::timeout_local(duration, future)
+      }
+
+      fn timeout_local_at<F: Future>(deadline: Self::Instant, future: F) -> Self::LocalTimeout<F> {
+        BaseRt::timeout_local_at(deadline, future)
+      }
+    }
+
+    impl<const SECS: u64> RuntimeLite for FixedDateRt<SECS> {
+      type Spawner = <BaseRt as RuntimeLite>::Spawner;
+      type AfterSpawner = <BaseRt as RuntimeLite>::AfterSpawner;
+      type Interval = <BaseRt as RuntimeLite>::Interval;
+      type Sleep = <BaseRt as RuntimeLite>::Sleep;
+      type Delay<F>
+        = <BaseRt as RuntimeLite>::Delay<F>
+      where
+        F: Future + Send;
+      type Timeout<F>
+        = <BaseRt as RuntimeLite>::Timeout<F>
+      where
+        F: Future + Send;
+
+      fn yield_now() -> impl Future<Output = ()> + Send {
+        BaseRt::yield_now()
+      }
+
+      fn interval(interval: Duration) -> Self::Interval {
+        BaseRt::interval(interval)
+      }
+
+      fn interval_at(start: Self::Instant, period: Duration) -> Self::Interval {
+        BaseRt::interval_at(start, period)
+      }
+
+      fn sleep(duration: Duration) -> Self::Sleep {
+        BaseRt::sleep(duration)
+      }
+
+      fn sleep_until(instant: Self::Instant) -> Self::Sleep {
+        BaseRt::sleep_until(instant)
+      }
+
+      fn delay<F: Future + Send>(duration: Duration, fut: F) -> Self::Delay<F> {
+        BaseRt::delay(duration, fut)
+      }
+
+      fn delay_at<F: Future + Send>(deadline: Self::Instant, fut: F) -> Self::Delay<F> {
+        BaseRt::delay_at(deadline, fut)
+      }
+
+      fn timeout<F: Future + Send>(duration: Duration, future: F) -> Self::Timeout<F> {
+        BaseRt::timeout(duration, future)
+      }
+
+      fn timeout_at<F: Future + Send>(deadline: Self::Instant, future: F) -> Self::Timeout<F> {
+        BaseRt::timeout_at(deadline, future)
+      }
+    }
+
+    struct StubIo<const SECS: u64>(Infallible);
+
+    #[derive(Debug)]
+    struct StubReuniteErr<const SECS: u64>(Infallible);
+
+    impl<const SECS: u64> fmt::Display for StubReuniteErr<SECS> {
+      fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {}
+      }
+    }
+
+    impl<const SECS: u64> std::error::Error for StubReuniteErr<SECS> {}
+
+    impl<const SECS: u64> agnostic_net::ReuniteError<StubIo<SECS>> for StubReuniteErr<SECS> {
+      fn into_components(
+        self,
+      ) -> (
+        <StubIo<SECS> as agnostic_net::TcpStream>::OwnedReadHalf,
+        <StubIo<SECS> as agnostic_net::TcpStream>::OwnedWriteHalf,
+      ) {
+        match self.0 {}
+      }
+    }
+
+    #[cfg(unix)]
+    impl<const SECS: u64> agnostic_net::os::AsFd for StubIo<SECS> {
+      fn as_fd(&self) -> agnostic_net::os::BorrowedFd<'_> {
+        match self.0 {}
+      }
+    }
+
+    #[cfg(unix)]
+    impl<const SECS: u64> agnostic_net::os::AsRawFd for StubIo<SECS> {
+      fn as_raw_fd(&self) -> agnostic_net::os::RawFd {
+        match self.0 {}
+      }
+    }
+
+    #[cfg(windows)]
+    impl<const SECS: u64> agnostic_net::os::AsSocket for StubIo<SECS> {
+      fn as_socket(&self) -> agnostic_net::os::BorrowedSocket<'_> {
+        match self.0 {}
+      }
+    }
+
+    #[cfg(windows)]
+    impl<const SECS: u64> agnostic_net::os::AsRawSocket for StubIo<SECS> {
+      fn as_raw_socket(&self) -> agnostic_net::os::RawSocket {
+        match self.0 {}
+      }
+    }
+
+    impl<const SECS: u64> TryFrom<std::net::TcpStream> for StubIo<SECS> {
+      type Error = io::Error;
+      fn try_from(_: std::net::TcpStream) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+      }
+    }
+
+    impl<const SECS: u64> TryFrom<std::net::TcpListener> for StubIo<SECS> {
+      type Error = io::Error;
+      fn try_from(_: std::net::TcpListener) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+      }
+    }
+
+    impl<const SECS: u64> TryFrom<std::net::UdpSocket> for StubIo<SECS> {
+      type Error = io::Error;
+      fn try_from(_: std::net::UdpSocket) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+      }
+    }
+
+    impl<const SECS: u64> agnostic_net::io::futures_io::AsyncRead for StubIo<SECS> {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        match self.0 {}
+      }
+    }
+
+    impl<const SECS: u64> agnostic_net::io::futures_io::AsyncWrite for StubIo<SECS> {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        match self.0 {}
+      }
+      fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.0 {}
+      }
+      fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.0 {}
+      }
+    }
+
+    impl<const SECS: u64> agnostic_net::io::tokio_io::AsyncRead for StubIo<SECS> {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut agnostic_net::io::tokio_io::ReadBuf<'_>,
+      ) -> Poll<io::Result<()>> {
+        match self.0 {}
+      }
+    }
+
+    impl<const SECS: u64> agnostic_net::io::tokio_io::AsyncWrite for StubIo<SECS> {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        match self.0 {}
+      }
+      fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.0 {}
+      }
+      fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.0 {}
+      }
+    }
+
+    impl<const SECS: u64> agnostic_net::TcpStream for StubIo<SECS> {
+      type Runtime = FixedDateRt<SECS>;
+      type OwnedReadHalf = <BaseTcp as agnostic_net::TcpStream>::OwnedReadHalf;
+      type OwnedWriteHalf = <BaseTcp as agnostic_net::TcpStream>::OwnedWriteHalf;
+      type ReuniteError = StubReuniteErr<SECS>;
+
+      async fn connect<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(_: A) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+      }
+      async fn connect_timeout(_: &SocketAddr, _: Duration) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+      }
+      async fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
+        match self.0 {}
+      }
+      fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self.0 {}
+      }
+      fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self.0 {}
+      }
+      fn set_ttl(&self, _: u32) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn ttl(&self) -> io::Result<u32> {
+        match self.0 {}
+      }
+      fn set_nodelay(&self, _: bool) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn nodelay(&self) -> io::Result<bool> {
+        match self.0 {}
+      }
+      fn into_split(self) -> (Self::OwnedReadHalf, Self::OwnedWriteHalf) {
+        match self.0 {}
+      }
+      fn reunite(
+        _: Self::OwnedReadHalf,
+        _: Self::OwnedWriteHalf,
+      ) -> Result<Self, Self::ReuniteError> {
+        unreachable!("stub")
+      }
+    }
+
+    struct StubIncoming<const SECS: u64>;
+
+    impl<const SECS: u64> futures_util::stream::Stream for StubIncoming<SECS> {
+      type Item = io::Result<StubIo<SECS>>;
+      fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(None)
+      }
+    }
+
+    impl<const SECS: u64> agnostic_net::TcpListener for StubIo<SECS> {
+      type Runtime = FixedDateRt<SECS>;
+      type Stream = StubIo<SECS>;
+      type Incoming<'a> = StubIncoming<SECS>;
+
+      async fn bind<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(_: A) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+      }
+      async fn accept(&self) -> io::Result<(Self::Stream, SocketAddr)> {
+        match self.0 {}
+      }
+      fn incoming(&self) -> Self::Incoming<'_> {
+        StubIncoming
+      }
+      fn into_incoming(
+        self,
+      ) -> impl futures_util::stream::Stream<Item = io::Result<Self::Stream>> + Send {
+        let _ = self;
+        StubIncoming
+      }
+      fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self.0 {}
+      }
+      fn set_ttl(&self, _: u32) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn ttl(&self) -> io::Result<u32> {
+        match self.0 {}
+      }
+    }
+
+    impl<const SECS: u64> agnostic_net::UdpSocket for StubIo<SECS> {
+      type Runtime = FixedDateRt<SECS>;
+
+      async fn bind<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(_: A) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+      }
+      async fn connect<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(
+        &self,
+        _: A,
+      ) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self.0 {}
+      }
+      fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self.0 {}
+      }
+      async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
+        match self.0 {}
+      }
+      async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self.0 {}
+      }
+      async fn send(&self, _: &[u8]) -> io::Result<usize> {
+        match self.0 {}
+      }
+      async fn send_to<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(
+        &self,
+        _: &[u8],
+        _: A,
+      ) -> io::Result<usize> {
+        match self.0 {}
+      }
+      async fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
+        match self.0 {}
+      }
+      async fn peek_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self.0 {}
+      }
+      fn join_multicast_v4(&self, _: Ipv4Addr, _: Ipv4Addr) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn join_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn leave_multicast_v4(&self, _: Ipv4Addr, _: Ipv4Addr) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn leave_multicast_v6(&self, _: &Ipv6Addr, _: u32) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn multicast_loop_v4(&self) -> io::Result<bool> {
+        match self.0 {}
+      }
+      fn set_multicast_loop_v4(&self, _: bool) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn multicast_ttl_v4(&self) -> io::Result<u32> {
+        match self.0 {}
+      }
+      fn set_multicast_ttl_v4(&self, _: u32) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn multicast_loop_v6(&self) -> io::Result<bool> {
+        match self.0 {}
+      }
+      fn set_multicast_loop_v6(&self, _: bool) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn set_ttl(&self, _: u32) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn ttl(&self) -> io::Result<u32> {
+        match self.0 {}
+      }
+      fn set_broadcast(&self, _: bool) -> io::Result<()> {
+        match self.0 {}
+      }
+      fn broadcast(&self) -> io::Result<bool> {
+        match self.0 {}
+      }
+      fn poll_recv_from(
+        &self,
+        _: &mut Context<'_>,
+        _: &mut [u8],
+      ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        match self.0 {}
+      }
+      fn poll_send_to(
+        &self,
+        _: &mut Context<'_>,
+        _: &[u8],
+        _: SocketAddr,
+      ) -> Poll<io::Result<usize>> {
+        match self.0 {}
+      }
+    }
+
+    struct FixedDateNet<const SECS: u64>;
+
+    impl<const SECS: u64> agnostic_net::Net for FixedDateNet<SECS> {
+      type Runtime = FixedDateRt<SECS>;
+      type TcpListener = StubIo<SECS>;
+      type TcpStream = StubIo<SECS>;
+      type UdpSocket = StubIo<SECS>;
+    }
+
+    async fn exchange_date<const SECS: u64>(seed: u64, custom_date: Option<&str>) -> String {
+      let (client, server) = link(seed, Plan::new());
+      let mut caller = Caller::new(client);
+      let mut conn = ServerConnection::<FixedDateNet<SECS>>::new(
+        NetStream::<StubIo<SECS>>::boxed(server, ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      caller
+        .send(b"GET /date HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .unwrap();
+      let ex = conn.next_request().await.unwrap().expect("exchange");
+      let (_req, resp) = ex.into_parts();
+      let mut response = Response::new(StatusCode::OK).with_body("ok");
+      if let Some(val) = custom_date {
+        response = response.with_field("date", val).unwrap();
+      }
+      resp.respond(response).await.unwrap();
+      let ans = caller.answer(false).await.expect("answer");
+      assert_eq!(ans.status(), 200);
+      std::str::from_utf8(ans.head()).unwrap().to_owned()
+    }
+
+    let fixed_head = exchange_date::<784_111_777>(41, None).await;
+    assert!(
+      fixed_head.contains("\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\n"),
+      "expected fixed calendar Date header, got: {fixed_head:?}"
+    );
+
+    let no_clock_head = exchange_date::<{ u64::MAX }>(42, None).await;
+    assert!(
+      !no_clock_head.to_ascii_lowercase().contains("\r\ndate:"),
+      "server without calendar must omit Date header, got: {no_clock_head:?}"
+    );
+
+    let custom_head =
+      exchange_date::<{ u64::MAX }>(43, Some("Wed, 21 Oct 2015 07:28:00 GMT")).await;
+    assert!(
+      custom_head.contains("\r\ndate: Wed, 21 Oct 2015 07:28:00 GMT\r\n"),
+      "handler-supplied Date must still go out without runtime calendar, got: {custom_head:?}"
+    );
+
+    // 408 Request Timeout and 431 Request Header Fields Too Large omit Date when unix_time() is None.
+    {
+      let (client, server) = link(44, Plan::new());
+      let mut caller = Caller::new(client);
+      let opts = ServerOptions::new().with_timeouts(
+        fulmar_proto::Timeouts::server().with_request_head(Some(Duration::from_secs(1))),
+      );
+      let mut conn = ServerConnection::<FixedDateNet<{ u64::MAX }>>::new(
+        NetStream::<StubIo<{ u64::MAX }>>::boxed(server, ConnectInfo::new(None)),
+        &opts,
+      );
+      caller.send(b"GET /half HTTP/1.1\r\n").await.unwrap();
+      let next = tokio::spawn(async move { conn.next_request().await });
+      tokio::task::yield_now().await;
+      tokio::time::advance(Duration::from_secs(2)).await;
+      let err = next.await.unwrap().expect_err("expected 408 timeout");
+      assert_eq!(
+        err.kind(),
+        fulmar_proto::ErrorKind::Timeout(fulmar_proto::Phase::RequestHead)
+      );
+      let ans = caller.answer(false).await.expect("408 answer");
+      assert_eq!(ans.status(), 408);
+      let head = std::str::from_utf8(ans.head()).unwrap();
+      assert!(
+        !head.to_ascii_lowercase().contains("\r\ndate:"),
+        "408 without calendar must omit Date header, got: {head:?}"
+      );
+    }
+
+    {
+      let (client, server) = link(45, Plan::new());
+      let mut caller = Caller::new(client);
+      let opts =
+        ServerOptions::new().with_limits(fulmar_proto::Limits::server().with_max_head_bytes(64));
+      let mut conn = ServerConnection::<FixedDateNet<{ u64::MAX }>>::new(
+        NetStream::<StubIo<{ u64::MAX }>>::boxed(server, ConnectInfo::new(None)),
+        &opts,
+      );
+      let big = format!(
+        "GET / HTTP/1.1\r\nHost: x\r\nX-Big: {}\r\n\r\n",
+        "a".repeat(256)
+      );
+      caller.send(big.as_bytes()).await.unwrap();
+      let _ = conn.next_request().await;
+      let ans = caller.answer(false).await.expect("431 answer");
+      assert_eq!(ans.status(), 431);
+      let head = std::str::from_utf8(ans.head()).unwrap();
+      assert!(
+        !head.to_ascii_lowercase().contains("\r\ndate:"),
+        "431 without calendar must omit Date header, got: {head:?}"
+      );
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
   async fn request_head_timeout_fires_when_second_read_blocks_after_partial_head() {
     use fulmar_proto::{ErrorKind, Phase, Timeouts};
     use futures_util::{AsyncRead, AsyncWrite};

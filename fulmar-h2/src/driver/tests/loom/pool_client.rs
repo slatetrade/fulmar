@@ -82,6 +82,7 @@ fn run_case(cause: CloseCause) {
     engine.stats(),
     StdArc::new(ConnectInfo::new(None)),
     now,
+    || None,
   ));
   let mut ports = Ports::<Threads>::new(options.stream_window(), options.timeouts().body());
   let mut was_low = false;

@@ -160,7 +160,8 @@ pub async fn client<R: RuntimeLite, S: Duplex>(
   path_and_query: &str,
   options: ClientOptions,
 ) -> Result<(WebSocket<R, ClientRole, S>, ConnectResponse), ConnectError> {
-  let (stream, outcome) = handshake::drive_client(stream, host, path_and_query, &options).await?;
+  let (stream, outcome) =
+    handshake::drive_client::<R, _>(stream, host, path_and_query, &options).await?;
   let ws = WebSocket::<R, _, _>::client(stream, &outcome.negotiated, &options, outcome.leftover);
   Ok((
     ws,

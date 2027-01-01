@@ -3588,7 +3588,7 @@ proptest! {
           let h = ResponseHead::new(if idx % 2 == 0 { StatusCode::OK } else { StatusCode::EARLY_HINTS });
           let _ = server.inform(now, skey, &h);
           let _ = server.respond(now, skey, &h, BodyLength::Unknown, idx % 3 == 0);
-          server.set_date(*b"Sun, 06 Nov 1994 08:49:37 GMT");
+          server.set_date(Some(*b"Sun, 06 Nov 1994 08:49:37 GMT"));
         }
         17 => {
           client.stop_reading(now, ckey);

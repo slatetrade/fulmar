@@ -7,6 +7,7 @@ use crate::{
   },
   engine::{self, Close, FieldList, InputFor, OutError, RequestView, ResponseStart, ServerEvent},
 };
+use agnostic_lite::LocalRuntimeLite;
 use agnostic_net::Net;
 use fulmar_net::{LazyTimer, NetStream};
 use fulmar_proto::{
@@ -47,6 +48,9 @@ const QUERY_PREFIX_STACK: usize = 256;
 /// a deterministic manual clock under `cfg(fulmar_loom)`.
 pub(super) trait Clock: Send + 'static {
   fn now(&self) -> Instant;
+  fn unix_seconds(&self) -> Option<u64> {
+    None
+  }
   fn poll(&mut self, cx: &mut Context<'_>, now: Instant, deadline: Option<Instant>) -> Poll<()>;
 }
 
@@ -63,6 +67,11 @@ impl<N: Net> Clock for NetClock<N> {
   #[inline]
   fn now(&self) -> Instant {
     LazyTimer::<N::Runtime>::now()
+  }
+
+  #[inline]
+  fn unix_seconds(&self) -> Option<u64> {
+    <N::Runtime as LocalRuntimeLite>::unix_time().map(|d| d.as_secs())
   }
 
   #[inline]
@@ -857,6 +866,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     self.last_now
   }
 
+  /// Current Unix time in whole seconds from the connection's clock.
+  #[inline]
+  pub(super) fn unix_seconds(&self) -> Option<u64> {
+    self.clock.unix_seconds()
+  }
+
   /// Total bytes waiting in `output` plus sealed bytes waiting inside `io`.
   #[inline]
   pub(super) fn output_waiting_bytes(&self) -> usize {
@@ -1171,7 +1186,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
       // 1. Output: encode any owed automatic message, then write and flush.
       if self.engine.owes_output() {
-        let res = date::with_date(|d| {
+        let res = date::with_date(self.unix_seconds(), |d| {
           self
             .output
             .write_with(|buf| self.engine.transmit(now, d, buf))
@@ -2091,7 +2106,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
     let close_field: &[(&str, &[u8])] = &[("connection", b"close")];
     let start = ResponseStart::new(status).with_fields(FieldList::from(close_field));
-    let staged = date::with_date(|d| {
+    let staged = date::with_date(self.unix_seconds(), |d| {
       self
         .output
         .write_with(|buf| self.engine.respond(now, start.with_date(d), buf))

@@ -4,7 +4,7 @@
 //! waker, nobody polls in a loop, and no waker is ever called while the lock is held.
 
 use std::{
-  collections::HashMap,
+  collections::{BTreeMap, HashMap},
   future::{Future, poll_fn},
   net::{IpAddr, Ipv4Addr},
   pin::Pin,
@@ -66,7 +66,7 @@ struct StateInner {
   slot_waker: Option<Waker>,
   empty_waker: Option<Waker>,
   next_waiter_id: u64,
-  signal_waiters: HashMap<u64, (Phase, Option<Waker>)>,
+  signal_waiters: BTreeMap<u64, (Phase, Option<Waker>)>,
 }
 
 /// Shared coordination state between [`serve`](crate::serve) and every spawned connection task.
@@ -90,7 +90,7 @@ impl ServeState {
         slot_waker: None,
         empty_waker: None,
         next_waiter_id: 0,
-        signal_waiters: HashMap::new(),
+        signal_waiters: BTreeMap::new(),
       }),
     })
   }
@@ -539,5 +539,41 @@ mod tests {
     assert_eq!(w2.count(), 1);
     assert_eq!(w3.count(), 1);
     assert_eq!(sig.as_mut().poll(&mut cx3), Poll::Ready(Phase::Over));
+  }
+
+  #[test]
+  fn signal_waiters_wake_in_registration_order() {
+    struct OrderWaker {
+      idx: usize,
+      log: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Wake for OrderWaker {
+      fn wake(self: Arc<Self>) {
+        self.log.lock().unwrap().push(self.idx);
+      }
+
+      fn wake_by_ref(self: &Arc<Self>) {
+        self.log.lock().unwrap().push(self.idx);
+      }
+    }
+
+    let state = ServeState::new(64, None);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut waiters: Vec<_> = (0..32)
+      .map(|_| Box::pin(state.wait_for(Phase::Stopping)))
+      .collect();
+    for (idx, waiter) in waiters.iter_mut().enumerate() {
+      let waker = Waker::from(Arc::new(OrderWaker {
+        idx,
+        log: Arc::clone(&log),
+      }));
+      let mut cx = Context::from_waker(&waker);
+      assert_eq!(waiter.as_mut().poll(&mut cx), Poll::Pending);
+    }
+
+    state.set_phase(Phase::Stopping);
+    let expected: Vec<usize> = (0..32).collect();
+    assert_eq!(*log.lock().unwrap(), expected);
   }
 }

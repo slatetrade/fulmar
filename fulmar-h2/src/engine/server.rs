@@ -577,10 +577,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
     }
   }
 
-  /// The `date` of answers that have none. Without it they go out without one.
+  /// The `date` of answers that have none. Without it (`None`) they go out without one.
   #[inline]
-  pub fn set_date(&mut self, date: [u8; 29]) {
-    self.date = Some(date);
+  pub fn set_date(&mut self, date: Option<[u8; 29]>) {
+    self.date = date;
   }
 
   /// Whether this connection uses TLS: the scheme of a `CONNECT`, which HTTP/2 does not send.

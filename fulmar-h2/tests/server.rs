@@ -748,7 +748,7 @@ fn answers_without_an_application() {
         .with_max_fields(6),
     );
     let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
-    engine.set_date(date);
+    engine.set_date(Some(date));
     let mut client = ClientPeer::new();
     let mut exposed = 0u64;
     handshake(&mut engine, &mut client, t0, &mut exposed);
@@ -860,7 +860,7 @@ fn answers_without_an_application() {
       ),
     ] {
       let mut srv = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
-      srv.set_date(date);
+      srv.set_date(Some(date));
       let mut cli = ClientPeer::new();
       let mut exp = 0u64;
       handshake(&mut srv, &mut cli, t0, &mut exp);
@@ -901,7 +901,7 @@ fn answers_without_an_application() {
           .with_max_fields(6),
       );
     let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
-    engine.set_date(date);
+    engine.set_date(Some(date));
     let mut client = ClientPeer::new();
     let mut exposed = 0u64;
     handshake(&mut engine, &mut client, t0, &mut exposed);
@@ -973,7 +973,7 @@ fn answers_without_an_application() {
         .with_max_fields(6),
     );
     let mut engine = Engine::<Server, Bytes>::new(&opts, t0).expect("srv");
-    engine.set_date(date);
+    engine.set_date(Some(date));
     let mut exposed = 0u64;
     raw_handshake(&mut engine, t0, &mut exposed);
 
@@ -1017,7 +1017,7 @@ fn what_goes_out_is_what_was_given() {
                   want_wire: &[(&str, &[u8])],
                   want_end_stream: bool| {
     let mut engine = Engine::<Server, Bytes>::new(&Options::server(), t0).expect("srv");
-    engine.set_date(date);
+    engine.set_date(Some(date));
     let mut client = ClientPeer::new();
     let mut exposed = 0u64;
     handshake(&mut engine, &mut client, t0, &mut exposed);

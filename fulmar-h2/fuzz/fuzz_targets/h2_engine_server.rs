@@ -63,7 +63,7 @@ fuzz_target!(|data: &[u8]| {
     return;
   };
   if u.arbitrary::<bool>().unwrap_or(true) {
-    engine.set_date(SAMPLE_DATE);
+    engine.set_date(Some(SAMPLE_DATE));
   }
   if u.arbitrary::<bool>().unwrap_or(false) {
     engine.set_scheme(Scheme::Http);
@@ -285,7 +285,7 @@ fuzz_target!(|data: &[u8]| {
         engine.set_record_size(rec);
         engine.set_vectored(u.arbitrary::<bool>().unwrap_or(true));
         if u.arbitrary::<bool>().unwrap_or(false) {
-          engine.set_date(SAMPLE_DATE);
+          engine.set_date(Some(SAMPLE_DATE));
         }
         if u.arbitrary::<bool>().unwrap_or(false) {
           engine.set_scheme(if u.arbitrary::<bool>().unwrap_or(true) {

@@ -148,7 +148,7 @@ fn complete_get_exchange(conn: &mut ServerConnection, now: Instant) {
   let n = conn
     .respond(
       now,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("get respond");
@@ -222,7 +222,7 @@ fn row_s1() {
   let n = conn
     .respond(
       t1,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("resp 1");
@@ -426,7 +426,9 @@ fn row_s4() {
   assert_levels(&conn, InputFor::Nobody, true, None, None, true);
 
   let mut out = [0u8; 256];
-  let n = conn.transmit(t0, DATE, &mut out).expect("transmit 505");
+  let n = conn
+    .transmit(t0, Some(DATE), &mut out)
+    .expect("transmit 505");
   assert_eq!(
     &out[..n],
     b"HTTP/1.1 505 HTTP Version Not Supported\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 0\r\nConnection: close\r\n\r\n"
@@ -453,7 +455,9 @@ fn row_s4() {
     .expect_err("overlong request line");
   assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
   assert!(conn414.owes_output());
-  let n = conn414.transmit(t0, DATE, &mut out).expect("transmit 414");
+  let n = conn414
+    .transmit(t0, Some(DATE), &mut out)
+    .expect("transmit 414");
   assert!(out[..n].starts_with(b"HTTP/1.1 414 URI Too Long\r\n"));
 
   // Too many headers -> Refused(Head) with 431.
@@ -466,7 +470,9 @@ fn row_s4() {
   let fault = conn431.handle(t0, &many).expect_err("too many headers");
   assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
   assert!(conn431.owes_output());
-  let n = conn431.transmit(t0, DATE, &mut out).expect("transmit 431");
+  let n = conn431
+    .transmit(t0, Some(DATE), &mut out)
+    .expect("transmit 431");
   assert!(out[..n].starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"));
 }
 
@@ -494,7 +500,9 @@ fn row_s5() {
   assert_levels(&conn, InputFor::Nobody, true, None, None, true);
 
   let mut out = [0u8; 256];
-  let n = conn.transmit(t1, DATE, &mut out).expect("transmit 408");
+  let n = conn
+    .transmit(t1, Some(DATE), &mut out)
+    .expect("transmit 408");
   assert_eq!(
     &out[..n],
     b"HTTP/1.1 408 Request Timeout\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -592,7 +600,7 @@ fn row_s7() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond after shutdown");
@@ -639,7 +647,9 @@ fn row_s8() {
   assert_levels(&conn, InputFor::Body, true, Some(t1 + body_to), None, true);
 
   let mut out = [0u8; 64];
-  let n = conn.transmit(t1, DATE, &mut out).expect("transmit 100");
+  let n = conn
+    .transmit(t1, Some(DATE), &mut out)
+    .expect("transmit 100");
   assert_eq!(&out[..n], b"HTTP/1.1 100 \r\n\r\n");
   conn.handle_sent(t1, n, 0);
   assert_levels(&conn, InputFor::Body, true, Some(t1 + body_to), None, false);
@@ -710,7 +720,7 @@ fn row_s10() {
   let n = conn
     .respond(
       t1,
-      ResponseStart::new(StatusCode::REQUEST_TIMEOUT).with_date(DATE),
+      ResponseStart::new(StatusCode::REQUEST_TIMEOUT).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond 408");
@@ -788,7 +798,7 @@ fn row_s11a() {
       t0,
       ResponseStart::new(StatusCode::OK)
         .with_body(BodyLength::Exact(5))
-        .with_date(DATE),
+        .with_date(Some(DATE)),
       &mut out,
     )
     .expect("bare error response");
@@ -825,7 +835,7 @@ fn row_s12() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::CONTENT_TOO_LARGE).with_date(DATE),
+      ResponseStart::new(StatusCode::CONTENT_TOO_LARGE).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond 413");
@@ -856,7 +866,7 @@ fn row_s13() {
       t0,
       ResponseStart::new(StatusCode::OK)
         .with_body(BodyLength::Exact(5))
-        .with_date(DATE),
+        .with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond sending");
@@ -890,7 +900,7 @@ fn row_s14() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("resp 1");
@@ -927,7 +937,7 @@ fn row_s15() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond keep");
@@ -949,7 +959,7 @@ fn row_s15() {
   let n = conn2
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond keep");
@@ -982,7 +992,7 @@ fn row_s16() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond close");
@@ -1015,7 +1025,7 @@ fn row_s16() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond close unread");
@@ -1056,7 +1066,7 @@ fn row_s16a() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond close while reading");
@@ -1100,7 +1110,9 @@ fn row_s17() {
   conn.give_up(t0);
   assert_levels(&conn, InputFor::Nobody, true, None, None, true);
 
-  let n = conn.transmit(t0, DATE, &mut out).expect("transmit 500");
+  let n = conn
+    .transmit(t0, Some(DATE), &mut out)
+    .expect("transmit 500");
   assert_eq!(
     &out[..n],
     b"HTTP/1.1 500 Internal Server Error\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -1143,7 +1155,7 @@ fn row_s18() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(10))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -1176,7 +1188,7 @@ fn row_s18() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(10))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -1209,7 +1221,7 @@ fn row_s18() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(10))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -1243,7 +1255,7 @@ fn row_s19() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond");
@@ -1306,7 +1318,7 @@ fn row_s21() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond");
@@ -1347,7 +1359,7 @@ fn row_s21a() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -1388,7 +1400,7 @@ fn row_s21a() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond keep");
@@ -1441,7 +1453,7 @@ fn row_s22() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond keep");
@@ -1483,7 +1495,7 @@ fn row_s22() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -1529,7 +1541,7 @@ fn row_s23() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -1566,7 +1578,7 @@ fn row_s23() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -1609,7 +1621,7 @@ fn row_s24() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond");
@@ -1695,7 +1707,7 @@ fn row_s25() {
       t0,
       ResponseStart::new(StatusCode::OK)
         .with_body(BodyLength::Exact(5))
-        .with_date(DATE),
+        .with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond");
@@ -1934,7 +1946,7 @@ impl PropRunner {
             .with_body(len)
             .with_trailers(trailers)
             .with_fields(FieldList::from(fields))
-            .with_date(DATE);
+            .with_date(Some(DATE));
           let _ = self.conn.respond(self.now, start, &mut self.out);
         }
       }
@@ -1961,7 +1973,7 @@ impl PropRunner {
       }
       PropOp::BeginShutdown => self.conn.begin_shutdown(self.now),
       PropOp::Transmit => {
-        let _ = self.conn.transmit(self.now, DATE, &mut self.out);
+        let _ = self.conn.transmit(self.now, Some(DATE), &mut self.out);
       }
     }
   }
@@ -2089,7 +2101,9 @@ fn drive_server_segments(segments: &[&[u8]]) -> Vec<RecordedServerEvent> {
     buf.extend_from_slice(seg);
     loop {
       if conn.owes_output() {
-        let n = conn.transmit(t0, DATE, &mut out).expect("transmit 100");
+        let n = conn
+          .transmit(t0, Some(DATE), &mut out)
+          .expect("transmit 100");
         conn.handle_sent(t0, n, 0);
       }
       if conn.input_for() == InputFor::Nobody {
@@ -2097,7 +2111,7 @@ fn drive_server_segments(segments: &[&[u8]]) -> Vec<RecordedServerEvent> {
           let n = conn
             .respond(
               t0,
-              ResponseStart::new(StatusCode::OK).with_date(DATE),
+              ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
               &mut out,
             )
             .expect("respond");
@@ -2218,7 +2232,7 @@ fn pipelined_requests_with_a_fin_behind_them() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("resp 1");
@@ -2240,7 +2254,7 @@ fn pipelined_requests_with_a_fin_behind_them() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("resp 2");
@@ -2271,7 +2285,7 @@ fn pipelined_requests_with_a_fin_behind_them() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("resp 3");
@@ -2400,7 +2414,7 @@ fn keep_or_close() {
     b"GET / HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n",
     "none",
     false,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(closed, "cond 1a");
 
@@ -2410,7 +2424,7 @@ fn keep_or_close() {
     b"GET / HTTP/1.0\r\n\r\n",
     "none",
     false,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(closed, "cond 1b");
 
@@ -2420,7 +2434,7 @@ fn keep_or_close() {
     b"GET / HTTP/1.1\r\nhost: h\r\n\r\n",
     "none",
     true,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(closed, "cond 2");
 
@@ -2430,7 +2444,7 @@ fn keep_or_close() {
     b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\n",
     "break_timeout",
     false,
-    ResponseStart::new(StatusCode::REQUEST_TIMEOUT).with_date(DATE),
+    ResponseStart::new(StatusCode::REQUEST_TIMEOUT).with_date(Some(DATE)),
   );
   assert!(closed, "cond 3 timeout");
 
@@ -2439,7 +2453,7 @@ fn keep_or_close() {
     b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\n",
     "break_large",
     false,
-    ResponseStart::new(StatusCode::CONTENT_TOO_LARGE).with_date(DATE),
+    ResponseStart::new(StatusCode::CONTENT_TOO_LARGE).with_date(Some(DATE)),
   );
   assert!(closed, "cond 3 refused");
 
@@ -2449,7 +2463,7 @@ fn keep_or_close() {
     b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\nexpect: 100-continue\r\n\r\n",
     "none",
     false,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(closed, "cond 4");
 
@@ -2460,7 +2474,7 @@ fn keep_or_close() {
       b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\n",
       action,
       false,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
     );
     assert!(closed, "cond 5a counted ({action})");
   }
@@ -2472,7 +2486,7 @@ fn keep_or_close() {
       b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
       action,
       false,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
     );
     assert!(closed, "cond 5b chunked ({action})");
   }
@@ -2485,7 +2499,7 @@ fn keep_or_close() {
     false,
     ResponseStart::new(StatusCode::OK)
       .with_body(BodyLength::Unknown)
-      .with_date(DATE),
+      .with_date(Some(DATE)),
   );
   assert!(closed, "cond 6");
 
@@ -2498,7 +2512,7 @@ fn keep_or_close() {
     false,
     ResponseStart::new(StatusCode::OK)
       .with_fields(FieldList::from(close_fields))
-      .with_date(DATE),
+      .with_date(Some(DATE)),
   );
   assert!(closed, "cond 7");
   assert_eq!(wire.to_ascii_lowercase().matches("connection:").count(), 1);
@@ -2510,7 +2524,7 @@ fn keep_or_close() {
     b"GET / HTTP/1.1\r\nhost: h\r\n\r\n",
     "none",
     false,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(!closed, "keep: no body");
 
@@ -2520,7 +2534,7 @@ fn keep_or_close() {
     b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nhello",
     "read_all",
     false,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(!closed, "keep: counted read");
 
@@ -2531,7 +2545,7 @@ fn keep_or_close() {
       b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 4\r\n\r\n",
       action,
       false,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
     );
     assert!(!closed, "keep: counted <= max_drain ({action})");
   }
@@ -2542,7 +2556,7 @@ fn keep_or_close() {
     b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 100\r\n\r\n",
     "reading",
     false,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(!closed, "keep: counted reading");
 
@@ -2552,7 +2566,7 @@ fn keep_or_close() {
     b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
     "read_all",
     false,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(!closed, "keep: chunked read");
 
@@ -2561,7 +2575,7 @@ fn keep_or_close() {
     b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n",
     "reading",
     false,
-    ResponseStart::new(StatusCode::OK).with_date(DATE),
+    ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
   );
   assert!(!closed, "keep: chunked reading");
 }
@@ -2579,7 +2593,9 @@ fn one_100_at_the_right_time() {
     conn.want_body(t0);
     let _ = conn.handle(t0, b"").expect("probe 1");
     assert!(conn.owes_output());
-    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 100");
+    let n = conn
+      .transmit(t0, Some(DATE), &mut out)
+      .expect("transmit 100");
     assert_eq!(&out[..n], b"HTTP/1.1 100 \r\n\r\n");
     conn.handle_sent(t0, n, 0);
     assert!(!conn.owes_output());
@@ -2589,7 +2605,12 @@ fn one_100_at_the_right_time() {
     conn.want_body(t0);
     let _ = conn.handle(t0, b"").expect("probe 2");
     assert!(!conn.owes_output());
-    assert_eq!(conn.transmit(t0, DATE, &mut out).expect("no second 100"), 0);
+    assert_eq!(
+      conn
+        .transmit(t0, Some(DATE), &mut out)
+        .expect("no second 100"),
+      0
+    );
   }
 
   // 2. Body bytes already here -> no 100.
@@ -2629,7 +2650,7 @@ fn one_100_at_the_right_time() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::UNAUTHORIZED).with_date(DATE),
+        ResponseStart::new(StatusCode::UNAUTHORIZED).with_date(Some(DATE)),
         &mut out,
       )
       .expect("early 401");
@@ -2691,7 +2712,7 @@ fn a_reader_keeps_its_body() {
   let n = conn
     .respond(
       t0,
-      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
       &mut out,
     )
     .expect("respond close");
@@ -2743,7 +2764,7 @@ fn a_shutdown_in_the_middle_of_a_head() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -2777,7 +2798,9 @@ fn a_broken_request_can_be_answered() {
     assert_eq!(conn.handle_timeout(due), Some(Phase::Body));
     conn.give_up(due);
     assert!(conn.owes_output());
-    let n = conn.transmit(due, DATE, &mut out).expect("transmit 408");
+    let n = conn
+      .transmit(due, Some(DATE), &mut out)
+      .expect("transmit 408");
     assert!(out[..n].starts_with(b"HTTP/1.1 408 Request Timeout\r\n"));
   }
 
@@ -2794,7 +2817,9 @@ fn a_broken_request_can_be_answered() {
     conn.want_body(t0);
     let _ = conn.handle(t0, b"").expect_err("too large");
     conn.give_up(t0);
-    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 413");
+    let n = conn
+      .transmit(t0, Some(DATE), &mut out)
+      .expect("transmit 413");
     assert!(out[..n].starts_with(b"HTTP/1.1 413 Content Too Large\r\n"));
   }
 
@@ -2817,7 +2842,7 @@ fn a_broken_request_can_be_answered() {
         ResponseStart::new(StatusCode::CREATED)
           .with_body(BodyLength::Exact(10))
           .with_fields(FieldList::from(hdrs))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("bare 400");
@@ -2847,7 +2872,9 @@ fn a_broken_request_can_be_answered() {
     conn.want_body(t0);
     let _ = conn.handle(t0, b"ZZ\r\n").expect_err("malformed");
     conn.give_up(t0);
-    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 400");
+    let n = conn
+      .transmit(t0, Some(DATE), &mut out)
+      .expect("transmit 400");
     assert!(out[..n].starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
   }
 
@@ -2866,7 +2893,7 @@ fn a_broken_request_can_be_answered() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(2))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond sending");
@@ -2901,7 +2928,7 @@ fn what_goes_out() {
         ResponseStart::new(StatusCode::OK)
           .with_fields(FieldList::from(fields))
           .with_body(BodyLength::Exact(5))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 1");
@@ -2922,7 +2949,7 @@ fn what_goes_out() {
         ResponseStart::new(StatusCode::OK)
           .with_fields(FieldList::from(fields))
           .with_body(BodyLength::Exact(0))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 2");
@@ -2943,7 +2970,7 @@ fn what_goes_out() {
         ResponseStart::new(StatusCode::OK)
           .with_fields(FieldList::from(fields))
           .with_body(BodyLength::Unknown)
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 3");
@@ -2963,7 +2990,7 @@ fn what_goes_out() {
         t0,
         ResponseStart::new(StatusCode::NOT_MODIFIED)
           .with_fields(FieldList::from(fields))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 4");
@@ -2983,7 +3010,7 @@ fn what_goes_out() {
         t0,
         ResponseStart::new(StatusCode::NO_CONTENT)
           .with_fields(FieldList::from(fields))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 5");
@@ -3004,7 +3031,7 @@ fn what_goes_out() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(5))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 6");
@@ -3028,7 +3055,7 @@ fn what_goes_out() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(5))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 7");
@@ -3054,7 +3081,7 @@ fn what_goes_out() {
         ResponseStart::new(StatusCode::OK)
           .with_fields(FieldList::from(fields))
           .with_body(BodyLength::Exact(5))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 8");
@@ -3073,7 +3100,7 @@ fn what_goes_out() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Unknown)
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 9");
@@ -3094,7 +3121,7 @@ fn what_goes_out() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(5))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("row 10");
@@ -3109,7 +3136,7 @@ fn what_goes_out() {
     let mut conn = default_server(t0);
     let _ = conn.handle(t0, get11).expect("req");
     conn.give_up(t0);
-    let n = conn.transmit(t0, DATE, &mut out).expect("row 11");
+    let n = conn.transmit(t0, Some(DATE), &mut out).expect("row 11");
     assert_eq!(
       &out[..n],
       b"HTTP/1.1 500 Internal Server Error\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -3125,7 +3152,7 @@ fn what_goes_out() {
       Some(Phase::RequestHead)
     );
     let n = conn
-      .transmit(t0 + Duration::from_secs(30), DATE, &mut out)
+      .transmit(t0 + Duration::from_secs(30), Some(DATE), &mut out)
       .expect("row 12");
     assert_eq!(
       &out[..n],
@@ -3139,7 +3166,7 @@ fn what_goes_out() {
     let _ = conn
       .handle(t0, b"GET / HTTP/2.0\r\nhost: h\r\n\r\n")
       .expect_err("bad version");
-    let n = conn.transmit(t0, DATE, &mut out).expect("row 13");
+    let n = conn.transmit(t0, Some(DATE), &mut out).expect("row 13");
     assert_eq!(
       &out[..n],
       b"HTTP/1.1 505 HTTP Version Not Supported\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 0\r\nConnection: close\r\n\r\n"
@@ -3192,7 +3219,7 @@ fn head_204_and_304_take_no_body() {
         ResponseStart::new(status)
           .with_body(body)
           .with_fields(FieldList::from(fields))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3233,7 +3260,7 @@ fn http_10() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Unknown)
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond 1.0 unknown");
@@ -3266,7 +3293,7 @@ fn http_10() {
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(3))
           .with_trailers(true)
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond 1.0 ka");
@@ -3306,7 +3333,7 @@ fn interim_answers() {
   conn.want_body(t0);
   let _ = conn.handle(t0, b"").expect("queue 100");
   // Engine's own 100 does not count toward max_interim (8).
-  let n = conn.transmit(t0, DATE, &mut out).expect("auto 100");
+  let n = conn.transmit(t0, Some(DATE), &mut out).expect("auto 100");
   conn.handle_sent(t0, n, 0);
 
   // 101 is refused.
@@ -3342,7 +3369,7 @@ fn interim_answers() {
       t0,
       ResponseStart::new(StatusCode::OK)
         .with_body(BodyLength::Exact(2))
-        .with_date(DATE),
+        .with_date(Some(DATE)),
       &mut out,
     )
     .expect("final head");
@@ -3372,7 +3399,7 @@ fn the_write_clock_runs_in_every_state() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3407,7 +3434,7 @@ fn the_write_clock_runs_in_every_state() {
     let _ = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3432,7 +3459,7 @@ fn the_write_clock_runs_in_every_state() {
     let _ = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3458,7 +3485,7 @@ fn the_write_clock_runs_in_every_state() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3500,7 +3527,7 @@ fn draining() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3549,7 +3576,7 @@ fn draining() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond keep");
@@ -3579,7 +3606,7 @@ fn draining() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3601,7 +3628,7 @@ fn draining() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3625,7 +3652,7 @@ fn draining() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3656,7 +3683,7 @@ fn closing_now_or_staged() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3706,7 +3733,7 @@ fn closing_now_or_staged() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3765,7 +3792,7 @@ fn closing_now_or_staged() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -3874,7 +3901,7 @@ fn a_short_buffer_changes_nothing() {
       .expect("head");
     conn.want_body(t0);
     let _ = conn.handle(t0, b"").expect("queue 100");
-    let _ = check_short_writes(&mut conn, |c, b| c.transmit(t0, DATE, b));
+    let _ = check_short_writes(&mut conn, |c, b| c.transmit(t0, Some(DATE), b));
   }
 
   // 2. inform (103 Early Hints)
@@ -3901,7 +3928,7 @@ fn a_short_buffer_changes_nothing() {
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Unknown)
           .with_trailers(true)
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         b,
       )
     });
@@ -3941,7 +3968,7 @@ fn a_short_buffer_changes_nothing() {
     let _ = check_short_writes(&mut conn, |c, b| {
       c.respond(
         t0,
-        ResponseStart::new(StatusCode::BAD_REQUEST).with_date(DATE),
+        ResponseStart::new(StatusCode::BAD_REQUEST).with_date(Some(DATE)),
         b,
       )
     });
@@ -3953,14 +3980,14 @@ fn a_short_buffer_changes_nothing() {
     let _ = conn
       .handle(t0, b"GET / HTTP/2.0\r\nhost: h\r\n\r\n")
       .expect_err("bad head");
-    let _ = check_short_writes(&mut conn, |c, b| c.transmit(t0, DATE, b));
+    let _ = check_short_writes(&mut conn, |c, b| c.transmit(t0, Some(DATE), b));
   }
   {
     let mut conn = default_server(t0);
     let _ = conn.handle(t0, b"GET / HT").expect("half head");
     let due = conn.deadline().expect("req head deadline");
     assert_eq!(conn.handle_timeout(due), Some(Phase::RequestHead));
-    let _ = check_short_writes(&mut conn, |c, b| c.transmit(due, DATE, b));
+    let _ = check_short_writes(&mut conn, |c, b| c.transmit(due, Some(DATE), b));
   }
   {
     let mut conn = default_server(t0);
@@ -3968,7 +3995,7 @@ fn a_short_buffer_changes_nothing() {
       .handle(t0, b"GET / HTTP/1.1\r\nhost: h\r\n\r\n")
       .expect("head");
     conn.give_up(t0);
-    let _ = check_short_writes(&mut conn, |c, b| c.transmit(t0, DATE, b));
+    let _ = check_short_writes(&mut conn, |c, b| c.transmit(t0, Some(DATE), b));
   }
 }
 
@@ -4058,7 +4085,9 @@ fn limits_are_exact() {
           assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Body));
           // Dropped responder emits 400 for non-payload refusal.
           conn.give_up(t0);
-          let n = conn.transmit(t0, DATE, &mut out).expect("transmit 400");
+          let n = conn
+            .transmit(t0, Some(DATE), &mut out)
+            .expect("transmit 400");
           assert!(out[..n].starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
           saw_refused = true;
           break;
@@ -4120,7 +4149,7 @@ fn limits_are_exact() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("resp 1");
@@ -4171,7 +4200,7 @@ fn upgrade_hands_over_or_changes_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::UPGRADE_REQUIRED).with_date(DATE),
+        ResponseStart::new(StatusCode::UPGRADE_REQUIRED).with_date(Some(DATE)),
         &mut out,
       )
       .expect("ordinary response after failed upgrade");
@@ -4219,7 +4248,7 @@ fn upgrade_hands_over_or_changes_nothing() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(2))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -4291,7 +4320,7 @@ fn debug_redacts_secrets() {
   fields.append("set-cookie", b"sid=secret-cookie").unwrap();
   let start = ResponseStart::new(StatusCode::OK)
     .with_fields(FieldList::from(&fields))
-    .with_date(DATE);
+    .with_date(Some(DATE));
   let start_dbg = format!("{start:?} {start:#?}");
   for secret in ["set-cookie", "secret-cookie", "1994"] {
     assert!(
@@ -4331,7 +4360,9 @@ fn small_max_head_bytes_refuses_immediately() {
     assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
     assert!(conn.owes_output());
     let mut out = [0u8; 512];
-    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 431");
+    let n = conn
+      .transmit(t0, Some(DATE), &mut out)
+      .expect("transmit 431");
     let wire = std::str::from_utf8(&out[..n]).expect("utf8");
     assert!(
       wire.starts_with("HTTP/1.1 431 "),
@@ -4351,7 +4382,9 @@ fn small_max_head_bytes_refuses_immediately() {
     assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
     assert!(conn.owes_output());
     let mut out = [0u8; 512];
-    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 414");
+    let n = conn
+      .transmit(t0, Some(DATE), &mut out)
+      .expect("transmit 414");
     let wire = std::str::from_utf8(&out[..n]).expect("utf8");
     assert!(
       wire.starts_with("HTTP/1.1 414 "),
@@ -4371,7 +4404,9 @@ fn small_max_head_bytes_refuses_immediately() {
       .expect_err("complete head above 1024 must fail");
     assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
     let mut out = [0u8; 512];
-    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 431");
+    let n = conn
+      .transmit(t0, Some(DATE), &mut out)
+      .expect("transmit 431");
     let wire = std::str::from_utf8(&out[..n]).expect("utf8");
     assert!(
       wire.starts_with("HTTP/1.1 431 "),
@@ -4400,7 +4435,7 @@ fn counted_response_body_is_full_at_last_byte() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(5))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .unwrap();
@@ -4434,12 +4469,95 @@ fn counted_response_body_is_full_at_last_byte() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Unknown)
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .unwrap();
     assert!(!conn.body_is_full());
     let _ = conn.frame_data(5, &mut out).unwrap();
     assert!(!conn.body_is_full());
+  }
+}
+
+#[test]
+fn transmit_without_date_omits_date_header() {
+  let t0 = Instant::now();
+  let timeouts = Timeouts::server();
+  let mut out = [0u8; 256];
+
+  // 1. 408 Request Timeout (HalfHeadTimeout -> write_fixed_refusal).
+  {
+    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    let _ = conn.handle(t0, b"GET / HT").expect("half head");
+    let due = t0 + timeouts.request_head().expect("request_head");
+    assert_eq!(conn.handle_timeout(due), Some(Phase::RequestHead));
+    let n = conn.transmit(due, None, &mut out).expect("transmit 408");
+    assert_eq!(
+      &out[..n],
+      b"HTTP/1.1 408 Request Timeout\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+  }
+
+  // 2. 414 URI Too Long (HeadLimit -> write_fixed_refusal).
+  {
+    let small_limits = Limits::server().with_max_head_bytes(1024);
+    let mut conn = ServerConnection::new(&small_limits, &timeouts, t0);
+    let mut long_line = b"GET /".to_vec();
+    long_line.resize(1024, b'a');
+    let fault = conn
+      .handle(t0, &long_line)
+      .expect_err("overlong request line");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    let n = conn.transmit(t0, None, &mut out).expect("transmit 414");
+    assert_eq!(
+      &out[..n],
+      b"HTTP/1.1 414 URI Too Long\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+  }
+
+  // 3. 431 Request Header Fields Too Large (HeadLimit -> write_fixed_refusal).
+  {
+    let small_limits = Limits::server().with_max_head_bytes(1024);
+    let mut conn = ServerConnection::new(&small_limits, &timeouts, t0);
+    let mut many = b"GET / HTTP/1.1\r\nhost: h\r\nx-big: ".to_vec();
+    many.resize(1024, b'a');
+    let fault = conn.handle(t0, &many).expect_err("oversized headers");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    let n = conn.transmit(t0, None, &mut out).expect("transmit 431");
+    assert_eq!(
+      &out[..n],
+      b"HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+  }
+
+  // 4. 505 HTTP Version Not Supported (CoreError).
+  {
+    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    let fault = conn
+      .handle(t0, b"GET / HTTP/2.0\r\nhost: h\r\n\r\n")
+      .expect_err("bad version");
+    assert_eq!(fault.kind(), ErrorKind::Protocol);
+    let n = conn.transmit(t0, None, &mut out).expect("transmit 505");
+    assert_eq!(
+      &out[..n],
+      b"HTTP/1.1 505 HTTP Version Not Supported\r\ncontent-length: 0\r\nConnection: close\r\n\r\n"
+    );
+  }
+
+  // 5. 500 Internal Server Error on abandoned response (CoreResponse).
+  {
+    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    let step = conn
+      .handle(t0, b"GET / HTTP/1.1\r\nhost: h\r\n\r\n")
+      .expect("request");
+    assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
+    conn.give_up(t0);
+    let n = conn.transmit(t0, None, &mut out).expect("transmit 500");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(wire.starts_with("HTTP/1.1 500 "), "got {wire}");
+    assert!(
+      !wire.to_ascii_lowercase().contains("\r\ndate:"),
+      "500 without date must omit date header: {wire}"
+    );
   }
 }

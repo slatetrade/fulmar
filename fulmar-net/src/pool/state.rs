@@ -349,6 +349,7 @@ pub(super) struct State<P: Protocol> {
 
 /// One origin's pool slot in [`Inner::origins`].
 pub(super) struct Slot<P: Protocol> {
+  pub(super) id: u64,
   pub(super) state: Mutex<State<P>>,
   pub(super) inner: Weak<Inner<P>>,
   pub(super) origin: Origin,
@@ -362,6 +363,7 @@ pub(super) struct Slot<P: Protocol> {
 impl<P: Protocol> Slot<P> {
   /// Allocates a fresh slot for `origin`.
   pub(super) fn new(
+    id: u64,
     limits: PoolLimits,
     idle_time: Option<Duration>,
     only_exclusive: bool,
@@ -371,6 +373,7 @@ impl<P: Protocol> Slot<P> {
     Arc::new_cyclic(|weak| {
       let self_any: Weak<dyn Any + Send + Sync> = weak.clone();
       Self {
+        id,
         state: Mutex::new(State {
           pool: Pool::new(limits, idle_time, only_exclusive),
           entries: Slab::new(),
@@ -399,6 +402,11 @@ impl<P: Protocol> Slot<P> {
   }
 }
 
+struct Origins<P: Protocol> {
+  map: HashMap<Origin, Arc<Slot<P>>, MapState>,
+  next_slot_id: u64,
+}
+
 /// Shared pool interior behind `Arc`. Dropping the last handle drops all idle connections and wakes
 /// the janitor so it exits.
 pub(super) struct Inner<P: Protocol> {
@@ -407,7 +415,7 @@ pub(super) struct Inner<P: Protocol> {
   pub(super) pool_wait: Option<Duration>,
   pub(super) idle_time: Option<Duration>,
   pub(super) now: fn() -> Instant,
-  pub(super) origins: RwLock<HashMap<Origin, Arc<Slot<P>>, MapState>>,
+  origins: RwLock<Origins<P>>,
   pub(super) permits: Arc<Permits>,
   pub(super) idle: AtomicUsize,
   shared_epoch: AtomicUsize,
@@ -445,7 +453,10 @@ impl<P: Protocol> Inner<P> {
       pool_wait,
       idle_time,
       now,
-      origins: RwLock::new(HashMap::default()),
+      origins: RwLock::new(Origins {
+        map: HashMap::default(),
+        next_slot_id: 0,
+      }),
       permits: Permits::new(limits.max_connections()),
       idle: AtomicUsize::new(0),
       shared_epoch: AtomicUsize::new(0),
@@ -479,27 +490,30 @@ impl<P: Protocol> Inner<P> {
   /// Releases the map lock before returning so no slot lock is taken while holding the map.
   pub(super) fn lookup_slot(self: &Arc<Self>, to: &Origin) -> Arc<Slot<P>> {
     {
-      let map = sync::read(&self.origins);
+      let origins = sync::read(&self.origins);
       #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
       self.map_reads.fetch_add(1, Ordering::Relaxed);
-      if let Some(slot) = map.get(to) {
+      if let Some(slot) = origins.map.get(to) {
         return Arc::clone(slot);
       }
     }
-    let mut map = sync::write(&self.origins);
+    let mut origins = sync::write(&self.origins);
     #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
     self.map_writes.fetch_add(1, Ordering::Relaxed);
-    if let Some(slot) = map.get(to) {
+    if let Some(slot) = origins.map.get(to) {
       return Arc::clone(slot);
     }
+    let id = origins.next_slot_id;
+    origins.next_slot_id = origins.next_slot_id.wrapping_add(1);
     let slot = Slot::new(
+      id,
       self.limits,
       self.idle_time,
       self.protocol.only_exclusive(to),
       to.clone(),
       Arc::downgrade(self),
     );
-    map.insert(to.clone(), Arc::clone(&slot));
+    origins.map.insert(to.clone(), Arc::clone(&slot));
     slot
   }
 
@@ -508,13 +522,14 @@ impl<P: Protocol> Inner<P> {
   /// Acquires the map write lock first and then the slot lock, keeping the global lock order.
   pub(super) fn try_retire(&self, slot: &Arc<Slot<P>>) {
     let removed = {
-      let mut map = sync::write(&self.origins);
+      let mut origins = sync::write(&self.origins);
       #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
       self.map_writes.fetch_add(1, Ordering::Relaxed);
       let mut guard = slot.lock_state();
       if !guard.retired
         && guard.pool.is_empty()
-        && map
+        && origins
+          .map
           .get(&slot.origin)
           .is_some_and(|current| Arc::ptr_eq(current, slot))
       {
@@ -525,7 +540,7 @@ impl<P: Protocol> Inner<P> {
         if should_mark {
           guard.retired = true;
         }
-        map.remove(&slot.origin)
+        origins.map.remove(&slot.origin)
       } else {
         None
       }
@@ -541,8 +556,8 @@ impl<P: Protocol> Inner<P> {
     let mut shared = 0usize;
     let mut draining = 0usize;
     let mut waiting = 0usize;
-    let map = sync::read(&self.origins);
-    for slot in map.values() {
+    let origins = sync::read(&self.origins);
+    for slot in origins.map.values() {
       let stats = sync::lock(&slot.state).pool.stats();
       dialing = dialing.saturating_add(stats.dialing());
       busy = busy.saturating_add(stats.busy());
@@ -560,12 +575,17 @@ impl<P: Protocol> Inner<P> {
       .with_waiting(waiting)
   }
 
-  /// Snapshots all slots currently in the origin map without holding the map lock afterwards.
+  /// Snapshots all slots currently in the origin map in creation order without holding the map
+  /// lock afterwards.
   pub(super) fn snapshot_slots(&self) -> Vec<Arc<Slot<P>>> {
-    let map = sync::read(&self.origins);
-    #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
-    self.map_reads.fetch_add(1, Ordering::Relaxed);
-    map.values().cloned().collect()
+    let mut slots: Vec<Arc<Slot<P>>> = {
+      let origins = sync::read(&self.origins);
+      #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
+      self.map_reads.fetch_add(1, Ordering::Relaxed);
+      origins.map.values().cloned().collect()
+    };
+    slots.sort_unstable_by_key(|slot| slot.id);
+    slots
   }
 
   /// Finds the slot holding the longest-idle connection across all origins, one lock at a time.
@@ -673,13 +693,14 @@ impl<P: Protocol> Inner<P> {
   /// Number of origins currently present in the map.
   #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
   pub(super) fn origins_len(&self) -> usize {
-    sync::read(&self.origins).len()
+    sync::read(&self.origins).map.len()
   }
 
   /// Operational lock count for a specific origin's slot, if present.
   #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
   pub(super) fn slot_lock_count(&self, origin: &Origin) -> Option<usize> {
     sync::read(&self.origins)
+      .map
       .get(origin)
       .map(|slot| slot.lock_count())
   }

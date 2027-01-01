@@ -2287,3 +2287,24 @@ async fn a_warm_checkout_costs_two_locks() {
   flush_timers().await;
   assert_eq!(counts.opened(), counts.closed());
 }
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_slots_returns_origins_in_creation_order() {
+  let counts = MockCounts::new();
+  let proto = MockProto::exclusive(counts);
+  let pool = ClientPool::<TokioRuntime, _>::new(proto, PoolLimits::default(), &Timeouts::client());
+  let expected: Vec<Origin> = (0..32)
+    .map(|i| origin(&format!("slot-order-{i:02}.example")))
+    .collect();
+  for target in &expected {
+    let _ = pool.core.inner.lookup_slot(target);
+  }
+  let got: Vec<Origin> = pool
+    .core
+    .inner
+    .snapshot_slots()
+    .into_iter()
+    .map(|slot| slot.origin.clone())
+    .collect();
+  assert_eq!(got, expected);
+}
