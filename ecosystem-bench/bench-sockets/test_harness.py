@@ -28,16 +28,45 @@ import traffic
 class Harness(unittest.TestCase):
     def test_matrix_and_worker_series(self):
         entries = cases.cases()
-        self.assertEqual(len(entries), 65)
-        self.assertEqual(len(cases.plan("suite8")["include"]), 126)
+        self.assertEqual(len(entries), 69)
+        self.assertEqual(len(cases.plan("suite8")["include"]), 150)
         self.assertLess(len(cases.plan("suite8")["include"]), 256)
         self.assertEqual(len(cases.select(entries, "8a-h2-tls-c32-m100")), 1)
+        self.assertEqual({entry["id"] for entry in cases.select(entries, "8b")},
+                         {"8b-h1-plain", "8b-h2-plain"})
+        steady = cases.select(entries, "8b-steady")
+        self.assertEqual({entry["id"] for entry in steady},
+                         {"8b-steady-h1-plain", "8b-steady-h1-tls",
+                          "8b-steady-h2-plain", "8b-steady-h2-tls"})
+        self.assertEqual(len(cases.plan("8b-steady")["include"]), 24)
+        for entry in steady:
+            self.assertEqual(entry["idle_connections"], 4000)
+            self.assertEqual(entry["arrival_rate"], 200)
+            self.assertEqual(entry["settle_seconds"], 2)
         for protocol in ("h1", "h2"):
             for tls in (False, True):
                 series = [entry for entry in entries if entry["row"] == "8f"
                           and entry["protocol"] == protocol and entry["tls"] == tls]
                 self.assertEqual({entry["workers"] for entry in series}, set(range(1, 9)))
                 self.assertEqual(len({cases.group(entry) for entry in series}), 1)
+
+    def test_steady_idle_contenders_and_nginx_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("server-fulmar", "server-hyper", "server-actix", "server-ntex",
+                         "server-monoio", "nginx", "nghttpd"):
+                (root / name).touch()
+            by_id = {entry["id"]: entry for entry in cases.cases()}
+            _, h1_active, _ = full.contenders_for(by_id["8b-steady-h1-tls"], root)
+            self.assertEqual({item[0] for item in h1_active},
+                             {"fulmar", "hyper", "actix", "ntex", "nginx", "monoio"})
+            _, h2_active, _ = full.contenders_for(by_id["8b-steady-h2-plain"], root)
+            self.assertEqual({item[0] for item in h2_active},
+                             {"fulmar", "hyper", "actix", "ntex", "nginx", "nghttpd"})
+            fixture = {key: root / key for key in ("root", "www", "cert", "key", "ca", "openssl_conf")}
+            fixture["root"] = root
+            cfg = native.nginx_config(fixture, 8080, "h2", False, root / "nginx.conf")
+            self.assertIn("worker_connections 8192;", cfg.read_text())
 
     def test_each_client_family_rotates(self):
         entries = [(name, "async", None) for name in ("fulmar", "hyper", "reqwest", "curl")]

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import resource
 import socket
 import subprocess
 import sys
@@ -46,9 +47,14 @@ def topology():
     return {"allowed": sorted(allowed), "physical_cores": groups, "server": server, "load": load}
 
 
-def affinity(cpus):
+def affinity(cpus, min_nofile=None):
     def apply():
         os.sched_setaffinity(0, cpus)
+        if min_nofile is not None:
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            target = min_nofile if hard == resource.RLIM_INFINITY else min(min_nofile, hard)
+            if soft != resource.RLIM_INFINITY and soft < target:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
     return apply
 
 
