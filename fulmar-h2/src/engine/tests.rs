@@ -3256,3 +3256,91 @@ fn expect_continue_final_response_with_batched_refused_stream_grants_zero_retrie
   engine.release(t1, k_b);
   engine.release(t1, k_retry);
 }
+
+// RFC 9110 §15.1: a client MUST understand the class of any unrecognized status
+// code (1xx interim, 2xx..=5xx final) and treat it as equivalent to the x00
+// status code of that class.
+#[test]
+fn client_handles_unrecognized_status_codes_by_class() {
+  let t0 = Instant::now();
+  let mut engine = Engine::<Client, Bytes>::new(&Options::client(), t0).expect("engine");
+  let mut peer = Peer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut peer, t0, &mut exposed);
+
+  let cases: [(&str, Option<&str>, &str, u16, &[(&str, &str)], &[u8]); 5] = [
+    ("https://a.example/199", Some("199"), "200", 200, &[], b"ok"),
+    ("https://a.example/299", None, "299", 299, &[], b"299"),
+    (
+      "https://a.example/399",
+      None,
+      "399",
+      399,
+      &[("location", "/next")],
+      b"399",
+    ),
+    ("https://a.example/471", None, "471", 471, &[], b"471"),
+    ("https://a.example/599", None, "599", 599, &[], b"599"),
+  ];
+
+  for (uri, interim, status_str, expected_status, extra, body) in cases {
+    let key = engine
+      .request(
+        t0,
+        get_head(uri),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .expect("request");
+    flush_to_peer(&mut engine, &mut peer, t0, &mut exposed);
+    let sid = engine.streams.id(key).expect("sid");
+
+    if let Some(code) = interim {
+      peer.send_interim(sid, code, &[("x-note", "hi")]);
+    }
+    peer.send_response(sid, status_str, extra, body, None);
+    let wire = peer.take_tx();
+
+    let mut interims = Vec::new();
+    let mut final_status = None;
+    let mut got_location = None;
+    let mut recv_body = Vec::new();
+    let mut failed = false;
+
+    engine
+      .receive(t0, &wire, |item| match item {
+        Inbound::Interim(mut resp) => {
+          let h = resp.head().expect("interim head");
+          interims.push(h.status().code());
+        }
+        Inbound::Response(mut resp) => {
+          let h = resp.head().expect("resp head");
+          final_status = Some(h.status().code());
+          if let Some(loc) = h.fields().get("location") {
+            got_location = Some(loc.to_vec());
+          }
+        }
+        Inbound::Data(d) => {
+          recv_body.extend_from_slice(d.payload());
+        }
+        Inbound::Failed(_) => failed = true,
+        _ => {}
+      })
+      .expect("receive");
+
+    assert!(!failed, "status {status_str} must not fail stream");
+    if interim.is_some() {
+      assert_eq!(interims, vec![199]);
+    } else {
+      assert!(interims.is_empty());
+    }
+    assert_eq!(final_status, Some(expected_status));
+    if !extra.is_empty() {
+      assert_eq!(got_location.as_deref(), Some(b"/next".as_slice()));
+    }
+    assert_eq!(recv_body, body);
+    assert_eq!(engine.stage(), Stage::Open);
+    engine.release(t0, key);
+  }
+}
