@@ -170,6 +170,7 @@ impl<N: Net> ServerConnection<N> {
       match info.version() {
         #[cfg(feature = "h2")]
         Some(Version::H2) => {
+          options.apply_h2_tcp_options(&stream);
           let conn = fulmar_h2::ServerConnection::new(stream, options.h2()).map_err(|err| {
             Error::new(ErrorKind::Internal, RetryClass::Unprocessed).with_source(err)
           })?;
@@ -204,6 +205,7 @@ impl<N: Net> ServerConnection<N> {
         && sniff_preface::<N>(&mut stream, accepted_at, options.timeouts().request_head()).await?
           == Version::H2
       {
+        options.apply_h2_tcp_options(&stream);
         let conn = fulmar_h2::ServerConnection::new(stream, options.h2()).map_err(|err| {
           Error::new(ErrorKind::Internal, RetryClass::Unprocessed).with_source(err)
         })?;

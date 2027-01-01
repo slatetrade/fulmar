@@ -55,6 +55,12 @@
 - **One attempt over HTTP/3 at a time for each origin.** An origin where HTTP/3 has failed is left alone from then on, and
   so is one whose server says `H3_VERSION_FALLBACK`. A closed UDP port is asked again by each dial.
 
+## `fulmar-http` — `TCP_NOTSENT_LOWAT` on HTTP/2 connections alone
+
+### Changed
+
+- **Late `TCP_NOTSENT_LOWAT` application:** when the `h2` feature is enabled and no explicit `tcp_override` is configured, the default `TCP_NOTSENT_LOWAT` from `fulmar_h2::tcp_options()` is now applied on Linux and Android only once a connection becomes HTTP/2 (ALPN `h2`, sniffed preface, or client adoption). HTTP/1.1 connections no longer carry `TCP_NOTSENT_LOWAT`, avoiding partial `writev` splits on large HTTP/1.1 responses.
+
 ## `fulmar-h3` — the driver on smol
 
 ### Added

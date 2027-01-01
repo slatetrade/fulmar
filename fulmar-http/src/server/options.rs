@@ -1,7 +1,7 @@
 //! Server configuration types: [`ServerOptions`] and [`ServeOptions`].
 
 use agnostic_net::Net;
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(any(feature = "h2", all(test, feature = "tokio")))]
 use fulmar_net::NetStream;
 #[cfg(all(
   test,
@@ -95,6 +95,8 @@ pub struct ServerOptions<N: Net> {
   h2: fulmar_h2::Options,
   #[cfg(feature = "h2")]
   h2_prior_knowledge: bool,
+  #[cfg(feature = "h2")]
+  apply_h2_lowat: bool,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   alt_svc: Option<Arc<String>>,
   #[cfg(all(
@@ -112,7 +114,9 @@ impl<N: Net> ServerOptions<N> {
   /// limit. The HTTP `request_head` timeout begins once the TLS handshake completes.
   ///
   /// When the `h2` feature is enabled and `accept` did not configure TCP options explicitly,
-  /// `fulmar_h2::tcp_options` is installed as the default TCP configuration.
+  /// the HTTP/2 `TCP_NOTSENT_LOWAT` default from `fulmar_h2::tcp_options` is applied on Linux
+  /// and Android once a connection negotiates HTTP/2, leaving HTTP/1.1 connections with the
+  /// acceptor's default TCP options.
   ///
   /// # Errors
   ///
@@ -120,11 +124,7 @@ impl<N: Net> ServerOptions<N> {
   /// handshake timeout.
   pub fn new(accept: AcceptorOptions) -> Result<Self, OptionsError> {
     #[cfg(feature = "h2")]
-    let accept = if accept.tcp_override().is_none() {
-      accept.with_tcp(fulmar_h2::tcp_options())
-    } else {
-      accept
-    };
+    let apply_h2_lowat = accept.tcp_override().is_none();
     #[cfg(all(
       test,
       feature = "tokio",
@@ -139,6 +139,8 @@ impl<N: Net> ServerOptions<N> {
       h2: fulmar_h2::Options::server(),
       #[cfg(feature = "h2")]
       h2_prior_knowledge: true,
+      #[cfg(feature = "h2")]
+      apply_h2_lowat,
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       alt_svc: None,
       #[cfg(all(
@@ -269,6 +271,17 @@ impl<N: Net> ServerOptions<N> {
     &self.h1
   }
 
+  /// Applies the default HTTP/2 `TCP_NOTSENT_LOWAT` option when the caller did not override TCP
+  /// options on `AcceptorOptions`.
+  #[cfg(feature = "h2")]
+  pub(crate) fn apply_h2_tcp_options(&self, stream: &NetStream<N::TcpStream>) {
+    if self.apply_h2_lowat
+      && let Some(bytes) = fulmar_h2::tcp_options().notsent_lowat()
+    {
+      stream.__set_tcp_notsent_lowat(bytes);
+    }
+  }
+
   /// Accepts a pre-boxed stream in tests, applying the configured TLS server and handshake timeout
   /// identically to [`Acceptor::accept`].
   #[cfg(all(test, feature = "tokio"))]
@@ -327,6 +340,8 @@ impl<N: Net> Clone for ServerOptions<N> {
       h2: self.h2.clone(),
       #[cfg(feature = "h2")]
       h2_prior_knowledge: self.h2_prior_knowledge,
+      #[cfg(feature = "h2")]
+      apply_h2_lowat: self.apply_h2_lowat,
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       alt_svc: self.alt_svc.clone(),
       #[cfg(all(
