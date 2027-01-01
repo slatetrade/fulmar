@@ -245,8 +245,14 @@ impl Headers for ResponseHeaders<'_> {
     let has_date = fields
       .iter()
       .any(|field| field.name().eq_ignore_ascii_case("date"));
-    if !has_date && let Some(date) = self.date {
-      f(HeaderField::new("date", date.as_slice()));
+    if !has_date {
+      f(HeaderField::new(
+        "date",
+        self
+          .date
+          .as_ref()
+          .map_or(b"Thu, 01 Jan 1970 00:00:00 GMT".as_slice(), |d| d.as_slice()),
+      ));
     }
 
     if self.rule == BodyRule::Send

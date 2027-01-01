@@ -961,7 +961,7 @@ impl<'a> Preconditions<'a> {
     // and If-Unmodified-Since is present". A `TagSlot::Absent` is exactly *not
     // present*: a refused field WAS present, and at this recipient a refused
     // `If-Match` has already returned above.
-    if matches!(recipient, Recipient::OriginServer)
+    if matches!(recipient, Recipient::OriginServer | Recipient::Cache)
       && matches!(self.if_match, TagSlot::Absent)
       && let DateField::Usable(until) = self.if_unmodified_since
       // §13.1.4's third MUST-ignore rule: no modification date, no comparison,
@@ -1008,7 +1008,7 @@ impl<'a> Preconditions<'a> {
     // Step 4. "When the method is GET or HEAD, If-None-Match is not present,
     // and If-Modified-Since is present". The first two conjuncts are also
     // §13.1.3's own two MUST-ignore rules that this call is the first to hold.
-    if matches!(method, Method::Get | Method::Head)
+    if matches!(method, Method::Get)
       && matches!(self.if_none_match, TagSlot::Absent)
       && let DateField::Usable(since) = self.if_modified_since
       && let Some(modified) = selected.last_modified()
@@ -1588,7 +1588,7 @@ fn if_none_match_condition(list: &TagList<'_>, selected: &Selected<'_>) -> bool 
     return !selected.exists();
   }
   let Some(etag) = selected.etag() else {
-    return true;
+    return false;
   };
   !(0..list.len()).any(|index| list.get(index).is_some_and(|tag| tag.weak_eq(&etag)))
 }

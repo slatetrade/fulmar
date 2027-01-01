@@ -1654,7 +1654,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> RecvCtx<'_, B, A> {
             self.fail_in_recv(key, ErrorKind::Refused(Limit::Head), Reason::Cancel, on);
             return;
           }
-          if hc.meta().status_code() == Some(100) {
+          if matches!(hc.meta().status_code(), Some(100 | 199)) {
             let released_hold = if let Some(slot) = self.streams.get_mut(key)
               && slot.flag(FLAG_HELD_FOR_CONTINUE)
             {

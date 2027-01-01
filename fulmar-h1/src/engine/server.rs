@@ -1994,7 +1994,11 @@ impl ServerConnection {
       return self.encode_response_fallback(start, plan, framing, keep_content_length, out);
     }
 
-    let date_to_emit = if caller_has_date { None } else { start.date };
+    let date_to_emit = if caller_has_date {
+      None
+    } else {
+      Some(start.date.unwrap_or(b"Thu, 01 Jan 1970 00:00:00 GMT"))
+    };
     let close = self.should_close_after_response(plan, caller_says_close);
     let connection =
       self.response_connection_header(close, caller_says_close, caller_says_keep_alive);
@@ -2074,7 +2078,11 @@ impl ServerConnection {
         }
       }
     });
-    let date_to_emit = if caller_has_date { None } else { start.date };
+    let date_to_emit = if caller_has_date {
+      None
+    } else {
+      Some(start.date.unwrap_or(b"Thu, 01 Jan 1970 00:00:00 GMT"))
+    };
     let close = self.should_close_after_response(plan, caller_says_close);
     let connection =
       self.response_connection_header(close, caller_says_close, caller_says_keep_alive);

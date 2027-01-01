@@ -2020,6 +2020,9 @@ impl<Ro: Role> Conn<Ro> {
       }
 
       for (resp_head, is_interim) in decoded_resps {
+        if resp_head.status().code() == 199 {
+          continue;
+        }
         if !is_interim {
           // client keeps request head until final answer arrives.
           s.head = None;

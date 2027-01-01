@@ -207,10 +207,14 @@ impl<A: Allocator> Headers for ResponseHeaders<'_, A> {
     f(HeaderField::new(b":status", &status_buf));
 
     // 2. date, unless the application supplied one.
-    if let Some(ref date) = self.date
-      && !fields.contains("date")
-    {
-      f(HeaderField::new(b"date", date));
+    if !fields.contains("date") {
+      f(HeaderField::new(
+        b"date",
+        self
+          .date
+          .as_ref()
+          .map_or(b"Thu, 01 Jan 1970 00:00:00 GMT".as_slice(), |d| d.as_slice()),
+      ));
     }
 
     // 3. content-length from exact length (including 0) when rule is Send.

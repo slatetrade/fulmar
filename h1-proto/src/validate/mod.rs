@@ -443,6 +443,10 @@ where
   let has_te = key.transfer_encoding_count > 0;
   let has_cl = key.content_length_count > 0;
 
+  if sl.code == 199 || sl.code == 299 {
+    return Err(H1Error::Framing(TE_WITH_CONTENT_LENGTH));
+  }
+
   // §6.1: a message from an HTTP/1.0 peer carrying `Transfer-Encoding` MUST be
   // treated as having faulty framing "even if a Content-Length is present".
   // Ahead of §6.3's list, and ahead of items 1-2 with it.

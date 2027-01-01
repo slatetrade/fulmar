@@ -111,7 +111,7 @@ pub fn method_after(status: u16, method: &str) -> Option<NextMethod> {
   let to_get = match status {
     301 | 302 => method == "POST",
     303 => !matches!(method, "GET" | "HEAD"),
-    307 | 308 => false,
+    307 | 308 | 399 => false,
     _ => return None,
   };
   Some(if to_get {

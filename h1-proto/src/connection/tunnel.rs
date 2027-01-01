@@ -1792,7 +1792,7 @@ impl Connection<Server, Tunnel> {
     }
     let prepared = prepare(headers)?;
     let declared = &prepared.declared;
-    if declared.transfer_encoding > 0 || declared.content_length_lines > 0 {
+    if declared.content_length_lines > 0 {
       return Err(Error::InvalidState(SWITCH_HAS_NO_FRAMING));
     }
 
