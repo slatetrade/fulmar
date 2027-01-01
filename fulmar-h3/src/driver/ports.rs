@@ -235,6 +235,7 @@ pub(crate) struct ClientPort<S: Sharing> {
 pub(crate) struct ServerPort<S: Sharing> {
   pub(crate) ours: bool,
   pub(crate) omit: bool,
+  pub(crate) send_ended: bool,
   pub(crate) begun: bool,
   pub(crate) connect: bool,
   pub(crate) max_body: Option<u64>,
@@ -249,6 +250,7 @@ impl<S: Sharing> ServerPort<S> {
     Self {
       ours: true,
       omit: false,
+      send_ended: false,
       begun: false,
       connect,
       max_body,

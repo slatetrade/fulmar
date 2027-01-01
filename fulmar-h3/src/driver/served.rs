@@ -4,13 +4,13 @@
 use crate::{
   driver::{
     body::{
-      BodyReader, Received, SMALL_BODY_LIMIT, known_body, make_pull_waker, parse_content_length,
-      yield_now,
+      BodyReader, HowRead, Received, SMALL_BODY_LIMIT, known_body, make_pull_waker,
+      parse_content_length, yield_now,
     },
     datagrams::TunnelDatagrams,
     owner::Hub,
     ports::{Port, Ports, ServerPort, Table},
-    server::{ServerConn, ServerExchange, ServerResponder},
+    server::{Inlined, ServerConn, ServerExchange, ServerResponder},
     tunnel::OutboundCell,
   },
   engine::{
@@ -406,6 +406,7 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
     content_length,
     state.body_limit,
   );
+  let mut inlined = None;
   let (body, responder) = if is_connect {
     let cell = InboundCell::<S>::new(state.body_buffer, hub.clock);
     let datagrams = (state.datagram_buffer != 0 && is_datagram_protocol(req_head.protocol()))
@@ -441,6 +442,10 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
               (first.len() as u64) <= lim && content_length.is_none_or(|cl| cl <= lim)
             }) =>
         {
+          inlined = Some(Inlined {
+            length: first.len() as u64,
+            is_declared: content_length.is_some(),
+          });
           known_body(Bytes::from(first), engine.take_trailers(key))
         }
         other => {
@@ -470,6 +475,8 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
     responder,
     request: Request::from_parts(req_head, body, RequestOptions::default()),
     info: Arc::clone(&conn.info),
+    inlined,
+    too_long: None,
   };
   ports.insert(key, port);
   hand(conn, exchange);
@@ -873,22 +880,22 @@ pub(crate) fn whole<S: Sharing, E: ServerEngine>(
   wake: &mut Vec<Waker>,
 ) {
   let mut stop_rx = false;
-  if let Some(port) = ports.get_mut(key)
-    && !port.role.begun
-    && port.cell.is_some()
-  {
-    port.arrived.clear();
-    port.end = None;
-    if let Some(cell) = port.cell.take()
-      && !port.cell_ended
-    {
-      if let Some(w) = cell.end(Err(closed_err())) {
-        wake.push(w);
+  if let Some(port) = ports.get_mut(key) {
+    port.role.send_ended = true;
+    if !port.role.begun && port.cell.is_some() {
+      port.arrived.clear();
+      port.end = None;
+      if let Some(cell) = port.cell.take()
+        && !port.cell_ended
+      {
+        if let Some(w) = cell.end(Err(closed_err())) {
+          wake.push(w);
+        }
+        port.cell_ended = true;
       }
-      port.cell_ended = true;
+      port.reads = false;
+      stop_rx = true;
     }
-    port.reads = false;
-    stop_rx = true;
   }
   if stop_rx {
     engine.stop_reading(key);
@@ -1031,15 +1038,33 @@ pub(crate) fn released_closed<S: Sharing, E: ServerEngine>(
   }
 }
 
-/// Handles `Command::WriterReleased(key)`.
-pub(crate) fn writer_released<S: Sharing, E: BodyReader>(
+/// Handles `Command::WriterReleased(key, how)`.
+pub(crate) fn writer_released<S: Sharing, E: ServerEngine>(
   key: StreamKey,
+  how: HowRead,
   ports: &mut Ports<S, ServerPort<S>>,
   engine: &mut E,
+  wake: &mut Vec<Waker>,
 ) {
-  if let Some(port) = ports.get_mut(key) {
-    port.role.ours = false;
-    port.role.watch = None;
+  let Some(port) = ports.get_mut(key) else {
+    return;
+  };
+  port.role.ours = false;
+  if let Some(reply) = port.role.watch.take()
+    && let Some(w) = reply.put(())
+  {
+    wake.push(w);
+  }
+  let (send_ended, failed) = (port.role.send_ended, port.role.failed);
+  if send_ended {
+    ports.drop_receiver(key);
+  } else if how == HowRead::Cut && !failed {
+    ports.drop_receiver(key);
+    engine.reset(key, Code::INTERNAL_ERROR);
+    fail(key, closed_err(), ports, wake);
+    whole(key, ports, engine, wake);
+  } else {
+    let _ = feed(key, ports, engine, wake);
   }
   settle(key, ports, engine);
 }

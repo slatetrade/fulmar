@@ -40,7 +40,7 @@ use core::{
 use fulmar_net::{Change, LazyTimer};
 use fulmar_proto::{
   BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase, RequestHead, RetryClass,
-  SendError, Version, Wait, date,
+  SendError, StatusCode, Version, Wait, date,
   mux::{Flag, InboundCell, Inbox, Lock, PushError, Reply, Sharing},
 };
 use std::{
@@ -116,8 +116,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Respond(Box<RespondCmd>),
   /// Accept a server `CONNECT` stream as a tunnel with a `2xx` response head and outbound cell.
   Upgrade(Box<UpgradeCmd<S>>),
-  /// A server `BodyWriter` or `BodySource` pump finished or dropped.
-  WriterReleased(StreamKey),
+  /// A server `BodyWriter` or `BodySource` pump finished (`Whole`) or dropped early (`Cut`).
+  WriterReleased(StreamKey, HowRead),
   /// A seen `Responder` dropped without answering, or a 2xx answer was attempted for `CONNECT`.
   Unanswered(StreamKey),
   /// Reset a stream with `Code` (tunnel `reset`/drop, server explicit `reset`, or dropped unseen `Responder`).
@@ -126,6 +126,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Inform(Box<InformCmd>),
   /// First read of a server request body; judge `max_body` and emit `100 Continue` if expected.
   Begin(StreamKey),
+  /// A body that was handed over whole is longer than its limit, and the reader has been told.
+  TooLong(StreamKey),
   /// Override one per-wait timeout on a server exchange.
   SetLimit(Box<SetLimitCmd>),
   /// Override the maximum request body size on a server exchange.
@@ -3316,13 +3318,15 @@ where
           flush_outbound_datagrams(key, &dg, &mut self.engine, now);
         }
       }
-      Command::WriterReleased(key) => {
+      Command::WriterReleased(key, how) => {
         if let Some(ports) = self.ports.as_mut() {
           let mut ops = EngineServerOps {
             engine: &mut self.engine,
             now,
           };
-          served::writer_released(key, ports, &mut ops);
+          with_wake(lease, |wake| {
+            served::writer_released(key, how, ports, &mut ops, wake)
+          });
         }
       }
       Command::Unanswered(key) => {
@@ -3372,6 +3376,14 @@ where
             #[cfg(test)]
             panic_on_begin,
           );
+        }
+      }
+      Command::TooLong(key) => {
+        if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+          port
+            .role
+            .broken
+            .get_or_insert(StatusCode::CONTENT_TOO_LARGE);
         }
       }
       Command::Room(key) => {
@@ -3454,7 +3466,7 @@ where
       }
       Command::Watch(key, reply) => {
         let fire = match self.ports.as_mut().and_then(|p| p.get_mut(key)) {
-          Some(port) if !port.role.failed => {
+          Some(port) if !port.role.failed && port.role.ours => {
             port.role.watch = Some(reply);
             None
           }

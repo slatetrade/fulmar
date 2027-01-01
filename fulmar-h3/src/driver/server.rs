@@ -4,7 +4,7 @@
 use crate::{
   ServerOptions,
   driver::{
-    body::pump_source_to_sender,
+    body::{HowRead, pump_source_to_sender},
     datagrams::TunnelDatagrams,
     owner::{Command, Hub, Owner, PollMode},
     served::{Next, RespondBody, RespondCmd, ServerHubExtra, ServerState, Shards, UpgradeCmd},
@@ -30,9 +30,9 @@ use fulmar_net::LazyTimer;
 #[cfg(feature = "websocket")]
 use fulmar_proto::RequestHead;
 use fulmar_proto::{
-  Body, BodyLength, BodyParts, BodySender, Bytes, ConnectInfo, Error, ErrorKind, Fields,
-  OptionsError, Request, Response, ResponseHead, RetryClass, StatusCode, Wait,
-  mux::{InboundCell, Inbox, PushError, Reply, Sharing, Threads},
+  Body, BodyLength, BodyParts, BodySender, BodySource, Bytes, ConnectInfo, Error, ErrorKind,
+  Fields, Limit, OptionsError, Request, Response, ResponseHead, RetryClass, StatusCode, Wait,
+  mux::{Flag, InboundCell, Inbox, PushError, Reply, Sharing, Threads},
 };
 use std::{error::Error as StdError, io, net::SocketAddr, sync::Arc};
 
@@ -153,15 +153,29 @@ impl<T: 'static, S: Sharing> Drop for Queue<T, S> {
   }
 }
 
-/// Shared RAII guard sending `WriterReleased(key)` when a [`BodyWriter`] or pump finishes/drops.
+/// Shared RAII guard sending `WriterReleased(key, how)` when a [`BodyWriter`] or pump finishes or
+/// drops.
 struct WriterGuard<S: Sharing> {
   hub: S::Ref<Hub<Server, S>>,
   key: StreamKey,
+  clean: bool,
+  released: bool,
+}
+
+impl<S: Sharing> WriterGuard<S> {
+  fn release(&mut self, clean: bool) {
+    if !self.released {
+      self.released = true;
+      self.clean = clean;
+      let how = if clean { HowRead::Whole } else { HowRead::Cut };
+      let _ = tell(&self.hub, Command::WriterReleased(self.key, how));
+    }
+  }
 }
 
 impl<S: Sharing> Drop for WriterGuard<S> {
   fn drop(&mut self) {
-    let _ = tell(&self.hub, Command::WriterReleased(self.key));
+    self.release(self.clean);
   }
 }
 
@@ -361,12 +375,94 @@ impl<S: Sharing> Drop for ServerConn<S> {
   }
 }
 
+/// A body that was handed over whole with its request, and then got a limit below its length.
+///
+/// It is judged when it is read, as a body that is still coming is. So the last limit counts that
+/// was set before, and a body that nobody reads is not refused.
+pub(crate) struct HeldBody<S: Sharing> {
+  hub: S::Ref<Hub<Server, S>>,
+  key: StreamKey,
+  /// What the last limit says. The exchange sets it.
+  too_long: S::Ref<S::Flag>,
+  /// See [`Inlined`].
+  is_declared: bool,
+  body: Body,
+}
+
+impl<S: Sharing> BodySource for HeldBody<S>
+where
+  Self: Send,
+{
+  fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    if self.too_long.get() && !self.body.is_end() {
+      let _ = tell(&self.hub, Command::TooLong(self.key));
+      let error = Error::new(ErrorKind::Refused(Limit::Body), RetryClass::Unknown);
+      return Poll::Ready(Some(Err(error)));
+    }
+    self.body.poll_data(cx)
+  }
+
+  /// As a body that is still coming says it: only what was declared. So whoever collects this one
+  /// asks for its octets too, and meets the limit of the exchange there.
+  fn length(&self) -> BodyLength {
+    if self.is_declared {
+      self.body.length()
+    } else {
+      BodyLength::Unknown
+    }
+  }
+
+  fn trailers(&mut self) -> Option<Fields> {
+    self.body.trailers()
+  }
+}
+
+/// A body that was handed over whole with its request.
+#[derive(Clone, Copy)]
+pub(crate) struct Inlined {
+  pub(crate) length: u64,
+  /// Whether the request has a `content-length`.
+  pub(crate) is_declared: bool,
+}
+
 /// Generic internal server exchange; `responder` stands before `request` so dropping an unseen
 /// exchange rejects the request before releasing its body.
 pub(crate) struct ServerExchange<S: Sharing> {
   pub(crate) responder: ServerResponder<S>,
   pub(crate) request: Request,
   pub(crate) info: Arc<ConnectInfo>,
+  pub(crate) inlined: Option<Inlined>,
+  /// Shared with the [`HeldBody`] in the request, if there is one.
+  pub(crate) too_long: Option<S::Ref<S::Flag>>,
+}
+
+impl<S: Sharing> ServerExchange<S> {
+  pub(crate) fn set_max_body(&mut self, octets: Option<u64>)
+  where
+    HeldBody<S>: Send,
+  {
+    if let Some(inlined) = self.inlined {
+      let is_too_long = octets.is_some_and(|octets| inlined.length > octets);
+      if let Some(too_long) = &self.too_long {
+        too_long.set(is_too_long);
+      } else if is_too_long && !self.request.body().is_end() {
+        let too_long = S::Ref::from(<S::Flag as Flag>::new(true));
+        let body = mem::take(self.request.body_mut());
+        *self.request.body_mut() = Body::from_source(Box::new(HeldBody {
+          hub: self.responder.hub.clone(),
+          key: self.responder.key,
+          too_long: too_long.clone(),
+          is_declared: inlined.is_declared,
+          body,
+        }));
+        self.too_long = Some(too_long);
+      }
+    }
+    let _ = tell(
+      &self.responder.hub,
+      Command::SetMaxBody(Box::new((self.responder.key, octets))),
+    );
+  }
 }
 
 /// Generic internal responder for one incoming HTTP/3 request.
@@ -568,9 +664,9 @@ enum RespondState<S: Sharing> {
     response: Response,
   },
   Pumping {
-    // Field order matters: dropping `pump` ends `BodySender` before `_guard` posts `WriterReleased`.
+    // Field order matters: dropping `pump` ends `BodySender` before `guard` posts `WriterReleased`.
     pump: ResponsePump,
-    _guard: WriterGuard<S>,
+    guard: WriterGuard<S>,
   },
   Done,
 }
@@ -641,19 +737,22 @@ impl<S: Sharing> Future for RespondFuture<S> {
           return Poll::Ready(Err(closed_err()));
         }
         if let Some((source, sender)) = pump_parts {
-          let mut pump: ResponsePump = Box::pin(pump_source_to_sender(source, sender));
-          let guard = WriterGuard { hub, key };
+          let mut pump: ResponsePump = Box::pin(pump_source_to_sender(source, sender, length));
+          let mut guard = WriterGuard {
+            hub,
+            key,
+            clean: false,
+            released: false,
+          };
           match pump.as_mut().poll(cx) {
             Poll::Ready(res) => {
+              guard.clean = res.is_ok();
               drop(pump);
               drop(guard);
               Poll::Ready(res)
             }
             Poll::Pending => {
-              this.0 = RespondState::Pumping {
-                pump,
-                _guard: guard,
-              };
+              this.0 = RespondState::Pumping { pump, guard };
               Poll::Pending
             }
           }
@@ -661,8 +760,9 @@ impl<S: Sharing> Future for RespondFuture<S> {
           Poll::Ready(Ok(()))
         }
       }
-      RespondState::Pumping { pump, .. } => {
+      RespondState::Pumping { pump, guard } => {
         let res = ready!(pump.as_mut().poll(cx));
+        guard.clean = res.is_ok();
         this.0 = RespondState::Done;
         Poll::Ready(res)
       }
@@ -687,6 +787,15 @@ impl<S: Sharing> Future for StartFuture<S> {
       return Poll::Ready(Err(invalid_err()));
     }
     let (head, (), _info) = response.into_parts();
+    let expected = if responder.is_head
+      || matches!(
+        head.status(),
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+      ) {
+      BodyLength::Unknown
+    } else {
+      length
+    };
     let (sender, ch_body) = Body::channel(responder.hub.extra.send_high_water);
     let BodyParts::Channel(rx) = ch_body.into_parts() else {
       return Poll::Ready(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)));
@@ -713,9 +822,16 @@ impl<S: Sharing> Future for StartFuture<S> {
     }
     Poll::Ready(Ok(ServerBodyWriter {
       sender: Some(sender),
+      expected,
+      sent: 0,
       watch,
       peer_gone,
-      guard: WriterGuard { hub, key },
+      guard: WriterGuard {
+        hub,
+        key,
+        clean: false,
+        released: false,
+      },
     }))
   }
 }
@@ -760,8 +876,10 @@ impl<S: Sharing> Future for InformFuture<'_, S> {
 
 /// Generic internal streaming response body writer paired with one server exchange.
 pub(crate) struct ServerBodyWriter<S: Sharing> {
-  // Field order matters: `sender` drops before `guard` posts `WriterReleased(key)`.
+  // Field order matters: `sender` drops before `guard` posts `WriterReleased(key, how)`.
   sender: Option<BodySender>,
+  expected: BodyLength,
+  sent: u64,
   watch: Option<S::Ref<Reply<(), S>>>,
   peer_gone: bool,
   guard: WriterGuard<S>,
@@ -778,20 +896,72 @@ impl<S: Sharing> ServerBodyWriter<S> {
     .await;
   }
 
+  fn release_now(&mut self, clean: bool) {
+    if let Some(reply) = self.watch.take() {
+      let _ = reply.give_up();
+    }
+    self.peer_gone = true;
+    self.guard.release(clean);
+  }
+
+  fn fail_length(&mut self) -> Error {
+    let err = invalid_err();
+    if let Some(sender) = self.sender.take() {
+      // Failing the channel preserves any chunks already queued ahead of this error, then causes
+      // the owner's `feed` to reset the stream with `Code::INTERNAL_ERROR`.
+      sender.fail(err.clone());
+    }
+    self.release_now(true);
+    err
+  }
+
   pub(crate) async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
+    if self.sender.is_none() {
+      return Err(closed_err());
+    }
+    let data = data.into();
+    let next = if let BodyLength::Exact(max) = self.expected {
+      match u64::try_from(data.len())
+        .ok()
+        .and_then(|len| self.sent.checked_add(len))
+      {
+        Some(next) if next <= max => Some(next),
+        _ => return Err(self.fail_length()),
+      }
+    } else {
+      None
+    };
     let sender = self.sender.as_mut().ok_or_else(closed_err)?;
-    sender.send(data.into()).await.map_err(|_| closed_err())
+    if sender.send(data).await.is_err() {
+      let _ = self.sender.take();
+      self.release_now(false);
+      return Err(closed_err());
+    }
+    if let Some(next) = next {
+      self.sent = next;
+    }
+    Ok(())
   }
 
   pub(crate) async fn finish(mut self, trailers: Option<&Fields>) -> Result<(), Error> {
+    if self.sender.is_none() {
+      return Err(closed_err());
+    }
+    if let BodyLength::Exact(max) = self.expected
+      && self.sent < max
+    {
+      return Err(self.fail_length());
+    }
     let sender = self.sender.as_mut().ok_or_else(closed_err)?;
     if sender.send(Bytes::new()).await.is_err() {
-      self.sender = None;
+      let _ = self.sender.take();
+      self.release_now(false);
       return Err(closed_err());
     }
     if let Some(sender) = self.sender.take() {
       sender.finish(trailers.cloned());
     }
+    self.release_now(true);
     Ok(())
   }
 }
@@ -1370,12 +1540,9 @@ impl Exchange {
 
   /// Overrides the maximum request body size in octets for this exchange.
   ///
-  /// Call before the body is first read to raise the default limit.
+  /// Call it before the body is first read, taken out or replaced. The last limit counts.
   pub fn set_max_body(&mut self, octets: Option<u64>) {
-    let _ = tell(
-      &self.inner.responder.hub,
-      Command::SetMaxBody(Box::new((self.inner.responder.key, octets))),
-    );
+    self.inner.set_max_body(octets);
   }
 }
 
@@ -1648,7 +1815,9 @@ impl BodyWriter {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
+  /// Returns [`ErrorKind::InvalidMessage`] if `data` would exceed an exact [`BodyLength`] (before
+  /// queueing `data` and resetting the stream with [`Code::INTERNAL_ERROR`]), or
+  /// [`ErrorKind::Closed`] when the exchange or connection is over.
   pub async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
     self.inner.send(data).await
   }
@@ -1657,9 +1826,16 @@ impl BodyWriter {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
+  /// Returns [`ErrorKind::InvalidMessage`] if fewer octets than an exact [`BodyLength`] were sent
+  /// (resetting the stream with [`Code::INTERNAL_ERROR`]), or [`ErrorKind::Closed`] when the
+  /// exchange or connection is over.
   pub async fn finish(self, trailers: Option<&Fields>) -> Result<(), Error> {
     self.inner.finish(trailers).await
+  }
+
+  #[cfg(test)]
+  pub(crate) fn set_sent_for_test(&mut self, sent: u64) {
+    self.inner.sent = sent;
   }
 }
 
