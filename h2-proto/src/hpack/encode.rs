@@ -816,7 +816,7 @@ impl EncoderState {
     if choice == Choice::Secret {
       literal.flags = Literal::NEVER_INDEXED;
       if known.is_none() {
-        let key = if P::HAS_PLACES {
+        let key = if P::HAS_PLACES && table.has_places() {
           Key::new(0, name, &[])
         } else {
           Key::default()
@@ -827,7 +827,7 @@ impl EncoderState {
     } else if choice == Choice::Never && policy == IndexingPolicy::Auto && known.is_some() {
       // Nothing with this name goes in, so nobody asks.
     } else if fits || table.table().len() > 0 {
-      if !P::HAS_PLACES {
+      if !P::HAS_PLACES || !table.has_places() {
         return self.encode_without_places(
           table,
           (known, choice, fits),
@@ -877,8 +877,8 @@ impl EncoderState {
     Ok(written)
   }
 
-  /// Dynamic-table lookup and emission for bare encoders without hash places.
-  #[inline]
+  /// Dynamic-table lookup and emission when no hash places are allocated.
+  #[inline(never)]
   fn encode_without_places<M: Memory, P: Places>(
     &mut self,
     table: &mut Indexed<'_, M, P>,

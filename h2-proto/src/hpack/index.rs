@@ -29,6 +29,10 @@ use crate::block::Block;
 /// 131,071 octets have to share them.
 const MOST_PLACES: usize = 2_048;
 
+/// Until the table holds more entries than this, lookups scan it instead of allocating
+/// places.
+pub(super) const PLACES_THRESHOLD: usize = 8;
+
 /// How many places a table of `max_size` gets: room for four numbers for each entry of
 /// the smallest size, which leaves two.
 pub(super) const fn places_for(max_size: u32) -> usize {
@@ -246,6 +250,12 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     self.table
   }
 
+  /// Whether hash places are allocated and populated for this table.
+  #[inline]
+  pub(super) fn has_places(&self) -> bool {
+    !self.places.all().is_empty()
+  }
+
   /// Finds the newest entry that `is_it` agrees to, among those that `hash` leads to.
   /// Without places that is any entry.
   #[inline]
@@ -333,6 +343,9 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   ) -> Result<(), HpackError> {
     self.table.insert(name, value, tag)?;
     if !P::HAS_PLACES {
+      return Ok(());
+    }
+    if self.places.all().is_empty() && self.table.len() <= PLACES_THRESHOLD {
       return Ok(());
     }
     let want = places_for(self.table.max_size());

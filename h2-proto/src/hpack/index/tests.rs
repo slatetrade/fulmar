@@ -148,7 +148,7 @@ fn check_same_hash(faults: Faults) -> Result<(), String> {
   // each with a factor. So a value that begins with that factor makes nothing of them.
   let name = b"x-id";
   let before = FACTORS[0].to_le_bytes();
-  let values: Vec<Vec<u8>> = (0..6)
+  let values: Vec<Vec<u8>> = (0..10)
     .map(|i| [&before[..], format!("value-{i}").as_bytes()].concat())
     .collect();
   for value in &values {
@@ -156,6 +156,9 @@ fn check_same_hash(faults: Faults) -> Result<(), String> {
   }
   for policy in [IndexingPolicy::Index, IndexingPolicy::Auto] {
     let mut pair = Pair::with_faults(faults);
+    for value in &values {
+      pair.try_send(&[((name.to_vec(), value.clone()), policy)])?;
+    }
     for turn in 0..60 {
       let value = &values[turn * turn % values.len()];
       pair.try_send(&[((name.to_vec(), value.clone()), policy)])?;
@@ -280,6 +283,20 @@ fn a_place_forgets_the_oldest_entry_and_the_field_goes_in_again() {
   let fields = in_one_place(3);
   let (name, values) = &fields[0];
   let mut pair = Pair::new();
+  // Fill up to `PLACES_THRESHOLD` in other places so the 9th entry allocates places.
+  let mut filled = 0usize;
+  for i in 0u32.. {
+    let filler = format!("x-other-{i}");
+    let key = key_of(filler.as_bytes(), b"v");
+    if place_of(key.name, PLACES) == 0 || place_of(key.field, PLACES) == 0 {
+      continue;
+    }
+    pair.send_one(filler.as_bytes(), b"v");
+    filled += 1;
+    if filled == PLACES_THRESHOLD {
+      break;
+    }
+  }
   let first = pair.send_one(name.as_bytes(), values[0].as_bytes());
   assert_eq!(first[0], 0x40, "a literal with its name, which goes in");
   assert_eq!(pair.send_one(name.as_bytes(), values[0].as_bytes()), [0xbe]);
@@ -287,10 +304,10 @@ fn a_place_forgets_the_oldest_entry_and_the_field_goes_in_again() {
   pair.send_one(fields[1].0.as_bytes(), fields[1].1[0].as_bytes());
   assert_eq!(pair.send_one(name.as_bytes(), values[0].as_bytes()), [0xbf]);
   pair.send_one(fields[2].0.as_bytes(), fields[2].1[0].as_bytes());
-  assert_eq!(pair.encoder.table_len(), 3);
+  assert_eq!(pair.encoder.table_len(), PLACES_THRESHOLD + 3);
   let again = pair.send_one(name.as_bytes(), values[0].as_bytes());
   assert_eq!(again, first);
-  assert_eq!(pair.encoder.table_len(), 4);
+  assert_eq!(pair.encoder.table_len(), PLACES_THRESHOLD + 4);
   assert_eq!(pair.send_one(name.as_bytes(), values[0].as_bytes()), [0xbe]);
 }
 
