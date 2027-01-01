@@ -113,6 +113,7 @@ impl<S: Sharing> Shards<S> {
 /// Server-only fields stored inside `Hub<Server, S>` (`()` on `Client`).
 pub(crate) struct ServerHubExtra<S: Sharing> {
   pub(crate) left: AtomicUsize,
+  pub(crate) unplaced_left: AtomicUsize,
   pub(crate) max_interim: u32,
   pub(crate) max_request_streams: u32,
   pub(crate) send_high_water: usize,

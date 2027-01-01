@@ -286,6 +286,7 @@ pub(crate) struct ShutdownFuture<S: Sharing> {
   within: Option<Duration>,
   replies: Vec<S::Ref<Reply<(), S>>>,
   started: bool,
+  unplaced_only: bool,
 }
 
 impl<S: Sharing> Unpin for ShutdownFuture<S> {}
@@ -330,7 +331,12 @@ impl<S: Sharing> Future for ShutdownFuture<S> {
       return Poll::Pending;
     }
     let left = this.shards.hubs.iter().fold(0usize, |acc, hub| {
-      acc.saturating_add(hub.extra.left.load(Ordering::Acquire))
+      let count = if this.unplaced_only {
+        hub.extra.unplaced_left.load(Ordering::Acquire)
+      } else {
+        hub.extra.left.load(Ordering::Acquire)
+      };
+      acc.saturating_add(count)
     });
     Poll::Ready(left)
   }
@@ -897,6 +903,7 @@ impl ServerEndpoint {
         LazyTimer::<<U as SealedUdp>::Runtime>::now,
         ServerHubExtra {
           left: AtomicUsize::new(0),
+          unplaced_left: AtomicUsize::new(0),
           max_interim: common.max_interim(),
           max_request_streams: config.limits().max_request_streams(),
           send_high_water: common.send_high_water(),
@@ -1048,9 +1055,13 @@ impl ServerEndpoint {
       }
       let place = match engine::wall(isolate, || gate(true)) {
         Ok(Entry::Place(place)) => place,
-        Ok(Entry::Full | Entry::Prove) => return false,
+        Ok(Entry::Full | Entry::Prove) => {
+          let _ = tell(&conn.hub, Command::RefuseConn(conn.conn));
+          return false;
+        }
         Err(engine::Fell) => {
           fulmar_trace::error!(place = "admission", "admission gate panicked");
+          let _ = tell(&conn.hub, Command::RefuseConn(conn.conn));
           return false;
         }
       };
@@ -1068,6 +1079,7 @@ impl ServerEndpoint {
         if engine::wall(isolate, || drop(place)).is_err() {
           fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
         }
+        let _ = tell(&conn.hub, Command::RefuseConn(conn.conn));
         return false;
       }
       conn.place = Some(Arc::clone(&place));
@@ -1137,6 +1149,22 @@ impl EndpointHandle {
       within,
       replies: Vec::new(),
       started: false,
+      unplaced_only: false,
+    }
+    .await
+  }
+
+  /// Stops the server like [`shutdown`](Self::shutdown) and returns how many cut-off connections
+  /// had not yet acquired a shared admission place (excluding connections explicitly refused by
+  /// the gate).
+  #[doc(hidden)]
+  pub async fn __shutdown_unplaced(&self, within: Option<Duration>) -> usize {
+    ShutdownFuture::<Threads> {
+      shards: self.shards.clone(),
+      within,
+      replies: Vec::new(),
+      started: false,
+      unplaced_only: true,
     }
     .await
   }

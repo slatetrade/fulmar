@@ -1127,6 +1127,7 @@ fn loom_first_read() {
       fixed_now,
       ServerHubExtra {
         left: core::sync::atomic::AtomicUsize::new(0),
+        unplaced_left: core::sync::atomic::AtomicUsize::new(0),
         max_interim: 4,
         max_request_streams: 100,
         send_high_water: 64 * 1024,
@@ -1617,6 +1618,7 @@ fn loom_the_last_shard_ends_the_queue() {
           loom_clock,
           ServerHubExtra {
             left: core::sync::atomic::AtomicUsize::new(0),
+            unplaced_left: core::sync::atomic::AtomicUsize::new(0),
             max_interim: 4,
             max_request_streams: 100,
             send_high_water: 64 * 1024,

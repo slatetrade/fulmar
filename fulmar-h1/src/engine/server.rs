@@ -1363,6 +1363,7 @@ impl ServerConnection {
 
   /// Forces the connection immediately into [`Close::Abort`], discarding any
   /// queued or owed output. Idempotent and a no-op once handed over.
+  #[cfg(feature = "net")]
   pub(crate) fn abort(&mut self) {
     if matches!(
       self.state,

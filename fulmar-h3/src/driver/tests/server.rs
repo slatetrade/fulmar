@@ -5301,6 +5301,7 @@ async fn run_small_exchange_counts(shard_count: usize) -> (usize, usize) {
       LazyTimer::<TokioRuntime>::now,
       ServerHubExtra {
         left: AtomicUsize::new(0),
+        unplaced_left: AtomicUsize::new(0),
         max_interim: common.max_interim(),
         max_request_streams: s_cfg.limits().max_request_streams(),
         send_high_water: common.send_high_water(),

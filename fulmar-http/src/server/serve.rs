@@ -15,7 +15,7 @@ use futures_util::future::{Either, join, select};
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "h2")]
-use std::sync::{Mutex, PoisonError, atomic::AtomicUsize};
+use std::sync::{Mutex, PoisonError};
 use std::{
   future::{Future, poll_fn, ready},
   io,
@@ -24,7 +24,7 @@ use std::{
   pin::{Pin, pin},
   sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   task::{Context, Poll, Wake, Waker},
   time::{Duration, Instant},
@@ -524,7 +524,7 @@ async fn drain<N: Net>(
   stopped_at: Instant,
   limit: Option<Duration>,
   gently: impl Future<Output = ()>,
-  at_once: impl Future<Output = ()>,
+  at_once: impl Future<Output = usize>,
 ) -> usize {
   let mut ended = pin!(join(state.wait_ended(), gently));
   match limit {
@@ -548,14 +548,18 @@ async fn drain<N: Net>(
   }
 
   let still_open = state.begin_over();
+  let extra = AtomicUsize::new(0);
   // A task of ours ends when the poll that it is in returns, however long that takes. What is left
   // of HTTP/3 ends only if somebody still polls its drivers, and that is not in our hands.
   let rest = async {
-    let all = pin!(join(at_once, ended));
+    let force = async {
+      extra.store(at_once.await, Ordering::Relaxed);
+    };
+    let all = pin!(join(force, ended));
     let _ = select(all, pin!(sleep_for::<N::Runtime>(UNPOLLED_GRACE))).await;
   };
   join(state.wait_tasks(), rest).await;
-  still_open
+  still_open.saturating_add(extra.load(Ordering::Relaxed))
 }
 
 #[cfg(all(
@@ -656,12 +660,17 @@ where
         let _ = shutdown_h3_endpoint(endpoint, None).await;
       };
       let at_once = async {
-        let _ = h3_handle.shutdown(Some(Duration::ZERO)).await;
+        if own_gate {
+          h3_handle.__shutdown_unplaced(Some(Duration::ZERO)).await
+        } else {
+          let _ = h3_handle.shutdown(Some(Duration::ZERO)).await;
+          0
+        }
       };
       return drain::<N>(&state, stopped_at, drain_timeout, gently, at_once).await;
     }
 
-    drain::<N>(&state, stopped_at, drain_timeout, ready(()), ready(())).await
+    drain::<N>(&state, stopped_at, drain_timeout, ready(()), ready(0)).await
   }
 }
 

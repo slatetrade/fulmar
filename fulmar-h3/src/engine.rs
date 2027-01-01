@@ -172,6 +172,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) was_connected: bool,
   #[cfg(feature = "net")]
   accepted_by_driver: bool,
+  #[cfg(feature = "net")]
+  refused: bool,
   #[cfg_attr(not(feature = "net"), allow(dead_code))]
   place: Option<Arc<dyn Place>>,
   pub(crate) lost: Option<(Error, End)>,
@@ -993,12 +995,35 @@ impl Engine<Server> {
 
   #[cfg(feature = "net")]
   fn reject_unadmitted_connected(&mut self, id: ConnId) {
+    if let Some(conn) = self.conn_any_mut(id) {
+      conn.refused = true;
+    }
     let _ = self.with_conn_wall(id, "admit_connected", true, |conn, sc| {
       let why =
         closed_error(ErrorKind::Closed, conn.was_connected).with_code(Code::EXCESSIVE_LOAD.get());
       conn.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
     });
     self.mark_conn_accepted(id);
+  }
+
+  /// Marks `id` as explicitly refused by the admission gate, closes it with `H3_EXCESSIVE_LOAD`,
+  /// and marks it accepted so its unaccepted slot is released.
+  #[cfg(feature = "net")]
+  pub(crate) fn refuse_conn(&mut self, now: Instant, id: ConnId) {
+    self.now = now;
+    self.reject_unadmitted_connected(id);
+  }
+
+  /// Counts live connections currently open in `self.conns` that hold no admission place and were
+  /// not explicitly refused by the gate.
+  #[cfg(feature = "net")]
+  pub(crate) fn unplaced_connections(&self) -> usize {
+    self
+      .conns
+      .iter()
+      .filter_map(|(_, slot)| slot.as_deref())
+      .filter(|conn| conn.place.is_none() && !conn.refused)
+      .count()
   }
 
   /// Attaches an additional shared admission place to `id` so the engine holds it until `id`
@@ -2686,6 +2711,8 @@ impl<Ro: Role> Engine<Ro> {
       was_connected: false,
       #[cfg(feature = "net")]
       accepted_by_driver: false,
+      #[cfg(feature = "net")]
+      refused: false,
       place,
       lost: None,
       ended_local: false,

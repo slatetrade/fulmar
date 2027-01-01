@@ -4589,10 +4589,10 @@ mod shared {
     drop(h3_pool);
   }
 
-  /// Connections already queued on an HTTP/3 endpoint before `serve_with_http3` is called receive
-  /// a shared place before the first poll, so a forced zero-drain stop counts them as cut off
-  /// rather than returning `0`, a non-zero drain closes them cleanly (`0`), and excess queued
-  /// connections above `max_connections` are rejected without overcounting.
+  /// Connections already present on an HTTP/3 endpoint before `serve_with_http3` is called — both
+  /// mid-handshake and already waiting in the accept queue — are counted once on a forced
+  /// zero-drain stop rather than returning `0`, drain cleanly (`0`) under a non-zero drain window,
+  /// and reject excess queued connections above `max_connections` without overcounting.
   pub async fn run_h3_prequeued_connection_counted_on_immediate_stop<R: TestRt>() {
     let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
     let client_cfg = H3ClientConfig::new(
@@ -4601,7 +4601,8 @@ mod shared {
     )
     .unwrap();
 
-    // Part A: 1 pre-queued H3 connection, `stop = ready(())`, `drain = 0` -> returns `1`.
+    // Part A: 1 live H3 connection established right after `Connecting::new` (server may still be
+    // finishing the handshake when `serve_with_http3` runs), `stop = ready(())`, `drain = 0` -> `1`.
     {
       let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
@@ -4617,7 +4618,7 @@ mod shared {
       wait_until::<R>(
         Duration::from_secs(5),
         || h3_handle.stats().connections() >= 1,
-        "pre-queued H3 connection established before serve_with_http3 (drain=0)",
+        "live H3 connection present before serve_with_http3 (drain=0)",
       )
       .await;
 
@@ -4634,7 +4635,7 @@ mod shared {
       .await;
       assert_eq!(
         open, 1,
-        "forced zero-drain stop must count pre-queued HTTP/3 connection as cut off"
+        "forced zero-drain stop must count pre-existing HTTP/3 connection as cut off"
       );
 
       h3_drv_done.wait().await;
@@ -4643,12 +4644,62 @@ mod shared {
         .await;
       assert!(
         res.is_err(),
-        "cut-off pre-queued H3 client connection must fail subsequent requests"
+        "cut-off H3 client connection must fail subsequent requests"
       );
       drop(conn);
     }
 
-    // Part B: 1 pre-queued H3 connection, `stop = ready(())`, non-zero drain -> drains cleanly (`0`).
+    // Part B: 1 H3 connection proven to be queued in `endpoint` (`stats.opened() >= 1`),
+    // `stop = ready(())`, `drain = 0` -> returns `1` via `__count_with`.
+    {
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let conn = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      let req_done = StopSignal::new();
+      let req_done_t = req_done.clone();
+      let req_url = format!("https://127.0.0.1:{}/queued", udp_addr.port());
+      R::spawn_detached(Box::pin(async move {
+        let res = conn.send_request(Request::get(&req_url).unwrap()).await;
+        assert!(res.is_err(), "cut-off queued H3 request must fail");
+        drop(conn);
+        req_done_t.trigger();
+      }));
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().opened() >= 1,
+        "pre-queued H3 connection reached accept queue before serve_with_http3 (drain=0)",
+      )
+      .await;
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let open = serve_with_http3::<R::Net, _, _, _>(
+        listener,
+        endpoint,
+        ServeOptions::new(server_opts),
+        |_ex: Exchange<R::Net>| async {},
+        std::future::ready(()),
+      )
+      .await;
+      assert_eq!(
+        open, 1,
+        "forced zero-drain stop must count queued HTTP/3 connection exactly once"
+      );
+
+      h3_drv_done.wait().await;
+      req_done.wait().await;
+    }
+
+    // Part C: 1 H3 connection queued in `endpoint`, `stop = ready(())`, non-zero drain -> `0`.
     {
       let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
@@ -4661,10 +4712,18 @@ mod shared {
       let conn = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
         .await
         .unwrap();
+      let req_done = StopSignal::new();
+      let req_done_t = req_done.clone();
+      let req_url = format!("https://127.0.0.1:{}/drain", udp_addr.port());
+      R::spawn_detached(Box::pin(async move {
+        let _ = conn.send_request(Request::get(&req_url).unwrap()).await;
+        drop(conn);
+        req_done_t.trigger();
+      }));
       wait_until::<R>(
         Duration::from_secs(5),
-        || h3_handle.stats().connections() >= 1,
-        "pre-queued H3 connection established before serve_with_http3 (drain=5s)",
+        || h3_handle.stats().opened() >= 1,
+        "pre-queued H3 connection reached accept queue before serve_with_http3 (drain=5s)",
       )
       .await;
 
@@ -4685,11 +4744,11 @@ mod shared {
       );
 
       h3_drv_done.wait().await;
-      drop(conn);
+      req_done.wait().await;
     }
 
-    // Part C: 2 pre-queued H3 connections with `max_connections(1)`, `drain = 0` -> returns `1`
-    // (the second excess connection is rejected in `__count_with`, never overcounted).
+    // Part D: 2 H3 connections queued in `endpoint` with `max_connections(1)`, `drain = 0` -> `1`
+    // (the second excess connection is refused in `__count_with`, never overcounted).
     {
       let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
@@ -4705,10 +4764,26 @@ mod shared {
       let conn2 = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
         .await
         .unwrap();
+      let done1 = StopSignal::new();
+      let done2 = StopSignal::new();
+      let done1_t = done1.clone();
+      let done2_t = done2.clone();
+      let url1 = format!("https://127.0.0.1:{}/one", udp_addr.port());
+      let url2 = format!("https://127.0.0.1:{}/two", udp_addr.port());
+      R::spawn_detached(Box::pin(async move {
+        let _ = conn1.send_request(Request::get(&url1).unwrap()).await;
+        drop(conn1);
+        done1_t.trigger();
+      }));
+      R::spawn_detached(Box::pin(async move {
+        let _ = conn2.send_request(Request::get(&url2).unwrap()).await;
+        drop(conn2);
+        done2_t.trigger();
+      }));
       wait_until::<R>(
         Duration::from_secs(5),
-        || h3_handle.stats().connections() >= 2,
-        "two pre-queued H3 connections established before serve_with_http3",
+        || h3_handle.stats().opened() >= 2,
+        "two pre-queued H3 connections reached accept queue before serve_with_http3",
       )
       .await;
 
@@ -4729,8 +4804,8 @@ mod shared {
       );
 
       h3_drv_done.wait().await;
-      drop(conn1);
-      drop(conn2);
+      done1.wait().await;
+      done2.wait().await;
     }
   }
 }
