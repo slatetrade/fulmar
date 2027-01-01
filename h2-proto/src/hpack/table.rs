@@ -200,6 +200,13 @@ struct Placement {
   compacts: bool,
 }
 
+/// Result of a single-pass bare-table scan for a field and its name.
+pub(super) enum ScanMatch<'a> {
+  Exact(usize, &'a EntryMeta),
+  NameOnly(usize, &'a EntryMeta),
+  None,
+}
+
 /// Metadata cursor state kept separate from the [`Memory`] so that the backing
 /// slices and the cursor are borrowed disjointly.
 #[derive(Copy, Clone)]
@@ -582,14 +589,14 @@ impl<M: Memory> Table<M> {
   }
 
   /// Single-pass scan over the table for a bare encoder without hash places,
-  /// returning `(exact_match, newest_name_match)` without hashing.
+  /// returning an exact `(name, value)` match or the newest name-only match.
   #[inline]
   pub(super) fn scan_field_or_name(
     &self,
     name: &[u8],
     value: &[u8],
     want_name: bool,
-  ) -> (Option<(usize, &EntryMeta)>, Option<(usize, &EntryMeta)>) {
+  ) -> ScanMatch<'_> {
     let mut first_name = None;
     let (octets, entries) = self.memory.parts();
     let cap = entries.len();
@@ -620,13 +627,16 @@ impl<M: Memory> Table<M> {
         && let Some(its_value) = rest.get(..entry.value_len as usize)
         && same(its_value, value)
       {
-        return (Some((rel_index, entry)), first_name);
+        return ScanMatch::Exact(rel_index, entry);
       }
       if want_name && first_name.is_none() {
         first_name = Some((rel_index, entry));
       }
     }
-    (None, first_name)
+    match first_name {
+      Some((at, entry)) => ScanMatch::NameOnly(at, entry),
+      None => ScanMatch::None,
+    }
   }
 
   /// Notes `seen` with the entry at `rel_index`.

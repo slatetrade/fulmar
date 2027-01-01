@@ -15,7 +15,7 @@ use super::{
   index::{Indexed, Key, NoPlaces, Places},
   int,
   static_table::{self, STATIC_TABLE_LEN},
-  table::{AnyTable, Memory, validate_buffers},
+  table::{AnyTable, Memory, ScanMatch, validate_buffers},
 };
 #[cfg(any(feature = "alloc", feature = "std"))]
 use super::{
@@ -831,18 +831,20 @@ impl EncoderState {
         let mut last = None;
         if table.table().len() > 0 {
           let want_name = known.is_none() || choice == Choice::ByUse;
-          let (exact, name_hit) = table.scan_field_or_name(name, value, want_name);
-          if let Some((at, entry)) = exact {
-            let seen = entry.seen();
-            check(entry.tag());
-            let next = if has_changed {
-              next
-            } else {
-              table.number_at(at).wrapping_add(1)
-            };
-            return self.write_entry(table, (at, seen), next, out);
+          match table.scan_field_or_name(name, value, want_name) {
+            ScanMatch::Exact(at, entry) => {
+              let seen = entry.seen();
+              check(entry.tag());
+              let next = if has_changed {
+                next
+              } else {
+                table.number_at(at).wrapping_add(1)
+              };
+              return self.write_entry(table, (at, seen), next, out);
+            }
+            ScanMatch::NameOnly(at, entry) => last = Some((at, entry)),
+            ScanMatch::None => {}
           }
-          last = name_hit;
         }
         if known.is_none()
           && let Some((at, _)) = last

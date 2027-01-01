@@ -20,7 +20,7 @@ use super::{
   choose::Seen,
   octets::ends,
   static_table,
-  table::{EntryMeta, Memory, Table, max_entries_for_size},
+  table::{EntryMeta, Memory, ScanMatch, Table, max_entries_for_size},
 };
 #[cfg(any(feature = "alloc", feature = "std"))]
 use crate::block::Block;
@@ -322,7 +322,7 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     name: &[u8],
     value: &[u8],
     want_name: bool,
-  ) -> (Option<(usize, &EntryMeta)>, Option<(usize, &EntryMeta)>) {
+  ) -> ScanMatch<'_> {
     self.table.scan_field_or_name(name, value, want_name)
   }
 
