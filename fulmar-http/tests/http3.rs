@@ -1411,21 +1411,18 @@ mod every_row {
     let copies = world.book.versions(second);
     let label = format!("{code:?}, {mark:?}");
     match (code, mark) {
-      (Some(FALLBACK), Mark::Order | Mark::Marked) => {
-        assert_eq!(heard, answer(200, Version::H2), "{label}");
-        assert_eq!(copies, [Version::H2], "{label}");
-      }
       (Some(FALLBACK), Mark::NoRepeat) => {
         let expected = failed(ErrorKind::OtherVersion, RetryClass::Unprocessed, FALLBACK);
         assert_eq!(heard, expected, "{label}");
         assert_eq!(copies, [], "{label}");
       }
-      (Some(_), Mark::Order | Mark::Marked) => {
-        assert!(matches!(heard, Heard::Answer(200, _)), "{label}: {heard:?}");
-        assert_eq!(copies.len(), 1, "{label}");
+      // A lost HTTP/3 connection repeats once over TCP when retries are enabled, whether the close
+      // carried a peer code or not.
+      (_, Mark::Order | Mark::Marked) => {
+        assert_eq!(heard, answer(200, Version::H2), "{label}");
+        assert_eq!(copies, [Version::H2], "{label}");
       }
-      // Without a code it goes to a fresh connection only if this one was in the pool before.
-      (Some(_), Mark::NoRepeat) | (None, _) => {
+      (_, Mark::NoRepeat) => {
         let expected = failed(ErrorKind::Closed, RetryClass::Unprocessed, code);
         assert_eq!(heard, expected, "{label}");
         assert_eq!(copies, [], "{label}");
@@ -4238,8 +4235,8 @@ async fn a_421_behind_concurrent_200_is_retried_over_tcp() {
     alt_port: true,
     advertise_alt_svc: true,
     script: Arc::new(|asked| match asked.number {
-      10 => &[Step::Answer(200)],
-      11 => &[Step::Hold, Step::Answer(421)],
+      100 => &[Step::Answer(200)],
+      101 => &[Step::Hold, Step::Answer(421)],
       _ => &[Step::Answer(200)],
     }),
     ..Setup::default()
@@ -4247,30 +4244,30 @@ async fn a_421_behind_concurrent_200_is_retried_over_tcp() {
   let client = ClientHandle::new(world.alt_svc_options()).unwrap();
   bring_unanswered_h3(&world, &client).await;
 
-  // Start request 11 first (while H3 is unanswered -> backup saved) and hold its 421; then send
-  // request 10 which answers 200 and marks the connection answered before 11's 421 comes back.
-  let req11 = tokio::spawn({
+  // Start request 101 first (while H3 is unanswered -> backup saved) and hold its 421; then send
+  // request 100 which answers 200 and marks the connection answered before 101's 421 comes back.
+  let req101 = tokio::spawn({
     let client = client.clone();
-    let req = world.get(11);
-    async move { hear(11, client.send_request(req).await).await }
+    let req = world.get(101);
+    async move { hear(101, client.send_request(req).await).await }
   });
-  eventually("request 11 reached H3 before request 10 answered", || {
-    world.book.heads(11) == 1
+  eventually("request 101 reached H3 before request 100 answered", || {
+    world.book.heads(101) == 1
   })
   .await;
 
   assert_eq!(
-    hear(10, client.send_request(world.get(10)).await).await,
+    hear(100, client.send_request(world.get(100)).await).await,
     answer(200, Version::H3)
   );
   world.book.let_go();
 
   assert_eq!(
-    req11.await.unwrap(),
+    req101.await.unwrap(),
     answer(200, Version::H2),
     "421 arriving behind concurrent 200 must still retry over TCP"
   );
-  assert_eq!(world.book.versions(11), [Version::H3, Version::H2]);
+  assert_eq!(world.book.versions(101), [Version::H3, Version::H2]);
 }
 
 /// Alternative A names B in `Alt-Svc` and then returns 421: A is retired immediately so ten more
@@ -4344,6 +4341,9 @@ async fn retired_alternative_takes_no_more_requests_even_after_new_port_or_evict
       answer(421, Version::H3)
     );
     let h3_heads_after_421 = world.book.heads.lock().unwrap().len();
+    // Block any new QUIC connection behind eviction while leaving existing connection A's path
+    // open: if A had not been retired, it would still take requests after Known evicts the refusal.
+    world.path.set_gate(Gate::ShutSince(Instant::now()));
 
     // Learn 257 distinct origins on loopback ports (`https://127.0.0.1:<p>`) so A's origin entry
     // is evicted from `Known`'s 256-entry LRU cache. Run one shared Tokio accept loop per port

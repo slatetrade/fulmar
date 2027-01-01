@@ -613,7 +613,7 @@ fn separate_clear_line_short_cache_multi_member_stale_attempt_and_host_override(
       &fields(&[
         ("alt-svc", r#"h3=":7443"; ma=300"#),
         ("alt-svc", "???"),
-        ("alt-svc", " clear "),
+        ("alt-svc", "clear"),
       ]),
       t0 + secs(2),
     );

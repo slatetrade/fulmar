@@ -124,6 +124,8 @@ pub(super) fn make_client_with(
     split.h2_prior_knowledge,
   );
   let pool = ClientPool::new(more(proto), split.pool, &split.timeouts);
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  crate::http1::offer_late_to(&pool);
   (Client::new(pool, split.config), dials)
 }
 
