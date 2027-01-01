@@ -167,3 +167,78 @@ fn tcp_override_reports_only_explicit_settings() {
   );
   assert_eq!(AcceptorOptions::new().with_tcp(custom).tcp(), &custom);
 }
+
+#[test]
+fn tcp_user_timeout_zero_tls_timeouts_and_debug_redaction() {
+  // `TcpOptions` defaults and accessors for Linux/Android socket options.
+  let default_tcp = TcpOptions::new();
+  assert_eq!(default_tcp.user_timeout(), None);
+  assert_eq!(default_tcp.notsent_lowat(), None);
+
+  let tuned = default_tcp
+    .with_user_timeout(Some(Duration::from_secs(15)))
+    .with_notsent_lowat(Some(32_768));
+  assert_eq!(tuned.user_timeout(), Some(Duration::from_secs(15)));
+  assert_eq!(tuned.notsent_lowat(), Some(32_768));
+  assert!(tuned.validate().is_ok());
+  assert!(DialOptions::new().with_tcp(tuned).validate().is_ok());
+
+  // `DialOptions::Debug` withholds proxy credentials and hostnames.
+  let dial_opts = DialOptions::new()
+    .with_proxy(
+      crate::ProxyOptions::new("http://u-secret:p-secret@corp-proxy.internal:8080")
+        .unwrap()
+        .with_authorization("Bearer dial-auth-secret")
+        .unwrap(),
+    )
+    .with_tcp(tuned);
+  for rendered in [format!("{dial_opts:?}"), format!("{dial_opts:#?}")] {
+    for secret in ["u-secret", "p-secret", "dial-auth-secret", "corp-proxy"] {
+      assert!(
+        !rendered.contains(secret),
+        "DialOptions::Debug leaked {secret:?}: {rendered}"
+      );
+    }
+  }
+
+  // Zero TLS handshake timeouts are rejected across DialOptions, Dialer, blocking::Dialer, and Acceptor.
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  {
+    let zero_dial_tls =
+      DialOptions::new().with_timeouts(Timeouts::client().with_tls(Some(Duration::ZERO)));
+    assert_eq!(zero_dial_tls.validate().unwrap_err().option(), "tls");
+
+    #[cfg(feature = "tokio")]
+    {
+      use crate::{Acceptor, Dialer};
+
+      assert_eq!(
+        Dialer::<agnostic_net::tokio::Net>::new(zero_dial_tls.clone())
+          .unwrap_err()
+          .option(),
+        "tls"
+      );
+      let zero_accept_tls = AcceptorOptions::new().with_tls_timeout(Some(Duration::ZERO));
+      assert_eq!(
+        Acceptor::<agnostic_net::tokio::Net>::new(zero_accept_tls)
+          .unwrap_err()
+          .option(),
+        "tls_timeout"
+      );
+      assert!(
+        Acceptor::<agnostic_net::tokio::Net>::new(AcceptorOptions::new().with_tls_timeout(None))
+          .is_ok()
+      );
+    }
+
+    #[cfg(feature = "blocking")]
+    {
+      assert_eq!(
+        crate::blocking::Dialer::new(zero_dial_tls)
+          .unwrap_err()
+          .option(),
+        "tls"
+      );
+    }
+  }
+}

@@ -8207,6 +8207,128 @@ fn the_framing_budget_resets_per_body() {
   assert_eq!(c.poll_event(), None);
 }
 
+#[test]
+fn zero_body_and_chunk_framing_limits_follow_documented_contracts() {
+  // 1. Server with `with_max_body_bytes(0)`: bodiless, `Content-Length: 0`, and empty chunked
+  //    requests are accepted; any 1-octet counted or chunked body is refused with `limit: 0`.
+  {
+    let mut s = bounded_server(0);
+    assert_eq!(drain(&mut s, BODILESS), BODILESS.len());
+    send_bodiless_response(&mut s);
+
+    const CL0: &[u8] = b"POST /cl0 HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(drain(&mut s, CL0), CL0.len());
+    send_bodiless_response(&mut s);
+
+    const EMPTY_CHUNKED: &[u8] =
+      b"POST /ec HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    assert_eq!(drain(&mut s, EMPTY_CHUNKED), EMPTY_CHUNKED.len());
+    send_bodiless_response(&mut s);
+
+    let err_cl = drain_until_error(
+      &mut s,
+      b"POST /cl1 HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\na",
+    );
+    assert!(matches!(
+      err_cl,
+      Error::Refused(Refusal::BodyTooLarge { limit: 0, .. })
+    ));
+
+    let mut s_chunk = bounded_server(0);
+    let err_chunk = drain_until_error(
+      &mut s_chunk,
+      b"POST /ch1 HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n",
+    );
+    assert!(matches!(
+      err_chunk,
+      Error::Refused(Refusal::BodyTooLarge { limit: 0, .. })
+    ));
+  }
+
+  // 2. Client with `with_max_body_bytes(0)`: HEAD/204/304/CL:0 responses succeed; a 1-octet
+  //    close-delimited response is refused with `limit: 0`.
+  {
+    fn drain_client(c: &mut Connection<Client, General>, input: &[u8]) -> usize {
+      let mut it = c.handle(input);
+      while it.next().unwrap().is_some() {}
+      it.consumed()
+    }
+
+    fn drain_client_until_error(c: &mut Connection<Client, General>, input: &[u8]) -> Error {
+      let mut it = c.handle(input);
+      loop {
+        match it.next() {
+          Ok(Some(_)) => {}
+          Ok(None) => panic!("the offer was exhausted without an error"),
+          Err(err) => return err,
+        }
+      }
+    }
+
+    let mut c = Connection::<Client, General>::with_limits(
+      Connection::<Client, General>::default_limits().with_max_body_bytes(0),
+    );
+    let mut out = [0u8; 128];
+
+    let _ = c
+      .open_request("HEAD", &ORIGIN, HOST, BodyPlan::None, &mut out)
+      .expect("HEAD");
+    const HEAD_RESP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+    assert_eq!(drain_client(&mut c, HEAD_RESP), HEAD_RESP.len());
+
+    let _ = c
+      .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
+      .expect("GET 204");
+    const RESP_204: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+    assert_eq!(drain_client(&mut c, RESP_204), RESP_204.len());
+
+    let _ = c
+      .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
+      .expect("GET 304");
+    const RESP_304: &[u8] = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n";
+    assert_eq!(drain_client(&mut c, RESP_304), RESP_304.len());
+
+    let _ = c
+      .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
+      .expect("GET CL0");
+    const RESP_CL0: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(drain_client(&mut c, RESP_CL0), RESP_CL0.len());
+
+    let _ = c
+      .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
+      .expect("GET close-delimited");
+    let err_close = drain_client_until_error(&mut c, b"HTTP/1.1 200 OK\r\n\r\nx");
+    assert!(matches!(
+      err_close,
+      Error::Refused(Refusal::BodyTooLarge { limit: 0, .. })
+    ));
+  }
+
+  // 3. Server with `with_max_chunk_framing_bytes(0)`: counted and bodiless requests pass
+  //    untouched, while even an empty chunked body (`0\r\n\r\n`) is refused because `last-chunk`
+  //    is itself a chunk-size line.
+  {
+    let mut s = framing_bounded_server(0);
+    assert_eq!(drain(&mut s, BODILESS), BODILESS.len());
+    send_bodiless_response(&mut s);
+
+    const COUNTED: &[u8] = b"POST /cl5 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
+    assert_eq!(drain(&mut s, COUNTED), COUNTED.len());
+    send_bodiless_response(&mut s);
+
+    let err_empty_chunked = drain_until_error(
+      &mut s,
+      b"POST /ec HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    assert!(matches!(
+      err_empty_chunked,
+      Error::Refused(Refusal::ChunkFramingTooLarge { limit: 0, .. })
+    ));
+    assert!(!matches!(s.lifecycle, Lifecycle::Failed));
+    assert!(s.is_awaiting_send());
+  }
+}
+
 // THE FRAMING REFUSAL AS A DRIVER SEES IT. RFC 9112 §7.1.1 asks a server to
 // limit "the total length of chunk extensions received in a request" and to
 // "generate an appropriate 4xx (Client Error) response if that amount is

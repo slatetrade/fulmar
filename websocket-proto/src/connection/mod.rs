@@ -1743,4 +1743,20 @@ mod role_access_tests {
 
     exercise(None, None);
   }
+
+  #[test]
+  fn connection_config_close_timeout_reflects_default_and_builder() {
+    let default_cfg = ConnectionConfig::new();
+    assert_eq!(
+      default_cfg.close_timeout(),
+      core::time::Duration::from_secs(10)
+    );
+    let custom = default_cfg.with_close_timeout(core::time::Duration::from_millis(250));
+    assert_eq!(
+      custom.close_timeout(),
+      core::time::Duration::from_millis(250)
+    );
+    let zero = custom.with_close_timeout(core::time::Duration::ZERO);
+    assert_eq!(zero.close_timeout(), core::time::Duration::ZERO);
+  }
 }

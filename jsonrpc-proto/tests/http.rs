@@ -304,3 +304,97 @@ fn reply_debug_redacts<C: JsonCodec>() {
 }
 
 both_codecs!(reply_debug_redacts);
+
+fn error_object_data_as_decodes_some_none_and_mismatch<C: JsonCodec>() {
+  #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+  struct Detail<'a> {
+    detail: &'a str,
+    retry_ms: u32,
+  }
+
+  let limits = Limits::new();
+
+  // 1. Present `data` decodes into `Ok(Some(T))`.
+  let with_data = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"oops","data":{"detail":"busy","retry_ms":50}}}"#;
+  match decode_response::<GetU64, C>(7, with_data, &limits).expect("decodes error") {
+    Reply::Error { error, correlated } => {
+      assert!(correlated);
+      assert_eq!(
+        error.data_as::<Detail<'_>, C>().expect("valid data"),
+        Some(Detail {
+          detail: "busy",
+          retry_ms: 50,
+        })
+      );
+    }
+    other => panic!("expected Reply::Error, got {other:?}"),
+  }
+
+  // 2. Omitted `data` returns `Ok(None)`.
+  let without_data = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"missing"}}"#;
+  match decode_response::<GetU64, C>(7, without_data, &limits).expect("decodes error") {
+    Reply::Error { error, .. } => {
+      assert_eq!(error.data_as::<Detail<'_>, C>().expect("none data"), None);
+    }
+    other => panic!("expected Reply::Error, got {other:?}"),
+  }
+
+  // 3. Wrong shape in `data` surfaces `Err(DecodeError)` with `Category::Data`.
+  let bad_data =
+    br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"oops","data":"not-a-struct"}}"#;
+  match decode_response::<GetU64, C>(7, bad_data, &limits).expect("decodes error") {
+    Reply::Error { error, .. } => {
+      let err = error
+        .data_as::<Detail<'_>, C>()
+        .expect_err("type mismatch must fail");
+      assert_eq!(err.category(), Category::Data);
+    }
+    other => panic!("expected Reply::Error, got {other:?}"),
+  }
+}
+
+both_codecs!(error_object_data_as_decodes_some_none_and_mismatch);
+
+fn http_non_2xx_custom_max_error_body_boundary<C: JsonCodec>() {
+  let body = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"limited"}}"#;
+  let exact = body.len();
+
+  // Exact boundary (`body.len() == max_error_body`): parsed into `Some(error)`.
+  match decode_http_response::<GetU64, C>(502, body, 7, &Limits::new().with_max_error_body(exact))
+    .unwrap_err()
+  {
+    ResponseError::Http {
+      status,
+      error: Some(err),
+      body_len,
+    } => {
+      assert_eq!(status, 502);
+      assert_eq!(err.code().get(), -32005);
+      assert_eq!(body_len, exact);
+    }
+    other => panic!("expected Http with Some(error) at exact boundary, got {other:?}"),
+  }
+
+  // One byte over (`max_error_body = exact - 1`) and zero (`max_error_body = 0`): `error: None`.
+  for limit in [exact - 1, 0] {
+    match decode_http_response::<GetU64, C>(502, body, 7, &Limits::new().with_max_error_body(limit))
+      .unwrap_err()
+    {
+      ResponseError::Http {
+        status,
+        error,
+        body_len,
+      } => {
+        assert_eq!(status, 502);
+        assert!(
+          error.is_none(),
+          "body of {exact} bytes must not be parsed under limit {limit}"
+        );
+        assert_eq!(body_len, exact);
+      }
+      other => panic!("expected Http with None under limit {limit}, got {other:?}"),
+    }
+  }
+}
+
+both_codecs!(http_non_2xx_custom_max_error_body_boundary);

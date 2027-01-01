@@ -17,11 +17,26 @@
 
 ## Overview
 
-`fulmar-compio` drives the Sans-I/O [`websocket-proto`] core on the
-[compio] completion-based runtime (io_uring / IOCP / kqueue). One direct
-connection object, no background tasks: `next()` is the pump — reads,
-keepalive and close timers, pong echoes, and queued writes from a split
-writer all progress inside it.
+`fulmar-compio` is a thread-per-core async WebSocket client and server driver
+for the [compio] completion-based runtime (io_uring / IOCP / kqueue), built
+over the Sans-I/O [`websocket-proto`] core. It uses one direct connection
+object with no background tasks: polling `next()` drives reads, keepalive and
+close timers, pong echoes, and queued writes from a split writer.
+
+## What it does not do
+
+- It speaks WebSocket over HTTP/1.1 only; it is not a general HTTP client or
+  server and does not speak HTTP/2 Extended CONNECT (use `fulmar-http` or
+  `fulmar-h2` for those).
+- It spawns no background tasks: a split writer's sends and connection timers
+  make progress only while the read half (`next()`) is polled.
+- Outbound and inbound traffic share one pump, so a large queued write to a
+  slow peer delays delivery of buffered inbound frames until it drains (use
+  `fulmar-reactor` when read and write directions must progress independently).
+- Its `tls` features use rustls 0.23 through [compio-tls] with Mozilla roots
+  ([webpki-roots]) and do not offer `platform-roots`; supply a custom
+  `TlsConnector` if you need system roots or custom verification.
+- It does not automatically reconnect on drop or transport errors.
 
 ```rust,no_run
 use fulmar_compio::{connect, ClientOptions, CloseCode, Message};
@@ -79,10 +94,9 @@ contract the timers have (and the same contract tungstenite documents).
 
 The flip side of one pump: outbound and inbound share it. A large queued
 write headed for a slow-reading peer is flushed before already-buffered
-inbound messages are handed out, so delivery can wait on that drain
-(bounded by the peer's read pace, like any backpressured write). Workload
-shapes that need full independence of the two directions are what the
-planned reactor driver is for.
+inbound messages are handed out, so delivery can wait on that drain (bounded by the peer's read pace, like any
+backpressured write). Workload shapes that need full independence of the two
+directions are what [`fulmar-reactor`] is for.
 
 ## Cancellation safety
 
@@ -114,6 +128,7 @@ flows can drive the re-exported [`websocket-proto`] machines directly
 (`fulmar_compio::proto`).
 
 [`websocket-proto`]: https://crates.io/crates/websocket-proto
+[`fulmar-reactor`]: https://crates.io/crates/fulmar-reactor
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
 [compio]: https://crates.io/crates/compio
 [compio-tls]: https://crates.io/crates/compio-tls
