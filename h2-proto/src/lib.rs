@@ -106,7 +106,9 @@ pub use event::{
 pub mod connection;
 cfg_heap! {
   pub use block::Reserved;
-  pub use connection::{Client, Connection, DataStart, InboundState, Role, Server, StreamView};
+  pub use connection::{
+    Client, Connection, DataStart, InboundState, Role, Server, StreamView, max_head_len,
+  };
 }
 
 /// Shared version-independent HTTP semantics re-exported from [`http_semantics`].
