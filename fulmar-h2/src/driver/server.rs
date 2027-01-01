@@ -338,6 +338,19 @@ impl<S: Sharing> ServerPort<S> {
     self.arrived_bytes = 0;
   }
 
+  /// Whether this exchange lacks its answer and nothing else: nobody reads its body, writes to it
+  /// or has still to be given the request.
+  #[inline]
+  const fn lacks_answer_only(&self) -> bool {
+    !self.responded
+      && !self.peer_failed
+      && !self.is_connect
+      && !self.reads
+      && !self.writes
+      && !self.in_ready
+      && self.cell.is_none()
+  }
+
   /// Whether the application no longer holds any handle (request in list, responder, writer, or body).
   #[inline]
   const fn can_retire(&self) -> bool {
@@ -446,21 +459,24 @@ impl<S: Sharing> ServerPorts<S> {
     }
   }
 
-  fn remove(&mut self, key: StreamKey) -> Option<ServerPort<S>> {
-    let idx = usize::try_from(key.index()).ok()?;
-    let slot = self.slots.get_mut(idx)?;
-    if slot.as_ref().is_some_and(|port| port.key == key) {
-      let port = slot.take();
-      if port.as_ref().is_some_and(|p| p.outgoing.has_receiver()) {
-        self.open_receivers = self.open_receivers.saturating_sub(1);
-      }
-      self.live = self.live.saturating_sub(1);
-      if self.live == 0 {
-        self.slots.clear();
-      }
-      port
-    } else {
-      None
+  /// Drops the port of `key` where it lies.
+  fn remove(&mut self, key: StreamKey) {
+    let Some(slot) = usize::try_from(key.index())
+      .ok()
+      .and_then(|idx| self.slots.get_mut(idx))
+    else {
+      return;
+    };
+    let Some(port) = slot.as_ref().filter(|port| port.key == key) else {
+      return;
+    };
+    if port.outgoing.has_receiver() {
+      self.open_receivers = self.open_receivers.saturating_sub(1);
+    }
+    *slot = None;
+    self.live = self.live.saturating_sub(1);
+    if self.live == 0 {
+      self.slots.clear();
     }
   }
 
@@ -532,7 +548,7 @@ impl<S: Sharing> ServerPorts<S> {
       .and_then(Option::as_ref)
       .is_some_and(|port| port.key == key && port.can_retire());
     if can {
-      let _ = self.remove(key);
+      self.remove(key);
       engine.release(now, key);
     }
   }
@@ -720,6 +736,45 @@ impl<S: Sharing> ServerPorts<S> {
         omit,
       };
       port.writes = true;
+    }
+  }
+
+  /// Sends an answer whose body is in hand, and forgets its exchange, in one step.
+  ///
+  /// `false`: nothing has changed, and [`handle_respond`](Self::handle_respond) has to do it.
+  fn respond_whole(
+    &mut self,
+    cmd: &mut RespondCmd,
+    now: Instant,
+    engine: &mut Engine<Server, Bytes>,
+  ) -> bool {
+    if cmd.writer_held
+      || !Self::slot_mut(&mut self.slots, cmd.key).is_some_and(|port| port.lacks_answer_only())
+    {
+      return false;
+    }
+    let (data, length) = match &mut cmd.body {
+      RespondBody::Known {
+        data,
+        trailers: None,
+      } => {
+        let length = BodyLength::Exact(data.len() as u64);
+        (mem::take(data), length)
+      }
+      RespondBody::Omitted => (Bytes::new(), cmd.length),
+      RespondBody::Known { .. } | RespondBody::Channel(_) => return false,
+    };
+    match engine.respond_whole(now, cmd.key, &cmd.head, length, data) {
+      Ok(()) => {
+        self.remove(cmd.key);
+        true
+      }
+      Err(back) => {
+        if let RespondBody::Known { data, .. } = &mut cmd.body {
+          *data = back;
+        }
+        false
+      }
     }
   }
 
@@ -2195,8 +2250,10 @@ impl<S: Sharing> DriverRole<S> for Server {
     wake: &mut Vec<Waker>,
   ) -> bool {
     match cmd {
-      ServerCommand::Respond(respond) => {
-        ports.handle_respond(*respond, now, engine, hub, wake);
+      ServerCommand::Respond(mut respond) => {
+        if !ports.respond_whole(&mut respond, now, engine) {
+          ports.handle_respond(*respond, now, engine, hub, wake);
+        }
         true
       }
       ServerCommand::Upgrade(upgrade) => {
@@ -2708,19 +2765,19 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       wake,
     } = self.owner.parts_mut();
     date::with_date(|d| engine.set_date(*d));
-    ports.handle_respond(
-      RespondCmd {
-        key: responder.key,
-        head,
-        length,
-        body: respond_body,
-        writer_held: false,
-      },
-      now,
-      engine,
-      hub,
-      wake,
-    );
+    let mut cmd = RespondCmd {
+      key: responder.key,
+      head,
+      length,
+      body: respond_body,
+      writer_held: false,
+    };
+    if ports.respond_whole(&mut cmd, now, engine) {
+      // The next turn may be far away.
+      engine.settle_now(now);
+    } else {
+      ports.handle_respond(cmd, now, engine, hub, wake);
+    }
     for waker in wake.drain(..) {
       waker.wake();
     }

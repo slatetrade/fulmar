@@ -670,6 +670,8 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
         break;
       }
     }
+    // The next turn may be far away.
+    self.engine.settle_now(now);
     for waker in self.wake.drain(..) {
       waker.wake();
     }
@@ -989,6 +991,10 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
           self.engine.shrink_later(now);
         }
         self.hub.stats.store(self.engine.stats());
+        debug_assert!(
+          !self.engine.owes_settle,
+          "the clocks know all that went out"
+        );
         let timer_ready = self.timer.poll(cx, now, self.engine.deadline()).is_ready();
         let inbox_ready = if timer_ready {
           false

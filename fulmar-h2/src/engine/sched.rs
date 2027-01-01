@@ -67,6 +67,10 @@ pub(crate) struct Scheduler<A: Allocator = Global> {
   rfc9218: bool,
   nodes: Vec<Node, A>,
   open_count: usize,
+  /// The open streams of each urgency, listed or not.
+  open_by_urgency: [u32; URGENCIES],
+  /// Bit `u` is set while `open_by_urgency[u]` is above 0.
+  open_mask: u8,
   first: [Chain; URGENCIES],
   ring: [Chain; URGENCIES],
   sequence: Belt<(u8, StreamId, u32), A>,
@@ -96,6 +100,8 @@ impl<A: Allocator + Clone> Scheduler<A> {
       rfc9218,
       nodes: Vec::new_in(alloc.clone()),
       open_count: 0,
+      open_by_urgency: [0; URGENCIES],
+      open_mask: 0,
       first: [EMPTY_CHAIN; URGENCIES],
       ring: [EMPTY_CHAIN; URGENCIES],
       sequence: Belt::new_in(alloc),
@@ -160,6 +166,7 @@ impl<A: Allocator> Scheduler<A> {
         next: NONE,
       };
       self.open_count = self.open_count.saturating_add(1);
+      self.count_open(urgency);
     }
     Ok(())
   }
@@ -169,14 +176,16 @@ impl<A: Allocator> Scheduler<A> {
     let Ok(idx) = usize::try_from(at) else {
       return;
     };
-    if !self.nodes.get(idx).is_some_and(|node| node.open) {
-      return;
-    }
+    let urgency = match self.nodes.get(idx) {
+      Some(node) if node.open => node.urgency,
+      _ => return,
+    };
     self.sleep(at);
     if let Some(node) = self.nodes.get_mut(idx) {
       *node = EMPTY_NODE;
     }
     self.open_count = self.open_count.saturating_sub(1);
+    self.uncount_open(urgency);
   }
 
   /// Marks stream `at` as ready to send. Renews its initial share if at least 1 MiB has been sent
@@ -245,12 +254,12 @@ impl<A: Allocator> Scheduler<A> {
     let Ok(idx) = usize::try_from(at) else {
       return;
     };
-    let ready = match self.nodes.get(idx) {
+    let (ready, before) = match self.nodes.get(idx) {
       Some(node) if node.open => {
         if node.urgency == urgency && node.shares == shares {
           return;
         }
-        node.place != Place::None
+        (node.place != Place::None, node.urgency)
       }
       _ => return,
     };
@@ -259,6 +268,8 @@ impl<A: Allocator> Scheduler<A> {
       node.urgency = urgency;
       node.shares = shares;
     }
+    self.uncount_open(before);
+    self.count_open(urgency);
     if ready {
       self.put(at);
     }
@@ -381,6 +392,35 @@ impl<A: Allocator> Scheduler<A> {
     } else if place == Place::Ring || (place == Place::First && u64::from(given) >= FIRST_SHARE) {
       self.sleep(at);
       self.put(at);
+    }
+  }
+
+  /// Accounts for a `DATA` frame of `octets` that went out while no stream was listed: what
+  /// [`sent`](Self::sent) does for a stream that is alone in the lists.
+  pub(crate) fn sent_alone(&mut self, octets: u32) {
+    self.total = self.total.saturating_add(u64::from(octets));
+    self.passed = 0;
+  }
+
+  /// The lowest urgency value, so the most urgent one, among the open streams, listed or not.
+  #[inline]
+  pub(crate) fn most_urgent_open(&self) -> Option<u8> {
+    (self.open_mask != 0).then(|| self.open_mask.trailing_zeros() as u8)
+  }
+
+  fn count_open(&mut self, urgency: u8) {
+    if let Some(count) = self.open_by_urgency.get_mut(usize::from(urgency)) {
+      *count = count.saturating_add(1);
+      self.open_mask |= 1u8.wrapping_shl(u32::from(urgency));
+    }
+  }
+
+  fn uncount_open(&mut self, urgency: u8) {
+    if let Some(count) = self.open_by_urgency.get_mut(usize::from(urgency)) {
+      *count = count.saturating_sub(1);
+      if *count == 0 {
+        self.open_mask &= !1u8.wrapping_shl(u32::from(urgency));
+      }
     }
   }
 
