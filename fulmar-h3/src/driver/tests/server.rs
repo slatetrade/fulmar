@@ -6463,3 +6463,343 @@ async fn a_limit_behind_the_first_read_counts_what_was_read_before() {
   drop(ep);
   env.stop_pump();
 }
+
+#[::tokio::test(start_paused = true)]
+async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_113, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sconn = bounded(ep.accept()).await.unwrap();
+
+  let (abc_tx, abc_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let abc_rx = Arc::new(::tokio::sync::Mutex::new(Some(abc_rx)));
+
+  let srv_task = ::tokio::spawn({
+    let abc_rx = Arc::clone(&abc_rx);
+    async move {
+      let mut handlers = Vec::new();
+      while let Ok(Some(ex)) = sconn.next_request().await {
+        let path = ex.request().head().path().to_owned();
+        let abc_rx = Arc::clone(&abc_rx);
+        handlers.push(::tokio::spawn(async move {
+          let (_req, resp) = ex.into_parts();
+          match path.as_str() {
+            "/overrun" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::new()).await.unwrap();
+              w.send(Bytes::from_static(b"abc")).await.unwrap();
+              // Wait until the peer observes the valid first chunk before sending the overrun.
+              if let Some(rx) = abc_rx.lock().await.take() {
+                let _ = rx.await;
+              }
+              let err = w
+                .send(Bytes::from_static(b"def"))
+                .await
+                .expect_err("writing 6 bytes into Exact(5) must fail");
+              assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+              assert_eq!(
+                w.send(Bytes::new()).await.unwrap_err().kind(),
+                ErrorKind::Closed
+              );
+              assert_eq!(
+                w.send(Bytes::from_static(b"a")).await.unwrap_err().kind(),
+                ErrorKind::Closed
+              );
+              assert_eq!(w.finish(None).await.unwrap_err().kind(), ErrorKind::Closed);
+            }
+            "/underrun" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from_static(b"ab")).await.unwrap();
+              let err = w
+                .finish(None)
+                .await
+                .expect_err("finishing 2 bytes for Exact(5) must fail");
+              assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+            }
+            "/exact-0-overrun" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(0),
+                )
+                .await
+                .unwrap();
+              let err = w
+                .send(Bytes::from_static(b"x"))
+                .await
+                .expect_err("writing 1 byte into Exact(0) must fail");
+              assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+            }
+            "/exact-ok" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::new()).await.unwrap();
+              w.send(Bytes::from_static(b"ab")).await.unwrap();
+              w.send(Bytes::from_static(b"cde")).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            "/head-omitted" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from_static(b"abcdef")).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            "/204-omitted" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::NO_CONTENT).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from_static(b"abcdef")).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            "/304-omitted" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::NOT_MODIFIED).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from_static(b"abcdef")).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            "/unknown-ok" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Unknown,
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from_static(b"hello")).await.unwrap();
+              w.finish(None).await.unwrap();
+            }
+            other => panic!("unexpected path {other}"),
+          }
+        }));
+      }
+      for h in handlers {
+        h.await.unwrap();
+      }
+    }
+  });
+
+  // 1. Overrun: peer sees valid "abc", then Reset(INTERNAL_ERROR), never "def".
+  {
+    let resp = bounded(cli.send_request(Request::get("https://localhost/overrun").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut got = Vec::new();
+    let mut abc_tx = Some(abc_tx);
+    let mut end_err = None;
+    while let Some(item) = bounded(body.data()).await {
+      match item {
+        Ok(chunk) => {
+          got.extend_from_slice(&chunk);
+          if got == b"abc"
+            && let Some(tx) = abc_tx.take()
+          {
+            let _ = tx.send(());
+          }
+        }
+        Err(err) => {
+          end_err = Some(err);
+          break;
+        }
+      }
+    }
+    assert_eq!(got, b"abc");
+    let err = end_err.expect("overrun response must end with reset");
+    assert_eq!(err.kind(), ErrorKind::Reset);
+    assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()));
+  }
+
+  // 2. Underrun and Exact(0) overrun: peer must see Reset(INTERNAL_ERROR), never clean EOF.
+  for path in ["/underrun", "/exact-0-overrun"] {
+    let uri = format!("https://localhost{path}");
+    match bounded(cli.send_request(Request::get(&uri).unwrap())).await {
+      Ok(resp) => {
+        let err = bounded(resp.into_body().collect(64))
+          .await
+          .expect_err("length-violating response must reset");
+        assert_eq!(err.kind(), ErrorKind::Reset, "{path}: {err:?}");
+        assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()), "{path}");
+      }
+      Err(se) => {
+        assert_eq!(se.error().kind(), ErrorKind::Reset, "{path}: {se:?}");
+        assert_eq!(
+          se.error().code(),
+          Some(Code::INTERNAL_ERROR.get()),
+          "{path}"
+        );
+      }
+    }
+  }
+
+  // 3. Exact match.
+  {
+    let resp = bounded(cli.send_request(Request::get("https://localhost/exact-ok").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      bounded(resp.into_body().collect(64)).await.unwrap(),
+      b"abcde"
+    );
+  }
+
+  // 4. Bodyless responses (HEAD, 204, 304) ignore Exact(5) counting and discard chunks cleanly.
+  for (method, path, want) in [
+    (Method::HEAD, "/head-omitted", StatusCode::OK),
+    (Method::GET, "/204-omitted", StatusCode::NO_CONTENT),
+    (Method::GET, "/304-omitted", StatusCode::NOT_MODIFIED),
+  ] {
+    let req = Request::new(method, &format!("https://localhost{path}")).unwrap();
+    let resp = bounded(cli.send_request(req)).await.unwrap();
+    assert_eq!(resp.status(), want, "{path}");
+    assert!(
+      bounded(resp.into_body().collect(64))
+        .await
+        .unwrap()
+        .is_empty(),
+      "{path}"
+    );
+  }
+
+  // 5. Unknown length sends normally.
+  {
+    let resp = bounded(cli.send_request(Request::get("https://localhost/unknown-ok").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      bounded(resp.into_body().collect(64)).await.unwrap(),
+      b"hello"
+    );
+  }
+
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
+
+/// An empty send puts nothing on the wire, but it reports whether the stream is still alive.
+#[::tokio::test(start_paused = true)]
+async fn an_empty_send_fails_behind_a_reset() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_114, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+  let c_addr = env.next_client_addr();
+  let mut cli = ManualClient::connect(env.world.clone(), c_addr, env.server_addr, c_cfg).await;
+  let mut sconn = bounded(ep.accept()).await.unwrap();
+
+  let now = LazyTimer::<TokioRuntime>::now();
+  let head = Request::get("https://localhost/empty-reset")
+    .unwrap()
+    .into_parts()
+    .0;
+  let key = cli
+    .engine
+    .request(
+      now,
+      cli.conn,
+      head,
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+
+  let (started_tx, started_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let srv = ::tokio::spawn(async move {
+    let ex = sconn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let mut w = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Exact(3),
+      )
+      .await
+      .unwrap();
+    let _ = started_tx.send(());
+    w.closed().await;
+    let err = w
+      .send(Bytes::new())
+      .await
+      .expect_err("empty send after peer reset must fail");
+    assert_eq!(err.kind(), ErrorKind::Closed);
+    sconn
+  });
+
+  let mut reset_sent = false;
+  let mut started_rx = Some(started_rx);
+  for _ in 0..100 {
+    cli.step();
+    if !reset_sent
+      && let Some(rx) = started_rx.as_mut()
+      && rx.try_recv().is_ok()
+    {
+      started_rx = None;
+      cli.engine.reset(
+        LazyTimer::<TokioRuntime>::now(),
+        key,
+        Code::REQUEST_CANCELLED,
+      );
+      cli.step();
+      reset_sent = true;
+    }
+    if srv.is_finished() {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+  assert!(reset_sent, "server never started writer");
+  let sconn = bounded(srv).await.unwrap();
+  cli.engine.release(LazyTimer::<TokioRuntime>::now(), key);
+
+  drop(sconn);
+  let _ = bounded(handle.shutdown(Some(Duration::from_millis(50)))).await;
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
