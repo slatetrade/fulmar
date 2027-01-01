@@ -623,6 +623,11 @@ impl DynamicTable {
       self.buf.clear();
       if new_cap == 0 {
         self.buf.shrink_to_fit();
+      } else {
+        let most = self.compact_threshold().saturating_add(self.capacity);
+        if self.buf.capacity() > most {
+          self.buf.shrink_to(most);
+        }
       }
     } else {
       self.maybe_compact(0);
