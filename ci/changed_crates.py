@@ -85,6 +85,7 @@ DRIVERS = frozenset({
     "http-sim",
     "quic-sim",
     "grpc-probe",
+    "h3-interop",
 })
 
 ENDS = frozenset({
@@ -99,12 +100,11 @@ ENDS = frozenset({
     "unsafe-canary",
 })
 
-# Workspace members that are tested in `check`, `perf.yml`, or `h3-interop.yml`
-# rather than the three `test` jobs.
+# Workspace members that are tested in `check` or `perf.yml` rather than the
+# three `test` jobs.
 OTHER_MEMBERS = frozenset({
     "xtask",
     "perf",
-    "h3-interop",
 })
 
 

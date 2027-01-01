@@ -221,6 +221,8 @@ jobs:
         run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
       - run: cargo test -p quic-sim
         if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'quic-sim') }}
+      - run: cargo test -p h3-interop
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'h3-interop') }}
 
   ends:
     name: test (ends)
