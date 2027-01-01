@@ -5,8 +5,10 @@
 use core::ops::Range;
 use std::{collections::VecDeque, vec::Vec};
 
-use crate::backend::DataBuf;
-use crate::event::{Event, StreamId, StreamKind, StreamRole, Transmit};
+use crate::{
+  backend::DataBuf,
+  event::{Event, StreamId, StreamKind, StreamRole, Transmit},
+};
 use http_semantics::priority::Priority;
 
 /// Adds `a + b` and reduces it modulo `cap` without using `%` (which would trip
@@ -162,11 +164,18 @@ impl PendingResets {
     }
   }
 
+  /// Whether no aborts are pending.
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.queue.is_empty()
+  }
+
   /// Whether a signal for `id` is recorded, of either half. The carrier's "first stream
   /// error wins" guard and the registration paths use this, so a stream that is over is
   /// never reset twice nor taken for a new one.
+  #[inline]
   pub(crate) fn contains(&self, id: StreamId) -> bool {
-    self.queue.iter().any(|r| r.id == id)
+    !self.queue.is_empty() && self.queue.iter().any(|r| r.id == id)
   }
 
   /// Whether a `RESET_STREAM` for `id` is recorded: our sending half is over. A recorded
