@@ -106,21 +106,6 @@ impl<T: Tasks, P: Protocol> PoolCore<T, P> {
     self.inner.permits.try_acquire()
   }
 
-  /// Offers a connection established beside the pool.
-  ///
-  /// Exclusive connections and shared connections that have no permit or are surplus are closed.
-  pub(super) fn offer(&self, to: &Origin, connection: Established<P>) {
-    let Established::Shared(handle) = connection else {
-      drop(connection);
-      return;
-    };
-    let Some(permit) = self.inner.permits.try_acquire() else {
-      drop(handle);
-      return;
-    };
-    self.offer_with_permit(to, handle, permit);
-  }
-
   /// Offers a shared connection together with a permit already acquired from this pool.
   pub(super) fn offer_with_permit(&self, to: &Origin, handle: P::Shared, permit: Permit) {
     if !Arc::ptr_eq(&permit.permits, &self.inner.permits) {

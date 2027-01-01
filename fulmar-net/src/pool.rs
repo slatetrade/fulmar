@@ -12,7 +12,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-use crate::{Established, LazyTimer, Parking, Protocol};
+use crate::{LazyTimer, Parking, Protocol};
 use agnostic_lite::RuntimeLite;
 use checkout::{PoolCore, WeakPoolCore, close_exclusive_in_slot, park_exclusive};
 use fulmar_proto::{
@@ -148,25 +148,20 @@ impl<R: RuntimeLite, P: Protocol> ClientPool<R, P> {
     self.core.checkout(to, want).await
   }
 
-  /// Accepts a connection established beside the pool, such as the late winner of a race or an
-  /// `Alt-Svc` connection.
+  /// Reserves one of [`max_connections`](PoolLimits::max_connections) for a connection that is
+  /// made beside the pool. It does not wait, and closes no idle connection for it. `None`: there
+  /// is none left.
+  pub fn try_reserve(&self) -> Option<Reservation> {
+    self.core.try_acquire_permit().map(Reservation)
+  }
+
+  /// Takes a connection that was made beside the pool, such as the late winner of a race or an
+  /// `Alt-Svc` connection, together with its [`Reservation`].
   ///
   /// New requests use it at once when its version is higher than what is already open. A surplus
-  /// connection, one without a free permit, or an exclusive connection is closed immediately.
-  pub fn offer(&self, to: &Origin, connection: Established<P>) {
-    self.core.offer(to, connection);
-  }
-
-  /// Acquires one connection permit without blocking, for a background dial beside a request.
-  #[doc(hidden)]
-  pub fn __try_acquire_permit(&self) -> Option<PoolPermit> {
-    self.core.try_acquire_permit().map(PoolPermit)
-  }
-
-  /// Offers a shared connection together with a permit acquired from [`Self::__try_acquire_permit`].
-  #[doc(hidden)]
-  pub fn __offer_with_permit(&self, to: &Origin, connection: P::Shared, permit: PoolPermit) {
-    self.core.offer_with_permit(to, connection, permit.0);
+  /// connection is closed, and one whose place is another pool's.
+  pub fn offer(&self, to: &Origin, connection: P::Shared, reservation: Reservation) {
+    self.core.offer_with_permit(to, connection, reservation.0);
   }
 
   /// Creates a weak handle to this pool for callers that may call [`offer`](Self::offer) later
@@ -202,13 +197,13 @@ impl<R: RuntimeLite, P: Protocol> fmt::Debug for ClientPool<R, P> {
   }
 }
 
-/// Connection permit held across a background dial and handed on with the established connection.
-#[doc(hidden)]
-pub struct PoolPermit(Permit);
+/// One connection more that a pool may hold, reserved before it is made. Dropped, its place is
+/// free again.
+pub struct Reservation(Permit);
 
-impl fmt::Debug for PoolPermit {
+impl fmt::Debug for Reservation {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("PoolPermit").finish_non_exhaustive()
+    f.debug_struct("Reservation").finish_non_exhaustive()
   }
 }
 
