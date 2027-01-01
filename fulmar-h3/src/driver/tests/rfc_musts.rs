@@ -761,7 +761,7 @@ async fn rfc9220_server_rejects_non_utf8_origin_in_extended_connect() {
   let outcomes = Arc::new(Mutex::new(BTreeMap::<String, Result<(), StatusCode>>::new()));
   let outcomes_srv = Arc::clone(&outcomes);
   let srv_task = ::tokio::spawn(async move {
-    let Ok(mut sconn) = ep.accept().await else {
+    let Some(mut sconn) = ep.accept().await else {
       return;
     };
     while let Ok(Some(ex)) = sconn.next_request().await {
