@@ -1526,6 +1526,33 @@ impl QpackEncoder {
 
   /// Stages a [`Headers`](crate::headers::Headers) supplier in a single traversal
   /// into the encoder's reusable contiguous buffers while enforcing `max_decoded`
+  /// (`MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2) and our own ceiling, then asks
+  /// `check` to validate the staged head. Any refusal clears and trims the
+  /// staging buffers so rejected octets are never retained.
+  pub(crate) fn stage_checked<H, T, E>(
+    &mut self,
+    headers: &H,
+    max_decoded: Option<usize>,
+    map_encode: impl FnOnce(EncodeError) -> E,
+    check: impl FnOnce() -> Result<T, E>,
+  ) -> Result<T, E>
+  where
+    H: crate::headers::Headers + ?Sized,
+  {
+    let _ = self
+      .stage_headers_with_limit(headers, max_decoded)
+      .map_err(map_encode)?;
+    match check() {
+      Ok(val) => Ok(val),
+      Err(err) => {
+        self.clear_and_trim_staging();
+        Err(err)
+      }
+    }
+  }
+
+  /// Stages a [`Headers`](crate::headers::Headers) supplier in a single traversal
+  /// into the encoder's reusable contiguous buffers while enforcing `max_decoded`
   /// (`MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2) and our own ceiling.
   pub(crate) fn stage_headers_with_limit<H: crate::headers::Headers + ?Sized>(
     &mut self,
@@ -1598,7 +1625,7 @@ impl QpackEncoder {
     })
   }
 
-  fn clear_and_trim_staging(&mut self) {
+  pub(crate) fn clear_and_trim_staging(&mut self) {
     self.staged_names.clear();
     self.staged_values.clear();
     self.staged_fields.clear();
@@ -1611,6 +1638,20 @@ impl QpackEncoder {
     if self.staged_fields.capacity() > 256 {
       self.staged_fields.shrink_to(256);
     }
+  }
+
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  pub(crate) fn staged_usage(&self) -> (usize, usize) {
+    let used = self
+      .staged_names
+      .len()
+      .saturating_add(self.staged_values.len())
+      .saturating_add(self.staged_fields.len());
+    let max_cap = self
+      .staged_names
+      .capacity()
+      .max(self.staged_values.capacity());
+    (used, max_cap)
   }
 
   fn trim_scratch(&mut self) {
