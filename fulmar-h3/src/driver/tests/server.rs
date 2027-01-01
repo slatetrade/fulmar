@@ -7239,7 +7239,7 @@ async fn body_writer_releases_stream_immediately_on_overrun_and_lost_channel() {
   assert_eq!(resp2.status(), StatusCode::OK);
   assert_eq!(
     bounded(resp2.into_body().collect(64)).await.unwrap(),
-    Bytes::from_static(b"ok1")
+    Bytes::copy_from_slice(b"ok1")
   );
 
   // 2. Peer sees Reset(INTERNAL_ERROR) on `/overrun-closed`.
@@ -7273,7 +7273,7 @@ async fn body_writer_releases_stream_immediately_on_overrun_and_lost_channel() {
   assert_eq!(resp5.status(), StatusCode::OK);
   assert_eq!(
     bounded(resp5.into_body().collect(64)).await.unwrap(),
-    Bytes::from_static(b"ok2")
+    Bytes::copy_from_slice(b"ok2")
   );
 
   let sconn = bounded(srv_task).await.unwrap();
@@ -7310,7 +7310,7 @@ async fn source_backed_response_counts_announced_exact_length() {
       let (_req, resp) = ex.into_parts();
       match path.as_str() {
         "/overrun-one" => {
-          let mut src = VecSource::new(vec![Bytes::from_static(b"abc")], None, false);
+          let mut src = VecSource::new(vec![Bytes::copy_from_slice(b"abc")], None, false);
           src.length = BodyLength::Exact(2);
           let abandoned = Arc::clone(&src.abandoned);
           let completed = Arc::clone(&src.completed);
@@ -7324,7 +7324,7 @@ async fn source_backed_response_counts_announced_exact_length() {
         }
         "/overrun-two" => {
           let mut src = VecSource::new(
-            vec![Bytes::from_static(b"a"), Bytes::from_static(b"bc")],
+            vec![Bytes::copy_from_slice(b"a"), Bytes::copy_from_slice(b"bc")],
             None,
             false,
           );
@@ -7340,7 +7340,7 @@ async fn source_backed_response_counts_announced_exact_length() {
           assert!(!completed.load(Ordering::Acquire));
         }
         "/underrun" => {
-          let mut src = VecSource::new(vec![Bytes::from_static(b"a")], None, false);
+          let mut src = VecSource::new(vec![Bytes::copy_from_slice(b"a")], None, false);
           src.length = BodyLength::Exact(2);
           let abandoned = Arc::clone(&src.abandoned);
           let completed = Arc::clone(&src.completed);
@@ -7353,7 +7353,7 @@ async fn source_backed_response_counts_announced_exact_length() {
           assert!(!completed.load(Ordering::Acquire));
         }
         "/exact-one" => {
-          let src = VecSource::new(vec![Bytes::from_static(b"ab")], None, true);
+          let src = VecSource::new(vec![Bytes::copy_from_slice(b"ab")], None, true);
           let abandoned = Arc::clone(&src.abandoned);
           let completed = Arc::clone(&src.completed);
           resp
@@ -7365,7 +7365,7 @@ async fn source_backed_response_counts_announced_exact_length() {
         }
         "/exact-two" => {
           let src = VecSource::new(
-            vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+            vec![Bytes::copy_from_slice(b"a"), Bytes::copy_from_slice(b"b")],
             None,
             true,
           );
@@ -7380,7 +7380,7 @@ async fn source_backed_response_counts_announced_exact_length() {
         }
         "/unknown" => {
           let src = VecSource::new(
-            vec![Bytes::from_static(b"a"), Bytes::from_static(b"bc")],
+            vec![Bytes::copy_from_slice(b"a"), Bytes::copy_from_slice(b"bc")],
             None,
             false,
           );
