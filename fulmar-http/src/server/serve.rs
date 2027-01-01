@@ -857,8 +857,21 @@ pub(crate) async fn run_connection<N, H, F>(
   run_h1_connection(connection, handler, &state, wait_sig).await;
 }
 
+/// Aborts an HTTP/1.1 connection whenever `run_h1_connection` exits, including
+/// on a forced end or a panicking handler whose writer escaped to another task.
+/// Once the connection ended cleanly or handed over an upgrade, `abort` is a no-op.
+struct H1AbortGuard<N: Net>(ServerConnection<N>);
+
+impl<N: Net> Drop for H1AbortGuard<N> {
+  fn drop(&mut self) {
+    if let Some((h1, _)) = self.0.h1_parts_mut() {
+      h1.abort();
+    }
+  }
+}
+
 async fn run_h1_connection<N, H, F>(
-  mut connection: ServerConnection<N>,
+  connection: ServerConnection<N>,
   handler: H,
   state: &ServeState,
   mut wait_sig: Pin<&mut WaitSignal<'_>>,
@@ -867,7 +880,8 @@ async fn run_h1_connection<N, H, F>(
   H: Fn(Exchange<N>) -> F,
   F: Future<Output = ()>,
 {
-  let Some((h1_conn, alt_svc)) = connection.h1_parts_mut() else {
+  let mut connection = H1AbortGuard(connection);
+  let Some((h1_conn, alt_svc)) = connection.0.h1_parts_mut() else {
     return;
   };
   let alt_svc = alt_svc.clone();
