@@ -7104,3 +7104,187 @@ async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
   drop(ep);
   env.stop_pump();
 }
+
+/// A `BodyWriter` that can never send again (exact-length overrun or lost channel receiver)
+/// releases its stream immediately while still held in scope so the reset goes out, the stream
+/// slot returns under a single-stream limit, and `closed()` completes promptly even after the
+/// stream entry is gone.
+#[::tokio::test(start_paused = true)]
+async fn body_writer_releases_stream_immediately_on_overrun_and_lost_channel() {
+  let (mut env, mut ep, drv) = SimServerHarness::start(9_117, |c| {
+    ServerOptions::new(c.server.clone()).with_limits(Limits::server().with_max_request_streams(1))
+  });
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sconn = bounded(ep.accept()).await.unwrap();
+
+  let (lost_head_tx, lost_head_rx) = ::tokio::sync::oneshot::channel::<()>();
+
+  let srv_task = ::tokio::spawn(async move {
+    // 1. Overrun while holding `w1` across `next_request()` under a 1-stream limit.
+    let ex1 = sconn.next_request().await.unwrap().unwrap();
+    assert_eq!(ex1.request().head().path(), "/overrun");
+    let (_req1, resp1) = ex1.into_parts();
+    let mut w1 = resp1
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Exact(1),
+      )
+      .await
+      .unwrap();
+    let err = w1
+      .send(Bytes::copy_from_slice(b"ab"))
+      .await
+      .expect_err("overrun must fail with InvalidMessage");
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+
+    // Keep `w1` alive in scope: the reset must go out and stream credit must return so the
+    // second request arrives before `w1` is dropped.
+    let ex2 = sconn.next_request().await.unwrap().unwrap();
+    assert_eq!(ex2.request().head().path(), "/after-overrun");
+    let (_req2, resp2) = ex2.into_parts();
+    resp2
+      .respond(Response::new(StatusCode::OK).with_body(Body::from("ok1")))
+      .await
+      .unwrap();
+
+    // Stream 1's entry is already gone; `closed()` on the retained writer must still return.
+    w1.closed().await;
+    assert_eq!(
+      w1.send(Bytes::new()).await.unwrap_err().kind(),
+      ErrorKind::Closed
+    );
+    drop(w1);
+
+    // 2. `closed()` immediately after an overrun must also end promptly.
+    let ex3 = sconn.next_request().await.unwrap().unwrap();
+    assert_eq!(ex3.request().head().path(), "/overrun-closed");
+    let (_req3, resp3) = ex3.into_parts();
+    let mut w3 = resp3
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Exact(1),
+      )
+      .await
+      .unwrap();
+    assert_eq!(
+      w3.send(Bytes::copy_from_slice(b"xy"))
+        .await
+        .unwrap_err()
+        .kind(),
+      ErrorKind::InvalidMessage
+    );
+    w3.closed().await;
+    drop(w3);
+
+    // 3. `send` hitting a closed channel (peer cancelled) must also release the writer while
+    // held so the next request arrives under the 1-stream limit.
+    let ex4 = sconn.next_request().await.unwrap().unwrap();
+    assert_eq!(ex4.request().head().path(), "/lost-channel");
+    let (_req4, resp4) = ex4.into_parts();
+    let mut w4 = resp4
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Unknown,
+      )
+      .await
+      .unwrap();
+    let _ = lost_head_rx.await;
+    let chunk = Bytes::from(vec![b'z'; 4_096]);
+    loop {
+      match w4.send(chunk.clone()).await {
+        Ok(()) => ::tokio::task::yield_now().await,
+        Err(err) => {
+          assert_eq!(err.kind(), ErrorKind::Closed);
+          break;
+        }
+      }
+    }
+
+    // Keep `w4` alive in scope across the next request.
+    let ex5 = sconn.next_request().await.unwrap().unwrap();
+    assert_eq!(ex5.request().head().path(), "/after-lost-channel");
+    let (_req5, resp5) = ex5.into_parts();
+    resp5
+      .respond(Response::new(StatusCode::OK).with_body(Body::from("ok2")))
+      .await
+      .unwrap();
+    w4.closed().await;
+    drop(w4);
+    sconn
+  });
+
+  // 1. Peer sees Reset(INTERNAL_ERROR) on `/overrun` while server holds `w1`.
+  match bounded(cli.send_request(Request::get("https://localhost/overrun").unwrap())).await {
+    Ok(resp) => {
+      let err = bounded(resp.into_body().collect(64))
+        .await
+        .expect_err("overrun must reset stream");
+      assert_eq!(err.kind(), ErrorKind::Reset);
+      assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()));
+    }
+    Err(se) => {
+      assert_eq!(se.error().kind(), ErrorKind::Reset);
+      assert_eq!(se.error().code(), Some(Code::INTERNAL_ERROR.get()));
+    }
+  }
+
+  // Next request succeeds under 1-stream limit while `w1` is still in scope.
+  let resp2 = bounded(cli.send_request(Request::get("https://localhost/after-overrun").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp2.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(resp2.into_body().collect(64)).await.unwrap(),
+    Bytes::from_static(b"ok1")
+  );
+
+  // 2. Peer sees Reset(INTERNAL_ERROR) on `/overrun-closed`.
+  match bounded(cli.send_request(Request::get("https://localhost/overrun-closed").unwrap())).await {
+    Ok(resp) => {
+      let err = bounded(resp.into_body().collect(64))
+        .await
+        .expect_err("overrun must reset stream");
+      assert_eq!(err.kind(), ErrorKind::Reset);
+      assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()));
+    }
+    Err(se) => {
+      assert_eq!(se.error().kind(), ErrorKind::Reset);
+      assert_eq!(se.error().code(), Some(Code::INTERNAL_ERROR.get()));
+    }
+  }
+
+  // 3. Client cancels `/lost-channel` behind head, then immediately sends `/after-lost-channel`.
+  {
+    let resp4 = bounded(cli.send_request(Request::get("https://localhost/lost-channel").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp4.status(), StatusCode::OK);
+    drop(resp4);
+    let _ = lost_head_tx.send(());
+  }
+  let resp5 =
+    bounded(cli.send_request(Request::get("https://localhost/after-lost-channel").unwrap()))
+      .await
+      .unwrap();
+  assert_eq!(resp5.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(resp5.into_body().collect(64)).await.unwrap(),
+    Bytes::from_static(b"ok2")
+  );
+
+  let sconn = bounded(srv_task).await.unwrap();
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  drop(sconn);
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
