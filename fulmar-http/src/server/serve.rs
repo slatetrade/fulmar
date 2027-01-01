@@ -527,24 +527,30 @@ async fn drain<N: Net>(
   state: &ServeState,
   stopped_at: Instant,
   limit: Option<Duration>,
-  gently: impl Future<Output = ()>,
+  gently: impl Future<Output = usize>,
   at_once: impl Future<Output = Option<usize>>,
 ) -> usize {
+  let h3_max = AtomicUsize::new(0);
+  let gently = async {
+    let left = gently.await;
+    h3_max.fetch_max(left, Ordering::Relaxed);
+    left
+  };
   let mut ended = pin!(join(state.wait_ended(), gently));
   match limit {
     None => {
-      ended.await;
-      return 0;
+      let ((), left) = ended.await;
+      return left;
     }
     Some(limit) if !limit.is_zero() => {
       if let Some(deadline) = stopped_at.checked_add(limit) {
         let timer = pin!(sleep_until::<N::Runtime>(deadline));
-        if let Either::Left(_) = select(ended.as_mut(), timer).await {
-          return 0;
+        if let Either::Left((((), left), _)) = select(ended.as_mut(), timer).await {
+          return left;
         }
       } else {
-        ended.await;
-        return 0;
+        let ((), left) = ended.await;
+        return left;
       }
     }
     // Nobody is waited for, so nobody is asked to come to an end by itself.
@@ -552,27 +558,20 @@ async fn drain<N: Net>(
   }
 
   let (tcp_places, h3_places) = state.begin_over();
-  let has_h3_left = AtomicBool::new(false);
-  let h3_left = AtomicUsize::new(0);
+  h3_max.fetch_max(h3_places, Ordering::Relaxed);
   // A task of ours ends when the poll that it is in returns, however long that takes. What is left
   // of HTTP/3 ends only if somebody still polls its drivers, and that is not in our hands.
   let rest = async {
     let force = async {
       if let Some(left) = at_once.await {
-        h3_left.store(left, Ordering::Relaxed);
-        has_h3_left.store(true, Ordering::Release);
+        h3_max.fetch_max(left, Ordering::Relaxed);
       }
     };
     let all = pin!(join(force, ended));
     let _ = select(all, pin!(sleep_for::<N::Runtime>(UNPOLLED_GRACE))).await;
   };
   join(state.wait_tasks(), rest).await;
-  let h3 = if has_h3_left.load(Ordering::Acquire) {
-    h3_places.max(h3_left.load(Ordering::Relaxed))
-  } else {
-    h3_places
-  };
-  tcp_places.saturating_add(h3)
+  tcp_places.saturating_add(h3_max.load(Ordering::Relaxed))
 }
 
 #[cfg(all(
@@ -669,14 +668,12 @@ where
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     if let Some(endpoint) = h3_endpoint {
       let h3_handle = endpoint.handle();
-      let gently = async {
-        let _ = shutdown_h3_endpoint(endpoint, None).await;
-      };
+      let gently = shutdown_h3_endpoint(endpoint, None);
       let at_once = async { Some(h3_handle.shutdown(Some(Duration::ZERO)).await) };
       return drain::<N>(&state, stopped_at, drain_timeout, gently, at_once).await;
     }
 
-    drain::<N>(&state, stopped_at, drain_timeout, ready(()), ready(None)).await
+    drain::<N>(&state, stopped_at, drain_timeout, ready(0), ready(None)).await
   }
 }
 
@@ -1761,7 +1758,7 @@ mod tests {
       &state,
       stopped_at,
       Some(Duration::from_secs(10)),
-      ready(()),
+      ready(0),
       ready(None),
     )
     .await;
@@ -1794,7 +1791,7 @@ mod tests {
       let _tcp = state.try_acquire(ip).expect("tcp");
       let _h3 = state.try_acquire_h3(ip).expect("h3");
       let open =
-        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(()), ready(Some(3))).await;
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(0), ready(Some(3))).await;
       assert_eq!(open, 4);
     }
 
@@ -1805,7 +1802,7 @@ mod tests {
       let _h3_a = state.try_acquire_h3(ip).expect("h3 a");
       let _h3_b = state.try_acquire_h3(ip).expect("h3 b");
       let open =
-        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(()), ready(Some(0))).await;
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(0), ready(Some(0))).await;
       assert_eq!(open, 3);
     }
 
@@ -1819,11 +1816,87 @@ mod tests {
         &state,
         now,
         Some(Duration::ZERO),
-        ready(()),
+        ready(0),
         pending::<Option<usize>>(),
       )
       .await;
       assert_eq!(open, 3);
+    }
+
+    // 4. `gently` reports more HTTP/3 connections than both `h3_places` and `at_once`.
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let _h3_a = state.try_acquire_h3(ip).expect("h3 a");
+      let _h3_b = state.try_acquire_h3(ip).expect("h3 b");
+      let open =
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(4), ready(Some(1))).await;
+      assert_eq!(open, 5);
+    }
+  }
+
+  #[cfg(feature = "tokio")]
+  #[tokio::test(start_paused = true)]
+  async fn drain_returns_gentle_count_on_every_exit() {
+    use core::future::pending;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    type TokioNet = agnostic_net::tokio::Net;
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let now = LazyTimer::<<TokioNet as Net>::Runtime>::now();
+
+    // 1. Without a drain limit, `drain` returns the gentle end's count.
+    {
+      let state = ServeState::new(4, None);
+      let open = drain::<TokioNet>(&state, now, None, ready(2), pending()).await;
+      assert_eq!(open, 2);
+    }
+
+    // 2. With a limit that is long enough, `drain` returns the gentle end's count.
+    {
+      let state = ServeState::new(4, None);
+      let open = drain::<TokioNet>(
+        &state,
+        now,
+        Some(Duration::from_secs(10)),
+        ready(3),
+        pending(),
+      )
+      .await;
+      assert_eq!(open, 3);
+    }
+
+    // 3. With a limit past reckoning (`checked_add` overflow), `drain` returns the gentle end's count.
+    {
+      let state = ServeState::new(4, None);
+      let open = drain::<TokioNet>(&state, now, Some(Duration::MAX), ready(4), pending()).await;
+      assert_eq!(open, 4);
+    }
+
+    // 4. Behind an expired limit where `gently` already returned a count while a TCP place kept
+    //    `wait_ended` pending and `at_once` never completed, `gently`'s count still counts.
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let open = drain::<TokioNet>(
+        &state,
+        now,
+        Some(Duration::from_secs(1)),
+        ready(3),
+        pending(),
+      )
+      .await;
+      assert_eq!(open, 4);
+    }
+
+    // 5. Behind `Duration::ZERO`, `gently`'s count competes with `h3_places` and `at_once`.
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let open =
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(5), ready(Some(1))).await;
+      assert_eq!(open, 6);
     }
   }
 
