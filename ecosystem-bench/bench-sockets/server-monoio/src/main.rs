@@ -20,7 +20,7 @@ use rustls::{
   pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
   server::NoServerSessionStorage,
 };
-use socket_server_common::{Config, DOWN, Protocol, Result, SMALL, UP_LEN};
+use socket_server_common::{Config, DOWN, Protocol, Result, SMALL, UP_16M_LEN, UP_LEN};
 use std::{path::Path, sync::Arc};
 
 fn tls(cert: &Path, key: &Path) -> Result<TlsAcceptor> {
@@ -60,7 +60,8 @@ async fn handle(request: Request) -> Response<Payload> {
   if method == Method::GET && path == "/long" {
     return response(StatusCode::NOT_IMPLEMENTED, &[]);
   }
-  if method == Method::POST && path == "/up" {
+  if method == Method::POST && (path == "/up" || path == "/up16m") {
+    let expected = if path == "/up16m" { UP_16M_LEN } else { UP_LEN };
     let mut body = request.into_body();
     let mut received = 0usize;
     while let Some(chunk) = body.next_data().await {
@@ -72,7 +73,7 @@ async fn handle(request: Request) -> Response<Payload> {
         }
       }
     }
-    if received == UP_LEN {
+    if received == expected {
       return response(StatusCode::OK, &SMALL);
     }
     return response(StatusCode::BAD_REQUEST, &[]);

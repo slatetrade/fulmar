@@ -28,6 +28,7 @@ const SMALL_CHUNK_BUF: usize = 16 * 1024;
 
 /// Promoted buffer size matching `BODY_READ_ROOM` (`64 KiB`), used after consecutive
 /// full `SMALL_CHUNK_BUF` reads without `Pending` on plain streams.
+#[cfg(trial16b_both)]
 const LARGE_CHUNK_BUF: usize = 64 * 1024;
 
 /// Minimum piece length that may share a `SMALL_CHUNK_BUF` `Arc<[u8]>` without keeping
@@ -36,32 +37,35 @@ const SMALL_MIN_PIECE: usize = (SMALL_CHUNK_BUF + ARC_OVERHEAD).div_ceil(2);
 
 /// Minimum piece length that may share a `LARGE_CHUNK_BUF` `Arc<[u8]>` without keeping
 /// a backing block larger than `2x` the piece (`65,552 / 2 = 32,776` bytes on 64-bit).
+#[cfg(trial16b_both)]
 const LARGE_MIN_PIECE: usize = (LARGE_CHUNK_BUF + ARC_OVERHEAD).div_ceil(2);
 
 /// Consecutive full `SMALL_CHUNK_BUF` reads without `Pending` required before promoting
 /// to `LARGE_CHUNK_BUF`.
+#[cfg(trial16b_both)]
 const PROMOTE_STREAK: u8 = 3;
 
 /// Minimum declared request body length that uses the reusable direct-read chunk
 /// buffer. Smaller bodies keep the exact-sized `BodyBytes` path.
 const DIRECT_CHUNK_MIN: u64 = 16 * 1024;
 
-/// Number of reusable body chunk buffers cached per size class per worker thread.
+/// Number of reusable body chunk buffers cached per worker thread (`64 KiB` per thread).
 #[cfg(not(fulmar_loom))]
 const KEPT_CHUNKS: usize = 4;
 
 #[cfg(not(fulmar_loom))]
 thread_local! {
-  /// Reusable uniquely-owned `SMALL_CHUNK_BUF` (`16 KiB`) buffers for direct body reads.
+  /// Reusable uniquely-owned `SMALL_CHUNK_BUF` (`16 KiB`) buffers (`64 KiB` per thread).
   static SMALL_CHUNK_BUFS: Cell<[Option<Arc<[u8]>>; KEPT_CHUNKS]> =
     const { Cell::new([const { None }; KEPT_CHUNKS]) };
   /// Reusable uniquely-owned `LARGE_CHUNK_BUF` (`64 KiB`) buffers for sustained large reads.
+  #[cfg(trial16b_both)]
   static LARGE_CHUNK_BUFS: Cell<[Option<Arc<[u8]>>; KEPT_CHUNKS]> =
     const { Cell::new([const { None }; KEPT_CHUNKS]) };
 }
 
-/// Borrows a uniquely-owned buffer of the requested size class from the current
-/// thread's cache, or allocates one if the cache is empty.
+/// Borrows a uniquely-owned buffer from the current thread's cache, or allocates one.
+#[cfg(trial16b_both)]
 fn lend_chunk_buf(large: bool) -> Arc<[u8]> {
   let size = if large {
     LARGE_CHUNK_BUF
@@ -88,16 +92,42 @@ fn lend_chunk_buf(large: bool) -> Arc<[u8]> {
   std::iter::repeat_n(0u8, size).collect()
 }
 
+/// Borrows a uniquely-owned 16 KiB buffer from the current thread's cache, or allocates one.
+#[cfg(not(trial16b_both))]
+fn lend_chunk_buf() -> Arc<[u8]> {
+  #[cfg(not(fulmar_loom))]
+  {
+    let kept = SMALL_CHUNK_BUFS.try_with(|bufs| {
+      let mut list = bufs.take();
+      let found = list.iter_mut().find_map(Option::take);
+      bufs.set(list);
+      found
+    });
+    if let Ok(Some(buf)) = kept {
+      return buf;
+    }
+  }
+  std::iter::repeat_n(0u8, SMALL_CHUNK_BUF).collect()
+}
+
 /// Returns `buf` to the current thread's cache only when no other owner holds it.
 #[cfg(not(fulmar_loom))]
 fn give_back_chunk_buf(mut buf: Arc<[u8]>) {
   if Arc::get_mut(&mut buf).is_none() {
     return;
   }
+  #[cfg(trial16b_both)]
   let pool = match buf.len() {
     SMALL_CHUNK_BUF => &SMALL_CHUNK_BUFS,
     LARGE_CHUNK_BUF => &LARGE_CHUNK_BUFS,
     _ => return,
+  };
+  #[cfg(not(trial16b_both))]
+  let pool = {
+    if buf.len() != SMALL_CHUNK_BUF {
+      return;
+    }
+    &SMALL_CHUNK_BUFS
   };
   let _ = pool.try_with(|bufs| {
     let mut list = bufs.take();
@@ -121,8 +151,11 @@ pub(super) struct ServerBodySource<T: agnostic_net::TcpStream, C: Clock> {
   exchange_no: u64,
   begun: bool,
   large_body: bool,
+  #[cfg(trial16b_both)]
   allow_large: bool,
+  #[cfg(trial16b_both)]
   want_large: bool,
+  #[cfg(trial16b_both)]
   full_streak: u8,
   chunk_retained: bool,
   to_come: BodyLength,
@@ -139,8 +172,11 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
       exchange_no,
       begun: false,
       large_body: matches!(length, BodyLength::Exact(n) if n >= DIRECT_CHUNK_MIN),
+      #[cfg(trial16b_both)]
       allow_large: true,
+      #[cfg(trial16b_both)]
       want_large: false,
+      #[cfg(trial16b_both)]
       full_streak: 0,
       chunk_retained: false,
       to_come: length,
@@ -161,11 +197,15 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
       return None;
     }
     let small_min = u64::try_from(SMALL_MIN_PIECE).unwrap_or(u64::MAX);
-    let large_min = u64::try_from(LARGE_MIN_PIECE).unwrap_or(u64::MAX);
     let enough_for_small = matches!(self.to_come, BodyLength::Exact(rem) if rem >= small_min);
-    let use_large = self.allow_large
-      && self.want_large
-      && matches!(self.to_come, BodyLength::Exact(rem) if rem >= large_min);
+    #[cfg(trial16b_both)]
+    let use_large = {
+      let large_min = u64::try_from(LARGE_MIN_PIECE).unwrap_or(u64::MAX);
+      self.allow_large
+        && self.want_large
+        && matches!(self.to_come, BodyLength::Exact(rem) if rem >= large_min)
+    };
+    #[cfg(trial16b_both)]
     let want_len = if use_large {
       LARGE_CHUNK_BUF
     } else {
@@ -178,10 +218,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
           give_back_chunk_buf(buf);
           return None;
         }
+        #[cfg(trial16b_both)]
         if buf.len() == want_len {
           return Some(buf);
         }
+        #[cfg(trial16b_both)]
         give_back_chunk_buf(buf);
+        #[cfg(not(trial16b_both))]
+        return Some(buf);
       } else {
         drop(buf);
         self.chunk_retained = true;
@@ -191,7 +235,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
     if !enough_for_small {
       return None;
     }
-    Some(lend_chunk_buf(use_large))
+    #[cfg(trial16b_both)]
+    {
+      Some(lend_chunk_buf(use_large))
+    }
+    #[cfg(not(trial16b_both))]
+    {
+      Some(lend_chunk_buf())
+    }
   }
 
   fn release_chunk_buf(&mut self) {
@@ -242,21 +293,34 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
         core.body_begun = true;
         let now = core.now_monotonic();
         core.engine.want_body(now);
-        // TLS records carry at most 16 KiB of plaintext, so stay on the 16 KiB class.
+        #[cfg(trial16b_both)]
         let is_tls = core
           .io
           .as_ref()
           .is_some_and(|io| io.record_plaintext().is_some());
-        Ok(is_tls)
+        #[cfg(trial16b_both)]
+        {
+          Ok(is_tls)
+        }
+        #[cfg(not(trial16b_both))]
+        {
+          Ok(())
+        }
       }
     };
 
     match check {
+      #[cfg(trial16b_both)]
       Ok(is_tls) => {
         self.begun = true;
         if is_tls {
           self.allow_large = false;
         }
+        Ok(())
+      }
+      #[cfg(not(trial16b_both))]
+      Ok(()) => {
+        self.begun = true;
         Ok(())
       }
       Err(err) => {
@@ -328,19 +392,27 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
 
       return match outcome {
         Poll::Pending => {
-          self.full_streak = 0;
-          self.want_large = false;
+          #[cfg(trial16b_both)]
+          {
+            self.full_streak = 0;
+            self.want_large = false;
+          }
           give_back_chunk_buf(buf);
           Poll::Pending
         }
         Poll::Ready((PumpOutcome::BodyDirect(n), _)) => {
+          #[cfg(trial16b_both)]
           let buf_len = buf.len();
+          #[cfg(trial16b_both)]
           let min_piece = if buf_len == LARGE_CHUNK_BUF {
             LARGE_MIN_PIECE
           } else {
             SMALL_MIN_PIECE
           };
+          #[cfg(not(trial16b_both))]
+          let min_piece = SMALL_MIN_PIECE;
           if n >= min_piece {
+            #[cfg(trial16b_both)]
             if buf_len == SMALL_CHUNK_BUF {
               if n == SMALL_CHUNK_BUF && self.allow_large {
                 self.full_streak = self.full_streak.saturating_add(1);
@@ -374,12 +446,19 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
             // Piece is smaller than half the backing block: copy into an exact-sized
             // handle so a caller retaining a small piece never pins > 2x its size.
             let copied = Bytes::try_copy_from_slice_in(buf.get(..n).unwrap_or_default(), Global);
-            self.full_streak = 0;
-            if buf_len == LARGE_CHUNK_BUF {
-              self.want_large = false;
-              self.allow_large = false;
-              give_back_chunk_buf(buf);
-            } else {
+            #[cfg(trial16b_both)]
+            {
+              self.full_streak = 0;
+              if buf_len == LARGE_CHUNK_BUF {
+                self.want_large = false;
+                self.allow_large = false;
+                give_back_chunk_buf(buf);
+              } else {
+                self.chunk_buf = Some(buf);
+              }
+            }
+            #[cfg(not(trial16b_both))]
+            {
               self.chunk_buf = Some(buf);
             }
             match copied {
@@ -607,7 +686,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> DirectRead for ServerBodySource<T, C>
 
 #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
 mod tests {
-  use super::{ARC_OVERHEAD, LARGE_CHUNK_BUF, LARGE_MIN_PIECE, SMALL_CHUNK_BUF, SMALL_MIN_PIECE};
+  use super::{ARC_OVERHEAD, SMALL_CHUNK_BUF, SMALL_MIN_PIECE};
+  #[cfg(trial16b_both)]
+  use super::{LARGE_CHUNK_BUF, LARGE_MIN_PIECE};
   use crate::driver::server::{ServerConnection, ServerOptions};
   use fulmar_net::NetStream;
   use fulmar_proto::{Bytes, ConnectInfo, Response, StatusCode};
@@ -778,6 +859,7 @@ mod tests {
     }
   }
 
+  #[cfg(trial16b_both)]
   #[tokio::test(flavor = "current_thread")]
   async fn sustained_large_reads_promote_to_64k_and_obey_two_x_bound() {
     let expected = pattern(400 * 1024, 13);
@@ -847,6 +929,7 @@ mod tests {
     }
   }
 
+  #[cfg(trial16b_both)]
   #[tokio::test(flavor = "current_thread")]
   async fn large_mode_copies_and_demotes_when_piece_shrinks() {
     let expected = pattern(300 * 1024, 29);

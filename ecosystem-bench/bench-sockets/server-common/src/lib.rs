@@ -5,6 +5,7 @@ use std::{env, error::Error, net::SocketAddr, path::PathBuf};
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 pub const UP_LEN: usize = 500_000;
+pub const UP_16M_LEN: usize = 16 * 1024 * 1024;
 pub const LONG_LEN: usize = 256 * 1024 * 1024;
 pub static SMALL: [u8; 400] = [b'a'; 400];
 pub static DOWN: [u8; 500_000] = [b'a'; 500_000];

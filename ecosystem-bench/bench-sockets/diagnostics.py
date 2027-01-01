@@ -27,7 +27,8 @@ def load_args(h2load, name, case, fixture, port, count):
     if case["tls"]:
         argv.append("--tls13-ciphers=TLS_AES_128_GCM_SHA256")
     if case["method"] == "POST":
-        data = "upload-200" if case["request_bytes"] == 200 else "upload-500k"
+        data = ("upload-200" if case["request_bytes"] == 200 else
+                "upload-16m" if case["request_bytes"] == 16 * 1024 * 1024 else "upload-500k")
         argv += ["-d", str(fixture["root"] / data)]
     argv.append(uri(case, port, name, case["path"]))
     return argv
@@ -44,7 +45,8 @@ def mixed_uris(name, case, port, fixture):
 
 
 def config(metric, name, family, binary, case, fixture, cpus, h2load, port, tc_stats=None):
-    count = max(200, case["concurrency"], 2 * case["connections"] * case["streams"])
+    count = (4 if case["request_bytes"] >= 16 * 1024 * 1024 else
+             max(200, case["concurrency"], 2 * case["connections"] * case["streams"]))
     value = {"metric": metric, "role": "server" if family == "server" else "client",
              "contender": name, "family": family, "port": port if family == "server" else None,
              "target_cpus": cpus["server"] if family == "server" else cpus["load"],

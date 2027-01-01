@@ -25,7 +25,7 @@ import native
 import run
 import traffic
 
-SERVER_NAMES = ("fulmar", "hyper", "actix", "ntex", "nginx", "monoio", "nghttpd")
+SERVER_NAMES = ("fulmar", "fulmar-both", "hyper", "actix", "ntex", "nginx", "monoio", "nghttpd")
 ASYNC_CLIENTS = ("fulmar", "hyper", "reqwest", "curl")
 BLOCKING_CLIENTS = ("fulmar-blocking", "ureq", "curl-blocking")
 TICK = os.sysconf("SC_CLK_TCK")
@@ -140,7 +140,8 @@ def validate(name, case, port, fixture, out, cpus, keep_body=False):
         argv += ["--cacert", str(fixture["ca"]), "--tlsv1.3", "--tls-max", "1.3",
                  "--tls13-ciphers", "TLS_AES_128_GCM_SHA256"]
     if case["method"] == "POST":
-        data = "upload-200" if case["request_bytes"] == 200 else "upload-500k"
+        data = ("upload-200" if case["request_bytes"] == 200 else
+                "upload-16m" if case["request_bytes"] == 16 * 1024 * 1024 else "upload-500k")
         argv += ["--data-binary", "@" + str(fixture["root"] / data)]
     argv.append(url(case, port, name))
     response = command(argv, out=out, env=native.environment(fixture), cpus=cpus, timeout=20)
@@ -205,7 +206,8 @@ def h2load_args(h2load, name, case, port, fixture, requests, rate=None, logfile=
     if case["tls"]:
         argv.append("--tls13-ciphers=TLS_AES_128_GCM_SHA256")
     if case["method"] == "POST":
-        data = "upload-200" if case["request_bytes"] == 200 else "upload-500k"
+        data = ("upload-200" if case["request_bytes"] == 200 else
+                "upload-16m" if case["request_bytes"] == 16 * 1024 * 1024 else "upload-500k")
         argv += ["-d", str(fixture["root"] / data)]
     if rate is not None:
         argv += [f"--rps={rate}", f"--log-file={logfile}"]
@@ -362,7 +364,7 @@ def server_allocations(name, binary, case, fixture, cpus, out, requests, h2load)
     with server(name, binary, case, fixture, cpus["server"], out.with_suffix(".server.log"), True) as (proc, port, _):
         startup_total = read_count(proc)
         validate(name, case, port, fixture, out.with_suffix(".validation.json"), cpus["load"])
-        warm = h2load_args(h2load, name, case, port, fixture, 200)
+        warm = h2load_args(h2load, name, case, port, fixture, min(200, requests))
         warm_result = command(warm, out=out.with_suffix(".warmup.json"), env=native.environment(fixture), cpus=cpus["load"])
         verify_protocol(warm_result.stdout, case)
         warm_total = read_count(proc)
@@ -632,6 +634,8 @@ def valid_sample(sample):
 def saturated_count(case, calibration_requests, fastest, slowest):
     if case["row"] == "8c":
         return 0
+    if case["row"] == "8d" and case["request_bytes"] >= 16 * 1024 * 1024:
+        return max(4, min(math.ceil(fastest * 1.0), 40))
     if case["row"] == "8d" and case["protocol"] == "h2" and not case["tls"]:
         return max(40, min(math.ceil(fastest), math.floor(20 * slowest)))
     return max(calibration_requests, math.ceil(fastest * 1.0))
@@ -670,8 +674,9 @@ def case_run(case, args, fixture, cpus, machine, h2load, shaping):
         verified, measured = client_sample(name, binary, nginx, case, fixture, cpus, file, requests, rate)
         return verified, measured, None
 
-    calibration_requests = 40 if case["row"] == "8d" else max(
-        2000, case["concurrency"], case["connections"] * case["streams"])
+    calibration_requests = (4 if case["row"] == "8d" and case["request_bytes"] >= 16 * 1024 * 1024 else
+                            40 if case["row"] == "8d" else max(
+        2000, case["concurrency"], case["connections"] * case["streams"]))
     speeds = []
     for contender in available:
         name, family, _ = contender
@@ -693,7 +698,8 @@ def case_run(case, args, fixture, cpus, machine, h2load, shaping):
     saturated_requests = saturated_count(case, calibration_requests, fastest, slowest)
     if case["row"] in ("8a", "8b", "8d"):
         rate = max(1, int(slowest / 3 / case["connections"]))
-        fixed_requests = max(200, rate * case["connections"])
+        min_fixed = 8 if case["request_bytes"] >= 16 * 1024 * 1024 else 200
+        fixed_requests = max(min_fixed, rate * case["connections"])
         record["case"]["fixed_rate_per_connection"] = rate
     else:
         rate = max(1, int(slowest / 3))
@@ -732,7 +738,8 @@ def case_run(case, args, fixture, cpus, machine, h2load, shaping):
                                           "reason": "counting build unavailable"})
         else:
             try:
-                n = max(200, case["concurrency"], 10 * case["connections"] * case["streams"])
+                n = (8 if case["request_bytes"] >= 16 * 1024 * 1024 else
+                     max(200, case["concurrency"], 10 * case["connections"] * case["streams"]))
                 if case["row"] == "8c":
                     _, sample_count, evidence = mixed_sample(name, counted, case, fixture, cpus,
                         raw / f"alloc-{name}.json", None, h2load, shaping, counting=True)

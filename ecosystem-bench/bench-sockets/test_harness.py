@@ -28,8 +28,8 @@ import traffic
 class Harness(unittest.TestCase):
     def test_matrix_and_worker_series(self):
         entries = cases.cases()
-        self.assertEqual(len(entries), 65)
-        self.assertEqual(len(cases.plan("suite8")["include"]), 126)
+        self.assertEqual(len(entries), 66)
+        self.assertEqual(len(cases.plan("suite8")["include"]), 132)
         self.assertLess(len(cases.plan("suite8")["include"]), 256)
         self.assertEqual(len(cases.select(entries, "8a-h2-tls-c32-m100")), 1)
         for protocol in ("h1", "h2"):

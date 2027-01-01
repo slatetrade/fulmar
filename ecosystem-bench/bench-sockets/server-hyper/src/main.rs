@@ -13,7 +13,9 @@ use rustls::{
   pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
   server::NoServerSessionStorage,
 };
-use socket_server_common::{Config, DOWN, LONG_LEN, Protocol, Result, SMALL, UP_LEN, ZERO_CHUNK};
+use socket_server_common::{
+  Config, DOWN, LONG_LEN, Protocol, Result, SMALL, UP_16M_LEN, UP_LEN, ZERO_CHUNK,
+};
 use std::{
   convert::Infallible,
   path::Path,
@@ -102,7 +104,8 @@ async fn handle(
   if method == Method::GET && path == "/long" {
     return Ok(response(StatusCode::OK, &ZERO_CHUNK, LONG_LEN));
   }
-  if method == Method::POST && path == "/up" {
+  if method == Method::POST && (path == "/up" || path == "/up16m") {
+    let expected = if path == "/up16m" { UP_16M_LEN } else { UP_LEN };
     let mut body = request.into_body();
     let mut received = 0usize;
     while let Some(frame) = body.frame().await {
@@ -118,7 +121,7 @@ async fn handle(
         }
       }
     }
-    if received == UP_LEN {
+    if received == expected {
       return Ok(response(StatusCode::OK, &SMALL, SMALL.len()));
     }
     return Ok(response(StatusCode::BAD_REQUEST, &[], 0));

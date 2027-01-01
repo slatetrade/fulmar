@@ -15,7 +15,9 @@ use fulmar_tls::{
   },
   rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
 };
-use socket_server_common::{Config, DOWN, LONG_LEN, Protocol, Result, SMALL, UP_LEN, ZERO_CHUNK};
+use socket_server_common::{
+  Config, DOWN, LONG_LEN, Protocol, Result, SMALL, UP_16M_LEN, UP_LEN, ZERO_CHUNK,
+};
 use std::{borrow::Cow, future::pending, path::Path, sync::Arc};
 
 type TokioNet = agnostic_net::tokio::Net;
@@ -80,13 +82,14 @@ async fn respond(exchange: Exchange) -> std::result::Result<(), fulmar_http::Err
     }
     return writer.finish(None).await;
   }
-  if method == &Method::POST && path == "/up" {
+  if method == &Method::POST && (path == "/up" || path == "/up16m") {
+    let expected = if path == "/up16m" { UP_16M_LEN } else { UP_LEN };
     let mut body = request.into_body();
     let mut received = 0usize;
     while let Some(chunk) = body.data().await {
       received = received.saturating_add(chunk?.len());
     }
-    if received == UP_LEN {
+    if received == expected {
       return responder.respond(response(&SMALL)).await;
     }
     return responder
@@ -111,7 +114,7 @@ async fn main() -> Result<()> {
   };
   let options = ServerOptions::new(accept)?
     .with_h2_prior_knowledge(protocol == Protocol::H2)
-    .with_limits(Limits::server().with_max_body_bytes(Some(2 * 1024 * 1024)));
+    .with_limits(Limits::server().with_max_body_bytes(Some(20 * 1024 * 1024)));
   let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind(addr).await?;
   socket_server_common::start_counter();
   let _ = serve::<TokioNet, _, _, _>(listener, ServeOptions::new(options), handle, pending()).await;

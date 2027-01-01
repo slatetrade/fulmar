@@ -19,6 +19,7 @@ def prepare(root):
             output.truncate(268435456)
     (root / "mime.types").write_text("application/octet-stream bin\n")
     (root / "upload-500k").write_bytes(b"a" * 500000)
+    (root / "upload-16m").write_bytes(b"a" * (16 * 1024 * 1024))
     (root / "upload-200").write_bytes(b"a" * 200)
     (root / "logs").mkdir(exist_ok=True)
     (root / "client-body").mkdir(exist_ok=True)
@@ -104,8 +105,8 @@ http {{
     sendfile on;
     keepalive_timeout 120s;
     keepalive_requests 10000000;
-    client_max_body_size 1m;
-    client_body_buffer_size 1m;
+    client_max_body_size 20m;
+    client_body_buffer_size 20m;
     recursive_error_pages on;
     client_body_temp_path {root}/client-body;
     server {{
@@ -115,6 +116,11 @@ http {{
         root {fixture['www']};
         location = /_sink {{ internal; return 204; }}
 {body_locations}        location = /up {{
+            mirror /_sink;
+            mirror_request_body on;
+            error_page 405 =200 /response.bin;
+        }}
+        location = /up16m {{
             mirror /_sink;
             mirror_request_body on;
             error_page 405 =200 /response.bin;

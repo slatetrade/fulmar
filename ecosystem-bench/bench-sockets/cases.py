@@ -43,7 +43,8 @@ def case(row, protocol, tls, method="GET", connections=1, streams=1, workers=1,
     elif row == "8c":
         ident = f"{row}-{protocol}-{tls_name}"
     elif row == "8d":
-        ident = f"{row}-{protocol}-{tls_name}-{method.lower()}"
+        suffix = "-16m" if request_bytes == 16 * 1024 * 1024 else ""
+        ident = f"{row}-{protocol}-{tls_name}-{method.lower()}{suffix}"
     elif row == "8e":
         ident = f"{row}-{protocol}-{tls_name}-{method.lower()}-c{concurrency}"
     else:
@@ -71,6 +72,8 @@ def cases():
             for workers in range(1, 9):
                 all_cases.append(case("8f", protocol, tls, workers=workers, concurrency=20))
         all_cases.append(case("8b", protocol, False, connections=20, idle_connections=1000))
+    all_cases.append(case("8d", "h1", False, method="POST", path="/up16m",
+                          request_bytes=16 * 1024 * 1024, response_bytes=400))
     all_cases.append(case("8c", "h2", False, streams=5, long_streams=MIXED_LONG_STREAMS,
                           long_bytes=MIXED_LONG_BYTES, link_mbit=100,
                           interval_seconds=MIXED_DURATION_SECONDS))
@@ -82,6 +85,8 @@ def group(entry):
     transport = f'{entry["protocol"]}-{"tls" if entry["tls"] else "plain"}'
     if row == "8a" and entry["protocol"] == "h2":
         return f'{row}-{transport}-c{entry["connections"]}'
+    if row == "8d" and entry["request_bytes"] == 16 * 1024 * 1024:
+        return f"{row}-{transport}-16m"
     if row in ("8a", "8d", "8e", "8f"):
         return f"{row}-{transport}"
     return f'{row}-{entry["protocol"]}'
