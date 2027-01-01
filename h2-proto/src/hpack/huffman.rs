@@ -320,7 +320,7 @@ pub(super) fn encode_auto<const HASH: bool>(
     };
     return Some((1, hash));
   }
-  let body = out.get_mut(at.saturating_add(1)..)?;
+  let (len_slot, body) = out.get_mut(at..)?.split_first_mut()?;
   let mut bits = 0u64;
   let mut pending = 0u32;
   let mut written = 0usize;
@@ -417,12 +417,12 @@ pub(super) fn encode_auto<const HASH: bool>(
       }
     };
     if huff_len < limit {
-      *out.get_mut(at)? = 0x80 | (huff_len as u8);
+      *len_slot = 0x80 | (huff_len as u8);
       return Some((huff_len.saturating_add(1), hash));
     }
   }
 
-  *out.get_mut(at)? = limit as u8;
+  *len_slot = limit as u8;
   body.get_mut(..limit)?.copy_from_slice(src);
   Some((limit.saturating_add(1), hash))
 }

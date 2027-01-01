@@ -1141,12 +1141,8 @@ impl EncoderState {
     check: impl FnOnce(Tag) -> Tag,
   ) -> Result<usize, HpackError> {
     let (name, value) = (field.name(), field.value());
-    let fail = || {
-      HpackError::Buffer(BufferTooSmallDetail::new(
-        out.len().saturating_add(1),
-        out.len(),
-      ))
-    };
+    let have = out.len();
+    let fail = || HpackError::Buffer(BufferTooSmallDetail::new(have.saturating_add(1), have));
 
     if ctx.choice == Choice::Secret {
       let name_index = match ctx.known {
