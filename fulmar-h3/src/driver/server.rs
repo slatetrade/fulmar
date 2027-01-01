@@ -769,6 +769,15 @@ impl<S: Sharing> Future for StartFuture<S> {
       return Poll::Ready(Err(invalid_err()));
     }
     let (head, (), _info) = response.into_parts();
+    let expected = if responder.is_head
+      || matches!(
+        head.status(),
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+      ) {
+      BodyLength::Unknown
+    } else {
+      length
+    };
     let (sender, ch_body) = Body::channel(responder.hub.extra.send_high_water);
     let BodyParts::Channel(rx) = ch_body.into_parts() else {
       return Poll::Ready(Err(Error::new(ErrorKind::Internal, RetryClass::Unknown)));
@@ -795,6 +804,8 @@ impl<S: Sharing> Future for StartFuture<S> {
     }
     Poll::Ready(Ok(ServerBodyWriter {
       sender: Some(sender),
+      expected,
+      sent: 0,
       watch,
       peer_gone,
       guard: WriterGuard { hub, key },
@@ -844,6 +855,8 @@ impl<S: Sharing> Future for InformFuture<'_, S> {
 pub(crate) struct ServerBodyWriter<S: Sharing> {
   // Field order matters: `sender` drops before `guard` posts `WriterReleased(key)`.
   sender: Option<BodySender>,
+  expected: BodyLength,
+  sent: u64,
   watch: Option<S::Ref<Reply<(), S>>>,
   peer_gone: bool,
   guard: WriterGuard<S>,
@@ -860,15 +873,55 @@ impl<S: Sharing> ServerBodyWriter<S> {
     .await;
   }
 
+  fn fail_length(&mut self) -> Error {
+    let err = invalid_err();
+    if let Some(sender) = self.sender.take() {
+      // Failing the channel preserves any chunks already queued ahead of this error, then causes
+      // the owner's `feed` to reset the stream with `Code::INTERNAL_ERROR`.
+      sender.fail(err.clone());
+    }
+    err
+  }
+
   pub(crate) async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
+    if self.sender.is_none() {
+      return Err(closed_err());
+    }
+    let data = data.into();
+    let next = if let BodyLength::Exact(max) = self.expected {
+      match u64::try_from(data.len())
+        .ok()
+        .and_then(|len| self.sent.checked_add(len))
+      {
+        Some(next) if next <= max => Some(next),
+        _ => return Err(self.fail_length()),
+      }
+    } else {
+      None
+    };
     let sender = self.sender.as_mut().ok_or_else(closed_err)?;
-    sender.send(data.into()).await.map_err(|_| closed_err())
+    if sender.send(data).await.is_err() {
+      let _ = self.sender.take();
+      return Err(closed_err());
+    }
+    if let Some(next) = next {
+      self.sent = next;
+    }
+    Ok(())
   }
 
   pub(crate) async fn finish(mut self, trailers: Option<&Fields>) -> Result<(), Error> {
+    if self.sender.is_none() {
+      return Err(closed_err());
+    }
+    if let BodyLength::Exact(max) = self.expected
+      && self.sent < max
+    {
+      return Err(self.fail_length());
+    }
     let sender = self.sender.as_mut().ok_or_else(closed_err)?;
     if sender.send(Bytes::new()).await.is_err() {
-      self.sender = None;
+      let _ = self.sender.take();
       return Err(closed_err());
     }
     if let Some(sender) = self.sender.take() {
@@ -1727,7 +1780,9 @@ impl BodyWriter {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
+  /// Returns [`ErrorKind::InvalidMessage`] if `data` would exceed an exact [`BodyLength`] (before
+  /// queueing `data` and resetting the stream with [`Code::INTERNAL_ERROR`]), or
+  /// [`ErrorKind::Closed`] when the exchange or connection is over.
   pub async fn send(&mut self, data: impl Into<Bytes>) -> Result<(), Error> {
     self.inner.send(data).await
   }
@@ -1736,9 +1791,16 @@ impl BodyWriter {
   ///
   /// # Errors
   ///
-  /// Returns [`ErrorKind::Closed`] when the exchange or connection is over.
+  /// Returns [`ErrorKind::InvalidMessage`] if fewer octets than an exact [`BodyLength`] were sent
+  /// (resetting the stream with [`Code::INTERNAL_ERROR`]), or [`ErrorKind::Closed`] when the
+  /// exchange or connection is over.
   pub async fn finish(self, trailers: Option<&Fields>) -> Result<(), Error> {
     self.inner.finish(trailers).await
+  }
+
+  #[cfg(test)]
+  pub(crate) fn set_sent_for_test(&mut self, sent: u64) {
+    self.inner.sent = sent;
   }
 }
 
