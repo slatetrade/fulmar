@@ -41,6 +41,10 @@ pub use websocket_proto::{
 /// handshake, dialing and timing over the runtime `N`. Prefer the
 /// runtime-specific `tokio::connect` / `smol::connect` wrappers.
 ///
+/// RFC 6455 §4.1 asks a client to open one connection at a time to a given
+/// address; `connect` does not serialize concurrent calls, so callers that
+/// open multiple connections to the same host must coordinate that themselves.
+///
 /// Dialing runs through [`fulmar_net::Dialer`] configured by
 /// [`ClientOptions::with_dial`] (default: [`DialOptions::new`]), which gives
 /// Happy Eyeballs, `TCP_NODELAY` on by default, and per-step timeouts (5 s to
