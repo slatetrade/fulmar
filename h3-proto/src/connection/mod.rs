@@ -1034,6 +1034,7 @@ impl<Ro: Role> Frames<'_, Ro> {
   /// [`Frame::HeadersTooLarge`] ends the iterator too.
   // A lending iterator (each `Frame` borrows `self`), so `Iterator` cannot be
   // implemented; mirrors `qpack::FieldLines` and `stream::Items`.
+  #[inline]
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Result<Option<Frame<'_>>, H3Error> {
     let Some(rf) = self.inner.as_mut() else {
@@ -1087,7 +1088,10 @@ impl<Ro: Role> Frames<'_, Ro> {
         Err(e) => return Err(rf.route_advance_error(e)),
       };
       match advanced {
-        None => return Ok(None),
+        None => {
+          rf.over = true;
+          return Ok(None);
+        }
         // A HEADERS section. The FSM classified it by placement ([`HeadersKind`]: an
         // `Initial` leading section — request / interim / final response — or a `Trailers`
         // section, after the body OR a bodyless leading message). The role-based placement
@@ -1415,6 +1419,7 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
   /// Whether inbound `PUSH_PROMISE` frames are permitted on this stream
   /// (client `General` request stream with server push enabled, never on a push
   /// stream or established CONNECT tunnel).
+  #[inline]
   fn allow_push_promise(&self) -> bool {
     !self.is_tunnel
       && Ro::IS_CLIENT
@@ -1427,6 +1432,7 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
 
   /// Advances the underlying stream FSM, with the dynamic QPACK context when the
   /// dynamic table is enabled.
+  #[inline]
   fn advance_next_item(&mut self) -> Result<Option<Advanced>, AdvanceError> {
     let allow_push = self.allow_push_promise();
     let second_initial_illegal = if Ro::IS_CLIENT {
@@ -1611,6 +1617,7 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
   /// (non-tunnel) stream. Once set, the carrier stops yielding / scanning — the
   /// stream-scoped twin of the `phase.is_failed()` fuse the tunnel path uses, keeping
   /// [`Frames::next`] and [`drain_for_errors`](Self::drain_for_errors) at parity.
+  #[inline]
   fn stream_reset_recorded(&self) -> bool {
     self.pending_resets.contains(self.id)
   }
@@ -1990,6 +1997,7 @@ impl<Ro: Role> RequestFrames<'_, Ro> {
   /// stops at the first error after calling [`Phase::fail_into`] (idempotent). It is
   /// the body [`Drop`] calls so the drain logic owns the `&mut` borrows directly
   /// rather than fighting the borrow checker across the drop glue.
+  #[cold]
   fn drain_for_errors(&mut self) {
     // Already in the truly-terminal Failed state: the FSM error already routed
     // through `fail_into` (either eagerly by `Frames::next` or by an earlier drain),
@@ -2118,8 +2126,11 @@ impl<Ro: Role> Drop for RequestFrames<'_, Ro> {
   /// errors (which become terminal via [`Phase::fail_into`]). Infallible — it never
   /// panics; the drain just discards items and `fail`s on the first error. A normal
   /// full drain leaves nothing here, so this is a no-op on the common path.
+  #[inline]
   fn drop(&mut self) {
-    self.drain_for_errors();
+    if !self.over {
+      self.drain_for_errors();
+    }
     if let Some(decoded) = self.qpack_decoded.as_deref_mut() {
       decoded.clear_and_trim();
     }
@@ -5928,15 +5939,13 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     }
   }
 
-  /// Builds the [`RequestFrames`] carrier for the tunnel stream `id`, shared by the
-  /// live drain ([`handle_request`](Self::handle_request)) and the abandoned
-  /// validation-only drain ([`drain_request_abandoned`](Self::drain_request_abandoned)).
-  /// Returns `None` if `id` has no [`StreamEntry`] (the caller then hands the driver
-  /// an empty [`Frames`]).
+  /// Builds the [`RequestFrames`] carrier for the stream at slab `slot`.
+  /// Returns `None` if `slot` has no [`StreamEntry`] or no read FSM.
   #[inline]
-  fn build_request_frames<'a>(
+  fn build_request_frames_at<'a>(
     &'a mut self,
     id: StreamId,
+    slot: usize,
     bytes: &'a [u8],
     scratch: &'a mut [u8],
     flags: RequestFrameFlags,
@@ -5970,7 +5979,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       None => (None, None),
     };
     let local_goaway = *local_goaway;
-    let entry = streams.get_mut(id)?;
+    let entry = streams.get_at_mut(slot)?;
     let first_headers_seen = entry.fsm.as_ref()?.headers_seen();
     let is_tunnel = Mo::IS_TUNNEL;
     let is_push = entry.is_push;
@@ -6025,12 +6034,27 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
     })
   }
 
-  /// Drives later request-stream `bytes` through the VALIDATION-ONLY path on an
-  /// already-abandoned (dropped-unobserved) request stream, surfacing nothing. Returns how
-  /// many octets were taken.
-  fn drain_request_abandoned(
+  /// Builds the [`RequestFrames`] carrier for `id` by looking up its slot.
+  #[inline]
+  fn build_request_frames<'a>(
+    &'a mut self,
+    id: StreamId,
+    bytes: &'a [u8],
+    scratch: &'a mut [u8],
+    flags: RequestFrameFlags,
+  ) -> Option<RequestFrames<'a, Ro>> {
+    let slot = self.streams.slot_of(id)?;
+    self.build_request_frames_at(id, slot, bytes, scratch, flags)
+  }
+
+  /// Drives later request-stream `bytes` through the validation-only path on an
+  /// already-abandoned request stream at `slot`, surfacing nothing. Returns how many
+  /// octets were taken.
+  #[cold]
+  fn drain_request_abandoned_at(
     &mut self,
     id: StreamId,
+    slot: usize,
     bytes: &[u8],
     scratch: &mut [u8],
     replay_prefix: Option<qpack::DynamicPrefix>,
@@ -6041,12 +6065,39 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       at: 0,
       replay_prefix,
     };
-    match self.build_request_frames(id, bytes, scratch, flags) {
+    match self.build_request_frames_at(id, slot, bytes, scratch, flags) {
       Some(mut rf) => {
         rf.drain_for_errors();
         rf.items.taken()
       }
       None => bytes.len(),
+    }
+  }
+
+  /// Routes bytes for a stream ID not currently present in `self.streams`.
+  #[cold]
+  fn handle_absent_stream<'a>(
+    &'a mut self,
+    id: StreamId,
+    bytes: &'a [u8],
+    scratch: &'a mut [u8],
+  ) -> Result<Frames<'a, Ro>, Error> {
+    match absent_stream(Ro::IS_CLIENT, id.get()) {
+      AbsentStream::Uni => match self.handle_non_request(id, bytes) {
+        Ok(NonRequest::Taken(taken)) => Ok(Frames::empty(taken)),
+        Ok(NonRequest::PushOpened(at)) => {
+          Ok(self.handle_request(id, bytes, at, scratch, false, None))
+        }
+        Err(e) => {
+          self.fail(e);
+          Err(Error::Protocol(e))
+        }
+      },
+      AbsentStream::Spent => Ok(Frames::empty(bytes.len())),
+      AbsentStream::ServerBidi => {
+        self.fail(H3Error::StreamCreation);
+        Err(Error::Protocol(H3Error::StreamCreation))
+      }
     }
   }
 
@@ -6444,74 +6495,63 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
   /// no readiness, so the driver must pull the request / response via [`Frames::next`]
   /// before accepting or using the tunnel. See the observation-gating section on
   /// [`Connection`].
+  #[inline]
   pub fn handle_stream<'a>(
     &'a mut self,
     id: StreamId,
     bytes: &'a [u8],
     scratch: &'a mut [u8],
   ) -> Result<Frames<'a, Ro>, Error> {
-    // A `Failed` connection is terminal: it must neither process nor yield any
-    // inbound bytes, on ANY stream (request, control, QPACK, uni). The terminal
-    // `ConnError` is the last observable signal — surfacing application DATA (or
-    // any other frame) after a connection-fatal error, and before that `ConnError`
-    // is polled, would break the terminal ordering. So short-circuit to an empty,
-    // no-op iterator. This is NOT done for `Closing`: after a local graceful
-    // `close()` the peer may still legitimately send on its half until it FINs, so
-    // `Closing` keeps processing inbound DATA (and a forbidden frame received while
-    // `Closing` still supersedes the close — see `drain_for_errors`).
-    self.reconcile_qpack_decoder_error();
+    if self.extras.is_some() {
+      self.reconcile_qpack_decoder_error();
+    }
     if self.phase.is_failed() {
       return Ok(Frames::empty(bytes.len()));
     }
-    // Materialize a stream-scoped reset a prior `Frames` carrier deferred (free the
-    // slot + purge its queued DATA) before routing these bytes, so a reset stream is
-    // already gone — new bytes on it then read as a store-absent id, never the
-    // half-reset entry.
-    self.reconcile_pending_resets();
-    // A request stream or live push stream is keyed in `streams`, so store membership —
-    // not a single `tunnel_id` — selects the frame-stream path. ONE lookup decides it
-    // and reads every flag the path needs. An id with no entry is routed by its QUIC
-    // type alone (RFC 9000 §2.1).
+    if !self.pending_resets.is_empty() || self.extras.is_some() {
+      self.reconcile_pending_resets();
+    }
+    // Single lookup: locate the stream's slab slot once and reuse it directly when
+    // constructing `RequestFrames`.
+    let Some(slot) = self.streams.slot_of(id) else {
+      return self.handle_absent_stream(id, bytes, scratch);
+    };
     let Some((unseen, abandoned, observed)) = self
       .streams
-      .get(id)
+      .get_at_mut(slot)
       .map(|e| (e.unseen || e.is_cancel_pending(), e.abandoned, e.observed))
     else {
-      return match absent_stream(Ro::IS_CLIENT, id.get()) {
-        // A unidirectional stream (control, QPACK, GREASE, or a new inbound push
-        // stream). If a brand-new push stream completes its Push ID varint here, its
-        // frames are yielded immediately in the same call.
-        AbsentStream::Uni => match self.handle_non_request(id, bytes) {
-          Ok(NonRequest::Taken(taken)) => Ok(Frames::empty(taken)),
-          Ok(NonRequest::PushOpened(at)) => {
-            Ok(self.handle_request(id, bytes, at, scratch, false, None))
-          }
-          Err(e) => {
-            self.fail(e);
-            Err(Error::Protocol(e))
-          }
-        },
-        AbsentStream::Spent => Ok(Frames::empty(bytes.len())),
-        AbsentStream::ServerBidi => {
-          self.fail(H3Error::StreamCreation);
-          Err(Error::Protocol(H3Error::StreamCreation))
-        }
-      };
+      return Ok(Frames::empty(bytes.len()));
     };
-    // The head was too large, or the driver has stopped the peer's half, or the stream only
-    // waits for our own `RESET_STREAM`: the bytes are taken unseen.
     if unseen {
       return Ok(Frames::empty(bytes.len()));
     }
-    if self.is_stream_blocked(id) {
-      return Err(Error::Blocked);
-    }
-    let prefix = self.qpack_mut().and_then(|q| q.decoder.take_ready(id));
+    let prefix = if let Some(q) = self.qpack_mut() {
+      if q.encoder.decoder_stream_error().is_none()
+        && q.decoder.is_blocked(id)
+        && !q.decoder.is_ready_to_unblock(id)
+      {
+        return Err(Error::Blocked);
+      }
+      q.decoder.take_ready(id)
+    } else {
+      None
+    };
     if abandoned {
-      let taken = self.drain_request_abandoned(id, bytes, scratch, prefix);
+      let taken = self.drain_request_abandoned_at(id, slot, bytes, scratch, prefix);
       return Ok(Frames::empty(taken));
     }
-    Ok(self.handle_request(id, bytes, 0, scratch, observed, prefix))
+    let is_client = Ro::IS_CLIENT;
+    let flags = RequestFrameFlags {
+      establish_on_response: is_client,
+      needs_request: !is_client && !observed,
+      at: 0,
+      replay_prefix: prefix,
+    };
+    Ok(Frames {
+      inner: self.build_request_frames_at(id, slot, bytes, scratch, flags),
+      taken: bytes.len(),
+    })
   }
 
   /// Whether [`handle_stream`](Self::handle_stream) would answer [`Error::Blocked`] for

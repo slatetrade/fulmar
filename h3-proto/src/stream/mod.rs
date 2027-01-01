@@ -724,7 +724,9 @@ impl<'a> Items<'a> {
     let scratch: &mut [u8] = scratch;
     let fs = section.octets(input, &fsm.held);
     if hdr_cache.has_lines_for(fs.len()) {
-      let lines = hdr_cache.lines_for(fs.len()).unwrap_or(&[]);
+      let lines = hdr_cache
+        .lines_for(fs.len())
+        .unwrap_or(qpack::CachedLines::EMPTY);
       Ok(qpack::field_lines_from_cache(fs, scratch, lines))
     } else {
       hdr_cache.clear();
@@ -762,6 +764,7 @@ impl<'a> Items<'a> {
   /// when `allow_push_promise` is `true` (a client's `General` request stream with
   /// server push enabled), and decodes with the RFC 9204 dynamic table that `dyn_ctx`
   /// brings.
+  #[inline]
   pub(crate) fn advance(
     &mut self,
     connect_tunnel_open: bool,
@@ -770,6 +773,15 @@ impl<'a> Items<'a> {
   ) -> Result<Option<Advanced>, AdvanceError> {
     if let Some(err) = self.fsm.failed {
       return Err(AdvanceError::Protocol(err));
+    }
+    if self.pos >= self.input.len()
+      && match self.fsm.cur {
+        Cur::Data { remaining } | Cur::Skip { remaining } => remaining > 0,
+        Cur::None => self.fsm.held.capacity() == 0,
+        Cur::Headers { .. } | Cur::PushPromise { .. } => false,
+      }
+    {
+      return Ok(None);
     }
     let res = self.advance_step(connect_tunnel_open, allow_push_promise, dyn_ctx.as_mut());
     let latched = match res {
@@ -817,171 +829,193 @@ impl<'a> Items<'a> {
           if held.capacity() > 0 {
             *held = Vec::new();
           }
-          // Assemble a frame header byte-by-byte into `hdr_buf` so a header
-          // straddling two reads reassembles and we never over-consume the
-          // payload that follows it.
-          loop {
-            let Some(&b) = input.get(*pos) else {
-              return Ok(None); // need more bytes
-            };
-            *pos = pos.saturating_add(1);
-            let slot = hdr_buf
-              .get_mut(*hdr_len)
-              .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
-            *slot = b;
-            *hdr_len = hdr_len.saturating_add(1);
-            match frame::decode_header(hdr_buf.get(..*hdr_len).unwrap_or(&[])) {
-              // Need another byte to complete the type+length varints.
+          // Fast path: when no partial header is buffered, decode directly from the
+          // input slice in one shot instead of copying byte-by-byte into `hdr_buf`.
+          let hdr = if *hdr_len == 0 {
+            let rem = input.get(*pos..).unwrap_or(&[]);
+            if rem.is_empty() {
+              return Ok(None);
+            }
+            match frame::decode_header(rem) {
+              Ok((consumed, hdr)) => {
+                *pos = pos.saturating_add(consumed);
+                hdr
+              }
               Err(FrameError::Truncated(_)) => {
-                if *hdr_len >= MAX_HEADER_LEN {
-                  // Two 8-byte varints already buffered yet still truncated: the
-                  // header is malformed (a varint claims more than 8 bytes).
+                if rem.len() >= MAX_HEADER_LEN {
                   return Err(AdvanceError::Protocol(H3Error::FrameError));
                 }
-                continue;
-              }
-              // A malformed varint.
-              Err(_) => return Err(AdvanceError::Protocol(H3Error::FrameError)),
-              Ok((_, hdr)) => {
-                *hdr_len = 0;
-                match (&*phase, hdr.kind()) {
-                  // A leading HEADERS section: stays in Headers (interim 1xx repeat)
-                  // until the connection signals the leading message complete
-                  // (`complete_leading` → LeadingDone) or the first DATA frame begins the
-                  // body. The connection re-tags each completed leading section by
-                  // `:status`, so the FSM keeps reporting `Initial` here.
-                  (Phase::Headers, FrameKind::Headers) => {
-                    hdr_cache.clear();
-                    if is_longer(hdr.length(), limits.bytes) {
-                      return Err(AdvanceError::TooLarge { leading: true });
-                    }
-                    *cur = Cur::Headers {
-                      remaining: hdr.length(),
-                      trailers: false,
-                    };
-                  }
-                  // First DATA while still in the leading phase (the connection has not
-                  // signalled the leading message complete — e.g. DATA arriving after only
-                  // interim 1xx responses): the body has begun. DATA before ANY HEADERS is
-                  // illegal — guarded by `headers_seen`, since a completed leading HEADERS
-                  // keeps the phase in `Headers` until this transition. The connection's
-                  // premature-DATA gate separately rejects DATA before the leading message
-                  // completed (it never established), so this only ever yields DATA the
-                  // gate then judges.
-                  (Phase::Headers, FrameKind::Data) if *headers_seen => {
-                    let len = hdr.length();
-                    *phase = Phase::Body;
-                    *cur = if len == 0 {
-                      Cur::None
-                    } else {
-                      Cur::Data { remaining: len }
-                    };
-                    return Ok(Some(Advanced::DataHeader(len)));
-                  }
-                  // First DATA after the leading message completed (`complete_leading`):
-                  // the body has begun.
-                  (Phase::LeadingDone, FrameKind::Data) => {
-                    let len = hdr.length();
-                    *phase = Phase::Body;
-                    *cur = if len == 0 {
-                      Cur::None
-                    } else {
-                      Cur::Data { remaining: len }
-                    };
-                    return Ok(Some(Advanced::DataHeader(len)));
-                  }
-                  (Phase::Body, FrameKind::Data) => {
-                    let len = hdr.length();
-                    *cur = if len == 0 {
-                      Cur::None
-                    } else {
-                      Cur::Data { remaining: len }
-                    };
-                    return Ok(Some(Advanced::DataHeader(len)));
-                  }
-                  // RFC 9114 §4.4: once a CONNECT tunnel is established, only DATA
-                  // frames are permitted on the stream; any subsequent HEADERS
-                  // (including trailers) is connection-fatal H3_FRAME_UNEXPECTED.
-                  (_, FrameKind::Headers) if connect_tunnel_open => {
-                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
-                  }
-                  // A HEADERS section after the leading message completed but before any
-                  // DATA: BODYLESS trailers (RFC 9114 §4.1 — trailers may follow with no
-                  // body). At most one; the LeadingDone→Trailers transition on completion
-                  // guards a second one.
-                  (Phase::LeadingDone, FrameKind::Headers)
-                  // A HEADERS section after the body has begun: trailers (at most one;
-                  // the Body→Trailers transition on completion guards a second one).
-                  | (Phase::Body, FrameKind::Headers) => {
-                    hdr_cache.clear();
-                    if is_longer(hdr.length(), limits.bytes) {
-                      return Err(AdvanceError::TooLarge { leading: false });
-                    }
-                    *cur = Cur::Headers {
-                      remaining: hdr.length(),
-                      trailers: true,
-                    };
-                  }
-                  // DATA before any HEADERS (RFC 9114 §4.1), and nothing may follow
-                  // trailers: both are frame-placement violations.
-                  (Phase::Headers, FrameKind::Data)
-                  | (Phase::Trailers, FrameKind::Headers | FrameKind::Data) => {
-                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
-                  }
-                  // RFC 9114 §4.4: once a CONNECT tunnel is established, known
-                  // non-DATA frames such as ORIGIN are H3_FRAME_UNEXPECTED.
-                  (_, FrameKind::Origin) if connect_tunnel_open => {
-                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
-                  }
-                  // GREASE / unknown extension frames are ignored (RFC 9114 §9).
-                  // RFC 9412 §2.1 / RFC 8336 §2.2: ORIGIN frames on an ordinary
-                  // request stream MUST be ignored.
-                  (_, FrameKind::Unknown | FrameKind::Origin) => {
-                    *cur = Cur::Skip {
-                      remaining: hdr.length(),
-                    };
-                  }
-                  // PUSH_PROMISE (RFC 9114 §7.2.5): permitted anywhere on a client
-                  // `General` request stream when server push is enabled (and not an
-                  // established CONNECT tunnel). Otherwise rejected role-dependently
-                  // via `AdvanceError::PushPromise` (`FrameUnexpected` on server /
-                  // push stream / CONNECT tunnel; `IdError` when push is disabled).
-                  (_, FrameKind::PushPromise) if allow_push_promise && !connect_tunnel_open => {
-                    if hdr.length() == 0 {
-                      return Err(AdvanceError::Protocol(H3Error::FrameError));
-                    }
-                    hdr_cache.clear();
-                    // The Push ID in front of the section takes up to 8 octets.
-                    if is_longer(hdr.length(), limits.bytes.saturating_add(8)) {
-                      return Err(AdvanceError::TooLarge { leading: false });
-                    }
-                    *cur = Cur::PushPromise {
-                      remaining: hdr.length(),
-                    };
-                  }
-                  (_, FrameKind::PushPromise) => {
-                    return Err(AdvanceError::PushPromise);
-                  }
-                  // Every remaining type is forbidden on the request stream
-                  // (RFC 9114 §7.2 frame placement): SETTINGS / CANCEL_PUSH / GOAWAY
-                  // / MAX_PUSH_ID (control-stream frames); PRIORITY_UPDATE
-                  // (RFC 9218 §7.2); and the HTTP/2-reserved types (§7.2.8). All
-                  // are H3_FRAME_UNEXPECTED.
-                  (
-                    _,
-                    FrameKind::Settings
-                    | FrameKind::CancelPush
-                    | FrameKind::GoAway
-                    | FrameKind::MaxPushId
-                    | FrameKind::PriorityUpdateRequest
-                    | FrameKind::PriorityUpdatePush
-                    | FrameKind::Reserved,
-                  ) => {
-                    return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
-                  }
+                if let Some(dst) = hdr_buf.get_mut(..rem.len()) {
+                  dst.copy_from_slice(rem);
                 }
-                break; // proceed to process `cur`
+                *hdr_len = rem.len();
+                *pos = input.len();
+                return Ok(None);
               }
+              Err(_) => return Err(AdvanceError::Protocol(H3Error::FrameError)),
+            }
+          } else {
+            // Reassemble a split frame header byte-by-byte into `hdr_buf` so we
+            // never over-consume the payload that follows it.
+            loop {
+              let Some(&b) = input.get(*pos) else {
+                return Ok(None); // need more bytes
+              };
+              *pos = pos.saturating_add(1);
+              let slot = hdr_buf
+                .get_mut(*hdr_len)
+                .ok_or(AdvanceError::Protocol(H3Error::FrameError))?;
+              *slot = b;
+              *hdr_len = hdr_len.saturating_add(1);
+              match frame::decode_header(hdr_buf.get(..*hdr_len).unwrap_or(&[])) {
+                Err(FrameError::Truncated(_)) => {
+                  if *hdr_len >= MAX_HEADER_LEN {
+                    return Err(AdvanceError::Protocol(H3Error::FrameError));
+                  }
+                  continue;
+                }
+                Err(_) => return Err(AdvanceError::Protocol(H3Error::FrameError)),
+                Ok((_, hdr)) => {
+                  *hdr_len = 0;
+                  break hdr;
+                }
+              }
+            }
+          };
+          match (&*phase, hdr.kind()) {
+            // A leading HEADERS section: stays in Headers (interim 1xx repeat)
+            // until the connection signals the leading message complete
+            // (`complete_leading` → LeadingDone) or the first DATA frame begins the
+            // body. The connection re-tags each completed leading section by
+            // `:status`, so the FSM keeps reporting `Initial` here.
+            (Phase::Headers, FrameKind::Headers) => {
+              hdr_cache.clear();
+              if is_longer(hdr.length(), limits.bytes) {
+                return Err(AdvanceError::TooLarge { leading: true });
+              }
+              *cur = Cur::Headers {
+                remaining: hdr.length(),
+                trailers: false,
+              };
+            }
+            // First DATA while still in the leading phase (the connection has not
+            // signalled the leading message complete — e.g. DATA arriving after only
+            // interim 1xx responses): the body has begun. DATA before ANY HEADERS is
+            // illegal — guarded by `headers_seen`, since a completed leading HEADERS
+            // keeps the phase in `Headers` until this transition. The connection's
+            // premature-DATA gate separately rejects DATA before the leading message
+            // completed (it never established), so this only ever yields DATA the
+            // gate then judges.
+            (Phase::Headers, FrameKind::Data) if *headers_seen => {
+              let len = hdr.length();
+              *phase = Phase::Body;
+              *cur = if len == 0 {
+                Cur::None
+              } else {
+                Cur::Data { remaining: len }
+              };
+              return Ok(Some(Advanced::DataHeader(len)));
+            }
+            // First DATA after the leading message completed (`complete_leading`):
+            // the body has begun.
+            (Phase::LeadingDone, FrameKind::Data) => {
+              let len = hdr.length();
+              *phase = Phase::Body;
+              *cur = if len == 0 {
+                Cur::None
+              } else {
+                Cur::Data { remaining: len }
+              };
+              return Ok(Some(Advanced::DataHeader(len)));
+            }
+            (Phase::Body, FrameKind::Data) => {
+              let len = hdr.length();
+              *cur = if len == 0 {
+                Cur::None
+              } else {
+                Cur::Data { remaining: len }
+              };
+              return Ok(Some(Advanced::DataHeader(len)));
+            }
+            // RFC 9114 §4.4: once a CONNECT tunnel is established, only DATA
+            // frames are permitted on the stream; any subsequent HEADERS
+            // (including trailers) is connection-fatal H3_FRAME_UNEXPECTED.
+            (_, FrameKind::Headers) if connect_tunnel_open => {
+              return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
+            }
+            // A HEADERS section after the leading message completed but before any
+            // DATA: BODYLESS trailers (RFC 9114 §4.1 — trailers may follow with no
+            // body). At most one; the LeadingDone→Trailers transition on completion
+            // guards a second one.
+            (Phase::LeadingDone, FrameKind::Headers)
+            // A HEADERS section after the body has begun: trailers (at most one;
+            // the Body→Trailers transition on completion guards a second one).
+            | (Phase::Body, FrameKind::Headers) => {
+              hdr_cache.clear();
+              if is_longer(hdr.length(), limits.bytes) {
+                return Err(AdvanceError::TooLarge { leading: false });
+              }
+              *cur = Cur::Headers {
+                remaining: hdr.length(),
+                trailers: true,
+              };
+            }
+            // DATA before any HEADERS (RFC 9114 §4.1), and nothing may follow
+            // trailers: both are frame-placement violations.
+            (Phase::Headers, FrameKind::Data)
+            | (Phase::Trailers, FrameKind::Headers | FrameKind::Data) => {
+              return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
+            }
+            // RFC 9114 §4.4: once a CONNECT tunnel is established, known
+            // non-DATA frames such as ORIGIN are H3_FRAME_UNEXPECTED.
+            (_, FrameKind::Origin) if connect_tunnel_open => {
+              return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
+            }
+            // GREASE / unknown extension frames are ignored (RFC 9114 §9).
+            // RFC 9412 §2.1 / RFC 8336 §2.2: ORIGIN frames on an ordinary
+            // request stream MUST be ignored.
+            (_, FrameKind::Unknown | FrameKind::Origin) => {
+              *cur = Cur::Skip {
+                remaining: hdr.length(),
+              };
+            }
+            // PUSH_PROMISE (RFC 9114 §7.2.5): permitted anywhere on a client
+            // `General` request stream when server push is enabled (and not an
+            // established CONNECT tunnel). Otherwise rejected role-dependently
+            // via `AdvanceError::PushPromise` (`FrameUnexpected` on server /
+            // push stream / CONNECT tunnel; `IdError` when push is disabled).
+            (_, FrameKind::PushPromise) if allow_push_promise && !connect_tunnel_open => {
+              if hdr.length() == 0 {
+                return Err(AdvanceError::Protocol(H3Error::FrameError));
+              }
+              hdr_cache.clear();
+              // The Push ID in front of the section takes up to 8 octets.
+              if is_longer(hdr.length(), limits.bytes.saturating_add(8)) {
+                return Err(AdvanceError::TooLarge { leading: false });
+              }
+              *cur = Cur::PushPromise {
+                remaining: hdr.length(),
+              };
+            }
+            (_, FrameKind::PushPromise) => {
+              return Err(AdvanceError::PushPromise);
+            }
+            // Every remaining type is forbidden on the request stream
+            // (RFC 9114 §7.2 frame placement): SETTINGS / CANCEL_PUSH / GOAWAY
+            // / MAX_PUSH_ID (control-stream frames); PRIORITY_UPDATE
+            // (RFC 9218 §7.2); and the HTTP/2-reserved types (§7.2.8). All
+            // are H3_FRAME_UNEXPECTED.
+            (
+              _,
+              FrameKind::Settings
+              | FrameKind::CancelPush
+              | FrameKind::GoAway
+              | FrameKind::MaxPushId
+              | FrameKind::PriorityUpdateRequest
+              | FrameKind::PriorityUpdatePush
+              | FrameKind::Reserved,
+            ) => {
+              return Err(AdvanceError::Protocol(H3Error::FrameUnexpected));
             }
           }
         }
