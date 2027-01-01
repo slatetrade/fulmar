@@ -12,6 +12,9 @@ MIXED_SMALL_URIS = 300_000
 MIXED_MAX_STARTED = MIXED_LONG_STREAMS + MIXED_SMALL_URIS
 MIXED_BURST_BYTES = 256 * 1024
 MIXED_LONG_BYTES = 256 * 1024 * 1024
+STEADY_IDLE_CONNECTIONS = 4000
+STEADY_ARRIVAL_RATE = 200
+STEADY_SETTLE_SECONDS = 2
 
 
 def mixed_duration(case):
@@ -38,7 +41,7 @@ def case(row, protocol, tls, method="GET", connections=1, streams=1, workers=1,
     tls_name = "tls" if tls else "plain"
     if row == "8a":
         ident = f"{row}-{protocol}-{tls_name}-c{connections}-m{streams}"
-    elif row == "8b":
+    elif row in ("8b", "8b-steady"):
         ident = f"{row}-{protocol}-{tls_name}"
     elif row == "8c":
         ident = f"{row}-{protocol}-{tls_name}"
@@ -71,6 +74,11 @@ def cases():
             for workers in range(1, 9):
                 all_cases.append(case("8f", protocol, tls, workers=workers, concurrency=20))
         all_cases.append(case("8b", protocol, False, connections=20, idle_connections=1000))
+        for tls in (False, True):
+            all_cases.append(case("8b-steady", protocol, tls, connections=1,
+                                  idle_connections=STEADY_IDLE_CONNECTIONS,
+                                  arrival_rate=STEADY_ARRIVAL_RATE,
+                                  settle_seconds=STEADY_SETTLE_SECONDS))
     all_cases.append(case("8c", "h2", False, streams=5, long_streams=MIXED_LONG_STREAMS,
                           long_bytes=MIXED_LONG_BYTES, link_mbit=100,
                           interval_seconds=MIXED_DURATION_SECONDS))
@@ -82,7 +90,7 @@ def group(entry):
     transport = f'{entry["protocol"]}-{"tls" if entry["tls"] else "plain"}'
     if row == "8a" and entry["protocol"] == "h2":
         return f'{row}-{transport}-c{entry["connections"]}'
-    if row in ("8a", "8d", "8e", "8f"):
+    if row in ("8a", "8b-steady", "8d", "8e", "8f"):
         return f"{row}-{transport}"
     return f'{row}-{entry["protocol"]}'
 
@@ -92,7 +100,8 @@ def select(entries, expression):
     if not filters or filters == ["suite8"]:
         return entries
     result = [entry for entry in entries if any(
-        token == entry["row"] or token == group(entry) or entry["id"].startswith(token + "-")
+        token == entry["row"] or token == group(entry)
+        or (entry["id"].startswith(token + "-") and (token != "8b" or entry["row"] == "8b"))
         or fnmatch.fnmatchcase(entry["id"], token)
         for token in filters)]
     if not result:
