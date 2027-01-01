@@ -492,7 +492,12 @@ impl<R, Ro, S> Inner<R, Ro, S> {
   /// buffer FIFO, after any queued data); the caller drives
   /// [`poll_next`](Self::poll_next) / [`poll_flush`](Self::poll_flush) to put it on the
   /// wire and read the echo.
-  fn start_close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error> {
+  fn start_close(&mut self, code: CloseCode, reason: &str) -> Result<(), Error>
+  where
+    R: RuntimeLite,
+    Ro: role::Role,
+    S: Duplex,
+  {
     if let Some(kind) = self.poisoned {
       return Err(Error::Io(kind.into()));
     }
@@ -505,6 +510,9 @@ impl<R, Ro, S> Inner<R, Ro, S> {
     self.conn.close(code, reason)?;
     self.closing = true;
     self.close_pending = true;
+    if let Err(e) = self.drain_transmits() {
+      return Err(self.fail(e));
+    }
     Ok(())
   }
 
