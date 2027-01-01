@@ -478,11 +478,11 @@ async fn split_close_retry_after_reader_cleared_pending() {
 
 #[test]
 fn closing_with_unflushed_echo_parks_reader_durably() {
-  // No lost reader wakeup at close: while closing with an
-  // unflushed Close/echo BELOW the soft cap, the read pump must park durably (store
+  // No lost reader wakeup at close: after decoding a peer Close with an
+  // unflushed Close echo BELOW the soft cap, the read pump must park durably (store
   // read_waker) so a concurrent writer draining the echo wakes it to publish the close
   // — it must not fall through to poll_read relying on the steal-prone transport slot.
-  use futures_util::AsyncRead;
+  use futures_util::{AsyncRead, AsyncWrite};
   use std::{
     pin::Pin,
     sync::{
@@ -492,25 +492,27 @@ fn closing_with_unflushed_echo_parks_reader_durably() {
     task::{Context, Waker},
   };
 
-  let cap = 8; // tiny transport so a small staged frame can't flush in one go
-  let (c, s) = duplex_with_capacity(cap);
-  let mut s = s;
+  let cap = 4; // fits the 4-byte unmasked server Close, smaller than the 8-byte masked client echo
+  let (c, mut s) = duplex_with_capacity(cap);
   let mut inner = client_over(c).inner;
-  // Reproduce "closing with a small unflushed Close/echo": stage a sub-cap frame, then
-  // mark the connection closing (as decode_pending does when a peer Close arrives).
-  let payload = [0u8; 64]; // < WRITE_BUF_SOFT_CAP but > the transport window
-  inner
-    .encode_into_buf(payload.len(), |conn, o| conn.encode_binary(&payload, o))
-    .unwrap();
-  inner.closing = true;
+  let noop = futures_util::task::noop_waker();
+  // Deliver a real peer Close(1000 Normal) so `decode_pending` sets `staged_close`
+  // and queues the masked Close echo (8 bytes > `cap`) in `write_buf`.
+  assert!(matches!(
+    Pin::new(&mut s).poll_write(&mut Context::from_waker(&noop), &[0x88, 0x02, 0x03, 0xe8]),
+    Poll::Ready(Ok(4))
+  ));
 
-  // The read pump parks at the closing-unflushed gate, storing a durable read_waker.
+  // The read pump decodes the peer Close, writes 4 bytes of the echo, and parks at the
+  // closing-unflushed gate with 4 bytes left in `write_buf`, storing a durable read_waker.
   let reader = Arc::new(CountWaker(AtomicUsize::new(0)));
   let rw = Waker::from(reader.clone());
   assert!(
     inner.poll_next(&mut Context::from_waker(&rw)).is_pending(),
     "closing with an unflushed echo must park the reader, not read on"
   );
+  assert!(inner.staged_close.is_some());
+  assert!(!inner.write_buf.is_empty());
   assert_eq!(reader.0.load(Ordering::SeqCst), 0, "not woken yet");
 
   // A writer steals the transport slot, then drains the echo to completion. Clearing
@@ -522,7 +524,6 @@ fn closing_with_unflushed_echo_parks_reader_durably() {
       .is_pending(),
     "the transport is full, so the writer parks too (stealing the slot)"
   );
-  let noop = futures_util::task::noop_waker();
   let mut buf = vec![0u8; cap];
   let mut cleared = false;
   for _ in 0..64 {
@@ -2992,4 +2993,119 @@ async fn split_write_half_compressed_sends_and_unnegotiated_errors() {
     assert!(cread.next().await.is_none());
     echo.await.unwrap();
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn split_forward_large_messages_and_close_completes_cleanly() {
+  use futures_util::StreamExt as _;
+
+  // Tiny pipes both ways: `forward` stages two large messages (< WRITE_BUF_SOFT_CAP each,
+  // > pipe capacity) and queues our Close at once, while the echo server blocks inside its
+  // first `send` before reading the second message. Our read half must keep reading until
+  // the peer's Close arrives instead of parking behind our own unflushed Close.
+  let (ca, sb) = duplex_with_capacity(4096);
+  let client = client_over(ca);
+  let mut server = server_over(sb);
+
+  let echo_task = tokio::spawn(async move {
+    let mut echoed = 0usize;
+    while let Some(res) = server.next().await {
+      let msg = res.unwrap();
+      server.send(msg).await.unwrap();
+      echoed += 1;
+    }
+    let closed = server.closed().expect("server closed");
+    assert!(closed.clean(), "server must observe a clean close");
+    echoed
+  });
+
+  let (mut cread, cwrite) = client.split();
+  let m1 = vec![0xAAu8; 32 * 1024];
+  let m2 = vec![0xBBu8; 32 * 1024];
+  let to_send = vec![
+    Ok(Message::Binary(m1.clone().into())),
+    Ok(Message::Binary(m2.clone().into())),
+  ];
+
+  let forward_task =
+    tokio::spawn(async move { futures_util::stream::iter(to_send).forward(cwrite).await });
+  let reader_task = tokio::spawn(async move {
+    let mut got = Vec::new();
+    while let Some(res) = cread.next().await {
+      got.push(res.unwrap());
+    }
+    let closed = cread.closed().expect("client closed");
+    assert!(closed.clean(), "client must observe a clean close");
+    got
+  });
+
+  let (fwd_res, got, echoed) = tokio::time::timeout(Duration::from_secs(5), async {
+    let fwd_res = forward_task.await.unwrap();
+    let got = reader_task.await.unwrap();
+    let echoed = echo_task.await.unwrap();
+    (fwd_res, got, echoed)
+  })
+  .await
+  .expect("forward + immediate close against blocking echo server must not deadlock");
+
+  fwd_res.unwrap();
+  assert_eq!(echoed, 2);
+  assert_eq!(
+    got,
+    vec![Message::Binary(m1.into()), Message::Binary(m2.into())]
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_after_timed_out_send_completes_cleanly() {
+  // Tiny pipes both ways: after a timed-out `send` leaves an unflushed large message in
+  // `write_buf` while the echo server is blocked sending the prior echo back, `close()`
+  // queues our Close behind that message and must still read incoming messages until the
+  // peer's Close completes the handshake.
+  let (ca, sb) = duplex_with_capacity(4096);
+  let mut client = client_over(ca);
+  let mut server = server_over(sb);
+
+  let echo_task = tokio::spawn(async move {
+    let mut echoed = 0usize;
+    while let Some(res) = server.next().await {
+      let msg = res.unwrap();
+      server.send(msg).await.unwrap();
+      echoed += 1;
+    }
+    let closed = server.closed().expect("server closed");
+    assert!(closed.clean(), "server must observe a clean close");
+    echoed
+  });
+
+  let m1 = vec![0x11u8; 32 * 1024];
+  let m2 = vec![0x22u8; 32 * 1024];
+
+  // Server reads `m1` completely and immediately blocks inside `server.send(m1)` because
+  // the client has not read the `sb -> ca` pipe yet.
+  client.send_binary(&m1).await.unwrap();
+
+  // Client stages `m2` into `write_buf`, fills the 4 KiB `ca -> sb` pipe, and times out
+  // leaving the rest of `m2` buffered.
+  assert!(
+    tokio::time::timeout(Duration::from_millis(50), client.send_binary(&m2))
+      .await
+      .is_err(),
+    "second large send must time out while echo server is blocked writing the first echo"
+  );
+
+  let closed = tokio::time::timeout(
+    Duration::from_secs(5),
+    client.close(CloseCode::Normal, "done"),
+  )
+  .await
+  .expect("close after timed-out send must not deadlock")
+  .unwrap();
+  assert!(closed.clean(), "client must observe a clean close");
+
+  let echoed = tokio::time::timeout(Duration::from_secs(5), echo_task)
+    .await
+    .expect("echo server must complete cleanly")
+    .unwrap();
+  assert_eq!(echoed, 2);
 }
