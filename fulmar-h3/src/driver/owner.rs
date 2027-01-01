@@ -3046,7 +3046,9 @@ where
   Received<Server, S>: Send,
 {
   fn before_round(&mut self) {
-    date::with_date(|d| self.engine.set_date(*d));
+    let seconds =
+      <U::Runtime as agnostic_lite::LocalRuntimeLite>::unix_time().map_or(0, |d| d.as_secs());
+    date::with_date(seconds, |d| self.engine.set_date(*d));
   }
 
   fn peek_before_pop(&mut self, now: Instant) {

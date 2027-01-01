@@ -4,10 +4,7 @@
 //! clock, in every version.
 
 use http_semantics::date::{HttpDate, format_imf_fixdate};
-use std::{
-  cell::Cell,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::cell::Cell;
 
 /// 1970-01-01T00:00:00Z.
 const EPOCH: [u8; 29] = *b"Thu, 01 Jan 1970 00:00:00 GMT";
@@ -20,13 +17,11 @@ thread_local! {
   static LATEST: Cell<(u64, [u8; 29])> = const { Cell::new((0, EPOCH)) };
 }
 
-/// Lends the present time as an HTTP date (RFC 9110 §5.6.7).
+/// Lends `seconds` since the Unix epoch as an HTTP date (RFC 9110 §5.6.7).
 ///
-/// It asks the system's clock each time, and formats a date only when the second has changed, so at
-/// most once a second for each thread. A clock that stands before 1970 counts as 1970.
-pub fn with_date<R>(f: impl FnOnce(&[u8; 29]) -> R) -> R {
-  let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
-  f(&date_of(since_epoch.map_or(0, |since| since.as_secs())))
+/// It formats a date only when the second has changed, so at most once a second for each thread.
+pub fn with_date<R>(seconds: u64, f: impl FnOnce(&[u8; 29]) -> R) -> R {
+  f(&date_of(seconds))
 }
 
 /// The date of a second since 1970.
