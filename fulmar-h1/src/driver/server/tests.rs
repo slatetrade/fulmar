@@ -504,4 +504,550 @@ mod idle {
       .expect_err("empty send must fail once the connection is gone");
     assert_eq!(err.kind(), ErrorKind::Closed);
   }
+
+  #[tokio::test]
+  async fn abort_cuts_unfinished_response_and_fails_every_handle() {
+    use fulmar_proto::{BodyLength, Bytes, ErrorKind, Fields};
+    use futures_util::{AsyncRead, AsyncWrite};
+    use std::{
+      collections::VecDeque,
+      io,
+      pin::Pin,
+      sync::{Arc, Mutex},
+      task::{Context, Poll},
+    };
+
+    struct RecordState {
+      rx: VecDeque<u8>,
+      written: Vec<u8>,
+      write_blocked: bool,
+      shutdown_called: bool,
+      dropped: bool,
+    }
+
+    struct RecordDuplex(Arc<Mutex<RecordState>>);
+
+    impl AsyncRead for RecordDuplex {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        let mut st = self.0.lock().unwrap();
+        if st.rx.is_empty() {
+          return Poll::Pending;
+        }
+        let n = st.rx.len().min(buf.len());
+        for slot in &mut buf[..n] {
+          *slot = st.rx.pop_front().unwrap();
+        }
+        Poll::Ready(Ok(n))
+      }
+    }
+
+    impl AsyncWrite for RecordDuplex {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        let mut st = self.0.lock().unwrap();
+        if st.write_blocked {
+          return Poll::Pending;
+        }
+        st.written.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let st = self.0.lock().unwrap();
+        if st.write_blocked {
+          return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.lock().unwrap().shutdown_called = true;
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    impl Drop for RecordDuplex {
+      fn drop(&mut self) {
+        self.0.lock().unwrap().dropped = true;
+      }
+    }
+
+    // 1. Mid-body streaming response: abort cuts without shutdown and fails BodyWriter.
+    {
+      let state = Arc::new(Mutex::new(RecordState {
+        rx: b"GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n"
+          .iter()
+          .copied()
+          .collect(),
+        written: Vec::new(),
+        write_blocked: false,
+        shutdown_called: false,
+        dropped: false,
+      }));
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(RecordDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      let ex = conn.next_request().await.unwrap().expect("request");
+      let (_req, resp) = ex.into_parts();
+      let mut writer = resp
+        .start(
+          Response::new(StatusCode::OK).map_body(|_| ()),
+          BodyLength::Unknown,
+        )
+        .await
+        .unwrap();
+      writer.send(Bytes::copy_from_slice(b"part1")).await.unwrap();
+
+      conn.abort();
+      {
+        let st = state.lock().unwrap();
+        assert!(st.dropped, "abort must drop transport immediately");
+        assert!(
+          !st.shutdown_called,
+          "mid-body abort must cut without clean shutdown"
+        );
+      }
+
+      assert_eq!(
+        writer
+          .send(Bytes::copy_from_slice(b"part2"))
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::Closed
+      );
+      assert_eq!(
+        writer.send(Bytes::new()).await.unwrap_err().kind(),
+        ErrorKind::Closed
+      );
+      writer.closed().await;
+      assert_eq!(
+        writer.finish(None).await.unwrap_err().kind(),
+        ErrorKind::Closed
+      );
+      assert!(conn.next_request().await.unwrap().is_none());
+      conn.abort();
+    }
+
+    // 2. Unanswered exchange with unread body: abort shuts down cleanly and fails reader + responder.
+    {
+      let state = Arc::new(Mutex::new(RecordState {
+        rx: b"POST /wait HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\n"
+          .iter()
+          .copied()
+          .collect(),
+        written: Vec::new(),
+        write_blocked: false,
+        shutdown_called: false,
+        dropped: false,
+      }));
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(RecordDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      let ex = conn.next_request().await.unwrap().expect("request");
+      let (req, mut resp) = ex.into_parts();
+
+      conn.abort();
+      {
+        let st = state.lock().unwrap();
+        assert!(st.dropped, "abort must drop transport immediately");
+        assert!(
+          st.shutdown_called,
+          "unanswered exchange with no queued output must close with shutdown"
+        );
+      }
+
+      assert_eq!(
+        req.into_body().collect(64).await.unwrap_err().kind(),
+        ErrorKind::Closed
+      );
+      assert_eq!(
+        resp
+          .inform(StatusCode::EARLY_HINTS, &Fields::new())
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::Closed
+      );
+      resp.peer_closed().await;
+      assert_eq!(
+        resp
+          .respond(Response::new(StatusCode::OK))
+          .await
+          .unwrap_err()
+          .kind(),
+        ErrorKind::Closed
+      );
+    }
+
+    // 3. Mid-flush 101 upgrade: engine is already HandedOver while io still sits in Core.
+    {
+      let state = Arc::new(Mutex::new(RecordState {
+        rx:
+          b"GET /up HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
+            .iter()
+            .copied()
+            .collect(),
+        written: Vec::new(),
+        write_blocked: true,
+        shutdown_called: false,
+        dropped: false,
+      }));
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(RecordDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      let ex = conn.next_request().await.unwrap().expect("request");
+      let (_req, resp) = ex.into_parts();
+      let mut up_head = Response::new(StatusCode::SWITCHING_PROTOCOLS).map_body(|_| ());
+      up_head
+        .head_mut()
+        .fields_mut()
+        .append("upgrade", b"echo")
+        .unwrap();
+      let mut up_fut = Box::pin(resp.upgrade(up_head));
+      assert!(futures_util::poll!(up_fut.as_mut()).is_pending());
+
+      conn.abort();
+      {
+        let st = state.lock().unwrap();
+        assert!(st.dropped, "mid-flush upgrade abort must drop transport");
+        assert!(
+          !st.shutdown_called,
+          "unsent 101 bytes must cut without clean shutdown"
+        );
+      }
+
+      let err = up_fut.await.unwrap_err();
+      assert_eq!(err.error().kind(), ErrorKind::Closed);
+      assert!(err.into_responder().is_none());
+    }
+  }
+
+  #[tokio::test]
+  async fn abort_after_whole_answer_shuts_down_without_abort() {
+    use futures_util::{AsyncRead, AsyncWrite};
+    use std::{
+      collections::VecDeque,
+      io,
+      pin::Pin,
+      sync::{Arc, Mutex},
+      task::{Context, Poll},
+    };
+
+    struct WholeState {
+      rx: VecDeque<u8>,
+      written: Vec<u8>,
+      shutdown_called: bool,
+      dropped: bool,
+    }
+
+    struct WholeDuplex(Arc<Mutex<WholeState>>);
+
+    impl AsyncRead for WholeDuplex {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        let mut st = self.0.lock().unwrap();
+        if st.rx.is_empty() {
+          return Poll::Pending;
+        }
+        let n = st.rx.len().min(buf.len());
+        for slot in &mut buf[..n] {
+          *slot = st.rx.pop_front().unwrap();
+        }
+        Poll::Ready(Ok(n))
+      }
+    }
+
+    impl AsyncWrite for WholeDuplex {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        self.0.lock().unwrap().written.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.lock().unwrap().shutdown_called = true;
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    impl Drop for WholeDuplex {
+      fn drop(&mut self) {
+        self.0.lock().unwrap().dropped = true;
+      }
+    }
+
+    let state = Arc::new(Mutex::new(WholeState {
+      rx: b"GET /whole HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        .iter()
+        .copied()
+        .collect(),
+      written: Vec::new(),
+      shutdown_called: false,
+      dropped: false,
+    }));
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(WholeDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+    let ex = conn.next_request().await.unwrap().expect("request");
+    let (_req, resp) = ex.into_parts();
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("whole-answer"))
+      .await
+      .unwrap();
+
+    // Immediately force-end after the whole response flushed: stream must see shutdown, not abort.
+    conn.abort();
+    {
+      let st = state.lock().unwrap();
+      assert!(st.dropped, "transport must be dropped on abort");
+      assert!(
+        st.shutdown_called,
+        "a whole response must end with clean shutdown, not abort"
+      );
+      let wire = String::from_utf8(st.written.clone()).unwrap();
+      assert!(wire.contains("whole-answer"), "got: {wire:?}");
+    }
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+
+  #[tokio::test]
+  async fn abort_after_completed_upgrade_leaves_stream_open() {
+    use futures_util::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+    use std::{
+      collections::VecDeque,
+      io,
+      pin::Pin,
+      sync::{Arc, Mutex},
+      task::{Context, Poll},
+    };
+
+    struct UpState {
+      rx: VecDeque<u8>,
+      written: Vec<u8>,
+      shutdown_called: bool,
+      dropped: bool,
+    }
+
+    struct UpDuplex(Arc<Mutex<UpState>>);
+
+    impl AsyncRead for UpDuplex {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        let mut st = self.0.lock().unwrap();
+        if st.rx.is_empty() {
+          return Poll::Pending;
+        }
+        let n = st.rx.len().min(buf.len());
+        for slot in &mut buf[..n] {
+          *slot = st.rx.pop_front().unwrap();
+        }
+        Poll::Ready(Ok(n))
+      }
+    }
+
+    impl AsyncWrite for UpDuplex {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        self.0.lock().unwrap().written.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.lock().unwrap().shutdown_called = true;
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    impl Drop for UpDuplex {
+      fn drop(&mut self) {
+        self.0.lock().unwrap().dropped = true;
+      }
+    }
+
+    let state = Arc::new(Mutex::new(UpState {
+      rx: b"GET /up HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
+        .iter()
+        .copied()
+        .collect(),
+      written: Vec::new(),
+      shutdown_called: false,
+      dropped: false,
+    }));
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(UpDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+    let ex = conn.next_request().await.unwrap().expect("request");
+    let (_req, resp) = ex.into_parts();
+    let mut up_head = Response::new(StatusCode::SWITCHING_PROTOCOLS).map_body(|_| ());
+    up_head
+      .head_mut()
+      .fields_mut()
+      .append("upgrade", b"echo")
+      .unwrap();
+    let mut upgraded = resp.upgrade(up_head).await.unwrap();
+
+    conn.abort();
+    {
+      let st = state.lock().unwrap();
+      assert!(!st.dropped, "completed upgrade stream must stay open");
+      assert!(!st.shutdown_called);
+    }
+
+    upgraded.write_all(b"tunnel-data").await.unwrap();
+    upgraded.flush().await.unwrap();
+    assert!(state.lock().unwrap().written.ends_with(b"tunnel-data"));
+  }
+
+  #[tokio::test]
+  async fn abort_wakes_waiters_even_when_transport_drop_panics() {
+    use fulmar_proto::{BodyLength, ErrorKind};
+    use futures_util::{AsyncRead, AsyncWrite};
+    use std::{
+      collections::VecDeque,
+      io,
+      pin::Pin,
+      sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+      },
+      task::{Context, Poll, Wake, Waker},
+    };
+
+    struct CountWaker(AtomicUsize);
+    impl Wake for CountWaker {
+      fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+      }
+      fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    struct PanicDropDuplex {
+      rx: VecDeque<u8>,
+    }
+
+    impl AsyncRead for PanicDropDuplex {
+      fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        if self.rx.is_empty() {
+          return Poll::Pending;
+        }
+        let n = self.rx.len().min(buf.len());
+        for slot in &mut buf[..n] {
+          *slot = self.rx.pop_front().unwrap();
+        }
+        Poll::Ready(Ok(n))
+      }
+    }
+
+    impl AsyncWrite for PanicDropDuplex {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    impl Drop for PanicDropDuplex {
+      fn drop(&mut self) {
+        panic!("injected transport Drop panic");
+      }
+    }
+
+    let duplex = PanicDropDuplex {
+      rx: b"POST /p HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\n"
+        .iter()
+        .copied()
+        .collect(),
+    };
+    let mut conn = ServerConnection::<TokioNet>::new(
+      NetStream::boxed(duplex, ConnectInfo::new(None)),
+      &ServerOptions::new(),
+    );
+    let ex = conn.next_request().await.unwrap().expect("request");
+    let (req, resp) = ex.into_parts();
+    let mut writer = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Unknown,
+      )
+      .await
+      .unwrap();
+
+    // Park both a body reader and a writer closed-waiter before calling abort().
+    let reader_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let rw = Waker::from(Arc::clone(&reader_wakes));
+    let mut rcx = Context::from_waker(&rw);
+    let mut body_fut = Box::pin(req.into_body().collect(64));
+    assert!(body_fut.as_mut().poll(&mut rcx).is_pending());
+
+    let writer_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let ww = Waker::from(Arc::clone(&writer_wakes));
+    let mut wcx = Context::from_waker(&ww);
+    let mut closed_fut = Box::pin(writer.closed());
+    assert!(closed_fut.as_mut().poll(&mut wcx).is_pending());
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      conn.abort();
+    }));
+    assert!(panicked.is_err(), "transport Drop must panic");
+    assert!(
+      reader_wakes.0.load(Ordering::SeqCst) >= 1,
+      "parked body reader must still be woken when transport Drop panics"
+    );
+    assert!(
+      writer_wakes.0.load(Ordering::SeqCst) >= 1,
+      "parked writer must still be woken when transport Drop panics"
+    );
+
+    assert_eq!(body_fut.await.unwrap_err().kind(), ErrorKind::Closed);
+    closed_fut.await;
+  }
 }

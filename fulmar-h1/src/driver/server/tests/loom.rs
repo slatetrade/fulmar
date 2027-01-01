@@ -1351,6 +1351,36 @@ fn drop_responder_wake() {
   run_drop_responder_wake(FaultSwitches::default());
 }
 
+#[test]
+fn abort_races_with_writer_and_reader() {
+  run_model(|| {
+    let (mut conn, _peer) = make_server(REQ1_POST4, 128, 128, 40, FaultSwitches::default());
+    let (req1, resp1) = block_on(conn.next_request()).unwrap().unwrap();
+    let mut writer = block_on(resp1.start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Unknown,
+    ))
+    .unwrap();
+
+    let t_reader = thread::spawn(move || {
+      let err = block_on(req1.into_body().collect(64)).unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::Closed);
+    });
+
+    let t_writer = thread::spawn(move || {
+      block_on(writer.closed());
+      let err = block_on(writer.send(Bytes::copy_from_slice(b"late"))).unwrap_err();
+      assert_eq!(err.kind(), ErrorKind::Closed);
+    });
+
+    conn.abort();
+    assert!(block_on(conn.next_request()).unwrap().is_none());
+
+    t_reader.join().unwrap();
+    t_writer.join().unwrap();
+  });
+}
+
 /// A switch in its world, the rule that it leaves out, the world, and how that must end then.
 /// Each world is a test of its own too: one that fails by itself catches no switch.
 type Fault = (

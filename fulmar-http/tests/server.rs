@@ -1893,3 +1893,243 @@ async fn serve_upgraded_connection_frees_slot_and_escapes_drain_and_drop() {
     assert_eq!(&echo, b"after-drop");
   }
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn serve_forced_end_closes_h1_socket_when_writer_escaped_to_channel() {
+  use agnostic_net::TcpListener as _;
+  use fulmar_http::{
+    AcceptorOptions, BodyLength, Bytes, ErrorKind, Exchange, Response, ServeOptions, ServerOptions,
+    StatusCode, Timeouts, serve,
+  };
+  use std::{net::SocketAddr, time::Duration};
+  use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    sync::oneshot,
+    time::timeout,
+  };
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  async fn read_http_head(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+      let n = stream.read(&mut byte).await.unwrap();
+      assert!(n > 0, "EOF before end of response head");
+      buf.push(byte[0]);
+      assert!(buf.len() <= 16 * 1024);
+    }
+    String::from_utf8(buf).unwrap()
+  }
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+      .await
+      .unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server_opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+    .unwrap()
+    .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+  let serve_opts = ServeOptions::new(server_opts);
+
+  let (writer_tx, writer_rx) = oneshot::channel();
+  let writer_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(writer_tx)));
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  let srv = tokio::spawn(serve::<TokioNet, _, _, _>(
+    listener,
+    serve_opts,
+    move |exchange: Exchange<TokioNet>| {
+      let writer_tx = std::sync::Arc::clone(&writer_tx);
+      async move {
+        let (req, resp) = exchange.into_parts();
+        drop(req);
+        let writer = resp
+          .start(
+            Response::new(StatusCode::OK).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .unwrap();
+        if let Some(tx) = writer_tx.lock().unwrap().take() {
+          let _ = tx.send(writer);
+        }
+        std::future::pending::<()>().await;
+      }
+    },
+    async move {
+      let _ = stop_rx.await;
+    },
+  ));
+
+  let mut client = TcpStream::connect(addr).await.unwrap();
+  client
+    .write_all(b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    .await
+    .unwrap();
+  let head = timeout(Duration::from_secs(3), read_http_head(&mut client))
+    .await
+    .expect("200 head");
+  assert!(head.starts_with("HTTP/1.1 200 "), "{head:?}");
+
+  // Keep the escaped BodyWriter alive outside the handler across forced shutdown.
+  let mut escaped_writer = timeout(Duration::from_secs(3), writer_rx)
+    .await
+    .expect("escaped writer")
+    .unwrap();
+
+  let _ = stop_tx.send(());
+  let cut = timeout(Duration::from_secs(3), srv)
+    .await
+    .expect("serve must return promptly with zero drain")
+    .unwrap();
+  assert_eq!(cut, 1);
+
+  // While escaped_writer is still held, the peer must see stream end immediately.
+  let mut buf = [0u8; 64];
+  let peer_read = timeout(Duration::from_secs(3), client.read(&mut buf))
+    .await
+    .expect("peer must see end of stream after serve returns");
+  match peer_read {
+    Ok(0) | Err(_) => {}
+    Ok(n) => panic!("unexpected bytes after forced end: {:?}", &buf[..n]),
+  }
+
+  let send_err = escaped_writer
+    .send(Bytes::copy_from_slice(b"after-over"))
+    .await
+    .expect_err("escaped writer must fail with Closed");
+  assert_eq!(send_err.kind(), ErrorKind::Closed);
+  drop(escaped_writer);
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn serve_panicking_handler_with_escaped_writer_closes_socket_before_freeing_place() {
+  use agnostic_net::TcpListener as _;
+  use fulmar_http::{
+    AcceptorOptions, BodyLength, Bytes, ErrorKind, Exchange, Response, ServeOptions, ServerOptions,
+    StatusCode, serve,
+  };
+  use std::{net::SocketAddr, time::Duration};
+  use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    sync::oneshot,
+    time::timeout,
+  };
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  async fn read_http_head(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+      let n = stream.read(&mut byte).await.unwrap();
+      assert!(n > 0, "EOF before end of response head");
+      buf.push(byte[0]);
+      assert!(buf.len() <= 16 * 1024);
+    }
+    String::from_utf8(buf).unwrap()
+  }
+
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+      .await
+      .unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server_opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+  let serve_opts = ServeOptions::new(server_opts).with_max_connections(1);
+
+  let (writer_tx, writer_rx) = oneshot::channel();
+  let writer_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(writer_tx)));
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  let srv = tokio::spawn(serve::<TokioNet, _, _, _>(
+    listener,
+    serve_opts,
+    move |exchange: Exchange<TokioNet>| {
+      let writer_tx = std::sync::Arc::clone(&writer_tx);
+      async move {
+        let (req, resp) = exchange.into_parts();
+        if req.head().path() == "/panic" {
+          drop(req);
+          let writer = resp
+            .start(
+              Response::new(StatusCode::OK).map_body(|_| ()),
+              BodyLength::Unknown,
+            )
+            .await
+            .unwrap();
+          if let Some(tx) = writer_tx.lock().unwrap().take() {
+            let _ = tx.send(writer);
+          }
+          panic!("injected handler panic with escaped writer");
+        }
+        let _ = resp
+          .respond(Response::new(StatusCode::OK).with_body("second-ok"))
+          .await;
+      }
+    },
+    async move {
+      let _ = stop_rx.await;
+    },
+  ));
+
+  let mut c1 = TcpStream::connect(addr).await.unwrap();
+  c1.write_all(b"GET /panic HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    .await
+    .unwrap();
+  let head1 = timeout(Duration::from_secs(3), read_http_head(&mut c1))
+    .await
+    .expect("first 200 head");
+  assert!(head1.starts_with("HTTP/1.1 200 "), "{head1:?}");
+
+  // Keep the escaped BodyWriter alive while the server stays in Phase::Running.
+  let mut escaped_writer = timeout(Duration::from_secs(3), writer_rx)
+    .await
+    .expect("escaped writer")
+    .unwrap();
+
+  // Client 2 can only be served once the single max_connections(1) place has been freed,
+  // which must happen strictly behind closing c1's socket.
+  let mut c2 = TcpStream::connect(addr).await.unwrap();
+  c2.write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    .await
+    .unwrap();
+  let mut c2_resp = Vec::new();
+  timeout(Duration::from_secs(3), c2.read_to_end(&mut c2_resp))
+    .await
+    .expect("second client must be served once place frees")
+    .unwrap();
+  let c2_text = String::from_utf8(c2_resp).unwrap();
+  assert!(c2_text.contains("second-ok"), "got: {c2_text:?}");
+
+  // While escaped_writer is still held, c1 must already see stream end and writes must fail Closed.
+  let mut buf = [0u8; 64];
+  let peer_read = timeout(Duration::from_secs(3), c1.read(&mut buf))
+    .await
+    .expect("panicked handler's peer must see end of stream");
+  match peer_read {
+    Ok(0) | Err(_) => {}
+    Ok(n) => panic!("unexpected bytes on panicked connection: {:?}", &buf[..n]),
+  }
+
+  let send_err = escaped_writer
+    .send(Bytes::copy_from_slice(b"after-panic"))
+    .await
+    .expect_err("escaped writer must fail with Closed after handler panic");
+  assert_eq!(send_err.kind(), ErrorKind::Closed);
+  drop(escaped_writer);
+
+  let _ = stop_tx.send(());
+  assert_eq!(
+    timeout(Duration::from_secs(3), srv)
+      .await
+      .expect("clean stop")
+      .unwrap(),
+    0
+  );
+}
