@@ -6926,13 +6926,15 @@ async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
               if let Some(rx) = head_seen_rx.lock().await.take() {
                 let _ = rx.await;
               }
-              let mut noop = Context::from_waker(Waker::noop());
-              let mut send_fut = std::pin::pin!(w.send(Bytes::copy_from_slice(b"never-flush-me")));
-              assert!(matches!(
-                send_fut.as_mut().poll(&mut noop),
-                Poll::Ready(Ok(()))
-              ));
-              drop(send_fut);
+              {
+                let mut noop = Context::from_waker(Waker::noop());
+                let mut send_fut =
+                  std::pin::pin!(w.send(Bytes::copy_from_slice(b"never-flush-me")));
+                assert!(matches!(
+                  send_fut.as_mut().poll(&mut noop),
+                  Poll::Ready(Ok(()))
+                ));
+              }
               drop(w);
             }
             "/cut-exact-partial" => {
@@ -6947,13 +6949,14 @@ async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
               if let Some(rx) = ab_seen_rx.lock().await.take() {
                 let _ = rx.await;
               }
-              let mut noop = Context::from_waker(Waker::noop());
-              let mut send_fut = std::pin::pin!(w.send(Bytes::copy_from_slice(b"cd")));
-              assert!(matches!(
-                send_fut.as_mut().poll(&mut noop),
-                Poll::Ready(Ok(()))
-              ));
-              drop(send_fut);
+              {
+                let mut noop = Context::from_waker(Waker::noop());
+                let mut send_fut = std::pin::pin!(w.send(Bytes::copy_from_slice(b"cd")));
+                assert!(matches!(
+                  send_fut.as_mut().poll(&mut noop),
+                  Poll::Ready(Ok(()))
+                ));
+              }
               drop(w);
             }
             "/cut-respond-source" => {
