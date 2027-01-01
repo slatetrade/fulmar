@@ -275,6 +275,7 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   }
 
   /// Brings the places back all at once when the table has entries and no places.
+  #[cfg(any(feature = "alloc", feature = "std"))]
   #[cold]
   pub(super) fn restore_places(&mut self) {
     if !P::HAS_PLACES || self.table.len() == 0 {
