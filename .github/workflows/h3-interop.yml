@@ -53,7 +53,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: h3-interop
+          save-if: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -170,6 +171,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: h3-interop
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build h3-interop endpoint and run unit checks
