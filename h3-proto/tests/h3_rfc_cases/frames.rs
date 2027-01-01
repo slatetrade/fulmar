@@ -893,7 +893,7 @@ fn headers_and_push_promise_exact_cap_accepted_and_over_cap_rejected_immediately
         .expect("exact-cap PUSH_PROMISE accepted");
       match f.next().unwrap() {
         Some(Frame::PushPromise(p)) => assert_eq!(p.push_id(), 0),
-        other => panic!("expected PushPromise, got {other:?}"),
+        _ => panic!("expected PushPromise"),
       }
       assert!(f.next().unwrap().is_none());
     }
