@@ -269,6 +269,13 @@ impl DynamicTable {
     self.buf.capacity()
   }
 
+  /// Allocated bucket capacity of the lazy encoder hash index (`0` until first insertion).
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[inline]
+  pub(crate) fn index_buckets(&self) -> usize {
+    self.nv_heads.capacity().max(self.name_heads.capacity())
+  }
+
   /// Current compaction threshold in bytes.
   #[cfg(all(test, any(feature = "std", feature = "alloc")))]
   #[inline]
@@ -401,17 +408,23 @@ impl DynamicTable {
     rem <= target_size
   }
 
-  fn ensure_encoder_index(&mut self, new_cap: usize) {
-    if !self.enforce_known_received || new_cap == 0 {
+  #[inline]
+  fn ensure_encoder_index(&mut self, cap: usize) {
+    if !self.enforce_known_received || cap == 0 {
       return;
     }
-    let desired = new_cap
+    let desired = cap
       .wrapping_shr(4)
       .clamp(MIN_INDEX_BUCKETS, MAX_INDEX_BUCKETS)
       .next_power_of_two();
     if self.nv_heads.len() >= desired {
       return;
     }
+    self.rebuild_encoder_index(desired);
+  }
+
+  #[cold]
+  fn rebuild_encoder_index(&mut self, desired: usize) {
     self.name_heads.clear();
     self.name_heads.resize(desired, 0);
     self.nv_heads.clear();
@@ -618,7 +631,6 @@ impl DynamicTable {
     }
     self.evict_to(new_cap);
     self.capacity = new_cap;
-    self.ensure_encoder_index(new_cap);
     if self.entries.is_empty() {
       self.buf.clear();
       if new_cap == 0 {
@@ -693,6 +705,7 @@ impl DynamicTable {
     let val_len = u32::try_from(value.len()).map_err(|_| QpackError::EntryTooLarge)?;
     let _ = u32::try_from(self.buf.len().saturating_add(incoming))
       .map_err(|_| QpackError::EntryTooLarge)?;
+    self.ensure_encoder_index(self.capacity);
     self.evict_to(target);
     if self.entries.is_empty() {
       self.buf.clear();
@@ -730,6 +743,7 @@ impl DynamicTable {
     }
     let incoming = name.len().saturating_add(value.len());
     if journal.ops.is_empty() {
+      self.ensure_encoder_index(self.capacity);
       self.maybe_compact(incoming);
     }
     let name_off = u32::try_from(self.buf.len()).map_err(|_| QpackError::EntryTooLarge)?;
@@ -855,6 +869,7 @@ impl DynamicTable {
     } else {
       crate::validate::promote_value_tag(src_name_tag, value)
     };
+    self.ensure_encoder_index(self.capacity);
     self.evict_to(target);
     self.buf.extend_from_slice(value);
     let abs = self.push_inserted(
@@ -910,6 +925,7 @@ impl DynamicTable {
     if !self.can_evict_to(target) {
       return Err(QpackError::EvictionBlocked);
     }
+    self.ensure_encoder_index(self.capacity);
     self.evict_to(target);
     let abs = self.push_inserted(
       DynamicEntry::new_meta(name_off, name_len, val_off, val_len, src_tag),
@@ -944,6 +960,7 @@ impl DynamicTable {
       return Err(QpackError::EvictionBlocked);
     }
     if journal.ops.is_empty() {
+      self.ensure_encoder_index(self.capacity);
       self.maybe_compact(0);
     }
     let (name_off, name_len, val_off, val_len) = {
