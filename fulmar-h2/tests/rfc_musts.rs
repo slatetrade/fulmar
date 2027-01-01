@@ -686,48 +686,41 @@ async fn rfc8441_s5_server_rejects_non_utf8_origin_in_extended_connect() {
     step_client(&mut cli);
   }
 
-  let cases: &[(&[u8], &[(&[u8], &[u8])])] = &[
-    (
-      b"/non-utf8-origin",
-      &[
-        (b":method", b"CONNECT"),
-        (b":protocol", b"websocket"),
-        (b":scheme", b"https"),
-        (b":authority", b"ws.example"),
-        (b":path", b"/non-utf8-origin"),
-        (b"sec-websocket-version", b"13"),
-        (b"origin", b"https://caf\xe9.example"),
-      ],
-    ),
-    (
-      b"/dup-non-utf8-origin",
-      &[
-        (b":method", b"CONNECT"),
-        (b":protocol", b"websocket"),
-        (b":scheme", b"https"),
-        (b":authority", b"ws.example"),
-        (b":path", b"/dup-non-utf8-origin"),
-        (b"sec-websocket-version", b"13"),
-        (b"origin", b"https://good.example"),
-        (b"origin", b"https://bad\xff.example"),
-      ],
-    ),
-    (
-      b"/non-utf8-unrelated",
-      &[
-        (b":method", b"CONNECT"),
-        (b":protocol", b"websocket"),
-        (b":scheme", b"https"),
-        (b":authority", b"ws.example"),
-        (b":path", b"/non-utf8-unrelated"),
-        (b"sec-websocket-version", b"13"),
-        (b"origin", b"https://good.example"),
-        (b"x-custom", b"val\xe9"),
-      ],
-    ),
+  type HeaderSlice<'a> = &'a [(&'a [u8], &'a [u8])];
+
+  let cases: &[HeaderSlice<'_>] = &[
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"ws.example"),
+      (b":path", b"/non-utf8-origin"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://caf\xe9.example"),
+    ],
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"ws.example"),
+      (b":path", b"/dup-non-utf8-origin"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://good.example"),
+      (b"origin", b"https://bad\xff.example"),
+    ],
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"ws.example"),
+      (b":path", b"/non-utf8-unrelated"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://good.example"),
+      (b"x-custom", b"val\xe9"),
+    ],
   ];
 
-  for &(_, headers) in cases {
+  for &headers in cases {
     cli
       .conn_mut()
       .send_request(&RawHeaders(headers), false)
