@@ -8,7 +8,8 @@ Rules:
 2. A file belongs to the workspace member (`cargo metadata --no-deps`) with the
    longest matching directory prefix, plus any workspace member that compiles it
    across crate boundaries via `#[path = "..."]`, `include!(...)`,
-   `include_str!(...)`, or `include_bytes!(...)`.
+   `include_str!(...)`, or `include_bytes!(...)`, plus any explicit path-to-crate
+   edge in `EXTRA_PATH_CRATES`.
 3. Transitive reverse dependents are added over all workspace dependency kinds
    (normal, dev, and build).
 4. Root manifests, lockfile, `.cargo/`, toolchain files, this script,
@@ -60,6 +61,16 @@ STANDALONE_WORKSPACES: tuple[tuple[str, str], ...] = (
     ("h3_oracle", "tests/h3-oracle"),
     ("h3_tls_diff", "tests/h3-tls-diff"),
 )
+
+# Extra workspace crates selected when specific manifest paths change, without
+# widening reverse-dependency edges for those crates' source files.
+# `tests/h3-interop/tests/h3_interop.rs` (`hq_is_not_in_a_release`) runs
+# `cargo tree` on `fulmar` and `fulmar-http` to verify `__interop` and
+# `__test-harness` are not enabled by their manifests.
+EXTRA_PATH_CRATES: dict[str, tuple[str, ...]] = {
+    "fulmar/Cargo.toml": ("h3-interop",),
+    "fulmar-http/Cargo.toml": ("h3-interop",),
+}
 
 ROOT_LICENCE_EXACT = frozenset({"COPYRIGHT", "LICENSE", "COPYING"})
 ROOT_LICENCE_PREFIXES = ("LICENSE-", "LICENSE.", "COPYING-", "COPYING.")
@@ -323,6 +334,21 @@ def verify_standalone_workspaces(
             )
 
 
+def verify_extra_path_crates(
+    workspace_root: Path, packages: list[dict]
+) -> None:
+    root_real = Path(os.path.realpath(workspace_root))
+    ws_names = {pkg["name"] for pkg in packages}
+    for rel_path, crates in EXTRA_PATH_CRATES.items():
+        if not (root_real / rel_path).is_file():
+            raise RuntimeError(f"EXTRA_PATH_CRATES path missing: {rel_path}")
+        for crate in crates:
+            if crate not in ws_names:
+                raise RuntimeError(
+                    f"EXTRA_PATH_CRATES target crate unknown for {rel_path}: {crate!r}"
+                )
+
+
 def owner_standalone(path: str) -> str | None:
     for key, rel_dir in STANDALONE_WORKSPACES:
         if path == rel_dir or path.startswith(rel_dir + "/"):
@@ -337,7 +363,8 @@ def select_scope(
         workspace_root, packages
     )
     extra_owners = scan_cross_crate_includes(workspace_root, packages, sorted_dirs)
-    all_names = sorted(pkg["name"] for pkg in packages)
+    ws_names = {pkg["name"] for pkg in packages}
+    all_names = sorted(ws_names)
     all_standalone = {key for key, _ in STANDALONE_WORKSPACES}
     direct: set[str] = set()
     direct_standalone: set[str] = set()
@@ -355,11 +382,16 @@ def select_scope(
         included_by = extra_owners.get(path)
         if included_by:
             direct.update(included_by)
+        extra_crates = tuple(
+            c for c in EXTRA_PATH_CRATES.get(path, ()) if c in ws_names
+        )
+        if extra_crates:
+            direct.update(extra_crates)
         if is_ignored_path(path, top_level_dirs):
             continue
         owner = owner_crate(path, sorted_dirs)
         if owner is None:
-            if included_by:
+            if included_by or extra_crates:
                 continue
             return all_names, all_standalone, f"all crates (unknown path: {path})"
         direct.add(owner)
@@ -633,6 +665,30 @@ def run_selftest() -> None:
             f"Rule 2 include_str! cross-crate failed: {sel}"
         )
 
+        # Rule 2 (EXTRA_PATH_CRATES): manifest-only edges select `h3-interop`
+        # without adding it on source-file edits to `fulmar` or `fulmar-http`.
+        manifest_packages = [
+            _make_pkg(root, "fulmar-http", "fulmar-http"),
+            _make_pkg(root, "fulmar", "fulmar", [("fulmar-http", None)]),
+            _make_pkg(root, "h3-interop", "tests/h3-interop"),
+        ]
+        sel, _ = select_crates(["fulmar/Cargo.toml"], root, manifest_packages)
+        assert sel == ["fulmar", "h3-interop"], (
+            f"Rule 2 EXTRA_PATH_CRATES failed for fulmar/Cargo.toml: {sel}"
+        )
+        sel, _ = select_crates(["fulmar-http/Cargo.toml"], root, manifest_packages)
+        assert sel == ["fulmar", "fulmar-http", "h3-interop"], (
+            f"Rule 2 EXTRA_PATH_CRATES failed for fulmar-http/Cargo.toml: {sel}"
+        )
+        sel, _ = select_crates(["fulmar/src/lib.rs"], root, manifest_packages)
+        assert sel == ["fulmar"], (
+            f"Rule 2 EXTRA_PATH_CRATES leaked on fulmar/src/lib.rs: {sel}"
+        )
+        sel, _ = select_crates(["fulmar-http/src/lib.rs"], root, manifest_packages)
+        assert sel == ["fulmar", "fulmar-http"], (
+            f"Rule 2 EXTRA_PATH_CRATES leaked on fulmar-http/src/lib.rs: {sel}"
+        )
+
         # Rule 3: transitive reverse-dependency closure including dev and build deps.
         sel, _ = select_crates(["leaf/src/lib.rs"], root, packages)
         expected_leaf = [
@@ -792,6 +848,7 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     workspace_root, packages = load_workspace_metadata(repo_root)
     verify_workspace_partition(packages)
+    verify_extra_path_crates(workspace_root, packages)
     standalone_deps = load_standalone_workspace_deps(workspace_root, packages)
     verify_standalone_workspaces(workspace_root, standalone_deps)
 
