@@ -1115,4 +1115,66 @@ mod blocked {
     assert_eq!(feed(&mut s, REQUEST, b""), Ok(std::vec![Got::Head]));
     assert!(!s.is_stream_blocked(StreamId::new(44)), "nobody knows it");
   }
+
+  #[cfg(not(miri))]
+  #[test]
+  fn handle_stream_after_reconcile_failure_does_not_return_blocked() {
+    let mut c = Connection::<Client, General>::new(Limits::new().with_qpack(64, 1, 0));
+    let _ = start_and_open_setup(&mut c, 2);
+    assert_eq!(feed_control(&mut c, &peer_control_settings(&[])), Ok(()));
+    c.open_request(
+      REQUEST,
+      &[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":authority", "a"),
+      ],
+    )
+    .expect("open_request");
+    c.set_max_push_id(0).expect("set_max_push_id");
+    drain_transmits(&mut c);
+
+    // Push stream 7 binds push ID 0 before its promise arrives.
+    assert_eq!(
+      feed(&mut c, StreamId::new(7), &[0x01, 0x00]),
+      Ok(Vec::new())
+    );
+
+    // Open peer QPACK encoder stream 11, set table capacity to 64 (`3f 21`),
+    // and feed 131,072 separate `:status 200` inserts without draining output
+    // so the decoder output queue is completely full.
+    let enc = StreamId::new(11);
+    assert_eq!(feed(&mut c, enc, &[0x02, 0x3f, 0x21]), Ok(Vec::new()));
+    let mut scratch = [0u8; 64];
+    let insert = [0xd9, 0x03, b'2', b'0', b'0'];
+    for _ in 0..131_072 {
+      let mut frames = c
+        .handle_stream(enc, &insert, &mut scratch)
+        .expect("qpack insert");
+      assert!(frames.next().expect("no frame error").is_none());
+    }
+
+    // One read on request 0: a static POST push promise for push 0 defers
+    // removal of stream 7, and the following HEADERS requires insert 131,073
+    // and parks request 0 as blocked.
+    let req_bytes = [
+      0x05, 0x09, 0x00, 0x00, 0x00, 0xd4, 0xd7, 0x50, 0x01, 0x61, 0xc1, 0x01, 0x03, 0x02, 0x00,
+      0x80,
+    ];
+    assert_eq!(feed(&mut c, REQUEST, &req_bytes), Ok(Vec::new()));
+    assert!(c.is_stream_blocked(REQUEST));
+    assert!(!c.is_failed());
+
+    // The next call reconciles stream 7's deferred removal, overflowing the
+    // full QPACK decoder output queue and failing the connection with
+    // `ExcessiveLoad`. Terminal failure must take precedence over `Blocked`.
+    assert_eq!(feed(&mut c, REQUEST, b"x"), Ok(Vec::new()));
+    assert!(!c.is_stream_blocked(REQUEST));
+    assert!(c.is_failed());
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::ExcessiveLoad))
+    );
+  }
 }
