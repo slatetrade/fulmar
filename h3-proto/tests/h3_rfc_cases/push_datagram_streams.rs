@@ -482,7 +482,8 @@ fn data_forbidden_on_unknown_uninitialized_control_and_qpack_streams() {
     let mut sc = [0u8; 256];
     // Open peer QPACK encoder and decoder streams so all 6 uni streams are actively tracked.
     for (sid, ty) in [(SERVER_QPACK_ENC, 0x02u8), (SERVER_QPACK_DEC, 0x03u8)] {
-      let mut f = client.handle_stream(sid, &[ty], &mut sc).unwrap();
+      let ty_byte = [ty];
+      let mut f = client.handle_stream(sid, &ty_byte, &mut sc).unwrap();
       assert!(f.next().unwrap().is_none());
     }
 
@@ -541,7 +542,8 @@ fn data_forbidden_on_unknown_uninitialized_control_and_qpack_streams() {
     let mut server = start_server_with_settings(Limits::new(), &[]);
     let mut sc = [0u8; 512];
     for (sid, ty) in [(CLIENT_QPACK_ENC, 0x02u8), (CLIENT_QPACK_DEC, 0x03u8)] {
-      let mut f = server.handle_stream(sid, &[ty], &mut sc).unwrap();
+      let ty_byte = [ty];
+      let mut f = server.handle_stream(sid, &ty_byte, &mut sc).unwrap();
       assert!(f.next().unwrap().is_none());
     }
 
@@ -625,7 +627,8 @@ fn server_refuses_response_headers_on_control_streams() {
   let mut sc = [0u8; 512];
   // Activate peer QPACK uni streams as well so every uni stream ID is live.
   for (sid, ty) in [(CLIENT_QPACK_ENC, 0x02u8), (CLIENT_QPACK_DEC, 0x03u8)] {
-    let mut f = server.handle_stream(sid, &[ty], &mut sc).unwrap();
+    let ty_byte = [ty];
+    let mut f = server.handle_stream(sid, &ty_byte, &mut sc).unwrap();
     assert!(f.next().unwrap().is_none());
   }
 
