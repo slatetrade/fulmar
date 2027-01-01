@@ -1473,6 +1473,103 @@ fn dynamic_table_compaction_bounds_arena_growth_under_name_ref_cascade() {
   }
 }
 
+#[test]
+fn set_capacity_refuses_evicting_pinned_or_unacked_entries() {
+  let mut table = DynamicTable::new_encoder(256);
+  table.set_capacity(200).unwrap();
+  let abs0 = table.insert(b"x-key", b"val-0").unwrap();
+  assert_eq!(abs0, 0);
+  assert_eq!(table.known_received_count(), 0);
+
+  // Entry 0 is not yet acknowledged (known_received_count == 0): shrinking past it is refused.
+  assert_eq!(table.set_capacity(0), Err(QpackError::EvictionBlocked));
+  assert_eq!(table.capacity(), 200);
+  assert_eq!(table.get_abs(0), Ok((&b"x-key"[..], &b"val-0"[..])));
+
+  // Acknowledge entry 0, then pin it with an active reference: shrinking is still refused.
+  table.increment_known_received_up_to(1, 1).unwrap();
+  table.add_ref(0).unwrap();
+  assert_eq!(table.set_capacity(0), Err(QpackError::EvictionBlocked));
+  assert_eq!(table.capacity(), 200);
+  assert_eq!(table.get_abs(0), Ok((&b"x-key"[..], &b"val-0"[..])));
+
+  // Once unpinned and acknowledged, shrinking to 0 evicts entry 0 cleanly.
+  table.release_ref(0);
+  table.set_capacity(0).unwrap();
+  assert_eq!(table.capacity(), 0);
+  assert_eq!(table.len(), 0);
+}
+
+#[test]
+fn stream_codecs_accept_62_bit_integers_and_reject_u64_overflow() {
+  const MAX_62: u64 = (1u64 << 62) - 1;
+
+  // Decoder stream accepts 62-bit integers on all three instruction kinds, whole and byte-by-byte.
+  let mut dec_wire = Vec::new();
+  push_section_ack(&mut dec_wire, StreamId::new(MAX_62)).unwrap();
+  push_stream_cancellation(&mut dec_wire, StreamId::new(MAX_62)).unwrap();
+  push_insert_count_increment(&mut dec_wire, MAX_62).unwrap();
+  for chunk_size in [dec_wire.len(), 1] {
+    let mut dec = DecoderStreamDecoder::new();
+    let mut got = Vec::new();
+    for chunk in dec_wire.chunks(chunk_size) {
+      dec
+        .feed(chunk, |instr| {
+          got.push(instr);
+          Ok::<(), ()>(())
+        })
+        .unwrap();
+    }
+    assert_eq!(
+      got,
+      std::vec![
+        DecoderInstruction::SectionAck(StreamId::new(MAX_62)),
+        DecoderInstruction::StreamCancellation(StreamId::new(MAX_62)),
+        DecoderInstruction::InsertCountIncrement(MAX_62),
+      ]
+    );
+  }
+
+  // Encoder stream accepts a 62-bit integer on Duplicate, whole and byte-by-byte.
+  let mut enc_wire = Vec::new();
+  push_duplicate(&mut enc_wire, MAX_62).unwrap();
+  for chunk_size in [enc_wire.len(), 1] {
+    let mut enc = EncoderStreamDecoder::new();
+    let mut got = Vec::new();
+    for chunk in enc_wire.chunks(chunk_size) {
+      enc
+        .feed(chunk, |instr| {
+          got.push(instr);
+          Ok::<(), ()>(())
+        })
+        .unwrap();
+    }
+    assert_eq!(got, std::vec![EncoderInstruction::Duplicate(MAX_62)]);
+  }
+
+  // Both stream codecs reject integers overflowing u64::MAX with BadInteger.
+  let overflow_cont = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02];
+  let mut bad_enc = std::vec![0x3f];
+  bad_enc.extend_from_slice(&overflow_cont);
+  let mut enc = EncoderStreamDecoder::new();
+  assert_eq!(
+    enc.feed(&bad_enc, |_| Ok::<(), ()>(())),
+    Err(super::stream_codec::StreamDecodeError::Codec(
+      QpackError::BadInteger
+    ))
+  );
+
+  let mut bad_dec = std::vec![0x3f];
+  bad_dec.extend_from_slice(&overflow_cont);
+  let mut dec = DecoderStreamDecoder::new();
+  assert_eq!(
+    dec.feed(&bad_dec, |_| Ok::<(), ()>(())),
+    Err(super::stream_codec::StreamDecodeError::Codec(
+      QpackError::BadInteger
+    ))
+  );
+}
+
 mod properties {
   use super::*;
   use proptest::prelude::*;
