@@ -893,6 +893,12 @@ impl EncoderState {
     if self.has_updates() {
       return self.write_index_after_updates(index, out);
     }
+    if index < 127
+      && let Some(first) = out.first_mut()
+    {
+      *first = 0x80 | (index as u8);
+      return Ok(1);
+    }
     int::encode(index as u64, 7, 0x80, out)
   }
 
@@ -961,14 +967,26 @@ impl EncoderState {
     if self.has_updates() {
       at = self.flush_table_size_updates(out)?;
     }
-    let index = literal.name_index as u64;
-    let written = int::encode(
-      index,
-      literal.prefix_bits(),
-      literal.flags,
-      rest_of(out, at),
-    )?;
-    at = at.saturating_add(written);
+    let index = literal.name_index;
+    let max_one = if literal.flags == Literal::INDEXED {
+      63
+    } else {
+      15
+    };
+    if index < max_one
+      && let Some(slot) = out.get_mut(at)
+    {
+      *slot = literal.flags | (index as u8);
+      at = at.saturating_add(1);
+    } else {
+      let written = int::encode(
+        index as u64,
+        literal.prefix_bits(),
+        literal.flags,
+        rest_of(out, at),
+      )?;
+      at = at.saturating_add(written);
+    }
     if index == 0 {
       at = at.saturating_add(self.write_string(name, rest_of(out, at))?);
     }
@@ -1063,8 +1081,16 @@ impl EncoderState {
     {
       return Ok(written);
     }
-    let have = out.len();
     let len = string.len();
+    if len < 127
+      && let Some((first, rest)) = out.split_first_mut()
+      && let Some(room) = rest.get_mut(..len)
+    {
+      *first = len as u8;
+      room.copy_from_slice(string);
+      return Ok(len.saturating_add(1));
+    }
+    let have = out.len();
     let prefix = int::encode(len as u64, 7, 0x00, out)?;
     let too_small = || {
       let needed = prefix.saturating_add(len);
@@ -1081,17 +1107,28 @@ impl EncoderState {
   #[inline]
   fn write_huffman(&self, string: &[u8], out: &mut [u8]) -> Result<Option<usize>, HpackError> {
     let is_auto = self.huffman == HuffmanMode::Auto;
-    // The length stands in front, and is known at the end. How many octets it takes is
-    // known before if the string is short, because only one that gets shorter counts.
-    let prefix = if is_auto && string.len() < 127 {
-      1
-    } else {
-      let len = huffman::encoded_len(string);
-      if is_auto && len >= string.len() {
+    if is_auto && string.len() < 127 {
+      // A 0- or 1-octet string never shrinks under RFC 7541 Huffman coding.
+      if string.len() <= 1 {
         return Ok(None);
       }
-      int::encoded_len(len as u64, 7)?
-    };
+      let Some((first, room)) = out.split_first_mut() else {
+        return Ok(None);
+      };
+      let Ok(len) = huffman::encode(string, room) else {
+        return Ok(None);
+      };
+      if len >= string.len() {
+        return Ok(None);
+      }
+      *first = 0x80 | (len as u8);
+      return Ok(Some(len.saturating_add(1)));
+    }
+    let len = huffman::encoded_len(string);
+    if is_auto && len >= string.len() {
+      return Ok(None);
+    }
+    let prefix = int::encoded_len(len as u64, 7)?;
     let Some(room) = out.get_mut(prefix..) else {
       return Ok(None);
     };
