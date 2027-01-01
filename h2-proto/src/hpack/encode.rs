@@ -15,7 +15,7 @@ use super::{
   index::{Indexed, Key, NoPlaces, Places},
   int,
   static_table::{self, STATIC_TABLE_LEN},
-  table::{AnyTable, Memory, validate_buffers},
+  table::{AnyTable, Memory, ScanMatch, validate_buffers},
 };
 #[cfg(any(feature = "alloc", feature = "std"))]
 use super::{
@@ -816,13 +816,27 @@ impl EncoderState {
     if choice == Choice::Secret {
       literal.flags = Literal::NEVER_INDEXED;
       if known.is_none() {
-        let key = Key::new(0, name, &[]);
+        let key = if P::HAS_PLACES {
+          Key::new(0, name, &[])
+        } else {
+          Key::default()
+        };
         let last = table.find_name(key, name);
         literal.name_index = last.map_or(0, |(at, _)| hpack_index(at));
       }
     } else if choice == Choice::Never && policy == IndexingPolicy::Auto && known.is_some() {
       // Nothing with this name goes in, so nobody asks.
     } else if fits || table.table().len() > 0 {
+      if !P::HAS_PLACES {
+        return self.encode_without_places(
+          table,
+          (known, choice, fits),
+          (field, literal),
+          (has_changed, next),
+          out,
+          check,
+        );
+      }
       let key = Key::new(known.unwrap_or(0), name, value);
       if let Some((at, entry)) = table.find_field(key, name, value) {
         let seen = entry.seen();
@@ -854,6 +868,63 @@ impl EncoderState {
       }
     }
 
+    let tag = check(Tag::NONE);
+    let written = self.write_literal(table, field, literal, (new_key, tag), out)?;
+    if let Some((at, seen)) = refused {
+      table.remember(at, seen);
+    }
+    self.expected = next;
+    Ok(written)
+  }
+
+  /// Dynamic-table lookup and emission for bare encoders without hash places.
+  #[inline]
+  fn encode_without_places<M: Memory, P: Places>(
+    &mut self,
+    table: &mut Indexed<'_, M, P>,
+    (known, choice, fits): (Option<usize>, Choice, bool),
+    (field, mut literal): (HeaderField<'_>, Literal),
+    (has_changed, next): (bool, u16),
+    out: &mut [u8],
+    check: impl FnOnce(Tag) -> Tag,
+  ) -> Result<usize, HpackError> {
+    let (name, value) = (field.name(), field.value());
+    let mut new_key = None;
+    let mut refused = None;
+    let mut last = None;
+    if table.table().len() > 0 {
+      let want_name = known.is_none() || choice == Choice::ByUse;
+      match table.scan_field_or_name(name, value, want_name) {
+        ScanMatch::Exact(at, entry) => {
+          let seen = entry.seen();
+          check(entry.tag());
+          let next = if has_changed {
+            next
+          } else {
+            table.number_at(at).wrapping_add(1)
+          };
+          return self.write_entry(table, (at, seen), next, out);
+        }
+        ScanMatch::NameOnly(at, entry) => last = Some((at, entry)),
+        ScanMatch::None => {}
+      }
+    }
+    if known.is_none()
+      && let Some((at, _)) = last
+    {
+      literal.name_index = hpack_index(at);
+    }
+    if choice == Choice::ByUse
+      && let Some((at, entry)) = last
+      && let Err(seen) = entry
+        .seen()
+        .admits(Key::new(known.unwrap_or(0), name, value).field())
+    {
+      refused = Some((at, seen));
+    } else if fits {
+      literal.flags = Literal::INDEXED;
+      new_key = Some(Key::default());
+    }
     let tag = check(Tag::NONE);
     let written = self.write_literal(table, field, literal, (new_key, tag), out)?;
     if let Some((at, seen)) = refused {

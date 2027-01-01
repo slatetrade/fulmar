@@ -200,6 +200,13 @@ struct Placement {
   compacts: bool,
 }
 
+/// Result of a single-pass bare-table scan for a field and its name.
+pub(super) enum ScanMatch<'a> {
+  Exact(usize, &'a EntryMeta),
+  NameOnly(usize, &'a EntryMeta),
+  None,
+}
+
 /// Metadata cursor state kept separate from the [`Memory`] so that the backing
 /// slices and the cursor are borrowed disjointly.
 #[derive(Copy, Clone)]
@@ -579,6 +586,57 @@ impl<M: Memory> Table<M> {
     }
     let (its_name, _) = self.octets_of(entry)?;
     same(its_name, name).then_some(entry)
+  }
+
+  /// Single-pass scan over the table for a bare encoder without hash places,
+  /// returning an exact `(name, value)` match or the newest name-only match.
+  #[inline]
+  pub(super) fn scan_field_or_name(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    want_name: bool,
+  ) -> ScanMatch<'_> {
+    let mut first_name = None;
+    let (octets, entries) = self.memory.parts();
+    let cap = entries.len();
+    let count = self.state.count;
+    let head = self.state.head;
+    for rel_index in 0..count {
+      let offset = count.saturating_sub(1).saturating_sub(rel_index);
+      let Some(entry) = entries.get(ring_slot(head, offset, cap)) else {
+        continue;
+      };
+      if entry.name_len as usize != name.len() {
+        continue;
+      }
+      let val_matches_len = entry.value_len as usize == value.len();
+      if !val_matches_len && (!want_name || first_name.is_some()) {
+        continue;
+      }
+      let Some(slice) = octets.get(entry.name_offset as usize..) else {
+        continue;
+      };
+      let Some((its_name, rest)) = slice.split_at_checked(entry.name_len as usize) else {
+        continue;
+      };
+      if !same(its_name, name) {
+        continue;
+      }
+      if val_matches_len
+        && let Some(its_value) = rest.get(..entry.value_len as usize)
+        && same(its_value, value)
+      {
+        return ScanMatch::Exact(rel_index, entry);
+      }
+      if want_name && first_name.is_none() {
+        first_name = Some((rel_index, entry));
+      }
+    }
+    match first_name {
+      Some((at, entry)) => ScanMatch::NameOnly(at, entry),
+      None => ScanMatch::None,
+    }
   }
 
   /// Notes `seen` with the entry at `rel_index`.
