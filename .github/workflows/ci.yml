@@ -1,5 +1,23 @@
 name: CI
 
+# Full suite on `main`, monthly schedule, and manual dispatch.
+#
+# A push to `main` cancels any earlier in-flight push run on `main`, so a batch
+# of merges costs one run. If a fault enters between the last green `main` run
+# and a red one, bisect on temporary branches:
+#
+#   1. List the merged commits:
+#        git log --first-parent <last green>..<red>
+#   2. Put a branch on each suspect commit (workflow_dispatch accepts a branch
+#      or tag, not a raw SHA) and start this workflow on it:
+#        gh workflow run ci.yml --ref <branch>
+#      Each branch gets its own concurrency group, so suspects run side by side.
+#   3. For a single crate's tests at any commit without a branch:
+#        gh workflow run check.yml -f ref=<sha> -f test=<crate>
+#
+# NEVER re-run a cancelled `main` run: it joins the same `CI-push-refs/heads/main`
+# concurrency group and cancels the newest run on `main`.
+
 on:
   push:
     branches:
