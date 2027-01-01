@@ -104,6 +104,10 @@ required-features = ["tokio", "tls-aws-lc-rs"]
 name = "server"
 required-features = ["tokio", "tls-aws-lc-rs"]
 
+[[example]]
+name = "udp_proxy"
+required-features = ["tokio", "tls-aws-lc-rs"]
+
 [target.'cfg(fulmar_loom)'.dev-dependencies]
 loom = { version = "0.7", features = ["futures"] }
 
