@@ -1,0 +1,14 @@
+name: No-op
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  skip:
+    # Called by stop-checks.yml. It is always skipped.
+    if: ${{ github.event.action != 'closed' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"

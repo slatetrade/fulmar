@@ -1,0 +1,24 @@
+name: Stop checks
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  # Once a pull request is closed, nobody waits for its checks. A job that enters the concurrency
+  # group of a run cancels that run. The called workflow is empty, so no runner is used.
+  cancel:
+    uses: ./.github/workflows/no-op.yml
+    concurrency:
+      group: ${{ matrix.check }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        check: # one for each workflow that runs on pull requests
+          - Advisories-pull_request-refs/pull/${{ github.event.number }}/merge
+          - Docs-pull_request-refs/pull/${{ github.event.number }}/merge
+          - perf-pull_request-refs/pull/${{ github.event.number }}/merge
+          - Pull request-pull_request-refs/pull/${{ github.event.number }}/merge
