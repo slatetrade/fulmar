@@ -75,6 +75,10 @@ const WRITE_BUF_RETAIN_CAP: usize = 4 * WRITE_BUF_SOFT_CAP;
 /// of control frames or sub-message fragments cannot hold the split connection
 /// mutex indefinitely against [`WriteHalf`] sends or `close`.
 const READ_BUDGET: usize = 32;
+/// Maximum discarded messages in a single [`WebSocket::close`] call between
+/// cooperative yields, so a continuous stream of small messages cannot keep the
+/// executor thread from running peer tasks or firing a caller's `timeout`.
+const CLOSE_DISCARD_YIELD_INTERVAL: usize = 32;
 
 #[cfg(target_has_atomic = "64")]
 mod liveness_store {
@@ -1097,9 +1101,15 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> WebSocket<R, Ro, S> {
     // (even one cancelled after our Close flushed) resumes driving the handshake
     // rather than re-initiating it.
     self.inner.start_close(code, reason)?;
+    let mut discarded = 0usize;
     loop {
       match self.next().await {
-        Some(Ok(_discarded)) => continue,
+        Some(Ok(_discarded)) => {
+          discarded += 1;
+          if discarded.is_multiple_of(CLOSE_DISCARD_YIELD_INTERVAL) {
+            R::yield_now().await;
+          }
+        }
         Some(Err(e)) => return Err(e),
         None => break,
       }
