@@ -630,6 +630,46 @@ impl<M: Memory> Table<M> {
     let (octets, entries) = self.memory.parts();
     let have = octets.len();
     let places = entries.len();
+    // Twice the size of the table is the most that the octets take: then a move to
+    // the front frees at least as much as it moves.
+    let most = max
+      .saturating_mul(2)
+      .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+    // Once backing storage covers `max` and a ring slot is guaranteed free after
+    // eviction, eviction and compaction cannot fail, so skip the preflight walk.
+    let has_slot = self.state.count < places
+      || (places > 0 && self.state.count == places && self.state.size > target_size);
+    if have >= max && has_slot {
+      let fits_tail = self
+        .state
+        .write_pos
+        .checked_add(raw_len)
+        .is_some_and(|end| end <= have);
+      if fits_tail || !M::GROWS || have >= most {
+        return Ok(Some(Placement {
+          entry_size,
+          target_size,
+          compacts: !fits_tail,
+        }));
+      }
+    }
+    self.make_room_slow(raw_len, entry_size, target_size, max, most)
+  }
+
+  /// Preflight simulation and growth path for [`make_room`](Self::make_room)
+  /// when backing storage may still need to grow or reject an entry.
+  #[cold]
+  fn make_room_slow(
+    &mut self,
+    raw_len: usize,
+    entry_size: usize,
+    target_size: usize,
+    max: usize,
+    most: usize,
+  ) -> Result<Option<Placement>, HpackError> {
+    let (octets, entries) = self.memory.parts();
+    let have = octets.len();
+    let places = entries.len();
     let sim = self.state.simulate_insert(entries, raw_len, target_size)?;
 
     if sim.sim_count >= places {
@@ -647,11 +687,6 @@ impl<M: Memory> Table<M> {
       }
     }
 
-    // Twice the size of the table is the most that the octets take: then a move to
-    // the front frees at least as much as it moves.
-    let most = max
-      .saturating_mul(2)
-      .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
     let ample = have.saturating_mul(2).max(FIRST_OCTETS).min(most);
     let end = sim.sim_write_pos.saturating_add(raw_len);
     let compacts = if end <= have || (end <= most && self.memory.grow_octets(end, ample)) {
