@@ -242,6 +242,8 @@ fn broken_for_longer_each_time() {
 
   known.learn(&to, &fields(&[("alt-svc", r#"h3=":8443"; ma=604800"#)]), t0);
 
+  // A failure on 8443 while still advertising 8443 blocks 8443, and naming a new port 9443
+  // unblocks 9443 immediately while 8443 remains blocked until backoff expires.
   let schedule = [
     300u64, 600, 1_200, 2_400, 4_800, 9_600, 19_200, 38_400, 76_800, 153_600, 172_800, 172_800,
   ];
@@ -255,23 +257,39 @@ fn broken_for_longer_each_time() {
     );
     known.failed(&to, now, net, 8443);
     assert!(known.place(&to, now).is_none(), "step {idx}");
-    assert_eq!(known.highest(&to, now), Version::H2, "step {idx}");
+    assert_eq!(known.highest(&to, now, true), Version::H2, "step {idx}");
 
     // Ten failures while already broken count once and do not extend backoff.
     for extra in 1..=10u64 {
       known.failed(&to, now + secs(extra), net, 8443);
     }
 
-    // Naming a new port while broken changes nothing until the backoff expires.
+    // Naming a new port while 8443 is broken is usable at once, and switching back to 8443
+    // still sees 8443 blocked until its backoff expires.
     let next_port = 8444 + idx as u16;
     let alt = format!(r#"h3=":{next_port}"; ma=604800"#);
     known.learn(&to, &fields(&[("alt-svc", &alt)]), now + secs(10));
-    assert!(
-      known.place(&to, now + secs(backoff - 1)).is_none(),
-      "step {idx}"
+    assert_eq!(
+      known.place(&to, now + secs(10)).map(|t| t.port),
+      Some(next_port),
+      "step {idx}: new port must be usable immediately"
     );
     assert_eq!(
-      known.highest(&to, now + secs(backoff - 1)),
+      known.highest(&to, now + secs(10), true),
+      Version::H3,
+      "step {idx}"
+    );
+    known.learn(
+      &to,
+      &fields(&[("alt-svc", r#"h3=":8443"; ma=604800"#)]),
+      now + secs(11),
+    );
+    assert!(
+      known.place(&to, now + secs(backoff - 1)).is_none(),
+      "step {idx}: port 8443 must remain blocked"
+    );
+    assert_eq!(
+      known.highest(&to, now + secs(backoff - 1), true),
       Version::H2,
       "step {idx}"
     );
@@ -279,16 +297,19 @@ fn broken_for_longer_each_time() {
     now += secs(backoff);
     assert_eq!(
       known.place(&to, now).map(|t| t.port),
-      Some(next_port),
+      Some(8443),
       "step {idx}"
     );
-    assert_eq!(known.highest(&to, now), Version::H3, "step {idx}");
+    assert_eq!(known.highest(&to, now, true), Version::H3, "step {idx}");
   }
 
-  // A real answer resets backoff to 300 s.
-  let current_port = known.place(&to, now).unwrap().port;
-  known.worked(&to, net);
-  known.failed(&to, now, net, current_port);
+  // A real answer on port 8443 resets backoff to 300 s (while an answer on another port does not).
+  known.failed(&to, now, net, 8443);
+  known.worked(&to, net, 9443);
+  assert!(known.place(&to, now + secs(299)).is_none());
+  known.worked(&to, net, 8443);
+  assert_eq!(known.place(&to, now).map(|t| t.port), Some(8443));
+  known.failed(&to, now, net, 8443);
   assert!(known.place(&to, now + secs(299)).is_none());
   assert!(known.place(&to, now + secs(300)).is_some());
 
@@ -302,13 +323,14 @@ fn broken_for_longer_each_time() {
   assert!(known.place(&to, now).is_none());
   known.network_changed();
   assert_eq!(known.place(&to, now).map(|t| t.port), Some(8443));
-  assert_eq!(known.highest(&to, now), Version::H3);
+  assert_eq!(known.highest(&to, now, true), Version::H3);
 
   // A failure from the old network generation teaches nothing behind network_changed.
   known.failed(&to, now, net, 8443);
   assert_eq!(known.place(&to, now).map(|t| t.port), Some(8443));
 
-  // A failure or refusal from an old port does not block a newly advertised port.
+  // A failure or refusal from an old port does not block a newly advertised port, in EITHER order
+  // (failure/refusal before new line, or new line before failure/refusal).
   let fresh = origin("https://port-move.example");
   let net2 = known.network();
   known.learn(
@@ -333,9 +355,34 @@ fn broken_for_longer_each_time() {
     Some(9443),
     "refusal of stale port 8443 must not clear or block port 9443"
   );
-  // Failure of the current port 9443 DOES block it.
+  // Opposite order: failure on 9443 first, then new line advertising 7443 -> 7443 works at once.
   known.failed(&fresh, now + secs(3), net2, 9443);
   assert!(known.place(&fresh, now + secs(3)).is_none());
+  known.learn(
+    &fresh,
+    &fields(&[("alt-svc", r#"h3=":7443"; ma=604800"#)]),
+    now + secs(4),
+  );
+  assert_eq!(
+    known.place(&fresh, now + secs(4)).map(|t| t.port),
+    Some(7443),
+    "new port 7443 advertised after 9443 failed must be usable at once"
+  );
+  // Opposite order for refusal: 421 on 7443 first, then new line advertising 6443 -> 6443 works.
+  known.refused(&fresh, now + secs(5), 7443, true);
+  assert!(known.place(&fresh, now + secs(5)).is_none());
+  assert_eq!(known.highest(&fresh, now + secs(5), true), Version::H2);
+  known.learn(
+    &fresh,
+    &fields(&[("alt-svc", r#"h3=":6443"; ma=604800"#)]),
+    now + secs(6),
+  );
+  assert_eq!(
+    known.place(&fresh, now + secs(6)).map(|t| t.port),
+    Some(6443),
+    "new port 6443 advertised after 7443 refused must be usable at once"
+  );
+  assert_eq!(known.highest(&fresh, now + secs(6), true), Version::H3);
 
   // Beyond 64 consecutive failures, the backoff stays capped at 2 days and never overflows to 0.
   let long = origin("https://many-failures.example");
@@ -372,39 +419,64 @@ fn the_servers_own_word() {
   );
   assert_eq!(known.place(&to, t0).map(|t| t.port), Some(8443));
 
-  // Server refuses HTTP/3 (OtherVersion): 2 days at once, keeps place.
+  // Server refuses HTTP/3 (OtherVersion): 2 days at once on port 8443, keeps place.
   known.refused(&to, t0, 8443, false);
   assert!(known.place(&to, t0).is_none());
-  assert_eq!(known.highest(&to, t0), Version::H2);
+  assert_eq!(known.highest(&to, t0, true), Version::H2);
 
-  // An answer behind it, network_changed, another port, and a new line change nothing.
-  known.worked(&to, known.network());
+  // An answer behind it, network_changed, and re-advertising the same port change nothing.
+  known.worked(&to, known.network(), 8443);
   known.network_changed();
   known.learn(
     &to,
-    &fields(&[("alt-svc", r#"h3=":9443"; ma=604800; persist=1"#)]),
+    &fields(&[("alt-svc", r#"h3=":8443"; ma=604800; persist=1"#)]),
     t0 + secs(10),
   );
   assert!(known.place(&to, t0 + secs(two_days - 1)).is_none());
-  assert_eq!(known.highest(&to, t0 + secs(two_days - 1)), Version::H2);
+  assert_eq!(
+    known.highest(&to, t0 + secs(two_days - 1), true),
+    Version::H2
+  );
 
-  // Behind the 2 days the place is there again.
+  // Naming a new port 9443 is usable at once, while 8443 remains refused for 2 days.
+  known.learn(
+    &to,
+    &fields(&[("alt-svc", r#"h3=":9443"; ma=604800; persist=1"#)]),
+    t0 + secs(20),
+  );
+  assert_eq!(known.place(&to, t0 + secs(20)).map(|t| t.port), Some(9443));
+  assert_eq!(known.highest(&to, t0 + secs(20), true), Version::H3);
+  known.learn(
+    &to,
+    &fields(&[("alt-svc", r#"h3=":8443"; ma=604800; persist=1"#)]),
+    t0 + secs(21),
+  );
+  assert!(known.place(&to, t0 + secs(two_days - 1)).is_none());
+  assert_eq!(
+    known.highest(&to, t0 + secs(two_days - 1), true),
+    Version::H2
+  );
+
+  // Behind the 2 days port 8443 is there again.
   assert_eq!(
     known.place(&to, t0 + secs(two_days)).map(|t| t.port),
-    Some(9443)
+    Some(8443)
   );
-  assert_eq!(known.highest(&to, t0 + secs(two_days)), Version::H3);
+  assert_eq!(known.highest(&to, t0 + secs(two_days), true), Version::H3);
 
   // A 421 on a learned alternative removes the learned place (RFC 7838 §6) AND refuses for 2 days,
   // so it does NOT come back after 2 days unless re-advertised.
-  known.refused(&to, t0 + secs(two_days), 9443, true);
+  known.refused(&to, t0 + secs(two_days), 8443, true);
   assert!(known.place(&to, t0 + secs(two_days)).is_none());
-  assert_eq!(known.highest(&to, t0 + secs(two_days)), Version::H2);
+  assert_eq!(known.highest(&to, t0 + secs(two_days), true), Version::H2);
   assert!(
     known.place(&to, t0 + secs(2 * two_days)).is_none(),
     "421 must remove the learned place so it stays gone after two days"
   );
-  assert_eq!(known.highest(&to, t0 + secs(2 * two_days)), Version::H3);
+  assert_eq!(
+    known.highest(&to, t0 + secs(2 * two_days), true),
+    Version::H3
+  );
 
   // A 421 on a pinned origin keeps its pinned place behind the 2-day refusal.
   let pinned = origin("https://pinned-421.example");
@@ -427,7 +499,7 @@ fn the_servers_own_word() {
   assert!(!known.has_entry(&gone));
   known.refused(&gone, t0, 8443, false);
   assert!(known.has_entry(&gone));
-  assert_eq!(known.highest(&gone, t0), Version::H2);
+  assert_eq!(known.highest(&gone, t0, true), Version::H2);
   known.learn(
     &gone,
     &fields(&[("alt-svc", r#"h3=":8443"; ma=604800"#)]),
@@ -513,4 +585,247 @@ fn still_same_place_rejects_clear_and_new_port() {
   // `clear` invalidates the active target.
   known.learn(&to, &fields(&[("alt-svc", "clear")]), t0);
   assert!(!known.still_same_place(&to, t0, target2));
+}
+
+#[test]
+fn separate_clear_line_short_cache_multi_member_stale_attempt_and_host_override() {
+  let t0 = Instant::now();
+  let to = origin("https://one.example");
+
+  // 1. Standalone `clear` header behind a broken line clears all alternatives, while `clear`
+  // behind a broken member inside ONE line stays without effect.
+  {
+    let known = Known::new(Vec::new());
+    known.learn(&to, &fields(&[("alt-svc", r#"h3=":8443"; ma=300"#)]), t0);
+    assert_eq!(known.place(&to, t0).map(|t| t.port), Some(8443));
+
+    // Broken member followed by `clear` inside the SAME line: broken ends that line; 8443 stays.
+    known.learn(
+      &to,
+      &fields(&[("alt-svc", r#"h3=":9443"; ma=300, ???, clear"#)]),
+      t0 + secs(1),
+    );
+    assert_eq!(known.place(&to, t0 + secs(1)).map(|t| t.port), Some(9443));
+
+    // Separate `alt-svc: clear` line behind a broken line: clears the alternative.
+    known.learn(
+      &to,
+      &fields(&[
+        ("alt-svc", r#"h3=":7443"; ma=300"#),
+        ("alt-svc", "???"),
+        ("alt-svc", " clear "),
+      ]),
+      t0 + secs(2),
+    );
+    assert!(known.place(&to, t0 + secs(2)).is_none());
+  }
+
+  // 2. Multi-member line `h3=":443"; ma=60, h3=":8443"; ma=300` at ages 0, 70, and 0:
+  // short-line cache must NOT store it because two fitting members exist.
+  {
+    let known = Known::new(Vec::new());
+    let line = r#"h3=":443"; ma=60, h3=":8443"; ma=300"#;
+    known.learn(&to, &fields(&[("alt-svc", line)]), t0);
+    assert_eq!(known.place(&to, t0).map(|t| t.port), Some(443));
+    assert_eq!(
+      known.kept_line(&to),
+      None,
+      "line with two fitting h3 members must not use short-line cache"
+    );
+
+    known.learn(
+      &to,
+      &fields(&[("alt-svc", line), ("age", "70")]),
+      t0 + secs(10),
+    );
+    assert_eq!(
+      known.place(&to, t0 + secs(10)).map(|t| t.port),
+      Some(8443),
+      "age 70 must select live second member 8443"
+    );
+
+    known.learn(&to, &fields(&[("alt-svc", line)]), t0 + secs(20));
+    assert_eq!(
+      known.place(&to, t0 + secs(20)).map(|t| t.port),
+      Some(443),
+      "age 0 again must select first member 443"
+    );
+  }
+
+  // 3. Old attempt finishing behind `network_changed` teaches nothing.
+  {
+    let known = Known::new(Vec::new());
+    known.learn(
+      &to,
+      &fields(&[("alt-svc", r#"h3=":8443"; ma=3600; persist=1"#)]),
+      t0,
+    );
+    let old_net = known.network();
+    known.network_changed();
+    assert!(known.has_start(&to));
+    known.note_attempt(&to, false, old_net);
+    assert!(
+      known.has_start(&to),
+      "stale attempt from old network generation must not clear head start"
+    );
+    let cur_net = known.network();
+    known.note_attempt(&to, false, cur_net);
+    assert!(!known.has_start(&to));
+  }
+
+  // 4. `highest` for a request with its own `host` (`speaks == false`): H2 for learned/unknown,
+  // H3 for pinned `with_http3_at` (unless blocked).
+  {
+    let pinned = origin("https://pinned.example");
+    let learned = origin("https://learned.example");
+    let unknown = origin("https://unknown.example");
+    let known = Known::new(vec![pinned.clone()]);
+    known.learn(
+      &learned,
+      &fields(&[("alt-svc", r#"h3=":8443"; ma=3600"#)]),
+      t0,
+    );
+    assert_eq!(known.highest(&learned, t0, true), Version::H3);
+    assert_eq!(known.highest(&learned, t0, false), Version::H2);
+    assert_eq!(known.highest(&unknown, t0, true), Version::H3);
+    assert_eq!(known.highest(&unknown, t0, false), Version::H2);
+    assert_eq!(known.highest(&pinned, t0, true), Version::H3);
+    assert_eq!(known.highest(&pinned, t0, false), Version::H3);
+    known.refused(&pinned, t0, 443, true);
+    assert_eq!(known.highest(&pinned, t0, false), Version::H2);
+  }
+}
+
+#[test]
+fn known_memory_model_holds_three_invariants() {
+  #[derive(Clone, Copy)]
+  enum LogKind {
+    Fail,
+    Refuse,
+  }
+
+  let mut state = 0x202u64;
+  let mut next = || {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    state
+  };
+  let pick = |rng: &mut dyn FnMut() -> u64, n: usize| (rng() as usize) % n;
+
+  let to = origin("https://model.example");
+  let base = Instant::now();
+  let two_days = 2 * 86_400u64;
+  let members: &[&str] = &[
+    r#"h3=":1"; ma=60"#,
+    r#"h3=":1"; ma=300"#,
+    r#"h3=":2"; ma=60"#,
+    r#"h3=":2"; ma=90000"#,
+    r#"h3=":3"; ma=300"#,
+    "clear",
+    "???",
+  ];
+  let steps_t = [0u64, 1, 10, 60, 299, 300, 301, 5000, two_days];
+  let ages = ["0", "0", "59", "60", "70", "400"];
+  let ports = [1u16, 2, 3];
+  let runs = if cfg!(miri) { 12 } else { 400 };
+
+  for _ in 0..runs {
+    let known = Known::new(Vec::new());
+    let mut now_secs = 0u64;
+    let mut log: Vec<(LogKind, u16, u64)> = Vec::new();
+    for _ in 0..40 {
+      now_secs += steps_t[pick(&mut next, steps_t.len())];
+      let now = base + secs(now_secs);
+      let op = pick(&mut next, 100);
+      let port = ports[pick(&mut next, ports.len())];
+
+      if op < 45 {
+        let mut f = Fields::new();
+        let n_lines = [1usize, 1, 1, 2, 3][pick(&mut next, 5)];
+        for _ in 0..n_lines {
+          let n_m = [1usize, 1, 2][pick(&mut next, 3)];
+          let mut line = String::new();
+          for m_i in 0..n_m {
+            if m_i > 0 {
+              line.push_str(", ");
+            }
+            line.push_str(members[pick(&mut next, members.len())]);
+          }
+          f.append("alt-svc", line.as_str()).unwrap();
+        }
+        let age = ages[pick(&mut next, ages.len())];
+        if age != "0" {
+          f.append("age", age).unwrap();
+        }
+        // Compare against fresh parse when the response carries a directive.
+        let fresh = Known::new(Vec::new());
+        fresh.learn(&to, &f, now);
+        let want = fresh.place(&to, now).map(|t| t.port);
+        known.learn(&to, &f, now);
+        if let Some(want_port) = want {
+          if !known.is_blocked(&to, Some(want_port), now) {
+            assert_eq!(known.place(&to, now).map(|t| t.port), Some(want_port));
+          }
+        }
+      } else if op < 65 {
+        let net = known.network();
+        let use_net = if pick(&mut next, 10) < 9 {
+          net
+        } else {
+          net.wrapping_sub(1)
+        };
+        known.failed(&to, now, use_net, port);
+        if use_net == net {
+          log.push((LogKind::Fail, port, now_secs));
+        }
+      } else if op < 75 {
+        let net = known.network();
+        known.worked(&to, net, port);
+      } else if op < 85 {
+        let forget = pick(&mut next, 10) < 6;
+        known.refused(&to, now, port, forget);
+        log.push((LogKind::Refuse, port, now_secs));
+      } else if op < 90 {
+        known.network_changed();
+      }
+
+      let probe_secs = now_secs + [0u64, 1, 100, 299, 300][pick(&mut next, 5)];
+      let probe = base + secs(probe_secs);
+
+      // Statement 1: a port is blocked only by a failure or refusal at that very port within 2 days.
+      for &p in &ports {
+        if known.is_blocked(&to, Some(p), probe) {
+          assert!(
+            log
+              .iter()
+              .any(|&(_, lp, lt)| lp == p && probe_secs.saturating_sub(lt) < two_days),
+            "port {p} blocked at {probe_secs} without recent failure/refusal at port {p}"
+          );
+        }
+      }
+
+      // Statement 2: the latest refusal holds its 2 days at its port whatever comes behind it.
+      if let Some(&(_, rp, rt)) = log
+        .iter()
+        .rev()
+        .find(|(k, _, _)| matches!(k, LogKind::Refuse))
+        && probe_secs.saturating_sub(rt) < two_days
+      {
+        assert!(
+          known.is_blocked(&to, Some(rp), probe),
+          "refusal at port {rp} forgotten before two days"
+        );
+      }
+
+      // Statement 3: where a place may be used, HTTP/3 may be used.
+      if known.place(&to, probe).is_some() {
+        assert_eq!(
+          known.highest(&to, probe, true),
+          Version::H3,
+          "usable place must allow HTTP/3"
+        );
+      }
+    }
+  }
 }

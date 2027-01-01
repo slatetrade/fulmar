@@ -64,14 +64,28 @@ impl Entries {
   }
 }
 
+/// The port that has failed last, how often in a row, and until when it is left alone. It stays
+/// when that time is over: the next failure of the same port counts on.
+#[derive(Clone, Copy)]
+struct Broken {
+  port: u16,
+  failures: u32,
+  until: Instant,
+}
+
+/// The server has said itself that it does not want HTTP/3 at this port.
+#[derive(Clone, Copy)]
+struct Refused {
+  port: u16,
+  until: Instant,
+}
+
 #[derive(Default)]
 struct Entry {
   /// Where HTTP/3 is. `None`: nobody says so any more. What has failed is still known then.
   place: Option<Place>,
-  failures: u32,
-  broken_until: Option<Instant>,
-  /// The server has said itself that it does not want HTTP/3 here.
-  refused_until: Option<Instant>,
+  broken: Option<Broken>,
+  refused: Option<Refused>,
   /// When an attempt has last begun beside a request.
   tried: Option<Instant>,
   /// Whether the last dial attempt to this origin ended without bringing a connection.
@@ -92,8 +106,12 @@ impl Entry {
     matches!(self.place, Some(Place { said: None, .. }))
   }
 
-  fn is_blocked(&self, now: Instant) -> bool {
-    self.broken_until.is_some_and(|u| now < u) || self.refused_until.is_some_and(|u| now < u)
+  /// Whether HTTP/3 at `port` is left alone. `None`: nobody names a port any more, and then each
+  /// mark counts.
+  fn is_blocked(&self, port: Option<u16>, now: Instant) -> bool {
+    let holds = |marked: u16, until: Instant| now < until && port.is_none_or(|port| port == marked);
+    self.broken.is_some_and(|b| holds(b.port, b.until))
+      || self.refused.is_some_and(|r| holds(r.port, r.until))
   }
 }
 
@@ -173,17 +191,25 @@ impl Known {
       }
       _ => {}
     }
-    let (mut found, mut any) = (None, false);
+    if fields
+      .get_all("alt-svc")
+      .any(|line| line.trim_ascii() == b"clear")
+    {
+      if let Some(entry) = entries.get_mut(to) {
+        entry.place = None;
+      }
+      return;
+    }
+    let (mut found, mut any, mut fitting) = (None, false, 0usize);
     for member in alt_svc(fields.get_all("alt-svc")) {
       match member {
         Ok(AltSvc::Service(service)) => {
           any = true;
-          if found.is_none()
-            && service.protocol() == b"h3"
-            && service.is_at(to.host())
-            && service.max_age() > age
-          {
-            found = Some(service);
+          if service.protocol() == b"h3" && service.is_at(to.host()) {
+            fitting = fitting.saturating_add(1);
+            if found.is_none() && service.max_age() > age {
+              found = Some(service);
+            }
           }
         }
         Ok(AltSvc::Clear) => {
@@ -203,7 +229,7 @@ impl Known {
           until: until(now, service.max_age(), age)?,
           max_age: service.max_age(),
           persist: service.persist(),
-          line: (alone && first.len() <= LINE).then(|| first.into()),
+          line: (alone && fitting == 1 && first.len() <= LINE).then(|| first.into()),
         }),
       })
     });
@@ -228,10 +254,10 @@ impl Known {
     let entry = map.get_mut(to)?;
     *clock = clock.saturating_add(1);
     entry.used = *clock;
-    if entry.is_blocked(now) {
+    let place = entry.place.as_ref()?;
+    if entry.is_blocked(Some(place.port), now) {
       return None;
     }
-    let place = entry.place.as_ref()?;
     if place.said.as_ref().is_some_and(|s| now >= s.until) {
       return None;
     }
@@ -267,52 +293,62 @@ impl Known {
     let Some(entry) = entries.get_mut(to) else {
       return;
     };
-    if matches!(entry.place, Some(Place { port: p, said: Some(_) }) if p != port) {
-      return;
-    }
-    if entry.broken_until.is_some_and(|u| now < u) {
-      return;
-    }
-    let secs = (300u64 << entry.failures.min(10)).min(TWO_DAYS);
-    entry.failures = entry.failures.saturating_add(1);
-    entry.broken_until = now.checked_add(Duration::from_secs(secs));
+    let failures = match entry.broken {
+      Some(b) if b.port == port && now < b.until => return,
+      Some(b) if b.port == port => b.failures,
+      _ => 0,
+    };
+    let secs = (300u64 << failures.min(10)).min(TWO_DAYS);
+    entry.broken = now
+      .checked_add(Duration::from_secs(secs))
+      .map(|until| Broken {
+        port,
+        failures: failures.saturating_add(1),
+        until,
+      });
   }
 
-  pub(crate) fn refused(&self, to: &Origin, now: Instant, port: u16, clear_place: bool) {
+  pub(crate) fn refused(&self, to: &Origin, now: Instant, port: u16, forget: bool) {
     let mut entries = self.lock();
-    let until = now.checked_add(Duration::from_secs(TWO_DAYS));
+    let refused = now
+      .checked_add(Duration::from_secs(TWO_DAYS))
+      .map(|until| Refused { port, until });
     match entries.get_mut(to) {
       Some(entry) => {
-        if matches!(entry.place, Some(Place { port: p, said: Some(_) }) if p != port) {
-          return;
-        }
-        if clear_place && matches!(entry.place, Some(Place { said: Some(_), .. })) {
+        entry.refused = refused;
+        if forget && matches!(entry.place, Some(Place { port: p, said: Some(_) }) if p == port) {
           entry.place = None;
         }
-        entry.refused_until = until;
       }
       None => entries.insert_and_make_room(
         to.clone(),
         Entry {
-          refused_until: until,
+          refused,
           ..Entry::default()
         },
       ),
     }
   }
 
-  pub(crate) fn worked(&self, to: &Origin, network: u32) {
+  pub(crate) fn worked(&self, to: &Origin, network: u32, port: u16) {
     let mut entries = self.lock();
     if entries.network == network
       && let Some(entry) = entries.get_mut(to)
+      && entry.broken.is_some_and(|b| b.port == port)
     {
-      entry.failures = 0;
-      entry.broken_until = None;
+      entry.broken = None;
     }
   }
 
-  pub(crate) fn highest(&self, to: &Origin, now: Instant) -> Version {
-    if self.is_blocked(to, now) {
+  pub(crate) fn highest(&self, to: &Origin, now: Instant, speaks: bool) -> Version {
+    let entries = self.lock();
+    let Some(entry) = entries.map.get(to) else {
+      return if speaks { Version::H3 } else { Version::H2 };
+    };
+    if !speaks && !entry.is_pinned() {
+      return Version::H2;
+    }
+    if entry.is_blocked(entry.place.as_ref().map(|p| p.port), now) {
       Version::H2
     } else {
       Version::H3
@@ -328,20 +364,25 @@ impl Known {
     let Some(entry) = entries.map.get(to) else {
       return false;
     };
-    if entry.is_blocked(now) {
-      return false;
-    }
     let Some(place) = entry.place.as_ref() else {
       return false;
     };
+    if entry.is_blocked(Some(place.port), now) {
+      return false;
+    }
     if place.said.as_ref().is_some_and(|s| now >= s.until) {
       return false;
     }
     place.port == target.port && place.said.is_some() == target.is_alternative
   }
 
-  pub(crate) fn is_blocked(&self, to: &Origin, now: Instant) -> bool {
-    self.lock().map.get(to).is_some_and(|e| e.is_blocked(now))
+  #[cfg(test)]
+  pub(crate) fn is_blocked(&self, to: &Origin, port: Option<u16>, now: Instant) -> bool {
+    self
+      .lock()
+      .map
+      .get(to)
+      .is_some_and(|e| e.is_blocked(port, now))
   }
 
   #[cfg(test)]
@@ -353,9 +394,11 @@ impl Known {
     !self.lock().map.get(to).is_some_and(|entry| entry.dropped)
   }
 
-  pub(crate) fn note_attempt(&self, to: &Origin, ready: bool) {
+  pub(crate) fn note_attempt(&self, to: &Origin, ready: bool, network: u32) {
     let mut entries = self.lock();
-    if let Some(entry) = entries.get_mut(to) {
+    if entries.network == network
+      && let Some(entry) = entries.get_mut(to)
+    {
       entry.dropped = !ready;
     }
   }
@@ -366,8 +409,7 @@ impl Known {
     let mut entries = self.lock();
     entries.network = entries.network.wrapping_add(1);
     for entry in entries.map.values_mut() {
-      entry.failures = 0;
-      entry.broken_until = None;
+      entry.broken = None;
       entry.tried = None;
       entry.dropped = false;
       if matches!(entry.place, Some(Place { said: Some(ref s), .. }) if !s.persist) {
