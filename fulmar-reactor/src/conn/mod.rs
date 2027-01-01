@@ -27,7 +27,8 @@ use std::{
   time::Instant,
 };
 
-use agnostic_lite::RuntimeLite;
+use agnostic_lite::{LocalRuntimeLite as _, RuntimeLite};
+use fulmar_net::LazyTimer;
 use fulmar_trace::{debug, trace, warn};
 use futures_util::{Sink, Stream, task::AtomicWaker};
 use websocket_proto::{
@@ -46,7 +47,7 @@ use crate::{
 mod split;
 pub use split::{ReadHalf, WriteHalf};
 
-/// The masking client role, seeded from OS entropy.
+/// The masking client role, seeded from the runtime's randomness.
 pub type ClientRole = role::Client<rand::rngs::StdRng>;
 /// The server role.
 pub type ServerRole = role::Server;
@@ -640,7 +641,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
   /// ordered write buffer. Pure CPU.
   fn drain_transmits(&mut self) -> Result<(), Error> {
     let mut scratch = [0u8; TRANSMIT_SCRATCH];
-    let now = Instant::now();
+    let now = LazyTimer::<R>::now();
     loop {
       match self.conn.poll_transmit(now, &mut scratch) {
         Ok(Some(n)) => {
@@ -661,7 +662,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       return Ok(());
     }
     let mut input = std::mem::take(&mut self.pending_input);
-    let now = Instant::now();
+    let now = LazyTimer::<R>::now();
     self.liveness.record_received(now);
     let mut stamped_pong = false;
     let mut became_closing = false;
@@ -892,11 +893,13 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ClientRole, S> {
   ) -> Self {
     use rand::SeedableRng;
     let (config, cap) = build_config(opts.max_message_size);
-    let now = Instant::now();
+    let now = LazyTimer::<R>::now();
+    let mut seed = [0u8; 32];
+    R::fill_random(&mut seed).expect("runtime failed to supply random bytes");
     let conn = Connection::new(
       negotiated,
       config,
-      role::Client::new(rand::rngs::StdRng::from_rng(&mut rand::rng())),
+      role::Client::new(rand::rngs::StdRng::from_seed(seed)),
       now,
     );
     Self {
@@ -919,7 +922,7 @@ impl<R: RuntimeLite, S: Duplex> WebSocket<R, ServerRole, S> {
     leftover: Vec<u8>,
   ) -> Self {
     let (config, cap) = build_config(opts.max_message_size);
-    let now = Instant::now();
+    let now = LazyTimer::<R>::now();
     let conn = Connection::new(negotiated, config, role::Server::new(), now);
     Self {
       inner: Inner::new(conn, cap, leftover, stream, now),

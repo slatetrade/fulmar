@@ -1,7 +1,9 @@
 //! Async drivers for the h1 opening handshake over the poll-based duplex.
 
+use agnostic_lite::{LocalRuntimeLite as _, RuntimeLite};
 use fulmar_trace::debug;
 use futures_util::{AsyncReadExt, AsyncWriteExt};
+use rand::SeedableRng as _;
 use smol_str::SmolStr;
 #[cfg(test)]
 use websocket_proto::h1_proto::MAX_HEAD_BYTES;
@@ -65,7 +67,7 @@ async fn flush<S: Duplex>(s: &mut S, b: &[u8]) -> std::io::Result<usize> {
   Ok(b.len())
 }
 
-pub(crate) async fn drive_client<S: Duplex>(
+pub(crate) async fn drive_client<R: RuntimeLite, S: Duplex>(
   mut stream: S,
   host: &str,
   path_and_query: &str,
@@ -85,7 +87,10 @@ pub(crate) async fn drive_client<S: Duplex>(
   if let Some(offer) = options.deflate {
     popts = popts.with_deflate(offer);
   }
-  let mut ex = ClientExchange::new(popts, &mut rand::rng())?;
+  let mut seed = [0u8; 32];
+  R::fill_random(&mut seed).map_err(std::io::Error::from)?;
+  let mut rng = rand::rngs::StdRng::from_seed(seed);
+  let mut ex = ClientExchange::new(popts, &mut rng)?;
   let n = flush(&mut stream, ex.output()).await?;
   ex.wrote(n);
   let mut buf = vec![0u8; READ_CHUNK];

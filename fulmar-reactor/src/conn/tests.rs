@@ -2635,3 +2635,248 @@ async fn the_wrapping_changes_nothing() {
     );
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn liveness_accessors_follow_paused_runtime_clock() {
+  use futures_util::AsyncWriteExt as _;
+
+  let (client_pipe, mut raw_server) = duplex();
+  let mut ws = client_over(client_pipe);
+  let initial = ws.last_received();
+  assert_eq!(ws.last_pong(), None);
+
+  // Advance Tokio's paused virtual clock by 120 s while wall time barely moves.
+  tokio::time::advance(Duration::from_secs(120)).await;
+  raw_server.write_all(&[0x8A, 0x00]).await.unwrap();
+  raw_server.flush().await.unwrap();
+  assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+
+  let after = ws.last_received();
+  assert!(
+    after.duration_since(initial) >= Duration::from_secs(120),
+    "liveness must use the runtime clock, got {:?}",
+    after.duration_since(initial)
+  );
+  assert_eq!(ws.last_pong(), Some(after));
+  drop(raw_server);
+}
+
+#[tokio::test]
+async fn same_seed_client_handshake_and_masked_frames_are_byte_identical() {
+  use agnostic_lite::{LocalRuntimeLite, RandomError, RuntimeLite};
+  use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+  use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+  use std::sync::Mutex;
+  use websocket_proto::handshake::{
+    ExtraHeaders,
+    h1::{Accept, ServerHandshake, ServerProgress},
+  };
+
+  static SEEDED_RNG: Mutex<Option<StdRng>> = Mutex::new(None);
+
+  #[derive(Debug, Clone, Copy)]
+  struct SeededRuntime;
+
+  impl LocalRuntimeLite for SeededRuntime {
+    type LocalSpawner = <TokioRuntime as LocalRuntimeLite>::LocalSpawner;
+    type BlockingSpawner = <TokioRuntime as LocalRuntimeLite>::BlockingSpawner;
+    type Instant = <TokioRuntime as LocalRuntimeLite>::Instant;
+    type LocalInterval = <TokioRuntime as LocalRuntimeLite>::LocalInterval;
+    type LocalSleep = <TokioRuntime as LocalRuntimeLite>::LocalSleep;
+    type LocalDelay<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalDelay<F>
+    where
+      F: std::future::Future;
+    type LocalTimeout<F>
+      = <TokioRuntime as LocalRuntimeLite>::LocalTimeout<F>
+    where
+      F: std::future::Future;
+
+    fn new() -> Self {
+      Self
+    }
+
+    fn name() -> &'static str {
+      "seeded"
+    }
+
+    fn fqname() -> &'static str {
+      "seeded"
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+      TokioRuntime::block_on(f)
+    }
+
+    fn fill_random(out: &mut [u8]) -> Result<(), RandomError> {
+      let mut guard = SEEDED_RNG.lock().unwrap();
+      let rng = guard.as_mut().ok_or_else(RandomError::unavailable)?;
+      rng.fill_bytes(out);
+      Ok(())
+    }
+
+    fn interval_local(interval: Duration) -> Self::LocalInterval {
+      TokioRuntime::interval_local(interval)
+    }
+
+    fn interval_local_at(start: Self::Instant, period: Duration) -> Self::LocalInterval {
+      TokioRuntime::interval_local_at(start, period)
+    }
+
+    fn sleep_local(duration: Duration) -> Self::LocalSleep {
+      TokioRuntime::sleep_local(duration)
+    }
+
+    fn sleep_local_until(instant: Self::Instant) -> Self::LocalSleep {
+      TokioRuntime::sleep_local_until(instant)
+    }
+
+    fn delay_local<F: std::future::Future>(duration: Duration, fut: F) -> Self::LocalDelay<F> {
+      TokioRuntime::delay_local(duration, fut)
+    }
+
+    fn delay_local_at<F: std::future::Future>(
+      deadline: Self::Instant,
+      fut: F,
+    ) -> Self::LocalDelay<F> {
+      TokioRuntime::delay_local_at(deadline, fut)
+    }
+
+    fn timeout_local<F: std::future::Future>(
+      duration: Duration,
+      future: F,
+    ) -> Self::LocalTimeout<F> {
+      TokioRuntime::timeout_local(duration, future)
+    }
+
+    fn timeout_local_at<F: std::future::Future>(
+      deadline: Self::Instant,
+      future: F,
+    ) -> Self::LocalTimeout<F> {
+      TokioRuntime::timeout_local_at(deadline, future)
+    }
+  }
+
+  impl RuntimeLite for SeededRuntime {
+    type Spawner = <TokioRuntime as RuntimeLite>::Spawner;
+    type AfterSpawner = <TokioRuntime as RuntimeLite>::AfterSpawner;
+    type Interval = <TokioRuntime as RuntimeLite>::Interval;
+    type Sleep = <TokioRuntime as RuntimeLite>::Sleep;
+    type Delay<F>
+      = <TokioRuntime as RuntimeLite>::Delay<F>
+    where
+      F: std::future::Future + Send;
+    type Timeout<F>
+      = <TokioRuntime as RuntimeLite>::Timeout<F>
+    where
+      F: std::future::Future + Send;
+
+    fn yield_now() -> impl std::future::Future<Output = ()> + Send {
+      TokioRuntime::yield_now()
+    }
+
+    fn interval(interval: Duration) -> Self::Interval {
+      TokioRuntime::interval(interval)
+    }
+
+    fn interval_at(start: Self::Instant, period: Duration) -> Self::Interval {
+      TokioRuntime::interval_at(start, period)
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+      TokioRuntime::sleep(duration)
+    }
+
+    fn sleep_until(instant: Self::Instant) -> Self::Sleep {
+      TokioRuntime::sleep_until(instant)
+    }
+
+    fn delay<F: std::future::Future + Send>(duration: Duration, fut: F) -> Self::Delay<F> {
+      TokioRuntime::delay(duration, fut)
+    }
+
+    fn delay_at<F: std::future::Future + Send>(deadline: Self::Instant, fut: F) -> Self::Delay<F> {
+      TokioRuntime::delay_at(deadline, fut)
+    }
+
+    fn timeout<F: std::future::Future + Send>(duration: Duration, future: F) -> Self::Timeout<F> {
+      TokioRuntime::timeout(duration, future)
+    }
+
+    fn timeout_at<F: std::future::Future + Send>(
+      deadline: Self::Instant,
+      future: F,
+    ) -> Self::Timeout<F> {
+      TokioRuntime::timeout_at(deadline, future)
+    }
+  }
+
+  async fn run_once(seed: u64) -> (Vec<u8>, Vec<u8>) {
+    *SEEDED_RNG.lock().unwrap() = Some(StdRng::seed_from_u64(seed));
+    let (client_pipe, mut server_pipe) = duplex();
+
+    let client_side = async {
+      let (mut ws, _resp) = crate::client::<SeededRuntime, _>(
+        client_pipe,
+        "example.com",
+        "/chat",
+        ClientOptions::new(),
+      )
+      .await
+      .unwrap();
+      ws.send_text("hello deterministic").await.unwrap();
+      drop(ws);
+    };
+
+    let server_side = async {
+      let mut hs = ServerHandshake::new();
+      let mut req_bytes = Vec::new();
+      let mut buf = [0u8; 4096];
+      let head_len = loop {
+        let n = server_pipe.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        req_bytes.extend_from_slice(&buf[..n]);
+        match hs.handle(&req_bytes).unwrap() {
+          ServerProgress::NeedMore => {}
+          ServerProgress::Upgrade(mut pending) => {
+            pending.validate_accept(&Accept::new()).unwrap();
+            break req_bytes.len();
+          }
+          other => panic!("expected upgrade, got {other:?}"),
+        }
+      };
+      let mut resp = [0u8; 4096];
+      let (n, _) = hs.encode_response(&ExtraHeaders::new(), &mut resp).unwrap();
+      server_pipe.write_all(&resp[..n]).await.unwrap();
+      server_pipe.flush().await.unwrap();
+
+      let mut frame_bytes = Vec::new();
+      server_pipe.read_to_end(&mut frame_bytes).await.unwrap();
+      (req_bytes[..head_len].to_vec(), frame_bytes)
+    };
+
+    let ((), captured) = futures_util::join!(client_side, server_side);
+    captured
+  }
+
+  let (req_a, frame_a) = run_once(42).await;
+  let (req_b, frame_b) = run_once(42).await;
+  let (req_c, frame_c) = run_once(43).await;
+  assert_eq!(
+    req_a, req_b,
+    "same seed must produce identical handshake bytes"
+  );
+  assert_eq!(
+    frame_a, frame_b,
+    "same seed must produce identical masked frame bytes"
+  );
+  assert!(!frame_a.is_empty());
+  assert_ne!(
+    req_a, req_c,
+    "different seeds must produce distinct handshake keys"
+  );
+  assert_ne!(
+    frame_a, frame_c,
+    "different seeds must produce distinct frame masks"
+  );
+}

@@ -21,9 +21,10 @@ async fn client_and_server_handshake_over_duplex() {
   let (client_stream, server_stream) = duplex();
   let opts = ClientOptions::default().with_subprotocols(["chat"]);
   let client = tokio::spawn(async move {
-    let (_stream, outcome) = drive_client(client_stream, "example.com", "/chat", &opts)
-      .await
-      .unwrap();
+    let (_stream, outcome) =
+      drive_client::<TokioRuntime, _>(client_stream, "example.com", "/chat", &opts)
+        .await
+        .unwrap();
     outcome
   });
   let acc = AcceptOptions::default().with_supported_subprotocols(["chat"]);
@@ -209,7 +210,7 @@ async fn interim_responses_before_the_switch_are_consumed_not_re_read() {
   let (client_stream, mut server) = duplex();
   let opts = ClientOptions::default();
   let client = tokio::spawn(async move {
-    drive_client(client_stream, "example.com", "/", &opts)
+    drive_client::<TokioRuntime, _>(client_stream, "example.com", "/", &opts)
       .await
       .map(|(_stream, outcome)| outcome)
   });
@@ -257,7 +258,7 @@ async fn a_server_that_streams_interim_responses_is_refused_rather_than_read_for
   let (client_stream, mut server) = duplex();
   let opts = ClientOptions::default();
   let client = tokio::spawn(async move {
-    drive_client(client_stream, "example.com", "/", &opts)
+    drive_client::<TokioRuntime, _>(client_stream, "example.com", "/", &opts)
       .await
       .map(|_| ())
   });
@@ -308,7 +309,7 @@ async fn a_refusal_reaches_the_caller_as_rejected_not_as_an_eof() {
   let (client_stream, server_stream) = duplex();
   let opts = ClientOptions::default();
   let client = tokio::spawn(async move {
-    drive_client(client_stream, "example.com", "/", &opts)
+    drive_client::<TokioRuntime, _>(client_stream, "example.com", "/", &opts)
       .await
       .map(|_| ())
   });
@@ -346,7 +347,7 @@ async fn rejected_status_surfaces_as_rejected() {
   let (client_stream, server_stream) = duplex();
   let opts = ClientOptions::default();
   let client = tokio::spawn(async move {
-    drive_client(client_stream, "example.com", "/", &opts)
+    drive_client::<TokioRuntime, _>(client_stream, "example.com", "/", &opts)
       .await
       .map(|_| ())
   });
@@ -614,9 +615,10 @@ async fn sixty_subprotocol_offers_survive_the_driver() {
   let (client_stream, server_stream) = duplex();
   let opts = ClientOptions::default().with_subprotocols(names.clone());
   let client = tokio::spawn(async move {
-    let (_stream, outcome) = drive_client(client_stream, "example.com", "/chat", &opts)
-      .await
-      .unwrap();
+    let (_stream, outcome) =
+      drive_client::<TokioRuntime, _>(client_stream, "example.com", "/chat", &opts)
+        .await
+        .unwrap();
     outcome
   });
   // The LAST offer, so a server that saw only the head's first element would
