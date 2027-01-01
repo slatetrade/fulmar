@@ -40,7 +40,7 @@ use core::{
 use fulmar_net::{Change, LazyTimer};
 use fulmar_proto::{
   BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Phase, RequestHead, RetryClass,
-  SendError, Version, Wait, date,
+  SendError, StatusCode, Version, Wait, date,
   mux::{Flag, InboundCell, Inbox, Lock, PushError, Reply, Sharing},
 };
 use std::{

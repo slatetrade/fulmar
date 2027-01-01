@@ -6285,12 +6285,12 @@ async fn post_five_octets(
       RequestSettings::default(),
     )
     .unwrap();
-  let _ = cli.engine.send(now, key, Bytes::from_static(b"he"));
+  let _ = cli.engine.send(now, key, Bytes::copy_from_slice(b"he"));
 
   let mut tr = Fields::new();
   tr.append("x-tr", "1").unwrap();
   if is_whole {
-    let _ = cli.engine.send(now, key, Bytes::from_static(b"llo"));
+    let _ = cli.engine.send(now, key, Bytes::copy_from_slice(b"llo"));
     let _ = cli.engine.finish(now, key, Some(tr.clone()));
   }
 
@@ -6321,7 +6321,7 @@ async fn post_five_octets(
   }
   if !is_whole {
     let now = LazyTimer::<TokioRuntime>::now();
-    let _ = cli.engine.send(now, key, Bytes::from_static(b"llo"));
+    let _ = cli.engine.send(now, key, Bytes::copy_from_slice(b"llo"));
     let _ = cli.engine.finish(now, key, Some(tr));
     cli.step();
   }
@@ -6497,13 +6497,13 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 .await
                 .unwrap();
               w.send(Bytes::new()).await.unwrap();
-              w.send(Bytes::from_static(b"abc")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"abc")).await.unwrap();
               // Wait until the peer observes the valid first chunk before sending the overrun.
               if let Some(rx) = abc_rx.lock().await.take() {
                 let _ = rx.await;
               }
               let err = w
-                .send(Bytes::from_static(b"def"))
+                .send(Bytes::copy_from_slice(b"def"))
                 .await
                 .expect_err("writing 6 bytes into Exact(5) must fail");
               assert_eq!(err.kind(), ErrorKind::InvalidMessage);
@@ -6512,7 +6512,10 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 ErrorKind::Closed
               );
               assert_eq!(
-                w.send(Bytes::from_static(b"a")).await.unwrap_err().kind(),
+                w.send(Bytes::copy_from_slice(b"a"))
+                  .await
+                  .unwrap_err()
+                  .kind(),
                 ErrorKind::Closed
               );
               assert_eq!(w.finish(None).await.unwrap_err().kind(), ErrorKind::Closed);
@@ -6525,7 +6528,7 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 )
                 .await
                 .unwrap();
-              w.send(Bytes::from_static(b"ab")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"ab")).await.unwrap();
               let err = w
                 .finish(None)
                 .await
@@ -6541,7 +6544,7 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 .await
                 .unwrap();
               let err = w
-                .send(Bytes::from_static(b"x"))
+                .send(Bytes::copy_from_slice(b"x"))
                 .await
                 .expect_err("writing 1 byte into Exact(0) must fail");
               assert_eq!(err.kind(), ErrorKind::InvalidMessage);
@@ -6555,8 +6558,8 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 .await
                 .unwrap();
               w.send(Bytes::new()).await.unwrap();
-              w.send(Bytes::from_static(b"ab")).await.unwrap();
-              w.send(Bytes::from_static(b"cde")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"ab")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"cde")).await.unwrap();
               w.finish(None).await.unwrap();
             }
             "/head-omitted" => {
@@ -6567,7 +6570,7 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 )
                 .await
                 .unwrap();
-              w.send(Bytes::from_static(b"abcdef")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"abcdef")).await.unwrap();
               w.finish(None).await.unwrap();
             }
             "/204-omitted" => {
@@ -6578,7 +6581,7 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 )
                 .await
                 .unwrap();
-              w.send(Bytes::from_static(b"abcdef")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"abcdef")).await.unwrap();
               w.finish(None).await.unwrap();
             }
             "/304-omitted" => {
@@ -6589,7 +6592,7 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 )
                 .await
                 .unwrap();
-              w.send(Bytes::from_static(b"abcdef")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"abcdef")).await.unwrap();
               w.finish(None).await.unwrap();
             }
             "/unknown-ok" => {
@@ -6600,7 +6603,7 @@ async fn body_writer_enforces_exact_body_length_and_resets_with_internal_error()
                 )
                 .await
                 .unwrap();
-              w.send(Bytes::from_static(b"hello")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"hello")).await.unwrap();
               w.finish(None).await.unwrap();
             }
             other => panic!("unexpected path {other}"),
@@ -6829,7 +6832,7 @@ async fn body_writer_checked_add_overflow_counts_as_overrun() {
       .unwrap();
     w.set_sent_for_test(u64::MAX - 2);
     let err = w
-      .send(Bytes::from_static(b"abc"))
+      .send(Bytes::copy_from_slice(b"abc"))
       .await
       .expect_err("checked_add overflow must be treated as overrun");
     assert_eq!(err.kind(), ErrorKind::InvalidMessage);
@@ -6924,7 +6927,7 @@ async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
                 let _ = rx.await;
               }
               let mut noop = Context::from_waker(Waker::noop());
-              let mut send_fut = std::pin::pin!(w.send(Bytes::from_static(b"never-flush-me")));
+              let mut send_fut = std::pin::pin!(w.send(Bytes::copy_from_slice(b"never-flush-me")));
               assert!(matches!(
                 send_fut.as_mut().poll(&mut noop),
                 Poll::Ready(Ok(()))
@@ -6940,12 +6943,12 @@ async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
                 )
                 .await
                 .unwrap();
-              w.send(Bytes::from_static(b"ab")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"ab")).await.unwrap();
               if let Some(rx) = ab_seen_rx.lock().await.take() {
                 let _ = rx.await;
               }
               let mut noop = Context::from_waker(Waker::noop());
-              let mut send_fut = std::pin::pin!(w.send(Bytes::from_static(b"cd")));
+              let mut send_fut = std::pin::pin!(w.send(Bytes::copy_from_slice(b"cd")));
               assert!(matches!(
                 send_fut.as_mut().poll(&mut noop),
                 Poll::Ready(Ok(()))
@@ -6955,7 +6958,7 @@ async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
             }
             "/cut-respond-source" => {
               let src = PendingSource {
-                first: Some(Bytes::from_static(b"pending")),
+                first: Some(Bytes::copy_from_slice(b"pending")),
                 abandoned: src_abandoned,
               };
               let mut fut = std::pin::pin!(resp.respond(
@@ -6973,7 +6976,7 @@ async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
                 )
                 .await
                 .unwrap();
-              w.send(Bytes::from_static(b"01234")).await.unwrap();
+              w.send(Bytes::copy_from_slice(b"01234")).await.unwrap();
               drop(w);
             }
             other => panic!("unexpected path {other}"),
