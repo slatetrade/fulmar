@@ -33,6 +33,9 @@ use crate::{
 /// of the table's size waits: an index and two lengths.
 const MOST_BESIDE_STRINGS: usize = 32;
 
+/// For how many fields of a head the encoder remembers which entries they were.
+const POSITIONS: usize = 8;
+
 /// How a field goes out for which there is no entry.
 #[derive(Copy, Clone)]
 struct Literal {
@@ -125,6 +128,15 @@ struct EncoderState {
   /// The number of the entry that the next field probably has. Heads name their fields in
   /// the same order, so it is the one behind the last that was used.
   expected: u16,
+  /// The numbers of the entries that the first fields of the last heads were, by their
+  /// position in the head. These are tried first: a new `date` gets an entry in front of all
+  /// others, and then the fields of a head do not lie behind one another any more.
+  had: [u16; POSITIONS],
+  /// The position of the next field in its head, as far as it counts.
+  position: u8,
+  /// How many fields were not where they were expected.
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  searched: usize,
 }
 
 impl fmt::Debug for Encoder<'_> {
@@ -368,6 +380,13 @@ cfg_heap! {
       self.places.take_all()
     }
 
+    /// Says that a head begins. Its first fields are probably the entries that they were in
+    /// the last one, whatever has changed in front of them.
+    #[inline]
+    pub(crate) fn begin_block(&mut self) {
+      self.state.position = 0;
+    }
+
     /// What the encoder is now, for [`undo`](Self::undo).
     #[inline]
     pub(crate) fn mark(&self) -> Mark {
@@ -442,6 +461,12 @@ cfg_heap! {
       self.table.len()
     }
 
+    /// How many fields were not where they were expected.
+    #[cfg(test)]
+    pub(crate) fn searched(&self) -> usize {
+      self.state.searched
+    }
+
     /// Goes on as if `inserted` entries had gone in already.
     #[cfg(test)]
     pub(crate) fn start_at(&mut self, inserted: usize) {
@@ -498,6 +523,13 @@ impl<'a> Encoder<'a> {
   #[inline]
   pub const fn huffman_mode(&self) -> HuffmanMode {
     self.state.huffman
+  }
+
+  /// Lets the next field stand at `position` in its head.
+  #[cfg(feature = "test-no-panic")]
+  #[inline]
+  pub(crate) fn set_position(&mut self, position: u8) {
+    self.state.position = position;
   }
 
   /// Returns the peer's advertised `SETTINGS_HEADER_TABLE_SIZE` upper bound.
@@ -638,6 +670,11 @@ impl EncoderState {
       pending_final_update: None,
       invalidated: false,
       expected: 0,
+      had: [0; POSITIONS],
+      // Nobody has said where a head begins.
+      position: POSITIONS as u8,
+      #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+      searched: 0,
     }
   }
 
@@ -741,26 +778,74 @@ impl EncoderState {
     out: &mut [u8],
     check: impl FnOnce(Tag) -> Tag,
   ) -> Result<usize, HpackError> {
-    // Most fields are where the last head had them, and then they take one octet.
-    let at = table.at(self.expected);
     if policy != IndexingPolicy::NeverIndex
       && !self.has_updates()
       && !self.invalidated
-      && let Some(entry) = table.table().with_field(at, name, value)
-      && let index @ ..127 = hpack_index(at)
       && let Some(first) = out.first_mut()
-      && !(policy == IndexingPolicy::Auto && Choice::is_secret(name))
     {
-      let seen = entry.seen();
-      check(entry.tag());
-      *first = 0x80 | index as u8;
-      if seen != Seen::USED {
-        table.remember(at, Seen::USED);
+      // Nearly every answer begins with a status that the static table has.
+      if name == b":status"
+        && let Some(index) = static_table::status(value)
+      {
+        check(static_table::tag(usize::from(index)));
+        self.take_position();
+        *first = 0x80 | index;
+        return Ok(1);
       }
-      self.expected = self.expected.wrapping_add(1);
-      return Ok(1);
+      // Most other fields are where the last head had them, and then they take one octet.
+      if let Some((at, entry)) = self.guess(table, name, value)
+        && let index @ ..127 = hpack_index(at)
+        && !(policy == IndexingPolicy::Auto && Choice::is_secret(name))
+      {
+        let seen = entry.seen();
+        check(entry.tag());
+        if seen != Seen::USED {
+          table.remember(at, Seen::USED);
+        }
+        let number = table.number_at(at);
+        let position = self.take_position();
+        self.note(position, number);
+        self.expected = number.wrapping_add(1);
+        *first = 0x80 | index as u8;
+        return Ok(1);
+      }
     }
     self.encode_another(table, name, value, policy, out, check)
+  }
+
+  /// The entry that the field is, if nothing has changed since the last head: the one in the
+  /// same position there, or the one behind the last that was used. Where it is comes with it.
+  #[inline(always)]
+  fn guess<'t, M: Memory, P: Places>(
+    &self,
+    table: &'t Indexed<'_, M, P>,
+    name: &[u8],
+    value: &[u8],
+  ) -> Option<(usize, &'t EntryMeta)> {
+    if let Some(&number) = self.had.get(usize::from(self.position))
+      && let Some(found) = table.numbered(number, name, value)
+    {
+      return Some(found);
+    }
+    table.numbered(self.expected, name, value)
+  }
+
+  /// The position of a field that goes out now. The next one is one further.
+  #[inline]
+  fn take_position(&mut self) -> usize {
+    let position = usize::from(self.position);
+    if position < POSITIONS {
+      self.position = self.position.wrapping_add(1);
+    }
+    position
+  }
+
+  /// Remembers that the field at `position` was entry `number`.
+  #[inline]
+  fn note(&mut self, position: usize, number: u16) {
+    if let Some(had) = self.had.get_mut(position) {
+      *had = number;
+    }
   }
 
   /// As [`encode_field`](Self::encode_field), for a field that is not the expected entry.
@@ -777,6 +862,11 @@ impl EncoderState {
     if self.invalidated {
       return Err(HpackError::EncoderInvalidated);
     }
+    #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+    {
+      self.searched = self.searched.saturating_add(1);
+    }
+    let position = self.take_position();
     let known = static_table::find_name(name);
     let choice = match policy {
       IndexingPolicy::Auto => Choice::by_name(known.unwrap_or(0)),
@@ -827,12 +917,15 @@ impl EncoderState {
       if let Some((at, entry)) = table.find_field(key, name, value) {
         let seen = entry.seen();
         check(entry.tag());
+        let number = table.number_at(at);
         let next = if has_changed {
           next
         } else {
-          table.number_at(at).wrapping_add(1)
+          number.wrapping_add(1)
         };
-        return self.write_entry(table, (at, seen), next, out);
+        let written = self.write_entry(table, (at, seen), next, out)?;
+        self.note(position, number);
+        return Ok(written);
       }
       let mut last = None;
       if known.is_none() || choice == Choice::ByUse {
@@ -858,6 +951,10 @@ impl EncoderState {
     let written = self.write_literal(table, field, literal, (new_key, tag), out)?;
     if let Some((at, seen)) = refused {
       table.remember(at, seen);
+    }
+    if new_key.is_some() {
+      // Without memory nothing went in, and this is the number of another entry.
+      self.note(position, table.table().number());
     }
     self.expected = next;
     Ok(written)

@@ -193,6 +193,8 @@ pub(super) struct Faults {
   pub(super) same_hash: bool,
   /// Leave evicted entries addressable after the table has just become smaller.
   pub(super) after_shrink: bool,
+  /// Trust a number that was guessed without comparing field octets.
+  pub(super) any_guess: bool,
 }
 
 /// The table of an encoder, with the places that lead to its entries.
@@ -216,6 +218,7 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
         stale_place: false,
         same_hash: false,
         after_shrink: false,
+        any_guess: false,
       },
     }
   }
@@ -277,6 +280,23 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   #[inline]
   pub(super) const fn number_at(&self, at: usize) -> u16 {
     self.table.number().wrapping_sub(at as u16)
+  }
+
+  /// The entry with this number, if it is alive and has this name and value. Where it is
+  /// comes with it.
+  #[inline(always)]
+  pub(super) fn numbered(
+    &self,
+    number: u16,
+    name: &[u8],
+    value: &[u8],
+  ) -> Option<(usize, &EntryMeta)> {
+    let at = self.at(number);
+    #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+    if self.faults.any_guess {
+      return Some((at, self.table.entry_for_test(at)?));
+    }
+    Some((at, self.table.with_field(at, name, value)?))
   }
 
   /// Finds the entry with this name and value.
