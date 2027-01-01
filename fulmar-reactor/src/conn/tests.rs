@@ -3242,3 +3242,174 @@ fn close_yields_under_message_flood_smol() {
     peer.await;
   }));
 }
+
+#[tokio::test]
+async fn close_drops_unflushed_pong_behind_both_closes_even_when_writes_fail() {
+  use std::sync::Mutex;
+
+  #[derive(Clone, Copy)]
+  enum WriteMode {
+    Normal,
+    Stall,
+    Fail,
+  }
+
+  struct CloseRaceState {
+    reads: VecDeque<Vec<u8>>,
+    written: Vec<u8>,
+    write_mode: WriteMode,
+    read_waker: Option<Waker>,
+  }
+
+  struct CloseRaceStream(Arc<Mutex<CloseRaceState>>);
+
+  impl futures_util::AsyncRead for CloseRaceStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      let Some(mut front) = st.reads.pop_front() else {
+        st.read_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      };
+      let n = front.len().min(buf.len());
+      buf[..n].copy_from_slice(&front[..n]);
+      if n < front.len() {
+        front.drain(..n);
+        st.reads.push_front(front);
+      }
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl futures_util::AsyncWrite for CloseRaceStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      match st.write_mode {
+        WriteMode::Normal => {
+          st.written.extend_from_slice(buf);
+          Poll::Ready(Ok(buf.len()))
+        }
+        WriteMode::Stall => Poll::Pending,
+        WriteMode::Fail => Poll::Ready(Err(std::io::Error::other("write failed after close"))),
+      }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      let st = self.0.lock().unwrap();
+      match st.write_mode {
+        WriteMode::Normal => Poll::Ready(Ok(())),
+        WriteMode::Stall => Poll::Pending,
+        WriteMode::Fail => Poll::Ready(Err(std::io::Error::other("flush failed after close"))),
+      }
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  const PING_AND_CLOSE: &[u8] = &[
+    0x89, 0x02, b'h', b'i', // unmasked server Ping "hi"
+    0x88, 0x02, 0x03, 0xE8, // unmasked server Close 1000 Normal
+  ];
+  const PING_ONLY: &[u8] = &[0x89, 0x02, b'p', b'1'];
+  const CLOSE_ONLY: &[u8] = &[0x88, 0x02, 0x03, 0xE8];
+
+  // 1. Ping and Close arriving in one read behind our own Close while every later write fails.
+  {
+    let state = Arc::new(Mutex::new(CloseRaceState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_mode: WriteMode::Normal,
+      read_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      CloseRaceStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    // Send and flush our Close; parks waiting for the peer's Close.
+    assert!(futures_util::poll!(Box::pin(ws.close(CloseCode::Normal, "bye"))).is_pending());
+    let close_len = state.lock().unwrap().written.len();
+    assert!(close_len > 0, "our Close frame must have flushed");
+
+    {
+      let mut st = state.lock().unwrap();
+      st.write_mode = WriteMode::Fail;
+      st.reads.push_back(PING_AND_CLOSE.to_vec());
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+
+    let closed = ws.close(CloseCode::Normal, "bye").await.unwrap();
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    assert_eq!(
+      state.lock().unwrap().written.len(),
+      close_len,
+      "no Pong bytes may be written behind our Close"
+    );
+  }
+
+  // 2. Stalled Pong already staged in `write_buf` when the peer's Close arrives behind ours.
+  {
+    let state = Arc::new(Mutex::new(CloseRaceState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_mode: WriteMode::Normal,
+      read_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+      CloseRaceStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    assert!(futures_util::poll!(Box::pin(ws.close(CloseCode::Normal, "bye"))).is_pending());
+    let close_len = state.lock().unwrap().written.len();
+    assert!(close_len > 0);
+
+    // Feed a Ping while writes stall so its Pong sits unflushed in `write_buf`.
+    {
+      let mut st = state.lock().unwrap();
+      st.write_mode = WriteMode::Stall;
+      st.reads.push_back(PING_ONLY.to_vec());
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+    assert!(futures_util::poll!(Box::pin(ws.next())).is_pending());
+    assert!(
+      !ws.inner.write_buf.is_empty(),
+      "stalled Pong must be buffered before peer Close arrives"
+    );
+
+    // Now fail every subsequent write and deliver the peer's Close.
+    {
+      let mut st = state.lock().unwrap();
+      st.write_mode = WriteMode::Fail;
+      st.reads.push_back(CLOSE_ONLY.to_vec());
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+
+    let closed = ws.close(CloseCode::Normal, "bye").await.unwrap();
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    assert_eq!(
+      state.lock().unwrap().written.len(),
+      close_len,
+      "staged Pong must be dropped once both Closes are exchanged"
+    );
+  }
+}

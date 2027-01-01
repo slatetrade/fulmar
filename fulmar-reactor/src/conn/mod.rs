@@ -679,6 +679,14 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       if let Event::Closed(closed) = &event {
         debug!(code = ?closed.code(), clean = closed.clean(), "connection closed");
         if closed.clean() {
+          // Both Closes are exchanged once ours has already left and theirs arrives
+          // (RFC 6455 §5.5.1): drop any unflushed post-Close Pong so nothing goes out
+          // behind our Close and a later write failure cannot turn a clean end into an error.
+          if self.closing && !self.close_pending {
+            self.write_buf.clear();
+            self.write_cursor = 0;
+            self.protocol_unflushed = 0;
+          }
           // Graceful close: stage, don't publish — our echo needs the wire first.
           self.staged_close = Some(*closed);
           self.close_pending = true;
