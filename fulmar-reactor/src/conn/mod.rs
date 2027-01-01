@@ -590,6 +590,9 @@ impl<R: RuntimeLite, Ro, S: Duplex> Inner<R, Ro, S> {
         self.write_buf.clear();
         self.write_cursor = 0;
         self.protocol_unflushed = 0;
+        if self.close_staged {
+          self.close_pending = false;
+        }
         // Don't retain a ballooned buffer after a single oversized send drains.
         if self.write_buf.capacity() > WRITE_BUF_RETAIN_CAP {
           self.write_buf.shrink_to(WRITE_BUF_RETAIN_CAP);
@@ -807,7 +810,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
         return Poll::Ready(Some(Err(e)));
       }
       // The owed Close is on the wire once the buffer drains: publish the outcome.
-      if self.close_pending && self.write_buf.is_empty() {
+      if (self.close_pending || self.staged_close.is_some()) && self.write_buf.is_empty() {
         self.close_pending = false;
         if self.closed.is_none() {
           self.closed = self.staged_close.take();
@@ -1198,6 +1201,12 @@ impl<R: RuntimeLite, Ro: role::Role + Unpin, S: Duplex> Sink<Message> for WebSoc
     let inner = &mut self.get_mut().inner;
     // Idempotent: safe to call every poll; a poisoned connection surfaces via flush.
     let _ = inner.start_close(CloseCode::Normal, "");
+    if let Some(kind) = inner.poisoned {
+      return Poll::Ready(Err(Error::Io(kind.into())));
+    }
+    if !inner.close_pending {
+      return Poll::Ready(Ok(()));
+    }
     let _ = inner.drain_transmits()?;
     inner.poll_flush_writer(cx)
   }
