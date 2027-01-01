@@ -69,6 +69,9 @@ struct Scan {
   authority: bool,
   /// `:authority` was present with an empty value.
   authority_empty: bool,
+  /// `:authority` is a valid RFC 9110 §7.1 authority-form (`host:port`, port `1..=65535`, no
+  /// userinfo) required by plain `CONNECT` (RFC 9114 §4.4).
+  connect_authority_valid: bool,
   /// A regular `host` header field was present.
   saw_host: bool,
   /// More than one `host` header field was present.
@@ -123,6 +126,7 @@ impl Scan {
       path: false,
       authority: false,
       authority_empty: false,
+      connect_authority_valid: false,
       saw_host: false,
       dup_host: false,
       host_empty: false,
@@ -730,6 +734,10 @@ fn record_pseudo(scan: &mut Scan, name: &str, value: &[u8]) {
       if value.is_empty() {
         scan.authority_empty = true;
       }
+      // Only a plain `CONNECT` needs it, and `:method` nearly always comes first.
+      if matches!(scan.method, None | Some(MethodKind::Connect)) {
+        scan.connect_authority_valid = is_valid_connect_authority(value);
+      }
     }
     "status" => {
       set_once_value(
@@ -761,6 +769,19 @@ fn set_once(flag: &mut bool, dup: &mut bool) {
     *dup = true;
   }
   *flag = true;
+}
+
+/// Returns `true` when `value` is a valid RFC 9110 §7.1 authority-form (`host:port`,
+/// non-empty host, no userinfo, and numeric port in `1..=65535`) for plain `CONNECT`
+/// (RFC 9114 §4.4).
+fn is_valid_connect_authority(value: &[u8]) -> bool {
+  let Ok(s) = core::str::from_utf8(value) else {
+    return false;
+  };
+  let Ok(auth) = http_semantics::uri::Authority::parse(s) else {
+    return false;
+  };
+  auth.userinfo().is_none() && !auth.host_str().is_empty() && matches!(auth.port(), Ok(Some(1..)))
 }
 
 /// Records presence, duplication, and emptiness of a regular `host` header
@@ -1026,9 +1047,9 @@ fn check_request(scan: &Scan) -> Result<(), H3Error> {
       }
       Ok(())
     } else {
-      // Plain CONNECT (RFC 9114 §4.3.1): exactly :method + :authority — no
-      // :scheme, no :path.
-      if scan.authority && !scan.scheme && !scan.path {
+      // Plain CONNECT (RFC 9114 §4.3.1, §4.4): exactly :method + :authority in authority-form
+      // (`host:port` with port `1..=65535` and no userinfo) — no :scheme, no :path.
+      if scan.authority && scan.connect_authority_valid && !scan.scheme && !scan.path {
         Ok(())
       } else {
         Err(H3Error::MessageError)
