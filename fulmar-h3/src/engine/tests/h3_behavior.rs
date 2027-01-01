@@ -4817,3 +4817,402 @@ fn a_panic_takes_its_keys_along() {
     server.release(net.now(), victim_skey);
   }
 }
+
+#[test]
+fn two_request_streams_in_one_packet_with_first_breaking_protocol_frees_place_and_closes() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let mut server = make_server(
+    &certs,
+    default_test_limits(true).with_max_connections(1),
+    start,
+  );
+  let mut net = SimNet::new(4011, start);
+  let sa = addr("192.0.2.2:443");
+  let ca1 = client_addr(1);
+
+  let (mut peer, sid) = connect_peer_to_server(
+    &mut net,
+    &certs,
+    BarePeer::transport_from_limits(Limits::client()),
+    &mut server,
+    sa,
+    ca1,
+  );
+  let _ = peer.open_h3_critical(&[]);
+  let mut evs = Vec::new();
+  let settle_until = net.now() + Duration::from_millis(50);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    settle_until,
+    &mut evs,
+    |_, _, _| false,
+  );
+  evs.clear();
+
+  // Open two bidirectional request streams in the same packet: the first breaks HTTP/3 with a
+  // DATA frame before HEADERS (`H3_FRAME_UNEXPECTED`), while the second carries a valid GET.
+  let s_bad = peer.open_bi().unwrap();
+  let s_ok = peer.open_bi().unwrap();
+  peer.write(s_bad, &encode_data(b"bad")).unwrap();
+  peer.write(s_ok, &encode_get_headers(b"/second")).unwrap();
+  peer.finish(s_ok);
+  peer.flush(&mut net);
+
+  let until = net.now() + Duration::from_secs(5);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    until,
+    &mut evs,
+    |_, _, e| {
+      e.iter()
+        .any(|ev| matches!(ev, Event::Closed(id, _) if *id == sid))
+    },
+  );
+
+  let closed_err = evs
+    .iter()
+    .find_map(|ev| match ev {
+      Event::Closed(id, err) if *id == sid => Some(err.clone()),
+      _ => None,
+    })
+    .expect("connection with protocol error on first stream must emit Event::Closed");
+  assert_eq!(closed_err.code(), Some(Code::FRAME_UNEXPECTED.get()));
+  assert!(
+    !server.leaving.contains_key(&sid),
+    "unheld second stream must not keep dead connection in leaving"
+  );
+  assert_eq!(
+    server.stats().connections(),
+    0,
+    "connection place must be freed once QUIC drains"
+  );
+
+  // Because max_connections == 1 and the place is free again, a new client can connect.
+  let ca2 = client_addr(2);
+  let (mut peer2, sid2) = connect_peer_to_server(
+    &mut net,
+    &certs,
+    BarePeer::transport_from_limits(Limits::client()),
+    &mut server,
+    sa,
+    ca2,
+  );
+  let _ = peer2.open_h3_critical(&[]);
+  let s2 = peer2.open_bi().unwrap();
+  peer2.write(s2, &encode_get_headers(b"/after")).unwrap();
+  peer2.finish(s2);
+  evs.clear();
+  let until2 = net.now() + Duration::from_secs(1);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer2,
+    until2,
+    &mut evs,
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+  );
+  let key2 = evs
+    .iter()
+    .find_map(|ev| match ev {
+      Event::Head(k) if k.conn == sid2 => Some(*k),
+      _ => None,
+    })
+    .expect("second client must be accepted after freed place");
+  let _ = server.take_request(key2).unwrap();
+  server
+    .respond(
+      net.now(),
+      key2,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .unwrap();
+  server.release(net.now(), key2);
+}
+
+#[test]
+fn proven_retry_address_cannot_exceed_max_per_address_without_finishing_handshake() {
+  use crate::engine::{Entry, Place};
+  use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Mutex, OnceLock},
+  };
+
+  struct GateInner {
+    places: usize,
+    per_addr: HashMap<IpAddr, usize>,
+  }
+
+  struct GateState {
+    max_connections: usize,
+    max_per_address: usize,
+    inner: Mutex<GateInner>,
+  }
+
+  struct TestPlace {
+    state: Arc<GateState>,
+    addr: OnceLock<Option<IpAddr>>,
+  }
+
+  impl Place for TestPlace {
+    fn proven(&self, addr: SocketAddr) -> bool {
+      if self.addr.get().is_some() {
+        return true;
+      }
+      let mut inner = self.state.inner.lock().unwrap();
+      if self.addr.get().is_some() {
+        return true;
+      }
+      let ip = addr.ip();
+      let count = inner.per_addr.get(&ip).copied().unwrap_or(0);
+      if count >= self.state.max_per_address {
+        return false;
+      }
+      inner.per_addr.insert(ip, count + 1);
+      let _ = self.addr.set(Some(ip));
+      true
+    }
+  }
+
+  impl Drop for TestPlace {
+    fn drop(&mut self) {
+      let mut inner = self.state.inner.lock().unwrap();
+      inner.places = inner.places.saturating_sub(1);
+      if let Some(Some(ip)) = self.addr.get()
+        && let Some(count) = inner.per_addr.get_mut(ip)
+      {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+          inner.per_addr.remove(ip);
+        }
+      }
+    }
+  }
+
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let gate_state = Arc::new(GateState {
+    max_connections: 8,
+    max_per_address: 2,
+    inner: Mutex::new(GateInner {
+      places: 0,
+      per_addr: HashMap::new(),
+    }),
+  });
+  let cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_limits(
+        default_test_limits(true)
+          .with_max_connections(16)
+          .with_max_handshakes(16),
+      )
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let gate_ref = Arc::clone(&gate_state);
+  assert!(cfg.set_gate(Arc::new(move |validated| {
+    let mut inner = gate_ref.inner.lock().unwrap();
+    if inner.places >= gate_ref.max_connections {
+      return Entry::Full;
+    }
+    if !validated && inner.places >= gate_ref.max_connections / 2 {
+      return Entry::Prove;
+    }
+    inner.places += 1;
+    Entry::Place(Arc::new(TestPlace {
+      state: Arc::clone(&gate_ref),
+      addr: OnceLock::new(),
+    }))
+  })));
+
+  let mut server = Engine::<Server>::new(cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(4012, start);
+  let sa = addr("192.0.2.2:443");
+  let mut buf = Vec::with_capacity(4_096);
+
+  // 1. Fill the unproven half (4 places) with silent unproven Initials from one address.
+  let unproven_ip = Ipv4Addr::new(192, 0, 2, 10);
+  for i in 0..4u16 {
+    let from = SocketAddr::from((unproven_ip, 50_000 + i));
+    let mut cli = make_client(&certs, default_test_limits(false), net.now());
+    let _ = cli.connect(net.now(), sa, SERVER_NAME).unwrap();
+    flush_engine(&mut cli, from, &mut net, 4, &mut buf);
+    let at = net.next().expect("initial packet scheduled");
+    for a in net.advance(at) {
+      if a.to() == sa {
+        deliver_arrival(&mut server, at, &a);
+      }
+    }
+    // Discard server reply so these 4 handshakes stay unproven and incomplete.
+    flush_engine(&mut server, sa, &mut net, 4, &mut buf);
+    if let Some(at2) = net.next() {
+      let _ = net.advance(at2);
+    }
+  }
+  assert_eq!(gate_state.inner.lock().unwrap().places, 4);
+
+  // 2. One address answers 6 Retries in a row and never finishes any handshake. It must hold at
+  //    most `max_per_address == 2` places; the remaining 4 validated Initials must be refused.
+  let attacker_ip = Ipv4Addr::new(192, 0, 2, 20);
+  for i in 0..6u16 {
+    let from = SocketAddr::from((attacker_ip, 51_000 + i));
+    let mut cli = make_client(&certs, default_test_limits(false), net.now());
+    let _ = cli.connect(net.now(), sa, SERVER_NAME).unwrap();
+
+    // Send unvalidated Initial -> server replies with Retry.
+    flush_engine(&mut cli, from, &mut net, 4, &mut buf);
+    let at1 = net.next().expect("unvalidated initial");
+    for a in net.advance(at1) {
+      if a.to() == sa {
+        deliver_arrival(&mut server, at1, &a);
+      }
+    }
+    flush_engine(&mut server, sa, &mut net, 4, &mut buf);
+
+    // Deliver Retry to client -> client sends validated Initial -> deliver to server and drop client.
+    let at2 = net.next().expect("retry packet");
+    for a in net.advance(at2) {
+      if a.to() == from {
+        deliver_arrival(&mut cli, at2, &a);
+      }
+    }
+    flush_engine(&mut cli, from, &mut net, 4, &mut buf);
+    let at3 = net.next().expect("validated initial");
+    for a in net.advance(at3) {
+      if a.to() == sa {
+        deliver_arrival(&mut server, at3, &a);
+      }
+    }
+    flush_engine(&mut server, sa, &mut net, 4, &mut buf);
+    while let Some(at_drop) = net.next() {
+      let _ = net.advance(at_drop);
+    }
+  }
+
+  {
+    let inner = gate_state.inner.lock().unwrap();
+    assert_eq!(
+      inner
+        .per_addr
+        .get(&IpAddr::V4(attacker_ip))
+        .copied()
+        .unwrap_or(0),
+      2,
+      "one proven address answering Retries must not exceed max_per_address"
+    );
+    assert_eq!(
+      inner.places, 6,
+      "attacker must not steal remaining places beyond max_per_address"
+    );
+  }
+  assert!(
+    server.stats().retried() >= 6,
+    "expected Retry for each attempt (stats={:?})",
+    server.stats()
+  );
+  assert!(
+    server.stats().refused() >= 4,
+    "validated attempts above max_per_address must be refused (stats={:?})",
+    server.stats()
+  );
+
+  // 3. Another address can still answer Retry, complete its handshake (counted once even though
+  //    `proven` is asked again at Connected), and complete an exchange.
+  let good_ip = Ipv4Addr::new(192, 0, 2, 30);
+  let good_addr = SocketAddr::from((good_ip, 52_000));
+  let mut good_cli = make_client(&certs, default_test_limits(false), net.now());
+  let (good_cid, _good_sid) = connect_pair(&mut net, &mut good_cli, good_addr, &mut server, sa);
+  assert_eq!(
+    gate_state
+      .inner
+      .lock()
+      .unwrap()
+      .per_addr
+      .get(&IpAddr::V4(good_ip))
+      .copied()
+      .unwrap_or(0),
+    1,
+    "asking proven again at Connected must count the address only once"
+  );
+  let ck = good_cli
+    .request(
+      net.now(),
+      good_cid,
+      make_req(Method::GET, "https://localhost/ok"),
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let drive_until = net.now() + Duration::from_secs(1);
+  let mut answered = false;
+  let mut got_ok = false;
+  let mut loop_guard = 0usize;
+  while !got_ok && loop_guard < 100 {
+    loop_guard += 1;
+    flush_engine(&mut good_cli, good_addr, &mut net, 10, &mut buf);
+    flush_engine(&mut server, sa, &mut net, 10, &mut buf);
+    while let Some(ev) = server.poll_event() {
+      if let Event::Head(sk) = ev
+        && !answered
+        && server.take_request(sk).is_some()
+      {
+        server
+          .respond(
+            net.now(),
+            sk,
+            &ResponseHead::new(StatusCode::OK),
+            BodyLength::Exact(0),
+            true,
+          )
+          .unwrap();
+        server.release(net.now(), sk);
+        answered = true;
+      }
+    }
+    while let Some(ev) = good_cli.poll_event() {
+      if let Event::Head(k) = ev
+        && k == ck
+        && let Some(resp) = good_cli.take_response(k)
+      {
+        assert_eq!(resp.head().status(), StatusCode::OK);
+        got_ok = true;
+      }
+    }
+    if got_ok {
+      break;
+    }
+    let Some(at) = [net.next(), good_cli.poll_timeout(), server.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+    else {
+      break;
+    };
+    if at > drive_until {
+      break;
+    }
+    for a in net.advance(at) {
+      if a.to() == sa {
+        deliver_arrival(&mut server, at, &a);
+      } else if a.to() == good_addr {
+        deliver_arrival(&mut good_cli, at, &a);
+      }
+    }
+    if server.poll_timeout().is_some_and(|t| t <= at) {
+      server.handle_timeout(at);
+    }
+    if good_cli.poll_timeout().is_some_and(|t| t <= at) {
+      good_cli.handle_timeout(at);
+    }
+  }
+  assert!(got_ok, "legitimate client must still succeed");
+  good_cli.release(net.now(), ck);
+}

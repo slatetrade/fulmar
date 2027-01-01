@@ -4637,3 +4637,172 @@ fn every_end_is_told_where_no_tunnel_came_of_it() {
     assert_clean_engine(&mut server, &[sid]);
   }
 }
+
+#[test]
+fn last_datagram_event_names_living_connection_until_taken() {
+  let (mut client, mut server, mut net, cid, ca, sa) = make_pair(64 * 1024, 64 * 1024);
+  let settle_until = net.now() + Duration::from_millis(50);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, settle_until);
+
+  let ck = client
+    .request(
+      net.now(),
+      cid,
+      connect_head("connect-udp"),
+      BodyLength::Unknown,
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let mut sk_opt = None;
+  let open_until = net.now() + Duration::from_secs(1);
+  let (_, se) = step_both(&mut client, &mut server, &mut net, ca, sa, open_until);
+  for ev in se {
+    if let Event::Head(sk) = ev
+      && server.take_request(sk).is_some()
+    {
+      sk_opt = Some(sk);
+    }
+  }
+  let sk = sk_opt.expect("server must receive connect-udp head");
+
+  // Server answers 200 OK; client takes the response and finishes its send half so `tx` is Done.
+  let mut resp = ResponseHead::new(StatusCode::OK);
+  resp.fields_mut().append("capsule-protocol", "?1").unwrap();
+  server
+    .respond(net.now(), sk, &resp, BodyLength::Unknown, false)
+    .unwrap();
+  client.finish(net.now(), ck, None).unwrap();
+
+  let fin_until = net.now() + Duration::from_millis(200);
+  let _ = step_both(&mut client, &mut server, &mut net, ca, sa, fin_until);
+  let _ = client.take_response(ck).expect("200 OK head");
+  while client.poll_event().is_some() {}
+
+  // Server sends one final HTTP datagram and finishes its stream cleanly while still open.
+  server
+    .send_datagram(net.now(), sk, Bytes::copy_from_slice(b"last"))
+    .unwrap();
+  server.finish(net.now(), sk, None).unwrap();
+
+  // Deliver the datagram and FIN to the client WITHOUT popping client events yet, then consume
+  // `BodyRead::End` so both halves are over and only the unread datagram + its event remain.
+  let deliver_until = net.now() + Duration::from_millis(200);
+  loop {
+    flush(&mut server, sa, &mut net);
+    flush(&mut client, ca, &mut net);
+    let Some(at) = [net.next(), server.poll_timeout(), client.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+    else {
+      break;
+    };
+    if at > deliver_until {
+      break;
+    }
+    for a in net.advance(at) {
+      if a.to() == ca {
+        deliver_arrival(&mut client, at, &a);
+      } else if a.to() == sa {
+        deliver_arrival(&mut server, at, &a);
+      }
+    }
+    if server.poll_timeout().is_some_and(|t| t <= at) {
+      server.handle_timeout(at);
+    }
+    if client.poll_timeout().is_some_and(|t| t <= at) {
+      client.handle_timeout(at);
+    }
+  }
+  let mut body_buf = Vec::new();
+  assert_eq!(
+    client
+      .read_body_into(net.now(), ck, 1024, &mut body_buf)
+      .unwrap(),
+    BodyRead::End
+  );
+
+  // Now server closes the connection; deliver packets and advance QUIC drain timers WITHOUT
+  // popping client events until the connection moves into `leaving` holding the unread datagram.
+  server.abort(net.now(), sk.conn, Code::NO_ERROR);
+  flush(&mut server, sa, &mut net);
+  let drain_until = net.now() + Duration::from_secs(5);
+  while !client.leaving.contains_key(&cid) {
+    flush(&mut client, ca, &mut net);
+    let Some(at) = [net.next(), client.poll_timeout()]
+      .into_iter()
+      .flatten()
+      .min()
+    else {
+      break;
+    };
+    if at > drain_until {
+      break;
+    }
+    for a in net.advance(at) {
+      if a.to() == ca {
+        deliver_arrival(&mut client, at, &a);
+      }
+    }
+    if client.poll_timeout().is_some_and(|t| t <= at) {
+      client.handle_timeout(at);
+    }
+  }
+  assert!(
+    client.leaving.contains_key(&cid),
+    "connection holding unread datagram must move into leaving"
+  );
+
+  // Pop `Event::Datagram(ck)`: the connection must still be alive when its event is returned so
+  // `take_datagram` returns the payload, and retire only after the last datagram is taken.
+  let mut saw_datagram = false;
+  let mut saw_closed_before_take = false;
+  while let Some(ev) = client.poll_event() {
+    match ev {
+      Event::Datagram(k) if k == ck => {
+        saw_datagram = true;
+        assert!(
+          client.leaving.contains_key(&cid),
+          "Event::Datagram must name a connection that is still present"
+        );
+        assert_eq!(
+          client.take_datagram(ck).as_deref(),
+          Some(&b"last"[..]),
+          "take_datagram must return the last datagram after Event::Datagram"
+        );
+        break;
+      }
+      Event::Closed(id, _) if id == cid => {
+        saw_closed_before_take = true;
+      }
+      _ => {}
+    }
+  }
+  assert!(
+    saw_datagram,
+    "expected Event::Datagram for the last datagram"
+  );
+  assert!(
+    !saw_closed_before_take,
+    "Event::Closed must not precede taking the last datagram"
+  );
+
+  // Taking the last datagram retires the leaving connection and emits Event::Closed.
+  assert!(
+    !client.leaving.contains_key(&cid),
+    "leaving connection must retire once last datagram is taken"
+  );
+  let mut saw_closed_after_take = false;
+  while let Some(ev) = client.poll_event() {
+    if matches!(ev, Event::Closed(id, _) if id == cid) {
+      saw_closed_after_take = true;
+    }
+  }
+  assert!(
+    saw_closed_after_take,
+    "Event::Closed must follow taking the last datagram"
+  );
+  client.release(net.now(), ck);
+  assert_clean_engine(&mut client, &[]);
+}

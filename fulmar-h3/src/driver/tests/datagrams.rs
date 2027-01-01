@@ -2881,7 +2881,7 @@ async fn every_datagram_is_counted_once() {
 async fn unread_datagrams_of_a_failed_request_are_counted_at_its_release() {
   let env = SimEnv::new(281);
   let (cli, cli_drv, mut ep, handle, srv_drv) = env.connect_pair(64 * 1024, 64 * 1024, true).await;
-  let (ctun, stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
+  let (ctun, mut stun, conn_task) = open_raw_tunnel_pair(&cli, &mut ep, "connect-udp").await;
 
   let deadline = LazyTimer::<TokioRuntime>::now() + Duration::from_millis(200);
   while stun.max_datagram().is_none() && LazyTimer::<TokioRuntime>::now() < deadline {
@@ -2893,7 +2893,9 @@ async fn unread_datagrams_of_a_failed_request_are_counted_at_its_release() {
   ::tokio::time::sleep(Duration::from_millis(100)).await;
   assert_eq!(cli.stats().http_datagrams_in(), 3);
 
-  // The server resets the stream, and the client's request fails.
+  // The server resets the stream (an unflushed write makes drop reset), and the client's request
+  // fails.
+  bounded(stun.write_all(b"x")).await.unwrap();
   drop(stun);
   ::tokio::time::sleep(Duration::from_millis(100)).await;
   assert_eq!(cli.stats().failed(), 1, "the request must have failed");
@@ -3031,6 +3033,9 @@ async fn connection_loss_wakes_datagram_reader_with_unread_octets() {
       let _ = bounded(handle.shutdown(Some(Duration::ZERO))).await;
       Duration::from_secs(2)
     } else {
+      bounded(writer.as_mut().unwrap().write_all(b"x"))
+        .await
+        .unwrap();
       drop(writer.take());
       cli.shutdown();
       Duration::from_secs(2)

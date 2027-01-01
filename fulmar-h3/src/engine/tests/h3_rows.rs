@@ -2395,3 +2395,258 @@ fn every_answer_of_quinn() {
   assert_clean_engine(&mut server, &[sid]);
   assert_clean_engine(&mut client, &[cid]);
 }
+
+#[test]
+fn trailers_only_request_omits_expect_continue() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let mut client = make_client_with_limits(&certs, default_test_limits(false), start);
+  let mut server = make_server_with_limits(&certs, default_test_limits(true), start);
+  let mut net = SimNet::new(402, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr(0));
+  let (cid, sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+
+  let key = client
+    .request(
+      net.now(),
+      cid,
+      make_req(Method::POST, "https://localhost/trailers-only"),
+      BodyLength::Exact(0),
+      false,
+      RequestSettings::default().with_expects_continue(true),
+    )
+    .unwrap();
+  let mut tr = Fields::new();
+  tr.append("x-digest", "ok").unwrap();
+  client.finish(net.now(), key, Some(tr)).unwrap();
+
+  let mut ce = Vec::new();
+  let mut se = Vec::new();
+  let drive_until = net.now() + Duration::from_secs(1);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    drive_until,
+    (&mut ce, &mut se),
+    |_, _, _, se| se.iter().any(|ev| matches!(ev, Event::Head(_))),
+  );
+  assert_eq!(
+    stream_held_back(&client, key),
+    Some(false),
+    "trailers-only request must not be held back for 100 Continue"
+  );
+
+  let sk = se
+    .iter()
+    .find_map(|ev| match ev {
+      Event::Head(k) => Some(*k),
+      _ => None,
+    })
+    .expect("server must receive request head");
+  let req = server.take_request(sk).expect("inbound request");
+  assert!(
+    !req.expects_continue(),
+    "server must not observe Expect: 100-continue on trailers-only request"
+  );
+  assert!(
+    !req.head().fields().contains("expect"),
+    "wire headers must omit expect on trailers-only request"
+  );
+
+  // Trailers must arrive immediately without the server sending 100 Continue.
+  let drive_until2 = net.now() + Duration::from_millis(200);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    drive_until2,
+    (&mut ce, &mut se),
+    |_, _, _, _| false,
+  );
+  let mut body = Vec::new();
+  assert_eq!(
+    server
+      .read_body_into(net.now(), sk, 1024, &mut body)
+      .unwrap(),
+    BodyRead::End
+  );
+  assert!(body.is_empty());
+  let got_tr = server
+    .take_trailers(sk)
+    .expect("trailers must arrive without 100 Continue");
+  assert_eq!(got_tr.get("x-digest"), Some(&b"ok"[..]));
+
+  client.release(net.now(), key);
+  server.release(net.now(), sk);
+  assert_clean_engine(&mut client, &[cid]);
+  assert_clean_engine(&mut server, &[sid]);
+}
+
+#[test]
+fn connect_and_extended_connect_omit_expect_continue_and_stay_open() {
+  let start = epoch();
+  let certs = Ed25519Certs::new(fast_provider());
+  let mut client = make_client_with_limits(&certs, default_test_limits(false), start);
+  let s_cfg = ServerConfig::new(
+    ServerOptions::new(Arc::new(certs.server.clone()))
+      .with_extended_connect(true)
+      .with_limits(default_test_limits(true))
+      .isolate_panics(false),
+  )
+  .unwrap();
+  let mut server = Engine::<Server>::new(s_cfg, ShardId::new(0), false, start).unwrap();
+  let mut net = SimNet::new(403, start);
+  let (sa, ca) = (addr("192.0.2.2:443"), client_addr(0));
+  let (cid, sid) = connect_pair(&mut net, &mut client, ca, &mut server, sa);
+
+  // Let server SETTINGS (including ENABLE_CONNECT_PROTOCOL) reach the client first.
+  let mut ce = Vec::new();
+  let mut se = Vec::new();
+  let settle_until = net.now() + Duration::from_millis(50);
+  drive_pair(
+    &mut net,
+    (&mut client, ca),
+    (&mut server, sa),
+    settle_until,
+    (&mut ce, &mut se),
+    |_, _, _, _| false,
+  );
+
+  let mut plain_hb = fulmar_proto::HeadBuilder::new(fulmar_proto::Version::H3);
+  plain_hb.method(b"CONNECT");
+  plain_hb.scheme(b"https");
+  plain_hb.authority(b"example.com:443");
+  let plain_connect = plain_hb.take_request().unwrap();
+
+  let mut ext_hb = fulmar_proto::HeadBuilder::new(fulmar_proto::Version::H3);
+  ext_hb.method(b"CONNECT");
+  ext_hb.scheme(b"https");
+  ext_hb.authority(b"localhost");
+  ext_hb.path(b"/tunnel");
+  ext_hb.protocol(b"websocket");
+  let ext_connect = ext_hb.take_request().unwrap();
+
+  for (label, head, payload) in [
+    ("plain CONNECT", plain_connect, &b"plain-tunnel"[..]),
+    ("extended CONNECT", ext_connect, &b"ext-tunnel"[..]),
+  ] {
+    ce.clear();
+    se.clear();
+    let key = client
+      .request(
+        net.now(),
+        cid,
+        head,
+        BodyLength::Unknown,
+        false,
+        RequestSettings::default().with_expects_continue(true),
+      )
+      .unwrap();
+
+    let head_until = net.now() + Duration::from_secs(1);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut server, sa),
+      head_until,
+      (&mut ce, &mut se),
+      |_, _, _, se| se.iter().any(|ev| matches!(ev, Event::Head(_))),
+    );
+    assert_eq!(
+      stream_held_back(&client, key),
+      Some(false),
+      "{label} must not be held back for 100 Continue"
+    );
+
+    let sk = se
+      .iter()
+      .find_map(|ev| match ev {
+        Event::Head(k) => Some(*k),
+        _ => None,
+      })
+      .expect("server must receive CONNECT request head");
+    let req = server.take_request(sk).expect("inbound CONNECT request");
+    assert!(
+      !req.expects_continue(),
+      "{label} must not report expects_continue on server"
+    );
+    assert!(
+      !req.head().fields().contains("expect"),
+      "{label} wire headers must omit expect"
+    );
+
+    // Server answers 200 OK; client takes response and sends data over the open tunnel.
+    server
+      .respond(
+        net.now(),
+        sk,
+        &ResponseHead::new(StatusCode::OK),
+        BodyLength::Unknown,
+        false,
+      )
+      .unwrap();
+    ce.clear();
+    se.clear();
+    let resp_until = net.now() + Duration::from_secs(1);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut server, sa),
+      resp_until,
+      (&mut ce, &mut se),
+      |_, _, ce, _| {
+        ce.iter()
+          .any(|ev| matches!(ev, Event::Head(k) if *k == key))
+      },
+    );
+    let resp = client.take_response(key).expect("200 OK response");
+    assert_eq!(resp.head().status(), StatusCode::OK);
+
+    assert!(
+      client
+        .send(net.now(), key, Bytes::copy_from_slice(payload))
+        .expect("client tunnel send side must remain open after 200 OK")
+    );
+    ce.clear();
+    se.clear();
+    let body_until = net.now() + Duration::from_secs(1);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut server, sa),
+      body_until,
+      (&mut ce, &mut se),
+      |_, _, _, se| {
+        se.iter()
+          .any(|ev| matches!(ev, Event::Readable(k) if *k == sk))
+      },
+    );
+    let mut got = Vec::new();
+    match server
+      .read_body_into(net.now(), sk, 1024, &mut got)
+      .unwrap()
+    {
+      BodyRead::Wait | BodyRead::More => {}
+      other => panic!("{label}: expected tunnel payload data, got {other:?}"),
+    }
+    assert_eq!(got, payload);
+
+    client.finish(net.now(), key, None).unwrap();
+    server.finish(net.now(), sk, None).unwrap();
+    let fin_until = net.now() + Duration::from_millis(200);
+    drive_pair(
+      &mut net,
+      (&mut client, ca),
+      (&mut server, sa),
+      fin_until,
+      (&mut ce, &mut se),
+      |_, _, _, _| false,
+    );
+    client.release(net.now(), key);
+    server.release(net.now(), sk);
+  }
+
+  assert_clean_engine(&mut client, &[cid]);
+  assert_clean_engine(&mut server, &[sid]);
+}

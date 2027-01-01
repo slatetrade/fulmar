@@ -5302,6 +5302,7 @@ async fn run_small_exchange_counts(shard_count: usize) -> (usize, usize) {
       ServerHubExtra {
         left: AtomicUsize::new(0),
         max_interim: common.max_interim(),
+        max_request_streams: s_cfg.limits().max_request_streams(),
         send_high_water: common.send_high_water(),
         drain: s_cfg.timeouts().drain(),
         shard: ShardId::new(idx as u8),
@@ -6195,5 +6196,498 @@ async fn stats_published_in_finish_report_zero_connections_for_both_roles() {
     "server stats must report 0 connections once finished"
   );
   bounded(accept_task).await.unwrap();
+  env.stop_pump();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn admission_gate_thousand_aborted_handshakes_leave_limit_free() {
+  use crate::{Entry, Place};
+
+  struct TestPlace(Arc<AtomicUsize>);
+  impl Place for TestPlace {
+    fn proven(&self, _addr: SocketAddr) -> bool {
+      true
+    }
+  }
+  impl Drop for TestPlace {
+    fn drop(&mut self) {
+      self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+
+  let (mut env, mut ep, drv) = SimServerHarness::start(9_106, |c| {
+    ServerOptions::new(c.server.clone())
+      .with_limits(
+        Limits::server()
+          .with_max_connections(64)
+          .with_max_handshakes(64),
+      )
+      .with_timeouts(Timeouts::server().with_connect(Some(Duration::from_millis(50))))
+  });
+
+  let held = Arc::new(AtomicUsize::new(0));
+  let held_gate = Arc::clone(&held);
+  assert!(ep.__count_with(Arc::new(move |_proven| {
+    if held_gate
+      .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+      .is_ok()
+    {
+      Entry::Place(Arc::new(TestPlace(Arc::clone(&held_gate))))
+    } else {
+      Entry::Full
+    }
+  })));
+  assert!(
+    !ep.__count_with(Arc::new(|_| Entry::Full)),
+    "second __count_with must return false"
+  );
+
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+
+  const TOTAL: usize = 1_000;
+  for i in 0..TOTAL {
+    let now = LazyTimer::<TokioRuntime>::now();
+    let mut cli = Engine::<Client>::new(c_cfg.clone(), false, now).unwrap();
+    let _cid = cli.connect(now, env.server_addr, SERVER_NAME).unwrap();
+    let mut packet = Vec::new();
+    let tx = cli
+      .poll_transmit(now, 1, &mut packet)
+      .expect("client Initial datagram");
+    assert!(!packet.is_empty());
+    let _ = tx;
+    drop(cli);
+
+    let from = sim_addr(20 + (i % 200) as u8, 20_000 + (i as u16));
+    sim_send_raw(&env.world, from, env.server_addr, &packet);
+
+    // Wait for the server to admit the handshake and then let it time out and drain.
+    let target = (i as u64) + 1;
+    let mut steps = 0usize;
+    while handle.stats().accepted() < target {
+      assert!(
+        steps < 200,
+        "handshake {i} never accepted (stats={:?}, held={})",
+        handle.stats(),
+        held.load(Ordering::SeqCst)
+      );
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      steps += 1;
+    }
+
+    steps = 0;
+    while held.load(Ordering::SeqCst) != 0 {
+      assert!(
+        steps < 200,
+        "place leaked on broken-off handshake {i} (stats={:?})",
+        handle.stats()
+      );
+      ::tokio::time::sleep(Duration::from_millis(50)).await;
+      steps += 1;
+    }
+  }
+
+  let stats = handle.stats();
+  assert_eq!(held.load(Ordering::SeqCst), 0);
+  assert_eq!(stats.accepted(), TOTAL as u64);
+  assert_eq!(stats.handshakes_failed(), TOTAL as u64);
+  assert_eq!(stats.refused(), 0);
+
+  // The single-slot limit is still completely free for a real connection.
+  let (cli, cli_drv_task) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sc = bounded(ep.accept())
+    .await
+    .expect("connection accepted after 1,000 aborted handshakes");
+  assert_eq!(held.load(Ordering::SeqCst), 1);
+  let place = sc
+    .__place()
+    .expect("accepted connection shares its admission place");
+  assert_eq!(held.load(Ordering::SeqCst), 1);
+
+  let srv_task = ::tokio::spawn(async move {
+    let ex = bounded(sc.next_request()).await.unwrap().unwrap();
+    let _ = ex
+      .into_parts()
+      .1
+      .respond(Response::new(StatusCode::OK).with_body("free"))
+      .await;
+  });
+  let resp = bounded(cli.send_request(Request::get("https://localhost/ok").unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(
+    bounded(resp.into_body().collect(64)).await.unwrap(),
+    b"free"
+  );
+  bounded(srv_task).await.unwrap();
+  drop(place);
+  drop(cli);
+  let _ = bounded(cli_drv_task).await;
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  assert_eq!(held.load(Ordering::SeqCst), 0);
+  drop(ep);
+  env.stop_pump();
+}
+
+#[::tokio::test(start_paused = true)]
+async fn admission_gate_queued_connection_at_shutdown_and_panicking_gate() {
+  use crate::{Entry, Place};
+
+  struct TestPlace(Arc<AtomicUsize>);
+  impl Place for TestPlace {
+    fn proven(&self, _addr: SocketAddr) -> bool {
+      true
+    }
+  }
+  impl Drop for TestPlace {
+    fn drop(&mut self) {
+      self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+  }
+
+  // Part A: a connection admitted by the gate sitting in `endpoint`'s accept queue at shutdown
+  // drops its shared place once both the queue and the engine retire it.
+  {
+    let (mut env, ep, drv) = SimServerHarness::start(9_107, |c| {
+      ServerOptions::new(c.server.clone())
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)))
+    });
+    let held = Arc::new(AtomicUsize::new(0));
+    let held_gate = Arc::clone(&held);
+    assert!(ep.__count_with(Arc::new(move |_proven| {
+      if held_gate
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+      {
+        Entry::Place(Arc::new(TestPlace(Arc::clone(&held_gate))))
+      } else {
+        Entry::Full
+      }
+    })));
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(drv);
+
+    let (cli, cli_drv_task) = env
+      .connect_client(Limits::client(), Timeouts::client())
+      .await;
+    let mut steps = 0usize;
+    while handle.stats().connections() != 1 || held.load(Ordering::SeqCst) != 1 {
+      assert!(steps < 200, "queued connection never established");
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      steps += 1;
+    }
+
+    assert_eq!(bounded(handle.shutdown(Some(Duration::ZERO))).await, 1);
+    drop(ep);
+    bounded(drv_task).await.unwrap();
+    assert_eq!(
+      held.load(Ordering::SeqCst),
+      0,
+      "place for queued connection must be dropped at shutdown"
+    );
+    drop(cli);
+    let _ = bounded(cli_drv_task).await;
+    env.stop_pump();
+  }
+
+  // Part B: a panicking admission gate is isolated behind `wall`, counted in `panics`, and
+  // refuses the attempt without starting a handshake.
+  {
+    let (env, ep, drv) = SimServerHarness::start(9_108, |c| {
+      ServerOptions::new(c.server.clone()).isolate_panics(true)
+    });
+    assert!(ep.__count_with(Arc::new(|_proven| -> Entry {
+      panic!("deliberate admission gate panic")
+    })));
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(drv);
+
+    let now = LazyTimer::<TokioRuntime>::now();
+    let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+    let mut cli = Engine::<Client>::new(c_cfg, false, now).unwrap();
+    let _ = cli.connect(now, env.server_addr, SERVER_NAME).unwrap();
+    let mut packet = Vec::new();
+    let _ = cli.poll_transmit(now, 1, &mut packet).unwrap();
+    drop(cli);
+
+    sim_send_raw(&env.world, sim_addr(90, 44_000), env.server_addr, &packet);
+    let mut steps = 0usize;
+    while handle.stats().refused() < 1 {
+      assert!(
+        steps < 200,
+        "panicking gate never refused (stats={:?})",
+        handle.stats()
+      );
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      steps += 1;
+    }
+    let stats = handle.stats();
+    assert_eq!(stats.accepted(), 0);
+    assert!(
+      stats.panics() >= 1,
+      "expected panic count for panicking gate"
+    );
+    assert!(stats.refused() >= 1);
+
+    assert_eq!(
+      bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+      0
+    );
+    bounded(drv_task).await.unwrap();
+    drop(ep);
+    env.stop_pump();
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn admission_gate_retry_on_prove_and_close_on_unproven_address_limit() {
+  use crate::{Entry, Place};
+
+  struct RejectAddressPlace {
+    allow_proven: bool,
+    proven_calls: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+  }
+
+  impl Place for RejectAddressPlace {
+    fn proven(&self, _addr: SocketAddr) -> bool {
+      self.proven_calls.fetch_add(1, Ordering::SeqCst);
+      self.allow_proven
+    }
+  }
+
+  impl Drop for RejectAddressPlace {
+    fn drop(&mut self) {
+      self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  // Part A: `Entry::Prove` sends a Retry when `!validated`, and once the client answers the Retry
+  // (`validated == true`), the gate hands out `Entry::Place` and the connection succeeds.
+  {
+    let (mut env, mut ep, drv) = SimServerHarness::start(9_109, |c| {
+      ServerOptions::new(c.server.clone()).with_limits(
+        Limits::server()
+          .with_max_connections(16)
+          .with_max_handshakes(16),
+      )
+    });
+    let proven_calls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let proven_gate = Arc::clone(&proven_calls);
+    let dropped_gate = Arc::clone(&dropped);
+    assert!(ep.__count_with(Arc::new(move |validated| {
+      if !validated {
+        Entry::Prove
+      } else {
+        Entry::Place(Arc::new(RejectAddressPlace {
+          allow_proven: true,
+          proven_calls: Arc::clone(&proven_gate),
+          dropped: Arc::clone(&dropped_gate),
+        }))
+      }
+    })));
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(drv);
+
+    let (cli, cli_drv_task) = env
+      .connect_client(Limits::client(), Timeouts::client())
+      .await;
+    let mut sc = bounded(ep.accept())
+      .await
+      .expect("client answering Retry must be accepted");
+    let srv_task = ::tokio::spawn(async move {
+      let ex = bounded(sc.next_request()).await.unwrap().unwrap();
+      let _ = ex
+        .into_parts()
+        .1
+        .respond(Response::new(StatusCode::OK).with_body("retried-ok"))
+        .await;
+    });
+    let resp = bounded(cli.send_request(Request::get("https://localhost/ok").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      bounded(resp.into_body().collect(64)).await.unwrap(),
+      b"retried-ok"
+    );
+    assert!(
+      handle.stats().retried() >= 1,
+      "expected Retry sent for Entry::Prove (stats={:?})",
+      handle.stats()
+    );
+    assert_eq!(proven_calls.load(Ordering::SeqCst), 2);
+
+    bounded(srv_task).await.unwrap();
+    drop(cli);
+    let _ = bounded(cli_drv_task).await;
+    assert_eq!(
+      bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+      0
+    );
+    bounded(drv_task).await.unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    drop(ep);
+    env.stop_pump();
+  }
+
+  // Part B: when `Place::proven` returns `false` on `QuicEvent::Connected`, the connection is
+  // closed with `H3_EXCESSIVE_LOAD`, counted in `handshakes_failed`, and never handed to `accept`.
+  {
+    let (env, mut ep, drv) =
+      SimServerHarness::start(9_110, |c| ServerOptions::new(c.server.clone()));
+    let proven_calls = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let proven_gate = Arc::clone(&proven_calls);
+    let dropped_gate = Arc::clone(&dropped);
+    assert!(ep.__count_with(Arc::new(move |_validated| {
+      Entry::Place(Arc::new(RejectAddressPlace {
+        allow_proven: false,
+        proven_calls: Arc::clone(&proven_gate),
+        dropped: Arc::clone(&dropped_gate),
+      }))
+    })));
+    let handle = ep.handle();
+    let drv_task = ::tokio::spawn(drv);
+
+    let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+    let client_sock = SimSocket::bind(env.world.clone(), sim_addr(55, 31_000));
+    let connect_res = bounded(Connecting::<SimUdp>::with_socket(
+      env.server_addr,
+      SERVER_NAME,
+      c_cfg,
+      client_sock,
+    ))
+    .await;
+    match connect_res {
+      Err(err) => {
+        assert_eq!(
+          err.code(),
+          Some(Code::EXCESSIVE_LOAD.get()),
+          "expected H3_EXCESSIVE_LOAD when Place::proven returns false, got {err:?}"
+        );
+      }
+      Ok((cli, cli_drv)) => {
+        let cli_drv_task = ::tokio::spawn(cli_drv);
+        let req_err = bounded(cli.send_request(Request::get("https://localhost/no").unwrap()))
+          .await
+          .expect_err("connection rejected by Place::proven must fail requests");
+        assert_eq!(
+          req_err.error().code(),
+          Some(Code::EXCESSIVE_LOAD.get()),
+          "expected H3_EXCESSIVE_LOAD on closed connection, got {req_err:?}"
+        );
+        drop(cli);
+        let _ = bounded(cli_drv_task).await;
+      }
+    }
+
+    let mut steps = 0usize;
+    while handle.stats().handshakes_failed() < 1 {
+      assert!(
+        steps < 200,
+        "rejected proven connection not counted in handshakes_failed (stats={:?})",
+        handle.stats()
+      );
+      ::tokio::time::sleep(Duration::from_millis(5)).await;
+      steps += 1;
+    }
+    assert_eq!(proven_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.stats().opened(), 0);
+    assert_eq!(
+      bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+      0
+    );
+    assert!(
+      bounded(ep.accept()).await.is_none(),
+      "rejected connection must never reach endpoint.accept()"
+    );
+    bounded(drv_task).await.unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    env.stop_pump();
+  }
+}
+
+#[::tokio::test(start_paused = true)]
+async fn empty_send_fails_after_stop_sending() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_111, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let c_cfg = make_client_config(&env.certs, Limits::client(), Timeouts::client(), None);
+  let c_addr = env.next_client_addr();
+  let mut cli = ManualClient::connect(env.world.clone(), c_addr, env.server_addr, c_cfg).await;
+  let mut sconn = bounded(ep.accept()).await.expect("server conn");
+
+  let head = Request::get("https://localhost/empty-send")
+    .unwrap()
+    .into_parts()
+    .0;
+  let key = cli
+    .engine
+    .request(
+      LazyTimer::<TokioRuntime>::now(),
+      cli.conn,
+      head,
+      BodyLength::Exact(0),
+      true,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  for _ in 0..8 {
+    cli.step();
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+
+  let ex = bounded(sconn.next_request()).await.unwrap().unwrap();
+  let (_, resp) = ex.into_parts();
+  let mut writer = resp
+    .start(
+      Response::new(StatusCode::OK).map_body(|_| ()),
+      BodyLength::Unknown,
+    )
+    .await
+    .unwrap();
+  writer.send(Bytes::new()).await.unwrap();
+
+  // Client cancels response reading with STOP_SENDING; empty send must report Closed.
+  cli
+    .engine
+    .stop_reading(LazyTimer::<TokioRuntime>::now(), key);
+  let closed_task = ::tokio::spawn(async move {
+    writer.closed().await;
+    let err = writer
+      .send(Bytes::new())
+      .await
+      .expect_err("empty send must fail after STOP_SENDING");
+    assert_eq!(err.kind(), ErrorKind::Closed);
+  });
+
+  for _ in 0..40 {
+    cli.step();
+    if closed_task.is_finished() {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+  bounded(closed_task).await.unwrap();
+
+  drop(sconn);
+  drop(cli);
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  drop(ep);
   env.stop_pump();
 }
