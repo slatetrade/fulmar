@@ -90,6 +90,9 @@ const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
 /// ```
 pub struct ServerOptions<N: Net> {
   acceptor: Acceptor<N>,
+  /// Plain-TCP acceptor without HTTP/2 `TCP_NOTSENT_LOWAT`, used when prior knowledge is off.
+  #[cfg(feature = "h2")]
+  h1_acceptor: Option<Acceptor<N>>,
   h1: fulmar_h1::ServerOptions,
   #[cfg(feature = "h2")]
   h2: fulmar_h2::Options,
@@ -120,6 +123,18 @@ impl<N: Net> ServerOptions<N> {
   /// handshake timeout.
   pub fn new(accept: AcceptorOptions) -> Result<Self, OptionsError> {
     #[cfg(feature = "h2")]
+    let h1_acceptor = {
+      #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+      let can_be_h1_only = accept.tls().is_none() && accept.tcp_override().is_none();
+      #[cfg(not(any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+      let can_be_h1_only = accept.tcp_override().is_none();
+      if can_be_h1_only {
+        Some(Acceptor::new(accept.clone())?)
+      } else {
+        None
+      }
+    };
+    #[cfg(feature = "h2")]
     let accept = if accept.tcp_override().is_none() {
       accept.with_tcp(fulmar_h2::tcp_options())
     } else {
@@ -134,6 +149,8 @@ impl<N: Net> ServerOptions<N> {
     let acceptor = Acceptor::new(accept)?;
     Ok(Self {
       acceptor,
+      #[cfg(feature = "h2")]
+      h1_acceptor,
       h1: fulmar_h1::ServerOptions::new(),
       #[cfg(feature = "h2")]
       h2: fulmar_h2::Options::server(),
@@ -262,6 +279,12 @@ impl<N: Net> ServerOptions<N> {
   }
 
   pub(crate) fn acceptor(&self) -> &Acceptor<N> {
+    #[cfg(feature = "h2")]
+    if !self.h2_prior_knowledge
+      && let Some(h1) = &self.h1_acceptor
+    {
+      return h1;
+    }
     &self.acceptor
   }
 
@@ -322,6 +345,8 @@ impl<N: Net> Clone for ServerOptions<N> {
   fn clone(&self) -> Self {
     Self {
       acceptor: self.acceptor.clone(),
+      #[cfg(feature = "h2")]
+      h1_acceptor: self.h1_acceptor.clone(),
       h1: self.h1.clone(),
       #[cfg(feature = "h2")]
       h2: self.h2.clone(),
@@ -342,7 +367,7 @@ impl<N: Net> Clone for ServerOptions<N> {
 impl<N: Net> fmt::Debug for ServerOptions<N> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut s = f.debug_struct("ServerOptions");
-    s.field("acceptor", &self.acceptor)
+    s.field("acceptor", self.acceptor())
       .field("limits", self.h1.limits())
       .field("timeouts", self.h1.timeouts());
     #[cfg(feature = "h2")]
