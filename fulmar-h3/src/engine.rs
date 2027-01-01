@@ -16,7 +16,7 @@ mod prng;
 mod stream;
 mod types;
 
-pub use config::{ClientConfig, ServerConfig};
+pub use config::{ClientConfig, Entry, Place, ServerConfig};
 #[cfg(feature = "net")]
 pub(crate) use datagrams::{ENTRY_OVERHEAD, MaySend, is_datagram_protocol};
 pub use h3_proto::{Client, Role, Server};
@@ -172,6 +172,8 @@ pub(crate) struct Conn<Ro> {
   pub(crate) was_connected: bool,
   #[cfg(feature = "net")]
   accepted_by_driver: bool,
+  #[cfg_attr(not(feature = "net"), allow(dead_code))]
+  place: Option<Arc<dyn Place>>,
   pub(crate) lost: Option<(Error, End)>,
   pub(crate) ended_local: bool,
   pub(crate) drained_from_quic: bool,
@@ -517,7 +519,7 @@ impl Engine<Client> {
       self.endpoint.connect(now, quic_cfg, remote, server_name)
     });
     match connected {
-      Ok(Ok((handle, quic))) => Ok(self.insert(handle, quic, TlsAttempt::Client(attempt))),
+      Ok(Ok((handle, quic))) => Ok(self.insert(handle, quic, TlsAttempt::Client(attempt), None)),
       Ok(Err(error)) => Err(match error {
         ConnectError::InvalidServerName(_) | ConnectError::InvalidRemoteAddress(_) => {
           Error::new(ErrorKind::InvalidMessage, RetryClass::Unprocessed)
@@ -606,20 +608,27 @@ impl Engine<Client> {
   /// Takes the next decoded inbound response head (interim `1xx` heads first, then final) after
   /// [`Event::Head`].
   pub fn take_response(&mut self, key: StreamKey) -> Option<InboundResponse> {
-    let conn = self.conn_any_mut(key.conn)?;
-    let s = conn.streams.get_checked_mut(key.index, key.generation)?;
-    let resp = s.inbound_resps.pop_front()?;
-    let is_interim = resp.is_interim();
-    let is_end = !is_interim && s.rx == RxState::End && s.kept.is_empty();
-    let more_heads = !s.inbound_resps.is_empty();
-    if more_heads {
-      conn.mark_stream(key.index, EV_HEAD);
-      if conn.has_told_events() && !conn.on_told_conn {
-        conn.on_told_conn = true;
-        self.told_conns.push_back(key.conn);
+    let out = {
+      let conn = self.conn_any_mut(key.conn)?;
+      let s = conn.streams.get_checked_mut(key.index, key.generation)?;
+      let resp = s.inbound_resps.pop_front()?;
+      let is_interim = resp.is_interim();
+      let is_end = !is_interim && s.rx == RxState::End && s.kept.is_empty();
+      if is_end {
+        s.end_given = true;
       }
-    }
-    Some(InboundResponse::new(resp.into_head(), is_interim, is_end))
+      let more_heads = !s.inbound_resps.is_empty();
+      if more_heads {
+        conn.mark_stream(key.index, EV_HEAD);
+        if conn.has_told_events() && !conn.on_told_conn {
+          conn.on_told_conn = true;
+          self.told_conns.push_back(key.conn);
+        }
+      }
+      InboundResponse::new(resp.into_head(), is_interim, is_end)
+    };
+    self.retire_leaving_if_done(key.conn);
+    Some(out)
   }
 
   /// Returns `true` while `conn` takes new requests: its stage is [`Stage::Open`] and its path is
@@ -897,6 +906,72 @@ impl Engine<Server> {
     } = &mut self.state
     {
       unaccepted_closed.remove(&id);
+    }
+  }
+
+  /// Clones the shared admission place held by `id`, if any.
+  #[cfg(feature = "net")]
+  pub(crate) fn place(&self, id: ConnId) -> Option<Arc<dyn Place>> {
+    self
+      .get(id)
+      .or_else(|| self.leaving.get(&id).map(Box::as_ref))
+      .and_then(|conn| conn.place.clone())
+  }
+
+  /// Attaches an additional shared admission place to `id` so the engine holds it until `id`
+  /// retires, or drops it immediately under the panic wall if `id` is already gone.
+  ///
+  /// If `id` has already proven its address, `place.proven(remote)` is asked at once and a
+  /// refusal closes the connection with `H3_EXCESSIVE_LOAD`.
+  #[cfg(feature = "net")]
+  pub(crate) fn hold_place(&mut self, now: Instant, id: ConnId, place: Arc<dyn Place>) {
+    struct Both(Arc<dyn Place>, Arc<dyn Place>);
+
+    impl Place for Both {
+      fn proven(&self, addr: SocketAddr) -> bool {
+        self.0.proven(addr) && self.1.proven(addr)
+      }
+    }
+
+    self.now = now;
+    let isolate = self.state.isolate_panics();
+    let already_proven = self
+      .conn_any_mut(id)
+      .filter(|conn| conn.was_connected || conn.setup)
+      .map(|conn| conn.quic.remote_address());
+    if let Some(conn) = self.conn_any_mut(id) {
+      conn.place = match conn.place.take() {
+        Some(prev) => Some(Arc::new(Both(prev, Arc::clone(&place)))),
+        None => Some(Arc::clone(&place)),
+      };
+    } else {
+      if wall(isolate, || drop(place)).is_err() {
+        fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
+        self.stats.panics = self.stats.panics.saturating_add(1);
+      }
+      return;
+    }
+
+    if let Some(remote) = already_proven {
+      let allowed = match wall(isolate, || place.proven(remote)) {
+        Ok(ok) => ok,
+        Err(Fell) => {
+          fulmar_trace::error!(place = "admission", "admission place panicked in proven");
+          self.stats.panics = self.stats.panics.saturating_add(1);
+          false
+        }
+      };
+      if !allowed {
+        let _ = self.with_conn_wall(id, "hold_place", true, |conn, sc| {
+          let why = closed_error(ErrorKind::Closed, conn.was_connected)
+            .with_code(Code::EXCESSIVE_LOAD.get());
+          conn.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
+        });
+      }
+    }
+    if wall(isolate, || drop(place)).is_err() {
+      fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
+      self.stats.panics = self.stats.panics.saturating_add(1);
     }
   }
 
@@ -1523,8 +1598,11 @@ impl<Ro: Role> Engine<Ro> {
         let _ = self.told_conns.pop_front();
         None
       };
-      if let Some(ev) = popped {
-        return Some(ev);
+      if popped.is_some() {
+        if Ro::IS_CLIENT {
+          self.retire_leaving_if_done(conn_id);
+        }
+        return popped;
       }
     }
     None
@@ -1595,9 +1673,15 @@ impl<Ro: Role> Engine<Ro> {
 
   /// Takes decoded trailers after [`BodyRead::End`].
   pub fn take_trailers(&mut self, key: StreamKey) -> Option<Fields> {
-    let conn = self.conn_any_mut(key.conn)?;
-    let s = conn.streams.get_checked_mut(key.index, key.generation)?;
-    s.trailers.take()
+    let trailers = {
+      let conn = self.conn_any_mut(key.conn)?;
+      let s = conn.streams.get_checked_mut(key.index, key.generation)?;
+      s.trailers.take()?
+    };
+    if Ro::IS_CLIENT {
+      self.retire_leaving_if_done(key.conn);
+    }
+    Some(trailers)
   }
 
   /// Stops reading the remainder of this stream's inbound body while leaving our sending half open.
@@ -1673,9 +1757,15 @@ impl<Ro: Role> Engine<Ro> {
   /// Takes the next inbound HTTP datagram queued on `key`. May be called at any time, including
   /// without waiting for [`Event::Datagram`].
   pub fn take_datagram(&mut self, key: StreamKey) -> Option<Bytes> {
-    let conn = self.conn_any_mut(key.conn)?;
-    conn.streams.get_checked(key.index, key.generation)?;
-    conn.take_datagram(key.index)
+    let out = {
+      let conn = self.conn_any_mut(key.conn)?;
+      conn.streams.get_checked(key.index, key.generation)?;
+      conn.take_datagram(key.index)
+    };
+    if out.is_some() {
+      self.retire_leaving_if_done(key.conn);
+    }
+    out
   }
 
   /// Returns how long an outbound HTTP datagram payload may be right now on `key`, or `None` if
@@ -1766,7 +1856,8 @@ impl<Ro: Role> Engine<Ro> {
 
   /// Ends both halves of `key` with HTTP/3 error `code`.
   ///
-  /// On a server, the peer receives `RESET_STREAM` only once [`release`](Self::release) is called.
+  /// On a server the peer receives `RESET_STREAM` at once while the request's body is still coming,
+  /// and otherwise only behind [`release`](Self::release).
   pub fn reset(&mut self, now: Instant, key: StreamKey, code: Code) {
     self.now = now;
     let _ = self.with_conn_wall(key.conn, "reset", true, |conn, sc| {
@@ -1887,12 +1978,18 @@ impl<Ro: Role> Engine<Ro> {
 
   /// Takes the [`StreamFailure`] recorded for `key` after [`Event::Failed`].
   pub fn failure(&mut self, key: StreamKey) -> Option<StreamFailure> {
-    let conn = self.conn_any_mut(key.conn)?;
-    let s = conn.streams.get_checked_mut(key.index, key.generation)?;
-    let error = s.failure.take().or_else(|| s.rx_error.clone())?;
-    let head = s.head.take();
-    let facts = s.facts.take();
-    Some(StreamFailure::new(error, head, facts))
+    let out = {
+      let conn = self.conn_any_mut(key.conn)?;
+      let s = conn.streams.get_checked_mut(key.index, key.generation)?;
+      let error = s.failure.take().or_else(|| s.rx_error.clone())?;
+      let head = s.head.take();
+      let facts = s.facts.take();
+      StreamFailure::new(error, head, facts)
+    };
+    if Ro::IS_CLIENT {
+      self.retire_leaving_if_done(key.conn);
+    }
+    Some(out)
   }
 
   /// Immediately closes `conn` with application error `code`.
@@ -1928,6 +2025,16 @@ impl<Ro: Role> Engine<Ro> {
         None
       }
     })
+  }
+
+  /// Returns whether `conn` still holds unread octets, events, or unfinished streams that keep it
+  /// alive after QUIC drains.
+  #[cfg(feature = "net")]
+  pub(crate) fn has_leaving_work(&self, conn: ConnId) -> bool {
+    self
+      .get(conn)
+      .or_else(|| self.leaving.get(&conn).map(Box::as_ref))
+      .is_some_and(Conn::keeps_leaving)
   }
 
   /// Returns a read-only [`ConnView`] of `conn`, or `None` if `conn` names nothing.
@@ -2022,6 +2129,27 @@ impl<Ro: Role> Engine<Ro> {
     let _ = (id, conn);
   }
 
+  fn retire_leaving_if_done(&mut self, id: ConnId) {
+    if !self.leaving.get(&id).is_some_and(|c| !c.keeps_leaving()) {
+      return;
+    }
+    if let Some(mut conn) = self.leaving.remove(&id) {
+      self.subtract_conn_counts(&mut conn);
+      self.open = self.open.saturating_sub(1);
+      self.retire_unaccepted(id, &conn);
+      let why = conn
+        .why
+        .take()
+        .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
+      let isolate = self.state.isolate_panics();
+      if wall(isolate, || drop(conn)).is_err() {
+        fulmar_trace::error!(place = "drop", "QUIC connection panicked while dropping");
+        self.stats.panics = self.stats.panics.saturating_add(1);
+      }
+      self.events.push_back(Event::Closed(id, why));
+    }
+  }
+
   fn conn_any_mut(&mut self, id: ConnId) -> Option<&mut Conn<Ro>> {
     if let Some(conn) = conn_mut(&mut self.conns, id) {
       return Some(conn);
@@ -2076,23 +2204,8 @@ impl<Ro: Role> Engine<Ro> {
       Ok(val) => {
         if in_leaving {
           self.sync_conn_counts(id);
-          let empty_now = self.leaving.get(&id).is_some_and(|c| c.streams.is_empty());
-          if empty_now {
-            if let Some(mut conn) = self.leaving.remove(&id) {
-              self.subtract_conn_counts(&mut conn);
-              self.open = self.open.saturating_sub(1);
-              self.retire_unaccepted(id, &conn);
-              let why = conn
-                .why
-                .take()
-                .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown));
-              if wall(isolate, || drop(conn)).is_err() {
-                fulmar_trace::error!(place = "drop", "QUIC connection panicked while dropping");
-                self.stats.panics = self.stats.panics.saturating_add(1);
-              }
-              self.events.push_back(Event::Closed(id, why));
-            }
-          } else if let Some(conn) = self.leaving.get_mut(&id)
+          self.retire_leaving_if_done(id);
+          if let Some(conn) = self.leaving.get_mut(&id)
             && conn.has_told_events()
             && !conn.on_told_conn
           {
@@ -2310,48 +2423,107 @@ impl<Ro: Role> Engine<Ro> {
 
     self.buf.clear();
     match decision {
-      Admit::Refuse => match wall(isolate, || self.endpoint.refuse(incoming, &mut self.buf)) {
-        Ok(t) => {
-          self.answer(t);
-          self.stats.refused = self.stats.refused.saturating_add(1);
-        }
-        Err(Fell) => self.endpoint_fell("endpoint.refuse"),
-      },
+      Admit::Refuse => self.refuse_incoming(incoming, isolate),
       Admit::Ignore => match wall(isolate, || self.endpoint.ignore(incoming)) {
         Ok(()) => {
           self.stats.ignored = self.stats.ignored.saturating_add(1);
         }
         Err(Fell) => self.endpoint_fell("endpoint.ignore"),
       },
-      Admit::Retry => match wall(isolate, || self.endpoint.retry(incoming, &mut self.buf)) {
-        Ok(Ok(t)) => {
-          self.answer(t);
-          self.stats.retried = self.stats.retried.saturating_add(1);
-        }
-        Ok(Err(retry_err)) => {
-          self.buf.clear();
-          self.accept(retry_err.into_incoming());
-        }
-        Err(Fell) => self.endpoint_fell("endpoint.retry"),
-      },
+      Admit::Retry => self.retry(incoming, isolate),
       Admit::Accept => self.accept(incoming),
     }
   }
 
-  fn accept(&mut self, incoming: Incoming) {
-    let (attempt, server_cfg, isolate) = match &self.state {
-      RoleState::Server { config, .. } => {
-        let attempt = config.tls.attempt();
-        let mut quic = config.quic.clone();
-        quic.crypto = attempt.clone();
-        (attempt, Arc::new(quic), config.isolate_panics)
+  fn retry(&mut self, incoming: Incoming, isolate: bool) {
+    self.buf.clear();
+    match wall(isolate, || self.endpoint.retry(incoming, &mut self.buf)) {
+      Ok(Ok(t)) => {
+        self.answer(t);
+        self.stats.retried = self.stats.retried.saturating_add(1);
       }
+      Ok(Err(retry_err)) => {
+        self.buf.clear();
+        self.accept(retry_err.into_incoming());
+      }
+      Err(Fell) => self.endpoint_fell("endpoint.retry"),
+    }
+  }
+
+  fn refuse_incoming(&mut self, incoming: Incoming, isolate: bool) {
+    self.buf.clear();
+    match wall(isolate, || self.endpoint.refuse(incoming, &mut self.buf)) {
+      Ok(t) => {
+        self.answer(t);
+        self.stats.refused = self.stats.refused.saturating_add(1);
+      }
+      Err(Fell) => self.endpoint_fell("endpoint.refuse"),
+    }
+  }
+
+  fn accept(&mut self, incoming: Incoming) {
+    let (gate, isolate) = match &self.state {
+      RoleState::Server { config, .. } => (config.gate.get().cloned(), config.isolate_panics),
       RoleState::Client { .. } => {
         let _ = wall(self.state.isolate_panics(), || {
           self.endpoint.ignore(incoming)
         });
         return;
       }
+    };
+
+    let place = if let Some(gate) = gate {
+      let validated = incoming.remote_address_validated();
+      match wall(isolate, || gate(validated)) {
+        Ok(Entry::Place(place)) => {
+          if validated {
+            let remote = incoming.remote_address();
+            let allowed = match wall(isolate, || place.proven(remote)) {
+              Ok(ok) => ok,
+              Err(Fell) => {
+                fulmar_trace::error!(place = "admission", "admission place panicked in proven");
+                self.stats.panics = self.stats.panics.saturating_add(1);
+                false
+              }
+            };
+            if !allowed {
+              if wall(isolate, || drop(place)).is_err() {
+                fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
+                self.stats.panics = self.stats.panics.saturating_add(1);
+              }
+              self.refuse_incoming(incoming, isolate);
+              return;
+            }
+          }
+          Some(place)
+        }
+        Ok(Entry::Prove) if !validated => {
+          self.retry(incoming, isolate);
+          return;
+        }
+        Ok(Entry::Prove | Entry::Full) => {
+          self.refuse_incoming(incoming, isolate);
+          return;
+        }
+        Err(Fell) => {
+          fulmar_trace::error!(place = "admission", "admission gate panicked");
+          self.stats.panics = self.stats.panics.saturating_add(1);
+          self.refuse_incoming(incoming, isolate);
+          return;
+        }
+      }
+    } else {
+      None
+    };
+
+    let (attempt, server_cfg) = match &self.state {
+      RoleState::Server { config, .. } => {
+        let attempt = config.tls.attempt();
+        let mut quic = config.quic.clone();
+        quic.crypto = attempt.clone();
+        (attempt, Arc::new(quic))
+      }
+      RoleState::Client { .. } => return,
     };
 
     let now = self.now;
@@ -2363,10 +2535,14 @@ impl<Ro: Role> Engine<Ro> {
     });
     match accepted {
       Ok(Ok((handle, quic))) => {
-        let _ = self.insert(handle, quic, TlsAttempt::Server(attempt));
+        let _ = self.insert(handle, quic, TlsAttempt::Server(attempt), place);
         self.stats.accepted = self.stats.accepted.saturating_add(1);
       }
       Ok(Err(response)) => {
+        if wall(isolate, || drop(place)).is_err() {
+          fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
+          self.stats.panics = self.stats.panics.saturating_add(1);
+        }
         self.stats.handshakes_failed = self.stats.handshakes_failed.saturating_add(1);
         if let Some(t) = response {
           self.answer(t);
@@ -2375,7 +2551,13 @@ impl<Ro: Role> Engine<Ro> {
           fulmar_trace::debug!(kind = tls_error_kind(&tls_err), "accept TLS failure");
         }
       }
-      Err(Fell) => self.endpoint_fell("endpoint.accept"),
+      Err(Fell) => {
+        if wall(isolate, || drop(place)).is_err() {
+          fulmar_trace::error!(place = "drop", "admission place panicked while dropping");
+          self.stats.panics = self.stats.panics.saturating_add(1);
+        }
+        self.endpoint_fell("endpoint.accept");
+      }
     }
   }
 
@@ -2384,6 +2566,7 @@ impl<Ro: Role> Engine<Ro> {
     handle: ConnectionHandle,
     mut quic: Connection,
     attempt: TlsAttempt,
+    place: Option<Arc<dyn Place>>,
   ) -> ConnId {
     let idx = handle.0;
     if idx >= self.conns.len() {
@@ -2420,6 +2603,7 @@ impl<Ro: Role> Engine<Ro> {
       was_connected: false,
       #[cfg(feature = "net")]
       accepted_by_driver: false,
+      place,
       lost: None,
       ended_local: false,
       drained_from_quic: false,
@@ -2867,7 +3051,7 @@ impl<Ro: Role> Engine<Ro> {
     #[cfg(not(test))]
     let drop_streams = false;
 
-    if !conn.streams.is_empty() && !drop_streams {
+    if conn.keeps_leaving() && !drop_streams {
       Self::sync_conn_counts_ref(&mut self.live_streams, &mut self.queued_streams, &mut conn);
       // Keep counting against `max_connections` while application keys remain unreleased.
       self.open = self.open.saturating_add(1);
@@ -3080,6 +3264,16 @@ fn on_event_inner<Ro: Role>(
       if conn.in_handshakes {
         conn.in_handshakes = false;
         *handshakes = handshakes.saturating_sub(1);
+      }
+      if !Ro::IS_CLIENT
+        && let Some(place) = &conn.place
+        && !place.proven(conn.quic.remote_address())
+      {
+        sc.stats.handshakes_failed = sc.stats.handshakes_failed.saturating_add(1);
+        let why =
+          closed_error(ErrorKind::Closed, conn.was_connected).with_code(Code::EXCESSIVE_LOAD.get());
+        conn.close_conn_error(why, Code::EXCESSIVE_LOAD, sc);
+        return;
       }
       conn.setup = true;
       if Ro::IS_CLIENT {

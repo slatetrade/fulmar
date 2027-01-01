@@ -802,6 +802,8 @@ pub(crate) struct Stream {
   pub(crate) generation: u32,
   pub(crate) rx: RxState,
   pub(crate) tx: TxState,
+  /// Client: true once `BodyRead::End` or an `is_end` final response head has been handed out.
+  pub(crate) end_given: bool,
   pub(crate) blocked: bool,
   pub(crate) waits: bool,
   /// On a server: true after `take_request` handed the request out. On a client: true from
@@ -938,6 +940,7 @@ impl Stream {
       generation,
       rx: RxState::Head,
       tx: TxState::Idle,
+      end_given: false,
       blocked: false,
       waits: false,
       handed: false,
@@ -1052,6 +1055,7 @@ impl Stream {
       generation,
       rx: RxState::Head,
       tx: TxState::Waiting,
+      end_given: false,
       blocked: false,
       waits: false,
       handed: true,

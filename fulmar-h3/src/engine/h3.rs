@@ -443,6 +443,34 @@ impl<Ro: Role> Conn<Ro> {
       .any(|s| matches!(s.rx, RxState::Head | RxState::Body) || s.tx != TxState::Done)
   }
 
+  /// Whether this connection must stay in `Engine::leaving` after QUIC has drained.
+  ///
+  /// Only streams currently held by the application (`Stream::holds`) can keep a leaving
+  /// connection alive. On a server that is the whole question. On a client `Closed` waits only
+  /// while a held stream is not yet over on both halves or still holds unread heads, octets,
+  /// trailers, datagrams, failures, or undelivered events.
+  pub(crate) fn keeps_leaving(&self) -> bool {
+    self.streams.iter().any(|s| {
+      if !s.holds() {
+        return false;
+      }
+      if !Ro::IS_CLIENT {
+        return true;
+      }
+      let both_over = matches!(s.rx, RxState::End | RxState::Over)
+        && matches!(s.tx, TxState::Sent | TxState::Done);
+      let has_unread = !s.inbound_resps.is_empty()
+        || !s.kept.is_empty()
+        || !s.rest.is_empty()
+        || s.trailers.is_some()
+        || s.failure.is_some()
+        || s.events != 0
+        || s.datagrams.as_deref().is_some_and(|d| !d.in_q.is_empty())
+        || (s.rx == RxState::End && !s.end_given);
+      !both_over || has_unread
+    })
+  }
+
   /// Starts and stops per-stream clocks for `slot` according to the current stream state.
   pub(crate) fn look(&mut self, slot: u32, now: Instant, timeouts: Timeouts) {
     if self.stage == Stage::Closing
@@ -1459,10 +1487,15 @@ impl<Ro: Role> Conn<Ro> {
 
   /// Handles one QUIC [`StreamEvent`].
   pub(crate) fn handle_stream_event(&mut self, event: StreamEvent, sc: &mut Scratch<'_>) {
+    if self.stage == Stage::Closing {
+      return;
+    }
     match event {
       StreamEvent::Opened { dir } => match dir {
         Dir::Bi => {
-          while let Some(id) = self.quic.streams().accept(Dir::Bi) {
+          while self.stage != Stage::Closing
+            && let Some(id) = self.quic.streams().accept(Dir::Bi)
+          {
             if Ro::IS_CLIENT {
               // RFC 9114 §6.1: server-initiated bidirectional streams are a connection error.
               let err = closed_error(ErrorKind::Protocol, self.was_connected)
@@ -1507,7 +1540,9 @@ impl<Ro: Role> Conn<Ro> {
           }
         }
         Dir::Uni => {
-          while let Some(id) = self.quic.streams().accept(Dir::Uni) {
+          while self.stage != Stage::Closing
+            && let Some(id) = self.quic.streams().accept(Dir::Uni)
+          {
             self.pump_uni(id, sc);
           }
         }
@@ -2417,7 +2452,7 @@ impl<Ro: Role> Conn<Ro> {
     self.look(slot, sc.now, sc.timeouts);
     sink.flush_pending();
 
-    let Some(s) = self.streams.get(slot) else {
+    let Some(s) = self.streams.get_mut(slot) else {
       return Err(Error::new(ErrorKind::Closed, RetryClass::Unknown));
     };
     match s.rx {
@@ -2429,7 +2464,10 @@ impl<Ro: Role> Conn<Ro> {
           Ok(BodyRead::Wait)
         }
       }
-      RxState::End => Ok(BodyRead::End),
+      RxState::End => {
+        s.end_given = true;
+        Ok(BodyRead::End)
+      }
       RxState::Over => Err(
         s.rx_error
           .clone()
@@ -3386,10 +3424,10 @@ impl<Ro: Role> Conn<Ro> {
   ///
   /// The ONLY place (beside `release`) that issues `send_stream(id).reset(code)` for a request.
   fn end_out(&mut self, slot: u32, code: Code, sc: &mut Scratch<'_>) {
-    let Some((id, tx, holds, handed, place)) = self
+    let Some((id, rx, tx, holds, handed, place)) = self
       .streams
       .get(slot)
-      .map(|s| (s.id, s.tx, s.holds(), s.handed, s.sched))
+      .map(|s| (s.id, s.rx, s.tx, s.holds(), s.handed, s.sched))
     else {
       return;
     };
@@ -3413,7 +3451,10 @@ impl<Ro: Role> Conn<Ro> {
     #[cfg(not(test))]
     let reset_immediately = false;
 
-    if !Ro::IS_CLIENT && holds && !reset_immediately {
+    // Hold back RESET_STREAM only once the receiving half is already over: while `RxState::Body`
+    // is still open, QUIC holds the stream's place anyway, and RFC 9000 §3.5 requires answering
+    // STOP_SENDING with RESET_STREAM immediately.
+    if !Ro::IS_CLIENT && holds && rx != RxState::Body && !reset_immediately {
       if let Some(s) = self.streams.get_mut(slot) {
         s.tx = TxState::Held(code);
         if s.failure.is_none() {
@@ -3427,8 +3468,12 @@ impl<Ro: Role> Conn<Ro> {
       }
       if let Some(s) = self.streams.get_mut(slot) {
         s.tx = TxState::Done;
-        if !Ro::IS_CLIENT && s.failure.is_none() {
-          s.failure = Some(Error::new(ErrorKind::Reset, RetryClass::Unknown).with_code(code.get()));
+        if !Ro::IS_CLIENT {
+          s.given = true;
+          if s.failure.is_none() {
+            s.failure =
+              Some(Error::new(ErrorKind::Reset, RetryClass::Unknown).with_code(code.get()));
+          }
         }
       }
     }
@@ -4021,7 +4066,10 @@ impl<Ro: Role> Conn<Ro> {
               s.tx = TxState::Open;
               s.in_wait_queue = false;
               (
-                s.req_settings.expects_continue() && !s.req_end,
+                s.req_settings.expects_continue()
+                  && !s.req_end
+                  && s.req_length != BodyLength::Exact(0)
+                  && !s.connect,
                 s.pending_priority_update.take(),
                 s.takes_datagrams,
               )
@@ -4555,7 +4603,7 @@ impl<Ro: Role> Conn<Ro> {
   }
 
   /// Closes the QUIC connection on a terminal `Event::ConnError` or critical-stream overflow.
-  fn close_conn_error(&mut self, why: Error, code: Code, sc: &mut Scratch<'_>) {
+  pub(crate) fn close_conn_error(&mut self, why: Error, code: Code, sc: &mut Scratch<'_>) {
     let end = if self.was_connected {
       End::OwnClose(why.kind())
     } else {

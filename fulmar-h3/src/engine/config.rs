@@ -12,7 +12,33 @@ use crate::{
 };
 use core::{fmt, time::Duration};
 use fulmar_proto::{OptionsError, Timeouts};
-use std::{net::IpAddr, sync::Arc};
+use std::{
+  net::{IpAddr, SocketAddr},
+  sync::{Arc, OnceLock},
+};
+
+/// The place of one connection among those that a server counts. Everybody who has a part in the
+/// connection holds it, and it is free again when the last one lets go.
+#[doc(hidden)]
+pub trait Place: Send + Sync {
+  /// The peer has proven that it is at `addr`. `false`: this address has its share already, and the
+  /// connection is closed.
+  fn proven(&self, addr: SocketAddr) -> bool;
+}
+
+/// What a server that counts says to the first packet of a connection.
+#[doc(hidden)]
+pub enum Entry {
+  /// There is room.
+  Place(Arc<dyn Place>),
+  /// Room is short: the peer proves its address first, with a Retry.
+  Prove,
+  /// There is none.
+  Full,
+}
+
+/// Asked once for each connection. `true`: the peer has proven its address already.
+pub(crate) type Gate = Arc<dyn Fn(bool) -> Entry + Send + Sync>;
 
 /// Validated client configuration shared across [`Engine<Client>`](crate::engine::Engine)
 /// instances.
@@ -117,6 +143,7 @@ pub struct ServerConfig {
   pub(crate) cid_key: Arc<CidKey>,
   pub(crate) reset_key: Arc<ResetKey>,
   pub(crate) admission: Option<Arc<dyn Admission>>,
+  pub(crate) gate: OnceLock<Gate>,
   pub(crate) stateless_resets: bool,
   pub(crate) extended_connect: bool,
   pub(crate) shards: usize,
@@ -219,6 +246,7 @@ impl ServerConfig {
       cid_key,
       reset_key,
       admission: options.admission,
+      gate: OnceLock::new(),
       stateless_resets,
       extended_connect: options.extended_connect,
       shards,
@@ -264,6 +292,14 @@ impl ServerConfig {
   /// Returns the number of shards sharing this configuration.
   pub const fn shards(&self) -> usize {
     self.shards
+  }
+
+  /// Installs the shared pre-handshake admission gate at most once.
+  ///
+  /// Returns `false` if a gate was already installed.
+  #[cfg(feature = "net")]
+  pub(crate) fn set_gate(&self, gate: Gate) -> bool {
+    self.gate.set(gate).is_ok()
   }
 }
 

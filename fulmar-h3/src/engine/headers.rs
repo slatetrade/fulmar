@@ -167,7 +167,11 @@ impl Headers for RequestHeaders<'_> {
       ));
     }
 
-    if self.settings.expects_continue() && !self.end {
+    if self.settings.expects_continue()
+      && !self.end
+      && self.length != BodyLength::Exact(0)
+      && method != &Method::CONNECT
+    {
       f(HeaderField::new("expect", b"100-continue"));
     }
 
