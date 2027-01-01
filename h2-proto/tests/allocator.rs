@@ -10,9 +10,10 @@ use std::{
 };
 
 use h2_proto::{
-  Client, Connection, Error, Event, H2Error, HeaderField, Headers, InboundItem, Limits, NoMemory,
-  Priority, Role, Server, SettingsUpdate, StreamId,
+  Client, Connection, Error, Event, FRAME_HEADER_LEN, H2Error, HeaderField, Headers, InboundItem,
+  Limits, NoMemory, Priority, Role, Server, SettingsUpdate, StreamId,
   frame::{encode_headers, encode_ping, encode_window_update},
+  max_head_len,
 };
 use proptest::prelude::*;
 
@@ -303,6 +304,45 @@ impl<'h, Ro: Role> End<'h, Ro> {
   }
 }
 
+impl End<'_, Server> {
+  /// Sends an answer and its body of `len` octets in one step.
+  fn send_whole(&mut self, stream: StreamId, head: &impl Headers, len: usize) -> Option<()> {
+    self.drain();
+    let mut out = core::mem::take(&mut self.out);
+    let sent = self.send(|conn| whole(conn, stream, head, len, &mut out));
+    self.out = out;
+    sent
+  }
+}
+
+/// The most octets that a head can take on the wire.
+fn longest(head: &impl Headers) -> usize {
+  let (mut octets, mut fields) = (0, 0);
+  let all = head.for_each(&mut |field| {
+    octets += field.name().len() + field.value().len();
+    fields += 1;
+  });
+  all.expect("fields");
+  max_head_len(octets, fields)
+}
+
+/// Sends an answer and its body of `len` octets in one step, behind what `out` has.
+fn whole(
+  conn: &mut Conn<'_, Server>,
+  stream: StreamId,
+  head: &impl Headers,
+  len: usize,
+  out: &mut Vec<u8>,
+) -> Result<(), Error> {
+  conn.send_whole_response(stream, head, longest(head), len, |front| {
+    // What the driver does with the octets is not the connection's.
+    let _outside = Inside::set(false);
+    out.extend_from_slice(front);
+    out.resize(out.len() + len, b'~');
+    true
+  })
+}
+
 /// Carries what waits at `from` over to `to`, in reads of `read` octets.
 fn carry<Ro: Role, Peer: Role>(from: &mut End<'_, Ro>, to: &mut End<'_, Peer>, read: usize) {
   from.drain();
@@ -343,15 +383,16 @@ fn handshake(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: u
 
 const REQUESTS: usize = 6;
 
-/// Six requests with bodies and answers, a head of several frames, pings,
-/// priorities, a reset, new settings on both sides, and a shutdown. Whatever
-/// refusals do to it, nobody panics, and each head arrives as it was sent.
+/// Six requests with bodies and answers, two of these in one step, a head of several
+/// frames, pings, priorities, a reset, new settings on both sides, and a shutdown.
+/// Whatever refusals do to it, nobody panics, and each head arrives as it was sent.
 fn exchange(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: usize) {
   let long = "~".repeat(if cfg!(miri) { 2_000 } else { 20_000 });
   let numbers: Vec<String> = (0..REQUESTS).map(|i| format!("number {i}")).collect();
   let mut asked: BTreeMap<StreamId, Fields> = BTreeMap::new();
   let mut answered: BTreeMap<StreamId, Fields> = BTreeMap::new();
-  let mut whole = Vec::new();
+  // The answers that have gone out to their end, and how many heads each has.
+  let mut ended = Vec::new();
 
   handshake(client, server, read);
   if !client.conn.is_started() || !server.conn.is_started() {
@@ -399,13 +440,20 @@ fn exchange(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: us
         ("x-number", number.as_str()),
         ("server", "memory"),
       ];
-      let sent = server.send(|conn| conn.send_response(stream, &head, false));
-      if sent.is_some() {
+      if matches!(i, 1 | 5) {
+        if server.send_whole(stream, &head, 300).is_some() {
+          answered.insert(stream, owned(&head));
+          ended.push((stream, 1));
+        }
+      } else if server
+        .send(|conn| conn.send_response(stream, &head, false))
+        .is_some()
+      {
         answered.insert(stream, owned(&head));
         server.send_body(stream, 300, false);
         let end = server.send(|conn| conn.send_trailers(stream, &[("x-end", "1")]));
         if end.is_some() && i != 3 {
-          whole.push(stream);
+          ended.push((stream, 2));
         }
       }
     }
@@ -426,9 +474,9 @@ fn exchange(client: &mut End<'_, Client>, server: &mut End<'_, Server>, read: us
     );
   }
   if client.fatal().is_none() && server.fatal().is_none() {
-    for stream in whole {
-      let heads = client.heads.iter().filter(|(id, _)| *id == stream);
-      assert_eq!(heads.count(), 2, "answer {stream}");
+    for (stream, heads) in ended {
+      let arrived = client.heads.iter().filter(|(id, _)| *id == stream);
+      assert_eq!(arrived.count(), heads, "answer {stream}");
       assert_eq!(client.body.get(&stream), Some(&300));
       assert_eq!(server.body.get(&stream), Some(&200));
     }
@@ -501,8 +549,9 @@ fn any_call_of_the_allocator_may_be_refused() {
     let (client, server) = (Heap::default(), Heap::default());
     let (fatal, answered) = refused_exchange(&client, &server, read);
     assert_eq!(fatal, None);
-    // Each has its head and its trailers, but for the one that was reset.
-    assert_eq!(answered, 2 * (REQUESTS - 1));
+    // Each has its head and its trailers, but for the one that was reset and the two that
+    // went out in one step.
+    assert_eq!(answered, 2 * (REQUESTS - 1) - 2);
 
     for (is_client, calls) in [(true, client.calls.get()), (false, server.calls.get())] {
       assert!(calls > 10);
@@ -665,6 +714,11 @@ enum Step {
     octets: usize,
     ends: bool,
   },
+  /// An answer in one step, with so much in its head and as much behind it.
+  Whole {
+    which: usize,
+    octets: usize,
+  },
   Reset {
     by_client: bool,
     which: usize,
@@ -692,6 +746,8 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     4 => (0usize..=max_octets, any::<bool>()).prop_map(|(octets, ends)| Step::Request { octets, ends }),
     3 => (0usize..=40, 0usize..=max_octets, any::<bool>())
       .prop_map(|(which, octets, ends)| Step::Answer { which, octets, ends }),
+    1 => (0usize..=40, 0usize..=max_octets)
+      .prop_map(|(which, octets)| Step::Whole { which, octets }),
     1 => (any::<bool>(), 0usize..=40).prop_map(|(by_client, which)| Step::Reset { by_client, which }),
     3 => any::<bool>().prop_map(|by_client| Step::Ping { by_client }),
     1 => (0u32..=60).prop_map(Step::Priority),
@@ -765,6 +821,11 @@ proptest! {
         Step::Answer { which, octets, ends } => {
           let head = [(":status", "200"), ("x-text", &text[..octets])];
           let _ = server.conn.send_response(nth(which), &head, ends);
+        }
+        Step::Whole { which, octets } => {
+          server.drain();
+          let head = [(":status", "200"), ("x-text", &text[..octets])];
+          let _ = whole(&mut server.conn, nth(which), &head, octets, &mut server.out);
         }
         Step::Reset { by_client: true, which } => {
           let _ = client.conn.reset_stream(nth(which), H2Error::Cancel);
@@ -1046,6 +1107,103 @@ fn a_call_without_memory_changes_nothing() {
   carry(&mut client, &mut server, usize::MAX);
   assert_eq!(server.events.len(), 2);
   assert_eq!(server.heads, [(sid(1), owned(&get.as_slice()))]);
+}
+
+/// Refuses in turn each call of the allocator that an answer in one step makes.
+#[test]
+fn a_whole_answer_without_memory_changes_nothing() {
+  for len in (0..=600).step_by(if cfg!(miri) { 120 } else { 1 }) {
+    let text = "~".repeat(len);
+    let head = [(":status", "200"), ("x-text", text.as_str())];
+    let answer = |heap: &Heap| {
+      let other = Heap::default();
+      let (mut client, mut server) = pair(&other, heap, Limits::for_server());
+      let get = request("GET", &[]);
+      let stream = client.conn.send_request(&get.as_slice(), true);
+      let stream = stream.expect("request");
+      carry(&mut client, &mut server, usize::MAX);
+      let before = heap.calls.get();
+      let sent = server.send_whole(stream, &head, 5);
+      sent.expect("the second call has its memory");
+      let after = heap.calls.get();
+      carry(&mut server, &mut client, usize::MAX);
+      assert_eq!(client.heads, [(stream, owned(&head))]);
+      assert_eq!(client.body.get(&stream), Some(&5));
+      before..after
+    };
+    for call in answer(&Heap::default()) {
+      let heap = Heap::refusing(call, 1);
+      answer(&heap);
+      assert_eq!(heap.refusals.get(), 1);
+    }
+  }
+}
+
+/// The head fits into the queue because the encoder's table has a long field of it, and another
+/// field of the same head pushes that one out. So nothing may be encoded in vain: a second time the
+/// head would be too long. Whichever call of the allocator is refused, the two calls send it.
+#[test]
+fn a_whole_answer_without_memory_can_still_be_sent() {
+  const MOST: usize = 8_192;
+  let limits = Limits::for_server().with_max_outbound_octets(MOST);
+  let (old, new) = ("~".repeat(2_500), "~".repeat(1_600));
+  // Returns the calls of the allocator in the one step, how long the head's frames are, and whether
+  // the answer went out in that step.
+  let answer = |heap: &Heap, len: usize| {
+    let rest = "~".repeat(len);
+    let head = [
+      (":status", "200"),
+      ("x-old", old.as_str()),
+      ("x-new", new.as_str()),
+      ("x-rest", rest.as_str()),
+    ];
+    let other = Heap::default();
+    let (mut client, mut server) = pair(&other, heap, limits);
+    let get = request("GET", &[]);
+    let streams = [(); 2].map(|()| {
+      let stream = client.conn.send_request(&get.as_slice(), true);
+      stream.expect("request")
+    });
+    carry(&mut client, &mut server, usize::MAX);
+    let first = server.conn.send_response(streams[0], &&head[..2], true);
+    first.expect("the first answer");
+    carry(&mut server, &mut client, usize::MAX);
+
+    let before = heap.calls.get();
+    let sent = whole(&mut server.conn, streams[1], &head, 5, &mut server.out);
+    let calls = before..heap.calls.get();
+    heap.allow();
+    if sent.is_err() {
+      let sent = server.conn.send_response(streams[1], &head, false);
+      assert_eq!(sent, Ok(()), "the head of {len} octets after a refusal");
+      server.send_body(streams[1], 5, true).expect("body");
+    }
+    let octets = server.out.len() - FRAME_HEADER_LEN - 5;
+    carry(&mut server, &mut client, usize::MAX);
+    assert_eq!(client.heads.last(), Some(&(streams[1], owned(&head))));
+    assert_eq!(client.body.get(&streams[1]), Some(&5));
+    (calls, octets, sent.is_ok())
+  };
+
+  let (_, octets, _) = answer(&Heap::default(), 6_000);
+  let longest = 6_000 + MOST - octets;
+  // Behind most of these heads the header of the `DATA` frame passes the bound of the queue.
+  for below in (0..=12).step_by(if cfg!(miri) { 6 } else { 1 }) {
+    let len = longest - below;
+    let (calls, octets, _) = answer(&Heap::default(), len);
+    assert_eq!(octets, MOST - below);
+    assert!(!calls.is_empty(), "a head of this length needs memory");
+    for call in calls.clone() {
+      for refused in [1, usize::MAX] {
+        let heap = Heap::refusing(call, refused);
+        let (_, after, at_once) = answer(&heap, len);
+        assert_eq!(after, octets, "call {call}");
+        // The queue asks first. Behind it comes the encoder's table, which can do without.
+        assert!(at_once || call == calls.start, "call {call} of {calls:?}");
+        assert!(heap.refusals.get() > 0);
+      }
+    }
+  }
 }
 
 #[test]

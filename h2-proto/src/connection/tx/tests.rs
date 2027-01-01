@@ -93,6 +93,76 @@ fn a_header_block_is_framed_where_it_lies() {
   }
 }
 
+/// Frames `block` in pieces of 20 octets at most, and begins a `DATA` frame of `data`
+/// octets behind it.
+fn framed_whole(
+  tx: &mut TxEngine,
+  stream_id: StreamId,
+  block: &[u8],
+  data: Option<usize>,
+) -> Vec<u8> {
+  let max_head = framed_header_block_len(block.len(), 20).expect("a length");
+  tx.make_room_for_whole(max_head + FRAME_HEADER_LEN)
+    .expect("memory");
+  let memory = tx.memory();
+  let mut room = tx.begin_header_block(20).expect("a place");
+  let out = tx.header_block_room(&mut room, 0, block.len());
+  out.expect("room")[..block.len()].copy_from_slice(block);
+  let run = tx.frame_whole(stream_id, block.len(), 20, max_head, data);
+  let run = run.expect("frames").to_vec();
+  assert_eq!(tx.memory(), memory);
+
+  let run_again = tx.frame_whole(stream_id, block.len(), 20, max_head - 1, data);
+  assert!(matches!(run_again, Err(Error::InvalidState(_))));
+  run
+}
+
+#[test]
+fn a_whole_response_is_framed_where_its_head_lies() {
+  let block: Vec<u8> = (0..=255).cycle().take(600).collect();
+  for len in (0..=600).step_by(if cfg!(miri) { 23 } else { 1 }) {
+    for data in [None, Some(1), Some(16_384)] {
+      // A new queue for each, which has no memory yet.
+      let mut tx = TxEngine::new_in(&limits(), Global);
+      let mut want = framed(sid(5), &block[..len], 20, data.is_none());
+      if let Some(octets) = data {
+        let header = build_data_header(sid(5), octets, true);
+        want.extend_from_slice(&header.expect("header"));
+      }
+      let run = framed_whole(&mut tx, sid(5), &block[..len], data);
+      assert!(run == want, "{len} octets, and {data:?}");
+      // It is not in the queue, whether it goes out or not.
+      assert!(tx.is_empty());
+      queue_head(&mut tx, sid(7), b"next", 0, 20, false, true).expect("head");
+      assert_eq!(offered(&mut tx), framed(sid(7), b"next", 20, true));
+    }
+  }
+}
+
+#[test]
+fn a_whole_response_pays_for_what_has_moved() {
+  let left = [false, true].map(|is_whole| {
+    let mut tx = TxEngine::new_in(&limits(), Global);
+    queue_head(&mut tx, sid(1), &[1; 300], 0, 300, false, false).expect("head");
+    for _ in 0..3 {
+      let ack = tx.queue(Kind::PingAck, StreamId::ZERO, &[0; 17], b"");
+      ack.expect("ACK");
+    }
+    assert_eq!(tx.moved_octets(), 3 * 309);
+    tx.consume_transmit(309 + 3 * 17).expect("all of it");
+    if is_whole {
+      let run = framed_whole(&mut tx, sid(3), &[3; 100], Some(500));
+      assert_eq!(run.len(), 145 + 9);
+      tx.whole_has_gone(145);
+    } else {
+      queue_head(&mut tx, sid(3), &[3; 100], 0, 20, false, false).expect("head");
+      tx.consume_transmit(145).expect("all of it");
+    }
+    tx.moved_octets()
+  });
+  assert_eq!(left, [3 * 309 - 309 - 3 * 17 - 145; 2]);
+}
+
 #[test]
 fn what_was_offered_stays_in_front() {
   let zero = StreamId::ZERO;
