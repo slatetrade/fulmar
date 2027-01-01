@@ -18,9 +18,6 @@ use crate::{
 #[inline]
 const fn validate_outbound_header(header: FrameHeader) -> Result<u8, FrameError> {
   let len = header.length();
-  if len > MAX_MAX_FRAME_SIZE {
-    return Err(FrameError::PayloadTooLarge(len));
-  }
   let sid = header.stream_id();
   let ft = header.frame_type();
   let flags = header.flags().bits() & ft.defined_flags_mask();
@@ -128,11 +125,7 @@ const fn validate_outbound_header(header: FrameHeader) -> Result<u8, FrameError>
         return Err(FrameError::FrameSizeError);
       }
     }
-    FrameType::Unknown(code) => {
-      if !FrameType::from_code(code).is_unknown() {
-        return Err(FrameError::ProtocolError);
-      }
-    }
+    FrameType::Unknown(_) => {}
   }
   Ok(flags)
 }
@@ -155,19 +148,9 @@ pub fn encode_header(header: FrameHeader, out: &mut [u8]) -> Result<usize, Frame
       have,
     )));
   };
-  let [_, l0, l1, l2] = header.length().to_be_bytes();
+  let [l0, l1, l2, ty] = header.len_and_type().to_be_bytes();
   let [s0, s1, s2, s3] = header.stream_id().get().to_be_bytes();
-  *dst = [
-    l0,
-    l1,
-    l2,
-    header.frame_type().code(),
-    flags,
-    s0,
-    s1,
-    s2,
-    s3,
-  ];
+  *dst = [l0, l1, l2, ty, flags, s0, s1, s2, s3];
   Ok(FRAME_HEADER_LEN)
 }
 

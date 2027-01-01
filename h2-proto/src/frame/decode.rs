@@ -13,6 +13,12 @@ use crate::{
   stream_id::StreamId,
 };
 
+#[cold]
+#[inline(never)]
+const fn truncated_header(have: usize) -> FrameError {
+  FrameError::Truncated(TruncatedDetail::new(FRAME_HEADER_LEN.saturating_sub(have)))
+}
+
 /// Decodes a 9-octet HTTP/2 frame header from the front of `input`
 /// (RFC 9113 §4.1).
 ///
@@ -22,16 +28,13 @@ use crate::{
 #[inline]
 pub fn decode_header(input: &[u8]) -> Result<FrameHeader, FrameError> {
   let Some((hdr, _)) = input.split_first_chunk::<FRAME_HEADER_LEN>() else {
-    return Err(FrameError::Truncated(TruncatedDetail::new(
-      FRAME_HEADER_LEN.saturating_sub(input.len()),
-    )));
+    return Err(truncated_header(input.len()));
   };
   let [l0, l1, l2, ty, fl, s0, s1, s2, s3] = *hdr;
-  let length = u32::from_be_bytes([0, l0, l1, l2]);
-  let frame_type = FrameType::from_code(ty);
+  let len_and_type = u32::from_be_bytes([l0, l1, l2, ty]);
   let flags = Flags::from_bits(fl);
   let stream_id = StreamId::from_wire(u32::from_be_bytes([s0, s1, s2, s3]));
-  FrameHeader::new(length, frame_type, flags, stream_id)
+  Ok(FrameHeader::from_wire(len_and_type, flags, stream_id))
 }
 
 /// Decodes one complete frame (header + payload) from the front of `input`,
@@ -55,14 +58,11 @@ pub fn decode_frame(
   let total = FRAME_HEADER_LEN
     .checked_add(payload_usize)
     .ok_or(FrameError::PayloadTooLarge(payload_len))?;
-  if input.len() < total {
+  let Some(payload) = input.get(FRAME_HEADER_LEN..total) else {
     return Err(FrameError::Truncated(TruncatedDetail::new(
       total.saturating_sub(input.len()),
     )));
-  }
-  let payload = input
-    .get(FRAME_HEADER_LEN..total)
-    .ok_or(FrameError::FrameSizeError)?;
+  };
   let frame = decode_payload(header, payload)?;
   Ok((total, frame))
 }
@@ -100,17 +100,12 @@ pub fn decode_payload(header: FrameHeader, payload: &[u8]) -> Result<RawFrame<'_
     FrameType::PriorityUpdate => {
       decode_priority_update(header, payload).map(RawFrame::PriorityUpdate)
     }
-    FrameType::Unknown(code) => {
-      if !FrameType::from_code(code).is_unknown() {
-        return Err(FrameError::ProtocolError);
-      }
-      Ok(RawFrame::Unknown(UnknownFrame::from_decoded(
-        code,
-        header.flags(),
-        header.stream_id(),
-        payload,
-      )))
-    }
+    FrameType::Unknown(code) => Ok(RawFrame::Unknown(UnknownFrame::from_decoded(
+      code,
+      header.flags(),
+      header.stream_id(),
+      payload,
+    ))),
   }
 }
 
