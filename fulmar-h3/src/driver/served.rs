@@ -7,14 +7,15 @@ use crate::{
       BodyReader, Received, SMALL_BODY_LIMIT, known_body, make_pull_waker, parse_content_length,
       yield_now,
     },
+    datagrams::TunnelDatagrams,
     owner::Hub,
     ports::{Port, Ports, ServerPort, Table},
     server::{ServerConn, ServerExchange, ServerResponder},
     tunnel::OutboundCell,
   },
   engine::{
-    BodyRead, BodyRule, Code, ConnId, Engine, InboundRequest, RecvMeta, SendRefused, Server,
-    ShardId, StreamKey,
+    BodyRead, BodyRule, Code, ConnId, DatagramError, Engine, InboundRequest, MaySend, RecvMeta,
+    SendRefused, Server, ShardId, StreamKey, is_datagram_protocol,
   },
 };
 use core::{
@@ -59,6 +60,7 @@ pub(crate) struct UpgradeCmd<S: Sharing> {
   pub(crate) key: StreamKey,
   pub(crate) head: ResponseHead,
   pub(crate) out: S::Ref<OutboundCell<S>>,
+  pub(crate) datagrams: Option<S::Ref<TunnelDatagrams<S>>>,
 }
 
 pub(crate) type InformCmd = (StreamKey, ResponseHead);
@@ -136,6 +138,7 @@ pub(crate) struct ServerState<S: Sharing> {
   pub(crate) body_limit: Option<Duration>,
   pub(crate) body_buffer: usize,
   pub(crate) stream_window: usize,
+  pub(crate) datagram_buffer: usize,
   pub(crate) stopping: bool,
   pub(crate) until: Option<Instant>,
   pub(crate) stops: Vec<S::Ref<Reply<(), S>>>,
@@ -165,6 +168,7 @@ impl<S: Sharing> ServerState<S> {
       body_limit,
       body_buffer,
       stream_window,
+      datagram_buffer: 0,
       stopping: false,
       until: None,
       stops: Vec::new(),
@@ -172,6 +176,11 @@ impl<S: Sharing> ServerState<S> {
       #[cfg(test)]
       panic_on_begin: false,
     }
+  }
+
+  pub(crate) const fn with_datagram_buffer(mut self, octets: usize) -> Self {
+    self.datagram_buffer = octets;
+    self
   }
 }
 
@@ -193,6 +202,20 @@ pub(crate) trait ServerEngine: BodyReader {
   fn finish(&mut self, key: StreamKey, trailers: Option<Fields>) -> Result<(), SendRefused>;
   fn reset(&mut self, key: StreamKey, code: Code);
   fn wait_longer(&mut self, key: StreamKey, from: Instant);
+  fn send_datagram(&mut self, _key: StreamKey, _payload: Bytes) -> Result<(), DatagramError> {
+    Err(DatagramError::Unsupported)
+  }
+  fn take_datagram(&mut self, _key: StreamKey) -> Option<Bytes> {
+    None
+  }
+  fn may_send(&self, _key: StreamKey) -> MaySend {
+    MaySend::Never
+  }
+  fn datagrams_over(&self, _key: StreamKey) -> bool {
+    false
+  }
+  fn note_datagrams_dropped_in(&mut self, _count: u64) {}
+  fn note_datagrams_dropped_out(&mut self, _count: u64) {}
 }
 
 /// Adapter binding `&mut Engine<Server>` and the round's `now` timestamp to [`ServerEngine`].
@@ -264,6 +287,74 @@ impl ServerEngine for EngineServerOps<'_> {
   fn wait_longer(&mut self, key: StreamKey, from: Instant) {
     self.engine.wait_longer(key, from);
   }
+  fn send_datagram(&mut self, key: StreamKey, payload: Bytes) -> Result<(), DatagramError> {
+    self.engine.send_datagram(self.now, key, payload)
+  }
+  fn take_datagram(&mut self, key: StreamKey) -> Option<Bytes> {
+    self.engine.take_datagram(key)
+  }
+  fn may_send(&self, key: StreamKey) -> MaySend {
+    self.engine.may_send(key)
+  }
+  fn datagrams_over(&self, key: StreamKey) -> bool {
+    self.engine.datagrams_over(key)
+  }
+  fn note_datagrams_dropped_in(&mut self, count: u64) {
+    self.engine.note_datagrams_dropped_in(count);
+  }
+  fn note_datagrams_dropped_out(&mut self, count: u64) {
+    self.engine.note_datagrams_dropped_out(count);
+  }
+}
+
+fn flush_outbound_server_datagrams<S: Sharing, E: ServerEngine>(
+  key: StreamKey,
+  dg: &TunnelDatagrams<S>,
+  engine: &mut E,
+) {
+  let mut items = VecDeque::new();
+  let list_dropped = dg.outbound.take_all(&mut items);
+  engine.note_datagrams_dropped_out(list_dropped);
+  while let Some(payload) = items.pop_front() {
+    if let Err(err) = engine.send_datagram(key, payload) {
+      engine.note_datagrams_dropped_out(1);
+      match err {
+        DatagramError::Closed => {
+          let rem = items.len() as u64;
+          items.clear();
+          let more = dg.end_out();
+          engine.note_datagrams_dropped_out(rem.saturating_add(more));
+          break;
+        }
+        DatagramError::Unsupported => {
+          dg.set_max(MaySend::Never);
+        }
+        DatagramError::TooLarge => {}
+      }
+    }
+  }
+}
+
+fn drain_datagrams<S: Sharing, E: ServerEngine>(
+  key: StreamKey,
+  dg: &TunnelDatagrams<S>,
+  engine: &mut E,
+  wake: &mut Vec<Waker>,
+) {
+  let over = engine.datagrams_over(key);
+  let mut items = VecDeque::new();
+  while let Some(d) = engine.take_datagram(key) {
+    items.push_back(d);
+  }
+  let (dropped, waker) = dg.inbound.push_in(&mut items);
+  engine.note_datagrams_dropped_in(dropped);
+  dg.set_max(engine.may_send(key));
+  if let Some(w) = waker {
+    wake.push(w);
+  }
+  if over && let Some(w) = dg.end_in() {
+    wake.push(w);
+  }
 }
 
 #[inline]
@@ -317,6 +408,8 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
   );
   let (body, responder) = if is_connect {
     let cell = InboundCell::<S>::new(state.body_buffer, hub.clock);
+    let datagrams = (state.datagram_buffer != 0 && is_datagram_protocol(req_head.protocol()))
+      .then(|| TunnelDatagrams::<S>::new(state.datagram_buffer));
     #[cfg(feature = "websocket")]
     let connect_head = req_head
       .protocol()
@@ -331,6 +424,7 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
         key,
         hub.extra.max_interim,
         cell,
+        datagrams,
         #[cfg(feature = "websocket")]
         connect_head,
       ),
@@ -530,10 +624,23 @@ pub(crate) fn upgrade<S: Sharing, E: ServerEngine>(
   engine: &mut E,
   wake: &mut Vec<Waker>,
 ) {
-  let UpgradeCmd { key, head, out } = cmd;
+  let UpgradeCmd {
+    key,
+    head,
+    out,
+    datagrams,
+  } = cmd;
   let Some(port) = ports.get_mut(key) else {
     if let Some(w) = out.fail() {
       wake.push(w);
+    }
+    if let Some(dg) = datagrams {
+      let (dropped_out, dropped_in, w) = dg.end_both();
+      engine.note_datagrams_dropped_out(dropped_out);
+      engine.note_datagrams_dropped_in(dropped_in);
+      if let Some(w) = w {
+        wake.push(w);
+      }
     }
     return;
   };
@@ -546,7 +653,11 @@ pub(crate) fn upgrade<S: Sharing, E: ServerEngine>(
       port.tunnel = true;
       port.body_limit = None;
       port.out = Some(out);
+      port.datagrams = datagrams;
       port.wants = true;
+      if let Some(dg) = port.datagrams.as_deref() {
+        drain_datagrams(key, dg, engine, wake);
+      }
       ports.mark_news(key);
       let _ = feed(key, ports, engine, wake);
     }
@@ -554,8 +665,14 @@ pub(crate) fn upgrade<S: Sharing, E: ServerEngine>(
       port.role.begun = true;
       port.tunnel = true;
       port.body_limit = None;
+      port.datagrams = datagrams;
       if let Some(w) = out.fail() {
         wake.push(w);
+      }
+      if let Some(dg) = port.datagrams.as_deref() {
+        drain_datagrams(key, dg, engine, wake);
+        dg.set_max(MaySend::Closed);
+        engine.note_datagrams_dropped_out(dg.end_out());
       }
       ports.mark_news(key);
     }
@@ -566,6 +683,14 @@ pub(crate) fn upgrade<S: Sharing, E: ServerEngine>(
       );
       if let Some(w) = out.fail() {
         wake.push(w);
+      }
+      if let Some(dg) = datagrams {
+        let (dropped_out, dropped_in, w) = dg.end_both();
+        engine.note_datagrams_dropped_out(dropped_out);
+        engine.note_datagrams_dropped_in(dropped_in);
+        if let Some(w) = w {
+          wake.push(w);
+        }
       }
       answer(key, StatusCode::INTERNAL_SERVER_ERROR, ports, engine, wake);
     }
@@ -617,10 +742,16 @@ pub(crate) fn feed<S: Sharing, E: ServerEngine>(
           }
         }
         Err(SendRefused::Gone | SendRefused::NotNow | SendRefused::Invalid) => {
-          if let Some(out) = ports.get_mut(key).and_then(|p| p.out.take())
-            && let Some(w) = out.fail()
-          {
-            wake.push(w);
+          if let Some(port) = ports.get_mut(key) {
+            if let Some(out) = port.out.take()
+              && let Some(w) = out.fail()
+            {
+              wake.push(w);
+            }
+            if let Some(dg) = port.datagrams.as_deref() {
+              dg.set_max(MaySend::Closed);
+              engine.note_datagrams_dropped_out(dg.end_out());
+            }
           }
           return true;
         }
@@ -630,6 +761,11 @@ pub(crate) fn feed<S: Sharing, E: ServerEngine>(
       did = true;
       if let Some(port) = ports.get_mut(key) {
         port.out = None;
+        if let Some(dg) = port.datagrams.as_deref() {
+          flush_outbound_server_datagrams(key, dg, engine);
+          dg.set_max(MaySend::Closed);
+          engine.note_datagrams_dropped_out(dg.end_out());
+        }
       }
       let _ = engine.finish(key, None);
     }
@@ -838,6 +974,14 @@ pub(crate) fn reset<S: Sharing, E: ServerEngine>(
       {
         wake.push(w);
       }
+      if let Some(dg) = port.datagrams.take() {
+        let (dropped_out, dropped_in, w) = dg.end_both();
+        engine.note_datagrams_dropped_out(dropped_out);
+        engine.note_datagrams_dropped_in(dropped_in);
+        if let Some(w) = w {
+          wake.push(w);
+        }
+      }
       port.reads = false;
     }
     engine.reset(key, code);
@@ -863,6 +1007,15 @@ pub(crate) fn released_closed<S: Sharing, E: ServerEngine>(
   wake: &mut Vec<Waker>,
 ) {
   if let Some(mut port) = ports.remove(key) {
+    if let Some(dg) = port.datagrams.take() {
+      flush_outbound_server_datagrams(key, &dg, engine);
+      let (dropped_out, dropped_in, w) = dg.end_both();
+      engine.note_datagrams_dropped_out(dropped_out);
+      engine.note_datagrams_dropped_in(dropped_in);
+      if let Some(w) = w {
+        wake.push(w);
+      }
+    }
     if let Some(out) = port.out.take() {
       let taken = out.drain_for_close();
       if let Some(w) = taken.waker {
@@ -954,7 +1107,7 @@ pub(crate) fn body_late<S: Sharing, E: ServerEngine>(
 
 /// Handles `Event::Failed(key)` on a server: our send half is over, the watch is told, and the
 /// outbound receiver is dropped, while any inbound body continues untouched.
-pub(crate) fn failed<S: Sharing, E: BodyReader>(
+pub(crate) fn failed<S: Sharing, E: ServerEngine>(
   key: StreamKey,
   ports: &mut Ports<S, ServerPort<S>>,
   engine: &mut E,
@@ -970,6 +1123,11 @@ pub(crate) fn failed<S: Sharing, E: BodyReader>(
       && let Some(w) = out.fail()
     {
       wake.push(w);
+    }
+    if let Some(dg) = port.datagrams.as_deref() {
+      drain_datagrams(key, dg, engine, wake);
+      dg.set_max(MaySend::Closed);
+      engine.note_datagrams_dropped_out(dg.end_out());
     }
   }
   ports.drop_receiver(key);
@@ -1057,6 +1215,11 @@ pub(crate) fn finish_one_port<S: Sharing>(
   }
   if let Some(out) = port.out.take()
     && let Some(w) = out.fail()
+  {
+    wake.push(w);
+  }
+  if let Some(dg) = port.datagrams.take()
+    && let (_, _, Some(w)) = dg.end_both()
   {
     wake.push(w);
   }

@@ -105,7 +105,13 @@ fn incremental_decoder_rejects_oversize_recognized_and_truncated_fin() {
   let n2 = encode_datagram_capsule(b"ok", &mut wire[n1..]).unwrap();
   {
     let mut items = dec.feed(&wire[..n1 + n2]);
-    assert_eq!(items.next(), Ok(Some(CapsuleItem::OversizedDatagram(5))));
+    assert_eq!(
+      items.next(),
+      Ok(Some(CapsuleItem::OversizedDatagram {
+        length: 5,
+        context: Some(u64::from(b'1')),
+      }))
+    );
     let second = items
       .next()
       .unwrap()
@@ -146,7 +152,8 @@ fn incremental_decoder_rejects_oversize_recognized_and_truncated_fin() {
 #[test]
 fn oversized_datagram_capsule_skips_and_reports_len_on_heap_decoder() {
   // A 1,600-byte DATAGRAM capsule on a 1,500-byte decoder yields
-  // OversizedDatagram(1600) and allows subsequent capsules to decode.
+  // OversizedDatagram { length: 1600, context: Some(0x2bab_abab) }, the integer in four octets that
+  // 0xab begins, and allows subsequent capsules to decode.
   let mut dec = CapsuleDecoder::new(1500);
   let big = std::vec![0xabu8; 1600];
   let mut wire = std::vec![0u8; 1700];
@@ -159,9 +166,9 @@ fn oversized_datagram_capsule_skips_and_reports_len_on_heap_decoder() {
     let mut items = dec.feed(chunk);
     while let Some(item) = items.next().unwrap() {
       match item {
-        CapsuleItem::OversizedDatagram(len) => {
+        CapsuleItem::OversizedDatagram { length, context } => {
           assert!(saw_oversized.is_none());
-          saw_oversized = Some(len);
+          saw_oversized = Some((length, context));
         }
         CapsuleItem::Capsule(cap) => {
           assert!(cap.is_datagram());
@@ -170,9 +177,81 @@ fn oversized_datagram_capsule_skips_and_reports_len_on_heap_decoder() {
       }
     }
   }
-  assert_eq!(saw_oversized, Some(1600));
+  assert_eq!(saw_oversized, Some((1600, Some(0x2bab_abab))));
   assert_eq!(saw_payload, b"after-big");
   assert_eq!(dec.fin(), Ok(()));
+}
+
+#[test]
+fn oversized_datagram_reports_its_context_in_any_form_and_at_any_cut() {
+  // Capacity, payload, how many octets of it the item waits for, and the context in front.
+  let cases: [(usize, &[u8], usize, Option<u64>); 13] = [
+    (4, b"\x00abcd", 1, Some(0)),
+    (4, b"\x40\x00abc", 2, Some(0)),
+    (4, b"\x80\x00\x00\x00a", 4, Some(0)),
+    (4, b"\xc0\x00\x00\x00\x00\x00\x00\x00a", 8, Some(0)),
+    (4, b"\x05abcd", 1, Some(5)),
+    (4, b"\x40\x05abc", 2, Some(5)),
+    (4, b"\x80\x00\x00\x05a", 4, Some(5)),
+    (4, b"\xc0\x00\x00\x00\x00\x00\x00\x05a", 8, Some(5)),
+    // Nothing behind the integer.
+    (0, b"\x00", 1, Some(0)),
+    (7, b"\xc0\x00\x00\x00\x00\x00\x00\x00", 8, Some(0)),
+    // Shorter than the integer, which its first octet tells.
+    (0, b"\x40", 1, None),
+    (1, b"\x80\x00", 1, None),
+    (6, b"\xc0\x00\x00\x00\x00\x00\x00", 1, None),
+  ];
+  for (capacity, payload, waits_for, context) in cases {
+    let mut wire = [0u8; 32];
+    let end = encode_datagram_capsule(payload, &mut wire).unwrap();
+    let start = end - payload.len();
+    let behind = &b"ok"[..capacity.min(2)];
+    let n = end + encode_datagram_capsule(behind, &mut wire[end..]).unwrap();
+    let oversized = CapsuleItem::OversizedDatagram {
+      length: payload.len() as u64,
+      context,
+    };
+    assert_eq!(
+      oversized.oversized_datagram_len(),
+      Some(payload.len() as u64)
+    );
+
+    for cut in 0..=n {
+      let mut storage = [0u8; 8];
+      let mut dec = CapsuleDecoder::with_buffer(&mut storage[..capacity]);
+      let mut seen = 0usize;
+      for (part, chunk) in [&wire[..cut], &wire[cut..n]].into_iter().enumerate() {
+        let mut items = dec.feed(chunk);
+        while let Some(item) = items.next().unwrap() {
+          if seen == 0 {
+            assert_eq!(item, oversized, "{payload:x?} cut at {cut}");
+          } else {
+            let capsule = item.as_capsule().expect("the capsule behind it");
+            assert_eq!(capsule.payload(), behind, "{payload:x?} cut at {cut}");
+          }
+          seen += 1;
+        }
+        drop(items);
+        if part == 0 {
+          assert_eq!(
+            seen > 0,
+            cut >= start + waits_for,
+            "{payload:x?} cut at {cut}"
+          );
+          if (start..end).contains(&cut) {
+            assert_eq!(
+              dec.fin(),
+              Err(CapsuleError::Truncated(TruncatedDetail::new(end - cut))),
+              "{payload:x?} cut at {cut}"
+            );
+          }
+        }
+      }
+      assert_eq!(seen, 2, "{payload:x?} cut at {cut}");
+      assert_eq!(dec.fin(), Ok(()), "{payload:x?} cut at {cut}");
+    }
+  }
 }
 
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]

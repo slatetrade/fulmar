@@ -1,5 +1,22 @@
 # UNRELEASED
 
+## `fulmar-h3` — HTTP datagrams, and UDP through a proxy
+
+### Added
+
+- **Datagrams over a tunnel (RFC 9297),** off by default. `Limits::with_datagram_buffer` of at least 2,048 octets turns
+  them on for `connect-udp` and `connect-ip`. `Tunnel` has `send_datagram`, `recv_datagram`, `poll_recv_datagram` and
+  `max_datagram`. The queues are bounded: when one is full its oldest datagram goes, and
+  `Stats::{http_datagrams_in, http_datagrams_out, http_datagrams_dropped_in, http_datagrams_dropped_out}` count each.
+- **Datagrams and streams take turns.** While both have something to send, each gets about half of the packets, and what
+  a datagram leaves free in its packet goes to the streams, so neither starves the other.
+- **UDP through a proxy (RFC 9298):** `ClientConnection::connect_udp` opens a `UdpTunnel`, and `UdpTunnel::new` wraps the
+  tunnel that a server has accepted. `examples/udp_proxy.rs` is a proxy for loopback addresses.
+
+### Changed
+
+- **`h3-proto`:** `CapsuleItem::OversizedDatagram` has named fields, among them the context ID where it is known.
+
 ## `fulmar-http` — HTTP/3 beside HTTP/2 and HTTP/1.1, for a client
 
 ### Added

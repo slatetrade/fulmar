@@ -1701,3 +1701,178 @@ fn loom_the_last_shard_ends_the_queue() {
     start.elapsed().as_secs_f64()
   );
 }
+
+#[test]
+fn loom_the_list() {
+  use crate::{
+    driver::datagrams::{DatagramList, TunnelDatagrams},
+    engine::{DatagramError, MaySend},
+  };
+  use loom::sync::atomic::AtomicUsize;
+
+  let start = std::time::Instant::now();
+
+  // Part 1: writer pushing against an owner that takes on notification — no wakeup is lost.
+  loom::model(|| {
+    let list = Arc::new(DatagramList::<Threads>::new(4_096));
+    let inbox = Arc::new(Inbox::<(), Threads>::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let max = Arc::new(AtomicUsize::new(1_200));
+
+    let w_list = list.clone();
+    let w_inbox = inbox.clone();
+    let w_done = done.clone();
+    let w_max = max.clone();
+    let writer = thread::spawn(move || {
+      for b in [b"a".as_slice(), b"b".as_slice()] {
+        if w_list.push_out(Bytes::copy_from_slice(b), &w_max).unwrap() {
+          let _ = w_inbox.push((), None);
+        }
+      }
+      w_done.store(true, Ordering::Release);
+      let _ = w_inbox.push((), None);
+    });
+
+    let mut received = Vec::new();
+    let mut scratch = VecDeque::new();
+    let mut notes = Vec::new();
+    block_on(poll_fn(|cx| {
+      loop {
+        inbox.take(&mut notes);
+        notes.clear();
+        let _ = list.take_all(&mut scratch);
+        while let Some(d) = scratch.pop_front() {
+          received.push(d);
+        }
+        if done.load(Ordering::Acquire) {
+          let _ = list.take_all(&mut scratch);
+          while let Some(d) = scratch.pop_front() {
+            received.push(d);
+          }
+          return Poll::Ready(());
+        }
+        if inbox.poll_park(cx).is_pending() {
+          return Poll::Pending;
+        }
+      }
+    }));
+
+    writer.join().expect("writer panicked");
+    assert_eq!(
+      received.len(),
+      2,
+      "owner must never lose a datagram or wakeup"
+    );
+    assert_eq!(received[0].as_ref(), b"a");
+    assert_eq!(received[1].as_ref(), b"b");
+  });
+
+  // Part 2: owner putting and ending against a reader that parks — no wakeup is lost, and the end
+  // is always the last thing.
+  loom::model(|| {
+    let list = Arc::new(DatagramList::<Threads>::new(4_096));
+
+    let o_list = list.clone();
+    let owner = thread::spawn(move || {
+      for b in [b"x".as_slice(), b"y".as_slice()] {
+        let mut batch = VecDeque::from([Bytes::copy_from_slice(b)]);
+        let (dropped, w) = o_list.push_in(&mut batch);
+        assert_eq!(dropped, 0);
+        if let Some(w) = w {
+          w.wake();
+        }
+      }
+      if let Some(w) = o_list.end_in() {
+        w.wake();
+      }
+    });
+
+    let mut got = Vec::new();
+    let end_err = block_on(async {
+      loop {
+        match poll_fn(|cx| list.poll_pop(cx)).await {
+          Ok(d) => got.push(d),
+          Err(err) => break err,
+        }
+      }
+    });
+
+    owner.join().expect("owner panicked");
+    assert_eq!(end_err.kind(), ErrorKind::Closed);
+    assert_eq!(got.len(), 2, "reader must see every datagram before Closed");
+    assert_eq!(got[0].as_ref(), b"x");
+    assert_eq!(got[1].as_ref(), b"y");
+  });
+
+  // Part 3: `TunnelDatagrams` `CLOSED` sentinel vs `0` ("never agreed") and `end_both` unread
+  // inbound + outbound accounting under concurrent writer/reader/owner interleavings.
+  loom::model(|| {
+    let dg = TunnelDatagrams::<Threads>::new(4_096);
+    dg.set_max(MaySend::Max(1_200));
+
+    let o_dg = dg.clone();
+    let owner = thread::spawn(move || {
+      let mut batch = VecDeque::from([Bytes::copy_from_slice(b"in1")]);
+      let (dropped, w) = o_dg.inbound.push_in(&mut batch);
+      assert_eq!(dropped, 0);
+      if let Some(w) = w {
+        w.wake();
+      }
+      o_dg.set_max(MaySend::Closed);
+      let (dropped_out, unread_in, w) = o_dg.end_both();
+      if let Some(w) = w {
+        w.wake();
+      }
+      (dropped_out, unread_in)
+    });
+
+    let send_res = dg.send(Bytes::copy_from_slice(b"out1"));
+    assert!(
+      matches!(send_res, Ok(_) | Err(DatagramError::Closed)),
+      "agreed tunnel closing must never report Unsupported, got {send_res:?}"
+    );
+    assert!(
+      dg.datagrams_agreed(),
+      "agreed tunnel must remain datagrams_agreed even after MaySend::Closed"
+    );
+    let mut got_in = 0u64;
+    let end_err = block_on(async {
+      loop {
+        match poll_fn(|cx| dg.poll_recv(cx)).await {
+          Ok(_) => got_in += 1,
+          Err(err) => break err,
+        }
+      }
+    });
+    assert_eq!(end_err.kind(), ErrorKind::Closed);
+    let (dropped_out, unread_in) = owner.join().expect("owner panicked");
+    if send_res.is_ok() {
+      assert_eq!(dropped_out, 1);
+    } else {
+      assert_eq!(dropped_out, 0);
+    }
+    assert!(unread_in <= 1);
+    assert_eq!(got_in, 1);
+  });
+
+  // Part 4: `MaySend::Closed` must never overwrite `0` ("never agreed").
+  loom::model(|| {
+    let dg = TunnelDatagrams::<Threads>::new(4_096);
+    let o_dg = dg.clone();
+    let owner = thread::spawn(move || {
+      o_dg.set_max(MaySend::Never);
+      o_dg.set_max(MaySend::Closed);
+    });
+    let res = dg.send(Bytes::copy_from_slice(b"x"));
+    owner.join().expect("owner panicked");
+    assert!(!dg.datagrams_agreed());
+    assert_eq!(dg.max_datagram(), None);
+    assert_eq!(
+      dg.send(Bytes::copy_from_slice(b"y")),
+      Err(DatagramError::Unsupported)
+    );
+    assert!(matches!(res, Ok(_) | Err(DatagramError::Unsupported)));
+  });
+
+  eprintln!("loom_the_list ok in {:.3}s", start.elapsed().as_secs_f64());
+}

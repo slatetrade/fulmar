@@ -4,12 +4,13 @@
 use crate::{
   driver::{
     body::HowRead,
+    datagrams::TunnelDatagrams,
     owner::{Command, Hub, park_waker},
   },
-  engine::{self, Client, Code, Server, StreamKey},
+  engine::{self, Client, Code, DatagramError, Server, StreamKey},
 };
 use fulmar_proto::{
-  Bytes, Response, ResponseHead,
+  Bytes, Error, ErrorKind, Response, ResponseHead, RetryClass,
   mux::{InboundCell, Lock, Sharing, Threads},
 };
 use futures_util::{AsyncRead, AsyncWrite};
@@ -334,6 +335,17 @@ impl<S: Sharing> TunnelPeer<S> {
       }
     }
   }
+
+  fn push_datagrams(&self, key: StreamKey) {
+    match self {
+      Self::Client(hub) => {
+        let _ = hub.inbox.push(Command::Datagrams(key), None);
+      }
+      Self::Server(hub) => {
+        let _ = hub.inbox.push(Command::Datagrams(key), None);
+      }
+    }
+  }
 }
 
 /// Generic internal tunnel state parameterized by [`Sharing`].
@@ -342,10 +354,11 @@ pub(crate) struct TunnelInner<S: Sharing> {
   key: StreamKey,
   inbound: S::Ref<InboundCell<S>>,
   outbound: S::Ref<OutboundCell<S>>,
+  datagrams: Option<S::Ref<TunnelDatagrams<S>>>,
   taken: VecDeque<Bytes>,
   current: Bytes,
   offset: usize,
-  read_end: Option<Result<(), io::ErrorKind>>,
+  read_end: Option<Result<(), (io::ErrorKind, Error)>>,
   closed: bool,
   released: bool,
 }
@@ -356,8 +369,9 @@ impl<S: Sharing> TunnelInner<S> {
     key: StreamKey,
     inbound: S::Ref<InboundCell<S>>,
     outbound: S::Ref<OutboundCell<S>>,
+    datagrams: Option<S::Ref<TunnelDatagrams<S>>>,
   ) -> Self {
-    Self::new(TunnelPeer::Client(hub), key, inbound, outbound)
+    Self::new(TunnelPeer::Client(hub), key, inbound, outbound, datagrams)
   }
 
   pub(crate) fn new_server(
@@ -365,8 +379,9 @@ impl<S: Sharing> TunnelInner<S> {
     key: StreamKey,
     inbound: S::Ref<InboundCell<S>>,
     outbound: S::Ref<OutboundCell<S>>,
+    datagrams: Option<S::Ref<TunnelDatagrams<S>>>,
   ) -> Self {
-    Self::new(TunnelPeer::Server(hub), key, inbound, outbound)
+    Self::new(TunnelPeer::Server(hub), key, inbound, outbound, datagrams)
   }
 
   fn new(
@@ -374,12 +389,14 @@ impl<S: Sharing> TunnelInner<S> {
     key: StreamKey,
     inbound: S::Ref<InboundCell<S>>,
     outbound: S::Ref<OutboundCell<S>>,
+    datagrams: Option<S::Ref<TunnelDatagrams<S>>>,
   ) -> Self {
     Self {
       peer,
       key,
       inbound,
       outbound,
+      datagrams,
       taken: VecDeque::new(),
       current: Bytes::new(),
       offset: 0,
@@ -428,10 +445,10 @@ impl<S: Sharing> TunnelInner<S> {
         return Poll::Ready(Ok(self.copy_from_current(buf)));
       }
     }
-    if let Some(end) = self.read_end {
+    if let Some(ref end) = self.read_end {
       return match end {
         Ok(()) => Poll::Ready(Ok(0)),
-        Err(kind) => Poll::Ready(Err(io::Error::from(kind))),
+        Err((kind, _)) => Poll::Ready(Err(io::Error::from(*kind))),
       };
     }
     if buf.is_empty() {
@@ -449,7 +466,7 @@ impl<S: Sharing> TunnelInner<S> {
     if let Some(end) = end {
       self.read_end = Some(match end {
         Ok(_) => Ok(()),
-        Err(_) => Err(io::ErrorKind::ConnectionReset),
+        Err(err) => Err((io::ErrorKind::ConnectionReset, err)),
       });
     }
 
@@ -461,9 +478,9 @@ impl<S: Sharing> TunnelInner<S> {
       }
     }
 
-    match self.read_end {
+    match &self.read_end {
       Some(Ok(())) => Poll::Ready(Ok(0)),
-      Some(Err(kind)) => Poll::Ready(Err(io::Error::from(kind))),
+      Some(Err((kind, _))) => Poll::Ready(Err(io::Error::from(*kind))),
       None => {
         cx.waker().wake_by_ref();
         Poll::Pending
@@ -510,13 +527,69 @@ impl<S: Sharing> TunnelInner<S> {
     poll
   }
 
-  pub(crate) fn reset(mut self, code: Code) {
+  pub(crate) fn send_datagram(&self, payload: Bytes) -> Result<(), DatagramError> {
+    let Some(dg) = self.datagrams.as_deref() else {
+      return Err(DatagramError::Unsupported);
+    };
+    if self.closed || self.released {
+      return Err(DatagramError::Closed);
+    }
+    let tell = dg.send(payload)?;
+    if tell {
+      self.peer.push_datagrams(self.key);
+    }
+    Ok(())
+  }
+
+  pub(crate) fn preflight_datagram(&self, len: usize) -> Result<(), DatagramError> {
+    let Some(dg) = self.datagrams.as_deref() else {
+      return Err(DatagramError::Unsupported);
+    };
+    if self.closed || self.released {
+      return Err(DatagramError::Closed);
+    }
+    dg.preflight(len)
+  }
+
+  pub(crate) fn poll_recv_datagram(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, Error>> {
+    let Some(dg) = self.datagrams.as_deref() else {
+      return Poll::Ready(Err(Error::new(ErrorKind::Closed, RetryClass::Unknown)));
+    };
+    dg.poll_recv(cx)
+  }
+
+  pub(crate) fn max_datagram(&self) -> Option<usize> {
+    if self.closed || self.released {
+      return None;
+    }
+    self.datagrams.as_deref()?.max_datagram()
+  }
+
+  pub(crate) fn datagrams_agreed(&self) -> bool {
+    self
+      .datagrams
+      .as_deref()
+      .is_some_and(TunnelDatagrams::datagrams_agreed)
+  }
+
+  pub(crate) fn read_error(&self) -> Option<Error> {
+    match self.read_end.as_ref()? {
+      Ok(()) => None,
+      Err((_, err)) => Some(err.clone()),
+    }
+  }
+
+  pub(crate) fn reset_in_place(&mut self, code: Code) {
     if self.released {
       return;
     }
     self.released = true;
     self.outbound.discard();
     self.peer.push_reset(self.key, code);
+  }
+
+  pub(crate) fn reset(mut self, code: Code) {
+    self.reset_in_place(code);
   }
 }
 
@@ -576,6 +649,70 @@ impl Tunnel {
   /// octets.
   pub fn reset(self, code: engine::Code) {
     self.inner.reset(code);
+  }
+
+  /// Sends one HTTP datagram payload over this tunnel without waiting (RFC 9297).
+  ///
+  /// **It is sent or lost, and never waits.** `connect-udp` and `connect-ip` tunnels support
+  /// datagrams when [`Limits::datagram_buffer`](crate::Limits::datagram_buffer) is nonzero and
+  /// negotiated; other tunnels return [`engine::DatagramError::Unsupported`]. A payload counts
+  /// with its length, and a slice keeps its whole buffer until it is sent.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`engine::DatagramError::Unsupported`] if datagrams are not available on this tunnel,
+  /// [`engine::DatagramError::Closed`] if `poll_close` was called or the tunnel has failed, or
+  /// [`engine::DatagramError::TooLarge`] if `payload` exceeds [`max_datagram`](Self::max_datagram).
+  pub fn send_datagram(&self, payload: Bytes) -> Result<(), engine::DatagramError> {
+    self.inner.send_datagram(payload)
+  }
+
+  /// Receives the next inbound HTTP datagram payload (RFC 9297). Safe to cancel.
+  ///
+  /// Octets that nobody reads hide the end that lies behind them. Datagrams that arrive in the
+  /// same turn as the peer's `CONNECTION_CLOSE` are dropped and counted.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ErrorKind::Closed`] once no more datagrams will arrive on this tunnel.
+  pub async fn recv_datagram(&mut self) -> Result<Bytes, Error> {
+    core::future::poll_fn(|cx| self.poll_recv_datagram(cx)).await
+  }
+
+  /// Single-poll form of [`recv_datagram`](Self::recv_datagram).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ErrorKind::Closed`] once no more datagrams will arrive on this tunnel.
+  pub fn poll_recv_datagram(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, Error>> {
+    self.inner.poll_recv_datagram(cx)
+  }
+
+  /// Current maximum HTTP datagram payload length in octets, or `None` if datagrams are not
+  /// supported on this tunnel or negotiation is not yet complete.
+  pub fn max_datagram(&self) -> Option<usize> {
+    self.inner.max_datagram()
+  }
+
+  pub(crate) fn datagrams_agreed(&self) -> bool {
+    self.inner.datagrams_agreed()
+  }
+
+  pub(crate) fn preflight_datagram(&self, len: usize) -> Result<(), engine::DatagramError> {
+    self.inner.preflight_datagram(len)
+  }
+
+  pub(crate) fn read_error(&self) -> Option<Error> {
+    self.inner.read_error()
+  }
+
+  pub(crate) fn reset_in_place(&mut self, code: engine::Code) {
+    self.inner.reset_in_place(code);
+  }
+
+  pub(crate) fn close_clean(mut self) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let _ = self.inner.poll_close(&mut cx);
   }
 }
 
