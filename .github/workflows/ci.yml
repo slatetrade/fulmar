@@ -572,6 +572,8 @@ jobs:
         run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
       - run: cargo test -p quic-sim
         if: ${{ !cancelled() }}
+      - run: cargo test -p h3-interop
+        if: ${{ !cancelled() }}
       - run: cargo test -p fulmar-proto --all-features
         if: ${{ !cancelled() }}
       # The rules of the pool in a small world, at random: 20,000 runs, and a
@@ -596,6 +598,8 @@ jobs:
       - run: cargo test -p fulmar-reactor --all-features
         if: ${{ !cancelled() }}
       - run: cargo test -p fulmar --all-features
+        if: ${{ !cancelled() }}
+      - run: cargo test -p fulmar-jsonrpc --all-features
         if: ${{ !cancelled() }}
       # The canary with no feature on, the configuration its crate root
       # promises executes no `unsafe`. Every defect sits behind a feature the
