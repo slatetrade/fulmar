@@ -793,7 +793,9 @@ mod deflate {
     }
 
     /// Cap this client's own window (8..=15) — implies offering the
-    /// parameter.
+    /// parameter. The client never uses a larger window than this, and
+    /// the server may answer with a larger one (RFC 7692 §7.1.2.2), in
+    /// which case the agreed window is clamped to this cap.
     #[must_use]
     pub const fn with_client_max_window_bits(mut self, bits: Option<u8>) -> Self {
       self.client_max_window_bits = bits;
@@ -1078,21 +1080,17 @@ mod deflate {
       (None, _) => 15,
     };
 
-    // client_max_window_bits: only allowed if our offer included the param;
-    // must not exceed the cap we declared (if any).
+    // client_max_window_bits: only allowed if our offer included the param.
+    // RFC 7692 §7.1.2.2 lets the server ignore the offered value and answer
+    // with a larger one, in which case the client still keeps its offered cap.
     let client_bits = match p.client_max_window_bits {
       None => offer.client_max_window_bits.unwrap_or(15),
       Some(got) => {
         if !offer.offer_client_max_window_bits {
           return Err(NegotiationError::ExtensionMismatch);
         }
-        if offer
-          .client_max_window_bits
-          .is_some_and(|declared| got > declared)
-        {
-          return Err(NegotiationError::ExtensionMismatch);
-        }
-        got
+        let offered = offer.client_max_window_bits.unwrap_or(15);
+        got.min(offered)
       }
     };
 
