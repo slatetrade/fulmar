@@ -3977,3 +3977,204 @@ async fn close_with_leftover_ping_from_upgrade_flushes_only_close_on_exact_budge
     assert_eq!(frames[0].0, 0x8);
   }
 }
+
+#[tokio::test]
+async fn split_close_wakes_reader_parked_at_protocol_flood_gate() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct FloodCloseState {
+    reads: VecDeque<Vec<u8>>,
+    written: Vec<u8>,
+    write_blocked: bool,
+    write_waker: Option<Waker>,
+  }
+
+  struct FloodCloseStream(Arc<Mutex<FloodCloseState>>);
+
+  impl futures_util::AsyncRead for FloodCloseStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      let Some(mut front) = st.reads.pop_front() else {
+        return Poll::Pending;
+      };
+      let n = front.len().min(buf.len());
+      buf[..n].copy_from_slice(&front[..n]);
+      if n < front.len() {
+        front.drain(..n);
+        st.reads.push_front(front);
+      }
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl futures_util::AsyncWrite for FloodCloseStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      if st.write_blocked {
+        st.write_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      }
+      st.written.extend_from_slice(buf);
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      let mut st = self.0.lock().unwrap();
+      if st.write_blocked {
+        st.write_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      }
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  const MASK: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+
+  // One masked client Ping with 125-octet payload (131 octets on the wire);
+  // the server's unmasked Pong is 127 octets.
+  let mut one_ping = Vec::with_capacity(131);
+  one_ping.push(0x89);
+  one_ping.push(0x80 | 125);
+  one_ping.extend_from_slice(&MASK);
+  for i in 0..125usize {
+    one_ping.push(b'p' ^ MASK[i & 3]);
+  }
+  assert_eq!(one_ping.len(), 131);
+
+  // One read batch holds 17 Pings (2,227 octets < READ_CHUNK).
+  let mut batch = Vec::with_capacity(17 * one_ping.len());
+  for _ in 0..17 {
+    batch.extend_from_slice(&one_ping);
+  }
+
+  // Masked client Close(Normal = 1000 = 0x03E8).
+  let peer_close = vec![
+    0x88,
+    0x80 | 2,
+    MASK[0],
+    MASK[1],
+    MASK[2],
+    MASK[3],
+    0x03 ^ MASK[0],
+    0xE8 ^ MASK[1],
+  ];
+
+  // 31 ready batches of 17 Pings (527 unmasked Pongs = 66,929 octets >= WRITE_BUF_SOFT_CAP)
+  // followed immediately by the peer's Close so the transport always has bytes ready to read.
+  let mut reads = VecDeque::with_capacity(32);
+  for _ in 0..31 {
+    reads.push_back(batch.clone());
+  }
+  reads.push_back(peer_close);
+
+  let state = Arc::new(Mutex::new(FloodCloseState {
+    reads,
+    written: Vec::new(),
+    write_blocked: true,
+    write_waker: None,
+  }));
+
+  let ws = WebSocket::<TokioRuntime, ServerRole, _>::after_handshake(
+    FloodCloseStream(Arc::clone(&state)),
+    &Negotiated::none(),
+    &AcceptOptions::new(),
+  );
+  let (mut read, mut write) = ws.split();
+
+  // First poll: consumes 31 Ping batches (under READ_BUDGET = 32), builds 66,929 octets of
+  // unflushed Pongs against the blocked transport, and parks at the protocol-flood gate
+  // before reading the already-queued peer Close.
+  let reader_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let rw = Waker::from(Arc::clone(&reader_wakes));
+  let mut rcx = Context::from_waker(&rw);
+  assert!(
+    Pin::new(&mut read).poll_next(&mut rcx).is_pending(),
+    "reader must park at the protocol-flood gate while writes are blocked"
+  );
+  assert_eq!(
+    read.inner.lock().unwrap().protocol_unflushed,
+    66_929,
+    "31 * 17 unmasked 127-octet Pongs must equal 66,929 octets"
+  );
+  assert_eq!(
+    state.lock().unwrap().reads.len(),
+    1,
+    "peer Close must remain unread while the reader stands at the gate"
+  );
+  assert_eq!(
+    reader_wakes.0.load(Ordering::SeqCst),
+    0,
+    "reader stopped at the flood gate before READ_BUDGET, so it did not self-wake"
+  );
+
+  // Poll WriteHalf::close() once while writes remain blocked: staging our Close opens
+  // the protocol-flood gate and must wake the parked reader.
+  let writer_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let ww = Waker::from(Arc::clone(&writer_wakes));
+  let mut wcx = Context::from_waker(&ww);
+  let mut close_fut = Box::pin(write.close(CloseCode::Normal, "bye"));
+  assert!(
+    close_fut.as_mut().poll(&mut wcx).is_pending(),
+    "write close must remain pending while transport writes are blocked"
+  );
+  assert!(
+    reader_wakes.0.load(Ordering::SeqCst) >= 1,
+    "staging our Close opens the protocol-flood gate and must wake the parked reader"
+  );
+
+  // With the gate open, polling the reader while writes are still blocked reads on to
+  // the peer's Close.
+  assert!(
+    Pin::new(&mut read).poll_next(&mut rcx).is_pending(),
+    "reader parks at closing_unflushed until our Close leaves the buffer"
+  );
+  assert!(
+    state.lock().unwrap().reads.is_empty(),
+    "reader must have read on to the peer's Close once woken"
+  );
+  assert!(
+    state.lock().unwrap().written.is_empty(),
+    "writes are still blocked"
+  );
+
+  // Unblock writes: both halves must end cleanly with Ok.
+  {
+    let mut st = state.lock().unwrap();
+    st.write_blocked = false;
+    if let Some(w) = st.write_waker.take() {
+      w.wake();
+    }
+  }
+
+  let (write_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+    futures_util::future::join(close_fut, async {
+      while let Some(item) = read.next().await {
+        item.expect("no read error while completing split close");
+      }
+    })
+    .await
+  })
+  .await
+  .expect("both halves must complete cleanly once writes unblock");
+  write_res.unwrap();
+  let closed = read.closed().expect("read half must record clean close");
+  assert!(closed.clean());
+  assert_eq!(closed.code(), CloseCode::Normal);
+  assert_eq!(
+    state.lock().unwrap().written.len(),
+    66_929 + 7,
+    "527 unmasked Pongs (66,929) followed by our unmasked Close(Normal, \"bye\") (7)"
+  );
+}
