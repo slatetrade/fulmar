@@ -5900,12 +5900,14 @@ async fn foreign_shard_datagram_does_not_stall_single_shard_shutdown() {
 
 #[test]
 fn omitted_feed_is_bounded_by_pieces_and_bytes_per_round() {
-  use crate::driver::{
-    body::BodyReader,
-    ports::{Port, Ports, ServerPort},
-    served::{self, ServerEngine},
+  use crate::{
+    driver::{
+      body::BodyReader,
+      ports::{Port, Ports, ServerPort},
+      served::{self, ServerEngine},
+    },
+    engine::{BodyRead, BodyRule, InboundRequest, SendRefused, StreamKey},
   };
-  use crate::engine::{BodyRead, BodyRule, InboundRequest, SendRefused, StreamKey};
   use fulmar_proto::{RequestHead, ResponseHead, mux::Threads};
 
   struct NoopEngine;
@@ -6195,5 +6197,269 @@ async fn stats_published_in_finish_report_zero_connections_for_both_roles() {
     "server stats must report 0 connections once finished"
   );
   bounded(accept_task).await.unwrap();
+  env.stop_pump();
+}
+
+/// Reads to the end, and returns the kind of the first error observed instead.
+async fn read_body_error(body: &mut Body) -> Option<ErrorKind> {
+  while let Some(data) = body.data().await {
+    if let Err(error) = data {
+      return Some(error.kind());
+    }
+  }
+  None
+}
+
+/// What a handler does with five octets under a limit of four, and the error that it meets. It
+/// never answers.
+async fn under_low_limit(case: &str, mut exchange: Exchange) -> Option<ErrorKind> {
+  exchange.set_max_body(Some(4));
+  match case {
+    "unread" => None,
+    "read" => read_body_error(exchange.request_mut().body_mut()).await,
+    "raised" => {
+      exchange.set_max_body(None);
+      let body = exchange.request_mut().body_mut();
+      let met = read_body_error(body).await;
+      let trailers = body.trailers().expect("they come with the body");
+      assert_eq!(trailers.get("x-tr"), Some(b"1".as_slice()));
+      met
+    }
+    "raised too late" => {
+      let met = read_body_error(exchange.request_mut().body_mut()).await;
+      exchange.set_max_body(None);
+      assert_eq!(
+        read_body_error(exchange.request_mut().body_mut()).await,
+        met
+      );
+      met
+    }
+    "collected" => {
+      let (request, _responder) = exchange.into_parts();
+      let error = request.into_body().collect(4).await.unwrap_err();
+      Some(error.kind())
+    }
+    "discarded" => {
+      let (request, _responder) = exchange.into_parts();
+      let error = request.into_body().discard(4).await.unwrap_err();
+      Some(error.kind())
+    }
+    "replaced" => {
+      *exchange.request_mut().body_mut() = Body::from("mine");
+      exchange.set_max_body(None);
+      let data = exchange.request_mut().body_mut().data().await;
+      assert_eq!(&data.unwrap().unwrap()[..], b"mine");
+      None
+    }
+    other => unreachable!("{other}"),
+  }
+}
+
+/// Sends a five-octet POST with one trailer, either whole with the head or split across flights,
+/// and returns `(stream_key, exchange, sconn)`.
+async fn post_five_octets(
+  cli: &mut ManualClient,
+  mut sconn: ServerConnection,
+  is_whole: bool,
+  is_declared: bool,
+  about: &str,
+) -> (crate::engine::StreamKey, Exchange, ServerConnection) {
+  let now = LazyTimer::<TokioRuntime>::now();
+  let head = Request::post("https://localhost/limit")
+    .unwrap()
+    .into_parts()
+    .0;
+  let length = if is_declared {
+    BodyLength::Exact(5)
+  } else {
+    BodyLength::Unknown
+  };
+  let key = cli
+    .engine
+    .request(
+      now,
+      cli.conn,
+      head,
+      length,
+      false,
+      RequestSettings::default(),
+    )
+    .unwrap();
+  let _ = cli.engine.send(now, key, Bytes::from_static(b"he"));
+
+  let mut tr = Fields::new();
+  tr.append("x-tr", "1").unwrap();
+  if is_whole {
+    let _ = cli.engine.send(now, key, Bytes::from_static(b"llo"));
+    let _ = cli.engine.finish(now, key, Some(tr.clone()));
+  }
+
+  let next = ::tokio::spawn(async move {
+    let ex = sconn.next_request().await.unwrap().unwrap();
+    (sconn, ex)
+  });
+  for _ in 0..80 {
+    cli.step();
+    if next.is_finished() {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+  let (sconn, ex) = bounded(next).await.unwrap();
+  if is_whole {
+    assert_eq!(
+      ex.request().body().length(),
+      BodyLength::Exact(5),
+      "{about}: whole body should arrive inline"
+    );
+  } else if !is_declared {
+    assert_eq!(
+      ex.request().body().length(),
+      BodyLength::Unknown,
+      "{about}: split undeclared body must stream"
+    );
+  }
+  if !is_whole {
+    let now = LazyTimer::<TokioRuntime>::now();
+    let _ = cli.engine.send(now, key, Bytes::from_static(b"llo"));
+    let _ = cli.engine.finish(now, key, Some(tr));
+    cli.step();
+  }
+  (key, ex, sconn)
+}
+
+/// Whether a body comes whole with its head is a matter of its length and of time. A handler cannot
+/// tell, so a limit that it sets has to do the same in both cases.
+#[::tokio::test(start_paused = true)]
+async fn a_late_limit_does_the_same_to_a_whole_body_and_to_one_that_still_comes() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_111, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let c_cfg = make_client_config(
+    &env.certs,
+    Limits::client().with_max_queued(128),
+    Timeouts::client(),
+    None,
+  );
+  let c_addr = env.next_client_addr();
+  let mut cli = ManualClient::connect(env.world.clone(), c_addr, env.server_addr, c_cfg).await;
+  let mut sconn = bounded(ep.accept()).await.unwrap();
+
+  for (case, error, status) in [
+    ("unread", None, StatusCode::INTERNAL_SERVER_ERROR),
+    ("read", Some(Limit::Body), StatusCode::CONTENT_TOO_LARGE),
+    ("raised", None, StatusCode::INTERNAL_SERVER_ERROR),
+    (
+      "raised too late",
+      Some(Limit::Body),
+      StatusCode::CONTENT_TOO_LARGE,
+    ),
+    (
+      "collected",
+      Some(Limit::Body),
+      StatusCode::CONTENT_TOO_LARGE,
+    ),
+    (
+      "discarded",
+      Some(Limit::Body),
+      StatusCode::CONTENT_TOO_LARGE,
+    ),
+    ("replaced", None, StatusCode::INTERNAL_SERVER_ERROR),
+  ] {
+    for (is_whole, is_declared) in [(true, true), (true, false), (false, true), (false, false)] {
+      let about = format!("{case}, whole: {is_whole}, declared: {is_declared}");
+      let (error, status) = match case {
+        // Whoever collects sees the declared length, and refuses it without asking for an octet.
+        "collected" | "discarded" if is_declared => {
+          (Some(Limit::Collect), StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        _ => (error, status),
+      };
+
+      let (key, ex, sc) = post_five_octets(&mut cli, sconn, is_whole, is_declared, &about).await;
+      sconn = sc;
+
+      let handler = ::tokio::spawn(under_low_limit(case, ex));
+      let mut got_status = None;
+      for _ in 0..80 {
+        for ev in cli.step() {
+          if let Event::Head(k) = ev
+            && k == key
+            && let Some(r) = cli.engine.take_response(k)
+          {
+            got_status = Some(r.head().status());
+          }
+        }
+        if handler.is_finished() && got_status.is_some() {
+          break;
+        }
+        ::tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      let met = bounded(handler).await.unwrap();
+      assert_eq!(met, error.map(ErrorKind::Refused), "{about}");
+      assert_eq!(got_status, Some(status), "{about}");
+      cli.engine.release(LazyTimer::<TokioRuntime>::now(), key);
+    }
+  }
+
+  drop(sconn);
+  let _ = bounded(handle.shutdown(Some(Duration::from_millis(50)))).await;
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
+
+/// A limit counts the whole body, also when it is set behind the first read.
+#[::tokio::test(start_paused = true)]
+async fn a_limit_behind_the_first_read_counts_what_was_read_before() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_112, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let c_cfg = make_client_config(
+    &env.certs,
+    Limits::client().with_max_queued(128),
+    Timeouts::client(),
+    None,
+  );
+  let c_addr = env.next_client_addr();
+  let mut cli = ManualClient::connect(env.world.clone(), c_addr, env.server_addr, c_cfg).await;
+  let sconn = bounded(ep.accept()).await.unwrap();
+
+  let (key, mut ex, sconn) =
+    post_five_octets(&mut cli, sconn, true, true, "behind first read").await;
+  let mut two = [0u8; 2];
+  let read = ex.request_mut().body_mut().read(&mut two).await;
+  assert_eq!(read.unwrap(), 2);
+  assert_eq!(&two, b"he");
+
+  ex.set_max_body(Some(4));
+  let met = read_body_error(ex.request_mut().body_mut()).await;
+  assert_eq!(met, Some(ErrorKind::Refused(Limit::Body)));
+  drop(ex);
+
+  let mut got_status = None;
+  for _ in 0..80 {
+    for ev in cli.step() {
+      if let Event::Head(k) = ev
+        && k == key
+        && let Some(r) = cli.engine.take_response(k)
+      {
+        got_status = Some(r.head().status());
+      }
+    }
+    if got_status.is_some() {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+  assert_eq!(got_status, Some(StatusCode::CONTENT_TOO_LARGE));
+  cli.engine.release(LazyTimer::<TokioRuntime>::now(), key);
+
+  drop(sconn);
+  let _ = bounded(handle.shutdown(Some(Duration::from_millis(50)))).await;
+  bounded(drv_task).await.unwrap();
+  drop(ep);
   env.stop_pump();
 }
