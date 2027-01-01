@@ -360,6 +360,10 @@ fn build_transport(
   if field_section_bytes(limits) > MAX_FIELD_SECTION_BYTES {
     return Err(OptionsError::new("max_head_bytes"));
   }
+  let datagram_buffer = limits.datagram_buffer();
+  if datagram_buffer != 0 && datagram_buffer < 2_048 {
+    return Err(OptionsError::new("datagram_buffer"));
+  }
   let stream_window =
     VarInt::from_u64(limits.stream_window()).map_err(|_| OptionsError::new("stream_window"))?;
   let connection_window = VarInt::from_u64(limits.connection_window())
@@ -394,8 +398,14 @@ fn build_transport(
     .receive_window(connection_window)
     .send_window(limits.send_window())
     .max_idle_timeout(idle_timeout)
-    .keep_alive_interval(None)
-    .datagram_receive_buffer_size(None);
+    .keep_alive_interval(None);
+  if datagram_buffer != 0 {
+    transport
+      .datagram_receive_buffer_size(Some(1_048_576))
+      .datagram_send_buffer_size(16_384);
+  } else {
+    transport.datagram_receive_buffer_size(None);
+  }
 
   Ok(Arc::new(transport))
 }

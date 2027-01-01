@@ -728,6 +728,10 @@ pub struct Stats {
   pub(crate) body_in: u64,
   pub(crate) body_out: u64,
   pub(crate) surprises: u64,
+  pub(crate) http_datagrams_in: u64,
+  pub(crate) http_datagrams_out: u64,
+  pub(crate) http_datagrams_dropped_in: u64,
+  pub(crate) http_datagrams_dropped_out: u64,
 }
 
 impl Stats {
@@ -859,6 +863,29 @@ impl Stats {
     self.surprises
   }
 
+  /// QUIC `DATAGRAM` frames received on connections with HTTP datagrams enabled.
+  pub const fn http_datagrams_in(&self) -> u64 {
+    self.http_datagrams_in
+  }
+
+  /// QUIC `DATAGRAM` frames transmitted on connections with HTTP datagrams enabled.
+  pub const fn http_datagrams_out(&self) -> u64 {
+    self.http_datagrams_out
+  }
+
+  /// Inbound HTTP datagrams dropped because QUIC's receive buffer overflowed, the target stream
+  /// did not accept them, a tunnel's receive queue overflowed, or unread datagrams remained on
+  /// release.
+  pub const fn http_datagrams_dropped_in(&self) -> u64 {
+    self.http_datagrams_dropped_in
+  }
+
+  /// Outbound HTTP datagrams dropped because a tunnel's send queue overflowed, the path MTU shrank
+  /// below a queued payload, or the stream ended before transmission.
+  pub const fn http_datagrams_dropped_out(&self) -> u64 {
+    self.http_datagrams_dropped_out
+  }
+
   /// Sums every counter in `self` and `other` with saturating addition.
   #[cfg(feature = "net")]
   pub(crate) const fn plus(self, other: Self) -> Self {
@@ -889,6 +916,18 @@ impl Stats {
       body_in: self.body_in.saturating_add(other.body_in),
       body_out: self.body_out.saturating_add(other.body_out),
       surprises: self.surprises.saturating_add(other.surprises),
+      http_datagrams_in: self
+        .http_datagrams_in
+        .saturating_add(other.http_datagrams_in),
+      http_datagrams_out: self
+        .http_datagrams_out
+        .saturating_add(other.http_datagrams_out),
+      http_datagrams_dropped_in: self
+        .http_datagrams_dropped_in
+        .saturating_add(other.http_datagrams_dropped_in),
+      http_datagrams_dropped_out: self
+        .http_datagrams_dropped_out
+        .saturating_add(other.http_datagrams_dropped_out),
     }
   }
 }
@@ -965,6 +1004,33 @@ pub enum Event {
   /// Nothing of the body has arrived for as long as [`Wait::Body`] allows and nothing waits to be
   /// read; only the caller knows whether a reader is waiting.
   BodyLate(StreamKey),
+  /// One or more HTTP datagrams arrived on this stream, or [`Engine::max_datagram`](crate::engine::Engine::max_datagram)
+  /// changed. Drain with [`Engine::take_datagram`](crate::engine::Engine::take_datagram) until `None`.
+  Datagram(StreamKey),
   /// The exchange failed; inspect [`Engine::failure`](crate::engine::Engine::failure).
   Failed(StreamKey),
 }
+
+/// Reason an outbound HTTP datagram could not be accepted.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatagramError {
+  /// The payload exceeds the current maximum datagram payload length on this stream.
+  TooLarge,
+  /// Datagrams are disabled locally, not negotiated with the peer, or unsupported on this stream.
+  Unsupported,
+  /// The connection or stream's send half has ended, or a server has not sent its final head yet.
+  Closed,
+}
+
+impl fmt::Display for DatagramError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::TooLarge => f.write_str("HTTP datagram payload exceeds current maximum size"),
+      Self::Unsupported => f.write_str("HTTP datagrams are not supported on this tunnel"),
+      Self::Closed => f.write_str("HTTP datagram tunnel is closed"),
+    }
+  }
+}
+
+impl StdError for DatagramError {}

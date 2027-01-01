@@ -3,6 +3,7 @@
 use crate::{
   Limits,
   engine::{
+    datagrams::{StreamDatagrams, is_datagram_protocol},
     facts::{End, Facts},
     types::{Code, InboundRequest, InboundResponse, RequestSettings},
   },
@@ -13,9 +14,9 @@ use fulmar_proto::{
   BodyLength, Bytes, Error, Fields, Method, RequestHead, Timeouts, Wait, pool::Lane,
 };
 use h3_proto::{
-  Client, Connection as H3Connection, DataStart, Error as H3ProtoError, Event as H3Event, Frame,
-  Frames, General, H3Error, Headers, Limits as H3Limits, PriorityTarget, Provided, Server,
-  StreamId as H3StreamId, StreamRole, Transmit as H3Transmit,
+  Client, Connection as H3Connection, DataStart, DatagramStart, Error as H3ProtoError,
+  Event as H3Event, Frame, Frames, General, H3Error, Headers, HttpDatagram, Limits as H3Limits,
+  PriorityTarget, Provided, Server, StreamId as H3StreamId, StreamRole, Transmit as H3Transmit,
 };
 use http_semantics::priority::{Priority, PriorityOverride};
 use std::{
@@ -85,15 +86,21 @@ impl CoreFrames<'_> {
 }
 
 impl H3Core {
-  pub(crate) fn new_client(limits: H3Limits) -> Self {
+  pub(crate) fn new_client(limits: H3Limits, datagrams: bool) -> Self {
     let mut conn = Box::new(H3Connection::<Client, General>::new(limits));
     conn.set_ignore_origin(true);
+    if datagrams {
+      let _ = conn.enable_h3_datagram(65_535);
+    }
     Self::Client(conn)
   }
 
-  pub(crate) fn new_server(limits: H3Limits, extended_connect: bool) -> Self {
+  pub(crate) fn new_server(limits: H3Limits, extended_connect: bool, datagrams: bool) -> Self {
     let mut conn = Box::new(H3Connection::<Server, General>::new(limits));
     let _ = conn.set_extended_connect(extended_connect);
+    if datagrams {
+      let _ = conn.enable_h3_datagram(65_535);
+    }
     Self::Server(conn)
   }
 
@@ -278,7 +285,48 @@ impl H3Core {
     }
   }
 
-  #[cfg(test)]
+  pub(crate) fn set_peer_max_datagram_size(&mut self, max_size: Option<usize>) {
+    match self {
+      Self::Client(c) => c.set_peer_max_datagram_size(max_size),
+      Self::Server(c) => c.set_peer_max_datagram_size(max_size),
+    }
+  }
+
+  pub(crate) fn can_send_datagrams(&self) -> bool {
+    match self {
+      Self::Client(c) => c.can_send_datagrams(),
+      Self::Server(c) => c.can_send_datagrams(),
+    }
+  }
+
+  pub(crate) fn max_datagram_payload_size(&self, id: H3StreamId) -> Option<usize> {
+    match self {
+      Self::Client(c) => c.max_datagram_payload_size(id),
+      Self::Server(c) => c.max_datagram_payload_size(id),
+    }
+  }
+
+  pub(crate) fn start_datagram(
+    &self,
+    id: H3StreamId,
+    len: usize,
+  ) -> Result<DatagramStart, H3ProtoError> {
+    match self {
+      Self::Client(c) => c.start_datagram(id, len),
+      Self::Server(c) => c.start_datagram(id, len),
+    }
+  }
+
+  pub(crate) fn handle_datagram<'a>(
+    &mut self,
+    datagram: &'a [u8],
+  ) -> Result<Option<HttpDatagram<'a>>, H3Error> {
+    match self {
+      Self::Client(c) => c.handle_datagram(datagram),
+      Self::Server(c) => c.handle_datagram(datagram),
+    }
+  }
+
   pub(crate) fn peer_settings_received(&self) -> bool {
     match self {
       Self::Client(c) => c.peer_settings().is_some(),
@@ -289,12 +337,12 @@ impl H3Core {
 
 #[cfg(feature = "__interop")]
 impl Core {
-  pub(crate) fn new_client(limits: H3Limits) -> Self {
-    Self::H3(H3Core::new_client(limits))
+  pub(crate) fn new_client(limits: H3Limits, datagrams: bool) -> Self {
+    Self::H3(H3Core::new_client(limits, datagrams))
   }
 
-  pub(crate) fn new_server(limits: H3Limits, extended_connect: bool) -> Self {
-    Self::H3(H3Core::new_server(limits, extended_connect))
+  pub(crate) fn new_server(limits: H3Limits, extended_connect: bool, datagrams: bool) -> Self {
+    Self::H3(H3Core::new_server(limits, extended_connect, datagrams))
   }
 
   pub(crate) fn new_hq_client() -> Self {
@@ -320,7 +368,6 @@ impl Core {
     }
   }
 
-  #[cfg(test)]
   pub(crate) fn peer_settings_received(&self) -> bool {
     match self {
       Self::H3(c) => c.peer_settings_received(),
@@ -504,6 +551,47 @@ impl Core {
       Self::Hq(c) => c.goaway(),
     }
   }
+
+  pub(crate) fn set_peer_max_datagram_size(&mut self, max_size: Option<usize>) {
+    if let Self::H3(c) = self {
+      c.set_peer_max_datagram_size(max_size);
+    }
+  }
+
+  pub(crate) fn can_send_datagrams(&self) -> bool {
+    match self {
+      Self::H3(c) => c.can_send_datagrams(),
+      Self::Hq(_) => false,
+    }
+  }
+
+  pub(crate) fn max_datagram_payload_size(&self, id: H3StreamId) -> Option<usize> {
+    match self {
+      Self::H3(c) => c.max_datagram_payload_size(id),
+      Self::Hq(_) => None,
+    }
+  }
+
+  pub(crate) fn start_datagram(
+    &self,
+    id: H3StreamId,
+    len: usize,
+  ) -> Result<DatagramStart, H3ProtoError> {
+    match self {
+      Self::H3(c) => c.start_datagram(id, len),
+      Self::Hq(_) => Err(H3ProtoError::DatagramUnsupported),
+    }
+  }
+
+  pub(crate) fn handle_datagram<'a>(
+    &mut self,
+    datagram: &'a [u8],
+  ) -> Result<Option<HttpDatagram<'a>>, H3Error> {
+    match self {
+      Self::H3(c) => c.handle_datagram(datagram),
+      Self::Hq(_) => Ok(None),
+    }
+  }
 }
 
 /// Maximum body chunk size returned or coalesced in one step (16 KiB).
@@ -524,7 +612,7 @@ pub(crate) const IDLE_THRESHOLD: Duration = Duration::from_secs(1);
 pub(crate) const TUNNEL_END_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Stream event bitmask in exact `Event` enum order:
-// Head -> Readable -> Writable -> Sent -> Stopped -> BodyLate -> Failed.
+// Head -> Readable -> Writable -> Sent -> Stopped -> BodyLate -> Datagram -> Failed.
 pub(crate) const EV_HEAD: u8 = 1 << 0;
 pub(crate) const EV_READABLE: u8 = 1 << 1;
 pub(crate) const EV_WRITABLE: u8 = 1 << 2;
@@ -532,6 +620,7 @@ pub(crate) const EV_SENT: u8 = 1 << 3;
 pub(crate) const EV_STOPPED: u8 = 1 << 4;
 pub(crate) const EV_BODY_LATE: u8 = 1 << 5;
 pub(crate) const EV_FAILED: u8 = 1 << 6;
+pub(crate) const EV_DATAGRAM: u8 = 1 << 7;
 
 /// Two-step server GOAWAY shutdown progression (RFC 9114 §5.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,6 +833,8 @@ pub(crate) struct Stream {
   /// Start instant of the 5 s peer-FIN grace period after a tunnel is cleanly released and our
   /// FIN is with QUIC.
   pub(crate) tunnel_end: Option<Instant>,
+  /// Deadline until which `STREAM(FIN)` waits for queued datagrams to leave.
+  pub(crate) ending_until: Option<Instant>,
   pub(crate) write_progress_bytes: usize,
   /// Last pass in which a refused or held stream was excused because the connection moved without
   /// showing free connection credit. The `write` clock never resets a stream that may be waiting
@@ -759,8 +850,14 @@ pub(crate) struct Stream {
   pub(crate) req_is_head: bool,
   /// Whether the request method is `CONNECT` (set on both client and server).
   pub(crate) connect: bool,
+  /// Whether this is a `CONNECT` whose `:protocol` is `connect-udp` or `connect-ip`. The end of its
+  /// receiving half is told with `EV_DATAGRAM` too, whether it has become a tunnel or not: who
+  /// reads its datagrams waits for nothing else.
+  pub(crate) takes_datagrams: bool,
   /// Whether this stream has become a tunnel (a `2xx` to a `CONNECT`, set by the engine alone).
   pub(crate) tunnel: bool,
+  /// Lazily allocated inbound and outbound HTTP datagram queues for this stream.
+  pub(crate) datagrams: Option<Box<StreamDatagrams>>,
   /// Decoded inbound interim/final responses awaiting `take_response` (client).
   pub(crate) inbound_resps: VecDeque<InboundResponse>,
   pub(crate) interim_received: u32,
@@ -863,6 +960,7 @@ impl Stream {
       clk_body: None,
       clk_write: None,
       tunnel_end: None,
+      ending_until: None,
       write_progress_bytes: 0,
       excused_at: None,
       body_late_sent: false,
@@ -871,7 +969,9 @@ impl Stream {
       inbound_req: None,
       req_is_head: false,
       connect: false,
+      takes_datagrams: false,
       tunnel: false,
+      datagrams: None,
       inbound_resps: VecDeque::new(),
       interim_received: 0,
       interim_sent: 0,
@@ -945,6 +1045,7 @@ impl Stream {
       .unwrap_or_else(|| timeouts.write());
     let total_deadline = settings.deadline();
     let connect = head.method() == &Method::CONNECT;
+    let takes_datagrams = connect && is_datagram_protocol(head.protocol());
     Self {
       id: None,
       slot_index,
@@ -973,6 +1074,7 @@ impl Stream {
       clk_body: None,
       clk_write: None,
       tunnel_end: None,
+      ending_until: None,
       write_progress_bytes: 0,
       excused_at: None,
       body_late_sent: false,
@@ -981,7 +1083,9 @@ impl Stream {
       inbound_req: None,
       req_is_head: false,
       connect,
+      takes_datagrams,
       tunnel: false,
+      datagrams: None,
       inbound_resps: VecDeque::new(),
       interim_received: 0,
       interim_sent: 0,
