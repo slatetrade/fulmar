@@ -178,10 +178,22 @@ pub(crate) struct CachedLines<'a> {
 }
 
 impl CachedLines<'_> {
+  pub(crate) const EMPTY: Self = Self {
+    names: &[],
+    values: &[],
+    flags: &[],
+  };
+
   #[cfg(test)]
   #[inline]
   pub(crate) const fn len(&self) -> usize {
     self.names.len()
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn is_empty(&self) -> bool {
+    self.names.is_empty()
   }
 }
 
@@ -245,7 +257,6 @@ impl SectionCache {
   }
 
   /// Whether cached lines are ready for the section of `acc_end` octets.
-  #[cfg(test)]
   #[inline]
   pub(crate) fn has_lines_for(&self, acc_end: usize) -> bool {
     self
@@ -430,7 +441,7 @@ impl FieldLines<'_> {
         scratch,
         lines,
         index,
-      } => next_cached(input, scratch, lines, index),
+      } => next_cached(input, scratch, *lines, index),
       #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
       FieldLinesInner::Dynamic { section, index } => next_dynamic(section, index),
     }

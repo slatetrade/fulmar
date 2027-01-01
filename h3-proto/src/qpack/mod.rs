@@ -179,7 +179,7 @@ pub use decode::decode_field_section;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 pub(crate) use decode::field_lines_from_dynamic;
 pub(crate) use decode::{
-  DecodeSectionError, SectionCache, decode_and_cache, field_lines_from_cache,
+  CachedLines, DecodeSectionError, SectionCache, decode_and_cache, field_lines_from_cache,
 };
 pub use decode::{FieldLines, Pair, decode_field_section_into};
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
