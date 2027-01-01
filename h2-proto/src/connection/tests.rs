@@ -4753,6 +4753,31 @@ fn a_head_larger_than_the_send_queue_leaves_no_trace() {
   assert_eq!(cap.headers[0].fields, cap.headers[1].fields);
 }
 
+#[test]
+fn an_answer_in_a_new_second_searches_for_its_date_alone() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  let mut cap = Captured::default();
+  // The first head searches for three fields, and its trailers for one.
+  for (second, searched) in [(0, 4), (0, 4), (1, 5), (1, 5), (2, 6), (3, 7)] {
+    let sid = client.send_request(&GET_REQ, true).expect("get");
+    pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+    let date = std::format!("Sat, 02 Jan 2027 10:00:0{second} GMT");
+    let answer = [
+      (":status", "200"),
+      ("date", date.as_str()),
+      ("content-type", "application/grpc"),
+      ("server", "a"),
+    ];
+    server.send_response(sid, &answer, false).expect("head");
+    let trailers = [("grpc-status", "0")];
+    server.send_trailers(sid, &trailers).expect("trailers");
+    pump(&mut server, &mut client, 4096, 4096, &mut cap).expect("s->c");
+    let arrived = &cap.headers[cap.headers.len() - 2].fields;
+    assert_eq!(arrived[1].1, date.as_bytes());
+    assert_eq!(server.core.hpack_encoder.searched(), searched, "{second}");
+  }
+}
+
 /// What the table of the client's encoder has, from the newest entry on.
 fn known_to(client: &Driven<Client>) -> Vec<(Vec<u8>, Vec<u8>)> {
   let encoder = &client.core.hpack_encoder;
