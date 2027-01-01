@@ -5,10 +5,10 @@ name: Pull request
 # What runs where:
 #   * Pull requests run this workflow (`scope`, `check`, the test group(s) for
 #     changed crates and their dependents, `no-std`, `h3-oracle` / `h3-tls-diff`
-#     when any crate they depend on changes, and `no-panic` when a proof-bearing
-#     crate or `xtask` is in scope), plus `docs.yml`, `advisories.yml` (on
-#     manifest changes), and `perf.yml`'s `perf-alloc` and `icount` (when a
-#     crate `perf` depends on changes).
+#     when any crate they depend on changes, `no-panic` when a proof-bearing
+#     crate or `xtask` is in scope, and a final `ok` job over all of them), plus
+#     `docs.yml`, `advisories.yml` (on manifest changes), and `perf.yml`'s
+#     `perf-alloc` and `icount` (when a crate `perf` depends on changes).
 #   * `main` runs the full suite: `ci.yml` (all platforms, feature powersets,
 #     Miri, sanitizers, Valgrind, fuzz smoke, loom, docs, fast checks, and
 #     `no-panic`), `perf.yml`, `docs.yml`, `loc.yml`, `ecosystem-bench.yml`,
@@ -414,3 +414,78 @@ jobs:
     needs: [scope]
     if: ${{ needs.scope.outputs.no_panic == 'true' }}
     uses: ./.github/workflows/no-panic.yml
+
+  ok:
+    name: ok
+    needs:
+      - scope
+      - check
+      - protocols
+      - drivers
+      - ends
+      - no-std
+      - h3-oracle
+      - h3-tls-diff
+      - no-panic
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify every selected job succeeded
+        shell: bash
+        env:
+          R_SCOPE: ${{ needs.scope.result }}
+          R_CHECK: ${{ needs.check.result }}
+          R_NO_STD: ${{ needs.no-std.result }}
+          R_PROTOCOLS: ${{ needs.protocols.result }}
+          R_DRIVERS: ${{ needs.drivers.result }}
+          R_ENDS: ${{ needs.ends.result }}
+          R_H3_ORACLE: ${{ needs.h3-oracle.result }}
+          R_H3_TLS_DIFF: ${{ needs.h3-tls-diff.result }}
+          R_NO_PANIC: ${{ needs.no-panic.result }}
+          W_PROTOCOLS: ${{ needs.scope.outputs.protocols }}
+          W_DRIVERS: ${{ needs.scope.outputs.drivers }}
+          W_ENDS: ${{ needs.scope.outputs.ends }}
+          W_H3_ORACLE: ${{ needs.scope.outputs.h3_oracle }}
+          W_H3_TLS_DIFF: ${{ needs.scope.outputs.h3_tls_diff }}
+          W_NO_PANIC: ${{ needs.scope.outputs.no_panic }}
+        run: |
+          set -euo pipefail
+          failed=0
+
+          require_ok() {
+            local job="$1" result="$2"
+            if [ "$result" != "success" ]; then
+              echo "::error::job '$job' ended with '$result' (expected 'success')"
+              failed=1
+            fi
+          }
+
+          check_scoped() {
+            local job="$1" wanted="$2" result="$3"
+            case "$result" in
+              success) ;;
+              skipped)
+                if [ "$wanted" = "true" ]; then
+                  echo "::error::job '$job' was skipped although scope selected it"
+                  failed=1
+                fi
+                ;;
+              *)
+                echo "::error::job '$job' ended with '$result'"
+                failed=1
+                ;;
+            esac
+          }
+
+          require_ok scope "$R_SCOPE"
+          require_ok check "$R_CHECK"
+          require_ok no-std "$R_NO_STD"
+          check_scoped protocols "$W_PROTOCOLS" "$R_PROTOCOLS"
+          check_scoped drivers "$W_DRIVERS" "$R_DRIVERS"
+          check_scoped ends "$W_ENDS" "$R_ENDS"
+          check_scoped h3-oracle "$W_H3_ORACLE" "$R_H3_ORACLE"
+          check_scoped h3-tls-diff "$W_H3_TLS_DIFF" "$R_H3_TLS_DIFF"
+          check_scoped no-panic "$W_NO_PANIC" "$R_NO_PANIC"
+
+          exit "$failed"
