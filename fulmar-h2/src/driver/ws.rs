@@ -55,7 +55,7 @@ fn prepare_websocket_accept(
     let name = field.name();
     match std::str::from_utf8(field.value()) {
       Ok(val) => pairs.push((name, val)),
-      Err(_) if is_sec_websocket_name(name) => {
+      Err(_) if is_sec_websocket_name(name) || name.eq_ignore_ascii_case("origin") => {
         return Err((
           false,
           Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown),
