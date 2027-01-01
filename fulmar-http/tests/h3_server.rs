@@ -3230,6 +3230,13 @@ mod shared {
     );
 
     let second_while_live = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg)).await;
+    // The refusal leaves before the driver makes its counts visible.
+    wait_until::<R>(
+      Duration::from_secs(5),
+      || h3_handle.stats().refused() >= 1,
+      "the second client to be refused before its handshake",
+    )
+    .await;
     let stats_while_live = h3_handle.stats();
     assert!(
       second_while_live.is_err(),
