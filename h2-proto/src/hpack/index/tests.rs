@@ -316,6 +316,44 @@ fn a_larger_table_still_finds_its_entries() {
 }
 
 #[test]
+fn places_grow_with_table_entry_capacity() {
+  let mut pair = Pair::new();
+  assert_eq!(pair.encoder.places_len(), 0);
+
+  let field = |i: usize| (format!("x-g-{i:02}").into_bytes(), b"v".to_vec());
+  let mut inserted = 0usize;
+  for checkpoint in [1usize, 9, 17, 33, 65] {
+    while inserted < checkpoint {
+      let (name, value) = field(inserted);
+      pair.send_one(&name, &value);
+      inserted += 1;
+    }
+    let want = pair.encoder.table_entries_capacity().min(PLACES);
+    assert_eq!(pair.encoder.places_len(), want, "checkpoint {checkpoint}");
+    if checkpoint == 1 {
+      assert!(pair.encoder.places_len() < PLACES);
+    }
+    let mut indexed = 0usize;
+    for i in 0..inserted {
+      let (name, value) = field(i);
+      let wire = pair.send(&[((name, value), IndexingPolicy::WithoutIndexing)]);
+      indexed += usize::from(wire[0] & 0x80 != 0);
+    }
+    if checkpoint <= 33 {
+      assert_eq!(indexed, inserted, "checkpoint {checkpoint}");
+    } else {
+      assert!(
+        indexed >= 60,
+        "checkpoint {checkpoint}: {indexed}/{inserted}"
+      );
+    }
+  }
+  assert_eq!(pair.encoder.places_len(), PLACES);
+  pair.resize(0);
+  assert_eq!(pair.encoder.places_len(), 0);
+}
+
+#[test]
 fn a_number_that_comes_round_again_leads_to_the_right_entry() {
   let field = |i: u32| {
     let name = format!("x-{}", i % 7);

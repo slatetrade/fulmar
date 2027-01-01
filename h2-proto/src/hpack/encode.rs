@@ -442,6 +442,16 @@ cfg_heap! {
       self.table.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn table_entries_capacity(&self) -> usize {
+      self.table.entries_capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn places_len(&self) -> usize {
+      self.places.len()
+    }
+
     /// Goes on as if `inserted` entries had gone in already.
     #[cfg(test)]
     pub(crate) fn start_at(&mut self, inserted: usize) {

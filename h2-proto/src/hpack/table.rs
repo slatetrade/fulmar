@@ -772,6 +772,12 @@ impl<M: Memory> Table<M> {
     self.state.count
   }
 
+  /// How many entries there is memory for now.
+  #[inline]
+  pub(super) fn entries_capacity(&self) -> usize {
+    self.memory.parts().1.len()
+  }
+
   /// The largest `max_size` that there can be memory for.
   #[inline]
   pub(super) fn limit(&self) -> u32 {

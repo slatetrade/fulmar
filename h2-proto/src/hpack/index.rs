@@ -335,7 +335,10 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     if !P::HAS_PLACES {
       return Ok(());
     }
-    let want = places_for(self.table.max_size());
+    let want = self
+      .table
+      .entries_capacity()
+      .min(places_for(self.table.max_size()));
     if self.places.all().len() < want && self.places.grow(want) {
       self.lead_to_all();
     } else {
