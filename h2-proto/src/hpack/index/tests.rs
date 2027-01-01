@@ -32,10 +32,21 @@ fn in_one_place(count: usize) -> Vec<(String, Vec<String>)> {
     .collect()
 }
 
+/// A head whose fields the encoder may index as it likes.
+fn head(fields: &[(&str, &str)]) -> Vec<(Field, IndexingPolicy)> {
+  let owned = |&(name, value): &(&str, &str)| (name.as_bytes().to_vec(), value.as_bytes().to_vec());
+  fields
+    .iter()
+    .map(|field| (owned(field), IndexingPolicy::Auto))
+    .collect()
+}
+
 /// An encoder, the decoder of its peer, and what the encoder has written.
 struct Pair {
   encoder: OwnedEncoder,
   peer: Decoder<'static>,
+  /// Whether the encoder hears where a head begins.
+  says_where: bool,
 }
 
 impl Pair {
@@ -49,12 +60,16 @@ impl Pair {
     Self {
       encoder,
       peer: Decoder::new(4_096),
+      says_where: true,
     }
   }
 
   fn encode(&mut self, fields: &[(Field, IndexingPolicy)]) -> Vec<u8> {
     let mut wire = vec![0u8; 8_192];
     let mut at = 0;
+    if self.says_where {
+      self.encoder.begin_block();
+    }
     for ((name, value), policy) in fields {
       let written = self
         .encoder
@@ -239,6 +254,21 @@ fn check_after_shrink(faults: Faults) -> Result<(), String> {
   Ok(())
 }
 
+/// Sends heads whose second field has another value than the field in its position of the
+/// head before it.
+fn check_guess(faults: Faults) -> Result<(), String> {
+  let mut pair = Pair::with_faults(faults);
+  for value in ["1", "1", "2", "3", "1"] {
+    pair.try_send(&head(&[("x-first", "same"), ("x-second", value)]))?;
+  }
+  Ok(())
+}
+
+#[test]
+fn a_field_with_another_value_is_no_longer_what_its_position_says() {
+  check_guess(Faults::default()).expect("a guess is compared");
+}
+
 #[test]
 fn fields_with_the_same_hash_are_told_apart() {
   check_same_hash(Faults::default()).expect("same hash entries are told apart");
@@ -273,6 +303,91 @@ fn each_planted_fault_turns_its_index_test_red() {
     ..Faults::default()
   });
   assert!(shrink.is_err(), "after_shrink fault must turn the test red");
+
+  let guess = check_guess(Faults {
+    any_guess: true,
+    ..Faults::default()
+  });
+  assert!(guess.is_err(), "any_guess fault must turn the test red");
+}
+
+#[test]
+fn a_new_date_is_all_that_an_answer_searches_for() {
+  let mut pair = Pair::new();
+  // The first head searches for three fields, and the first one of each second for one.
+  for (second, searched) in [(0, 3), (1, 4), (2, 5), (3, 6)] {
+    let date = format!("Sat, 02 Jan 2027 10:00:0{second} GMT");
+    let answer = head(&[
+      (":status", "200"),
+      ("date", date.as_str()),
+      ("content-length", "400"),
+      ("content-type", "text/plain"),
+    ]);
+    for _ in 0..10 {
+      pair.send(&answer);
+    }
+    assert_eq!(pair.encoder.searched(), searched, "second {second}");
+  }
+}
+
+#[test]
+fn trailers_do_not_take_the_positions_of_a_head() {
+  let mut pair = Pair::new();
+  for _ in 0..10 {
+    pair.send(&head(&[
+      (":status", "200"),
+      ("content-type", "application/grpc"),
+      ("server", "a"),
+    ]));
+    pair.send(&head(&[("grpc-status", "0")]));
+  }
+  assert_eq!(pair.encoder.searched(), 3, "each field once");
+}
+
+#[test]
+fn a_field_behind_the_last_position_is_behind_the_field_before_it() {
+  let mut pair = Pair::new();
+  let names: Vec<String> = (0..20).map(|i| format!("x-{i}")).collect();
+  let fields: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "v")).collect();
+  for _ in 0..10 {
+    pair.send(&head(&fields));
+  }
+  assert_eq!(pair.encoder.searched(), 20, "each field once");
+}
+
+#[test]
+fn a_head_that_is_taken_back_leaves_the_positions_alone() {
+  let mut pair = Pair::new();
+  let answer = head(&[("x-first", "1"), ("x-second", "2")]);
+  pair.send(&answer);
+  let mark = pair.encoder.mark();
+  pair.encode(&head(&[("x-third", "3"), ("x-fourth", "4")]));
+  pair.encoder.undo(mark);
+  pair.send(&answer);
+  assert_eq!(pair.encoder.searched(), 2, "each field once");
+}
+
+#[test]
+fn a_status_arrives_whatever_waits_in_front_of_it() {
+  for policy in [
+    IndexingPolicy::Auto,
+    IndexingPolicy::Index,
+    IndexingPolicy::WithoutIndexing,
+    IndexingPolicy::NeverIndex,
+  ] {
+    let mut pair = Pair::new();
+    for status in 100..600 {
+      let has_update = status % 2 == 0;
+      if has_update {
+        pair.resize(if status % 4 == 0 { 4_096 } else { 256 });
+      }
+      let value = format!("{status}").into_bytes();
+      let wire = pair.send(&[((b":status".to_vec(), value), policy)]);
+      if policy == IndexingPolicy::NeverIndex && !has_update {
+        assert_eq!(wire[0], 0x18, "a literal that nobody may index");
+      }
+    }
+  }
 }
 
 #[test]
@@ -365,7 +480,7 @@ mod prop_tests {
   const MAX_STEPS: usize = if cfg!(miri) { 10 } else { 40 };
 
   fn step() -> impl Strategy<Value = Step> {
-    let head = prop::collection::vec((0usize..12, 0usize..6, policy()), 1..=MAX_HEAD_FIELDS);
+    let head = prop::collection::vec((0usize..13, 0usize..6, policy()), 1..=MAX_HEAD_FIELDS);
     let sizes = vec![0u32, 40, 200, 256, 1_000, 4_096];
     prop_oneof![
       8 => (head, prop::bool::weighted(0.75)).prop_map(|(head, sent)| Step::Head(head, sent)),
@@ -373,7 +488,7 @@ mod prop_tests {
     ]
   }
 
-  /// Six names that share a place with all their values, and six that rules know.
+  /// Six names that share a place with all their values, and seven that rules know.
   fn fields() -> Vec<(String, Vec<String>)> {
     let mut fields = in_one_place(6);
     for name in [
@@ -390,6 +505,8 @@ mod prop_tests {
       values.push("long ".repeat(60));
       fields.push((name.into(), values));
     }
+    let statuses = ["200", "404", "201", "20", "2000", ""].map(String::from);
+    fields.push((":status".into(), statuses.into()));
     fields
   }
 
@@ -404,10 +521,12 @@ mod prop_tests {
     #[test]
     fn the_peer_reads_the_head_that_was_meant(
       start in prop::sample::select(vec![0usize, 65_500, usize::MAX - 30]),
+      says_where in prop::bool::weighted(0.75),
       steps in prop::collection::vec(step(), 1..=MAX_STEPS),
     ) {
       let fields = fields();
       let mut pair = Pair::new();
+      pair.says_where = says_where;
       pair.encoder.start_at(start);
       for step in steps {
         match step {

@@ -233,6 +233,22 @@ fn static_table_matches_rfc7541_appendix_a() {
 }
 
 #[test]
+fn the_short_look_at_a_status_agrees_with_the_table() {
+  for number in 0..1_000u16 {
+    let digit = |unit: u16| b'0' + (number / unit % 10) as u8;
+    let digits = [digit(100), digit(10), digit(1), b'0'];
+    for len in 0..=digits.len() {
+      let value = &digits[..len];
+      assert_eq!(
+        static_table::status(value).map(usize::from),
+        static_table::find_name_value(b":status", value),
+        "{value:?}"
+      );
+    }
+  }
+}
+
+#[test]
 fn an_entry_of_the_static_table_is_found_by_its_name_and_then_its_value() {
   for index in 1..=static_table::STATIC_TABLE_LEN {
     let (name, _) = static_table::entry(index).unwrap();
