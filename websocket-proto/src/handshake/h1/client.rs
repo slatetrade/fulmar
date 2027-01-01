@@ -2468,19 +2468,48 @@ mod tests {
     ));
   }
 
-  /// RFC 9110 §5.3 again, on the field the WebSocket rule reads: the token may
-  /// arrive in any occurrence of `Upgrade`.
+  /// RFC 6455 §4.1 step 2: every member of `Upgrade` across all field lines
+  /// must be an ASCII case-insensitive match for `websocket`; repeated lines
+  /// naming only `websocket` stay conforming, while any other protocol token
+  /// fails with `NotAnUpgrade`.
   #[test]
-  fn split_upgrade_header_lines_are_conforming() {
-    let mut hs = opened();
-    let resp = String::from_utf8(response_for(&hs, "")).unwrap().replace(
-      "Upgrade: websocket\r\n",
+  fn upgrade_header_requires_every_member_to_be_websocket() {
+    for good in [
+      "Upgrade: websocket\r\nUpgrade: WebSocket\r\n",
+      "Upgrade: , WEBSOCKET, websocket , \r\n",
+    ] {
+      let mut hs = opened();
+      let resp = String::from_utf8(response_for(&hs, ""))
+        .unwrap()
+        .replace("Upgrade: websocket\r\n", good);
+      assert!(
+        matches!(
+          hs.handle(resp.as_bytes()),
+          Ok(ClientProgress::Complete { .. })
+        ),
+        "expected Complete for {good:?}"
+      );
+    }
+
+    for bad in [
       "Upgrade: h2c\r\nUpgrade: websocket\r\n",
-    );
-    assert!(matches!(
-      hs.handle(resp.as_bytes()).unwrap(),
-      ClientProgress::Complete { .. }
-    ));
+      "Upgrade: websocket\r\nUpgrade: h2c\r\n",
+      "Upgrade: websocket, h2c\r\n",
+      "Upgrade: h2c, websocket\r\n",
+      "Upgrade: websocket/13\r\n",
+    ] {
+      let mut hs = opened();
+      let resp = String::from_utf8(response_for(&hs, ""))
+        .unwrap()
+        .replace("Upgrade: websocket\r\n", bad);
+      assert!(
+        matches!(
+          hs.handle(resp.as_bytes()),
+          Err(ClientHandshakeError::NotAnUpgrade)
+        ),
+        "expected NotAnUpgrade for {bad:?}"
+      );
+    }
   }
 
   #[cfg(feature = "deflate")]
