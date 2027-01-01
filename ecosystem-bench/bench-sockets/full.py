@@ -246,6 +246,7 @@ def idle_connections(proc, port, case, cpus, out):
             state = json.loads(ready.removeprefix("READY "))
             if state != {"opened": case["idle_connections"], "closed": 0}:
                 raise ValueError(f"idle setup failed: {state}")
+            time.sleep(2.0)
             after = process_pss(proc.pid)
             if before["processes"].keys() != after["processes"].keys():
                 raise RuntimeError("server process tree changed during idle measurement")
