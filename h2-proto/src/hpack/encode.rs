@@ -794,7 +794,7 @@ impl EncoderState {
 
     // The value of this field has changed, or it is not where it was expected.
     let expected = table.at(self.expected);
-    let has_changed = table.table().with_name(expected, name).is_some();
+    let has_changed = table.table().len() > 0 && table.table().with_name(expected, name).is_some();
     let next = self.expected.wrapping_add(u16::from(has_changed));
 
     // An entry larger than the table would empty it (RFC 7541, section 4.4).
@@ -815,42 +815,84 @@ impl EncoderState {
     let mut refused = None;
     if choice == Choice::Secret {
       literal.flags = Literal::NEVER_INDEXED;
-      if known.is_none() {
-        let key = Key::new(0, name, &[]);
+      if known.is_none() && table.table().len() > 0 {
+        let key = if P::HAS_PLACES {
+          Key::new(0, name, &[])
+        } else {
+          Key::default()
+        };
         let last = table.find_name(key, name);
         literal.name_index = last.map_or(0, |(at, _)| hpack_index(at));
       }
     } else if choice == Choice::Never && policy == IndexingPolicy::Auto && known.is_some() {
       // Nothing with this name goes in, so nobody asks.
     } else if fits || table.table().len() > 0 {
-      let key = Key::new(known.unwrap_or(0), name, value);
-      if let Some((at, entry)) = table.find_field(key, name, value) {
-        let seen = entry.seen();
-        check(entry.tag());
-        let next = if has_changed {
-          next
-        } else {
-          table.number_at(at).wrapping_add(1)
-        };
-        return self.write_entry(table, (at, seen), next, out);
-      }
-      let mut last = None;
-      if known.is_none() || choice == Choice::ByUse {
-        last = table.find_name(key, name);
-      }
-      if known.is_none()
-        && let Some((at, _)) = last
-      {
-        literal.name_index = hpack_index(at);
-      }
-      if choice == Choice::ByUse
-        && let Some((at, entry)) = last
-        && let Err(seen) = entry.seen().admits(key.field())
-      {
-        refused = Some((at, seen));
-      } else if fits {
+      if !P::HAS_PLACES {
+        let mut last = None;
+        if table.table().len() > 0 {
+          let want_name = known.is_none() || choice == Choice::ByUse;
+          let (exact, name_hit) = table.scan_field_or_name(name, value, want_name);
+          if let Some((at, entry)) = exact {
+            let seen = entry.seen();
+            check(entry.tag());
+            let next = if has_changed {
+              next
+            } else {
+              table.number_at(at).wrapping_add(1)
+            };
+            return self.write_entry(table, (at, seen), next, out);
+          }
+          last = name_hit;
+        }
+        if known.is_none()
+          && let Some((at, _)) = last
+        {
+          literal.name_index = hpack_index(at);
+        }
+        if choice == Choice::ByUse
+          && let Some((at, entry)) = last
+          && let Err(seen) = entry
+            .seen()
+            .admits(Key::new(known.unwrap_or(0), name, value).field())
+        {
+          refused = Some((at, seen));
+        } else if fits {
+          literal.flags = Literal::INDEXED;
+          new_key = Some(Key::default());
+        }
+      } else if table.table().len() == 0 {
         literal.flags = Literal::INDEXED;
-        new_key = Some(key);
+        new_key = Some(Key::new(known.unwrap_or(0), name, value));
+      } else {
+        let key = Key::new(known.unwrap_or(0), name, value);
+        if let Some((at, entry)) = table.find_field(key, name, value) {
+          let seen = entry.seen();
+          check(entry.tag());
+          let next = if has_changed {
+            next
+          } else {
+            table.number_at(at).wrapping_add(1)
+          };
+          return self.write_entry(table, (at, seen), next, out);
+        }
+        let mut last = None;
+        if known.is_none() || choice == Choice::ByUse {
+          last = table.find_name(key, name);
+        }
+        if known.is_none()
+          && let Some((at, _)) = last
+        {
+          literal.name_index = hpack_index(at);
+        }
+        if choice == Choice::ByUse
+          && let Some((at, entry)) = last
+          && let Err(seen) = entry.seen().admits(key.field())
+        {
+          refused = Some((at, seen));
+        } else if fits {
+          literal.flags = Literal::INDEXED;
+          new_key = Some(key);
+        }
       }
     }
 
@@ -892,6 +934,12 @@ impl EncoderState {
   fn write_index(&mut self, index: usize, out: &mut [u8]) -> Result<usize, HpackError> {
     if self.has_updates() {
       return self.write_index_after_updates(index, out);
+    }
+    if index < 127
+      && let Some(first) = out.first_mut()
+    {
+      *first = 0x80 | (index as u8);
+      return Ok(1);
     }
     int::encode(index as u64, 7, 0x80, out)
   }
@@ -961,14 +1009,26 @@ impl EncoderState {
     if self.has_updates() {
       at = self.flush_table_size_updates(out)?;
     }
-    let index = literal.name_index as u64;
-    let written = int::encode(
-      index,
-      literal.prefix_bits(),
-      literal.flags,
-      rest_of(out, at),
-    )?;
-    at = at.saturating_add(written);
+    let index = literal.name_index;
+    let max_one = if literal.flags == Literal::INDEXED {
+      63
+    } else {
+      15
+    };
+    if index < max_one
+      && let Some(slot) = out.get_mut(at)
+    {
+      *slot = literal.flags | (index as u8);
+      at = at.saturating_add(1);
+    } else {
+      let written = int::encode(
+        index as u64,
+        literal.prefix_bits(),
+        literal.flags,
+        rest_of(out, at),
+      )?;
+      at = at.saturating_add(written);
+    }
     if index == 0 {
       at = at.saturating_add(self.write_string(name, rest_of(out, at))?);
     }
@@ -1063,8 +1123,16 @@ impl EncoderState {
     {
       return Ok(written);
     }
-    let have = out.len();
     let len = string.len();
+    if len < 127
+      && let Some((first, rest)) = out.split_first_mut()
+      && let Some(room) = rest.get_mut(..len)
+    {
+      *first = len as u8;
+      room.copy_from_slice(string);
+      return Ok(len.saturating_add(1));
+    }
+    let have = out.len();
     let prefix = int::encode(len as u64, 7, 0x00, out)?;
     let too_small = || {
       let needed = prefix.saturating_add(len);
@@ -1081,17 +1149,28 @@ impl EncoderState {
   #[inline]
   fn write_huffman(&self, string: &[u8], out: &mut [u8]) -> Result<Option<usize>, HpackError> {
     let is_auto = self.huffman == HuffmanMode::Auto;
-    // The length stands in front, and is known at the end. How many octets it takes is
-    // known before if the string is short, because only one that gets shorter counts.
-    let prefix = if is_auto && string.len() < 127 {
-      1
-    } else {
-      let len = huffman::encoded_len(string);
-      if is_auto && len >= string.len() {
+    if is_auto && string.len() < 127 {
+      // A 0- or 1-octet string never shrinks under RFC 7541 Huffman coding.
+      if string.len() <= 1 {
         return Ok(None);
       }
-      int::encoded_len(len as u64, 7)?
-    };
+      let Some((first, room)) = out.split_first_mut() else {
+        return Ok(None);
+      };
+      let Ok(len) = huffman::encode(string, room) else {
+        return Ok(None);
+      };
+      if len >= string.len() {
+        return Ok(None);
+      }
+      *first = 0x80 | (len as u8);
+      return Ok(Some(len.saturating_add(1)));
+    }
+    let len = huffman::encoded_len(string);
+    if is_auto && len >= string.len() {
+      return Ok(None);
+    }
+    let prefix = int::encoded_len(len as u64, 7)?;
     let Some(room) = out.get_mut(prefix..) else {
       return Ok(None);
     };

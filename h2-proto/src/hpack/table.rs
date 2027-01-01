@@ -581,6 +581,54 @@ impl<M: Memory> Table<M> {
     same(its_name, name).then_some(entry)
   }
 
+  /// Single-pass scan over the table for a bare encoder without hash places,
+  /// returning `(exact_match, newest_name_match)` without hashing.
+  #[inline]
+  pub(super) fn scan_field_or_name(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    want_name: bool,
+  ) -> (Option<(usize, &EntryMeta)>, Option<(usize, &EntryMeta)>) {
+    let mut first_name = None;
+    let (octets, entries) = self.memory.parts();
+    let cap = entries.len();
+    let count = self.state.count;
+    let head = self.state.head;
+    for rel_index in 0..count {
+      let offset = count.saturating_sub(1).saturating_sub(rel_index);
+      let Some(entry) = entries.get(ring_slot(head, offset, cap)) else {
+        continue;
+      };
+      if entry.name_len as usize != name.len() {
+        continue;
+      }
+      let val_matches_len = entry.value_len as usize == value.len();
+      if !val_matches_len && (!want_name || first_name.is_some()) {
+        continue;
+      }
+      let Some(slice) = octets.get(entry.name_offset as usize..) else {
+        continue;
+      };
+      let Some((its_name, rest)) = slice.split_at_checked(entry.name_len as usize) else {
+        continue;
+      };
+      if !same(its_name, name) {
+        continue;
+      }
+      if val_matches_len
+        && let Some(its_value) = rest.get(..entry.value_len as usize)
+        && same(its_value, value)
+      {
+        return (Some((rel_index, entry)), first_name);
+      }
+      if want_name && first_name.is_none() {
+        first_name = Some((rel_index, entry));
+      }
+    }
+    (None, first_name)
+  }
+
   /// Notes `seen` with the entry at `rel_index`.
   #[inline]
   pub(super) fn remember(&mut self, rel_index: usize, seen: Seen) {
@@ -783,6 +831,58 @@ impl<M: Memory> Table<M> {
 
   /// As [`insert`](Self::insert), when something has to make room first.
   fn insert_after_all(&mut self, name: &[u8], value: &[u8], tag: Tag) -> Result<(), HpackError> {
+    let max = usize::try_from(self.state.max_size).unwrap_or(usize::MAX);
+    let Some(raw_len) = name.len().checked_add(value.len()) else {
+      self.state.clear();
+      return Ok(());
+    };
+    let Some(entry_size) = raw_len.checked_add(ENTRY_OVERHEAD) else {
+      self.state.clear();
+      return Ok(());
+    };
+    if entry_size > max {
+      // RFC 7541 §4.4: an entry larger than the table empties it.
+      self.state.clear();
+      return Ok(());
+    }
+    let target_size = max.saturating_sub(entry_size);
+    let (have, places) = {
+      let (octets, entries) = self.memory.parts();
+      (octets.len(), entries.len())
+    };
+    // When backing storage already covers `max` and at least one ring slot
+    // will be free after eviction, eviction and compaction cannot fail, so
+    // skip the read-only preflight walk.
+    let has_slot = self.state.count < places
+      || (places > 0
+        && self.state.count <= places
+        && self.state.size > target_size
+        && self.state.count > 0);
+    if have >= max && has_slot {
+      let (_, entries) = self.memory.parts();
+      self.state.evict_to_target(entries, target_size);
+      let end = self.state.write_pos.checked_add(raw_len);
+      if end.is_none_or(|e| e > have) {
+        let most = max
+          .saturating_mul(2)
+          .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+        let grew = M::GROWS
+          && end.is_some_and(|e| {
+            e <= most && {
+              let ample = have.saturating_mul(2).max(FIRST_OCTETS).min(most);
+              self.memory.grow_octets(e, ample)
+            }
+          });
+        if !grew {
+          let (octets, entries) = self.memory.parts_mut();
+          self.state.compact(octets, entries);
+        }
+      }
+      let (octets, entries) = self.memory.parts_mut();
+      return self
+        .state
+        .write_entry(octets, entries, name, value, entry_size, tag);
+    }
     let Some(place) = self.make_room(name.len(), value.len())? else {
       // RFC 7541 §4.4: an entry larger than the table empties it.
       self.state.clear();

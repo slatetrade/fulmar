@@ -44,6 +44,9 @@ pub(super) const fn places_for(max_size: u32) -> usize {
 
 /// The memory of the places.
 pub(super) trait Places {
+  /// Whether this storage holds hash places rather than falling back to scans.
+  const HAS_PLACES: bool;
+
   fn all(&self) -> &[u64];
   fn all_mut(&mut self) -> &mut [u64];
 
@@ -58,6 +61,8 @@ pub(super) trait Places {
 pub(super) struct NoPlaces;
 
 impl Places for NoPlaces {
+  const HAS_PLACES: bool = false;
+
   #[inline]
   fn all(&self) -> &[u64] {
     &[]
@@ -79,6 +84,8 @@ impl Places for NoPlaces {
 
 cfg_heap! {
   impl<A: Allocator> Places for Block<u64, A> {
+    const HAS_PLACES: bool = true;
+
     #[inline]
     fn all(&self) -> &[u64] {
       self.as_slice()
@@ -248,6 +255,9 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     is_it: impl Fn(&'a Table<M>, usize) -> Option<&'a EntryMeta>,
   ) -> Option<(usize, &'a EntryMeta)> {
     let table: &Table<M> = self.table;
+    if table.len() == 0 {
+      return None;
+    }
     let places = self.places.all();
     if places.is_empty() {
       return (0..table.len()).find_map(|at| Some((at, is_it(table, at)?)));
@@ -258,6 +268,11 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
       #[cfg(all(test, any(feature = "alloc", feature = "std")))]
       if self.faults.stale_place && at >= table.len() {
         return Some((at, &EntryMeta::EMPTY));
+      }
+      // Numbers in a place are ordered newest-first; once one is evicted, older
+      // slots behind it are evicted too.
+      if at >= table.len() {
+        break;
       }
       if let Some(entry) = is_it(table, at) {
         return Some((at, entry));
@@ -300,6 +315,17 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     self.find(key.name, |table, at| table.with_name(at, name))
   }
 
+  /// Single-pass scan for bare encoders without hash places.
+  #[inline]
+  pub(super) fn scan_field_or_name(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    want_name: bool,
+  ) -> (Option<(usize, &EntryMeta)>, Option<(usize, &EntryMeta)>) {
+    self.table.scan_field_or_name(name, value, want_name)
+  }
+
   #[inline]
   pub(super) fn remember(&mut self, at: usize, seen: Seen) {
     self.table.remember(at, seen);
@@ -314,9 +340,17 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     key: Key,
   ) -> Result<(), HpackError> {
     self.table.insert(name, value, tag)?;
+    if !P::HAS_PLACES {
+      return Ok(());
+    }
     let want = places_for(self.table.max_size());
+    let was_empty = self.places.all().is_empty();
     if self.places.all().len() < want && self.places.grow(want) {
-      self.lead_to_all();
+      if was_empty && self.table.len() == 1 {
+        key.leave(self.places.all_mut(), self.table.number());
+      } else {
+        self.lead_to_all();
+      }
     } else {
       key.leave(self.places.all_mut(), self.table.number());
     }
