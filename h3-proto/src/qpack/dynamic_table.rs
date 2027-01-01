@@ -176,6 +176,10 @@ pub(crate) struct DynamicTable {
   /// newest-to-oldest order. Always empty on decoder tables.
   name_heads: Vec<u64>,
   nv_heads: Vec<u64>,
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  compacted_bytes_moved: u64,
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  last_compacted_len: usize,
 }
 
 impl DynamicTable {
@@ -201,6 +205,10 @@ impl DynamicTable {
       evicted_bytes: 0,
       name_heads: Vec::new(),
       nv_heads: Vec::new(),
+      #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+      compacted_bytes_moved: 0,
+      #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+      last_compacted_len: 0,
     }
   }
 
@@ -245,6 +253,41 @@ impl DynamicTable {
   #[inline]
   pub(crate) const fn size(&self) -> usize {
     self.size
+  }
+
+  /// Current byte length of the backing contiguous arena.
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[inline]
+  pub(crate) fn buf_len(&self) -> usize {
+    self.buf.len()
+  }
+
+  /// Current allocated capacity of the backing contiguous arena.
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[inline]
+  pub(crate) fn buf_capacity(&self) -> usize {
+    self.buf.capacity()
+  }
+
+  /// Current compaction threshold in bytes.
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[inline]
+  pub(crate) fn compact_threshold_bytes(&self) -> usize {
+    self.compact_threshold()
+  }
+
+  /// Cumulative bytes copied by [`compact`](Self::compact).
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[inline]
+  pub(crate) const fn compacted_bytes_moved(&self) -> u64 {
+    self.compacted_bytes_moved
+  }
+
+  /// Arena byte length immediately after the most recent [`compact`](Self::compact).
+  #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+  #[inline]
+  pub(crate) const fn last_compacted_len(&self) -> usize {
+    self.last_compacted_len
   }
 
   /// Number of live entries currently stored in the table.
@@ -492,55 +535,75 @@ impl DynamicTable {
     }
   }
 
-  /// Shifts live entry bytes down to offset 0 in `self.buf`, updating all live
-  /// entry offsets in place. Must NOT be called while an active [`InsertJournal`]
-  /// holds evicted entries whose bytes must remain intact for rollback.
+  /// Reclaims dead arena bytes so at most half of [`compact_threshold`](Self::compact_threshold)
+  /// remains occupied: shifts live bytes down to offset 0 when that leaves at most half the
+  /// threshold, and otherwise densely repacks all live entries (`<= self.size <= self.capacity`).
+  /// Must NOT be called while an active [`InsertJournal`] holds evicted entries whose bytes must
+  /// remain intact for rollback.
   fn compact(&mut self) {
+    let threshold = self.compact_threshold();
     if self.entries.is_empty() {
       self.buf.clear();
-      return;
-    }
-    let mut min_off = u32::MAX;
-    for entry in &self.entries {
-      let lo = entry.name_off.min(entry.val_off);
-      if lo < min_off {
-        min_off = lo;
-      }
-    }
-    let shift = u32_to_usize(min_off);
-    if shift > 0 && shift <= self.buf.len() {
-      let live_len = self.buf.len().saturating_sub(shift);
-      self.buf.copy_within(shift.., 0);
-      self.buf.truncate(live_len);
-      for entry in &mut self.entries {
-        entry.name_off = entry.name_off.saturating_sub(min_off);
-        entry.val_off = entry.val_off.saturating_sub(min_off);
-      }
-    } else if self.buf.len() > self.compact_threshold() {
-      // A live entry shares an older name_off or val_off near offset 0 while
-      // dead bytes accumulated behind it; densely repack all live entries.
-      let mut packed = Vec::with_capacity(self.size);
-      for entry in &mut self.entries {
-        let n_start = u32_to_usize(entry.name_off);
-        let n_end = n_start.saturating_add(u32_to_usize(entry.name_len));
-        let v_start = u32_to_usize(entry.val_off);
-        let v_end = v_start.saturating_add(u32_to_usize(entry.val_len));
-        let new_n_off = u32::try_from(packed.len()).unwrap_or(u32::MAX);
-        if let Some(nb) = self.buf.get(n_start..n_end) {
-          packed.extend_from_slice(nb);
+    } else {
+      let mut min_off = u32::MAX;
+      for entry in &self.entries {
+        let lo = entry.name_off.min(entry.val_off);
+        if lo < min_off {
+          min_off = lo;
         }
-        let new_v_off = u32::try_from(packed.len()).unwrap_or(u32::MAX);
-        if let Some(vb) = self.buf.get(v_start..v_end) {
-          packed.extend_from_slice(vb);
-        }
-        entry.name_off = new_n_off;
-        entry.val_off = new_v_off;
       }
-      self.buf = packed;
+      let shift = u32_to_usize(min_off);
+      let half = threshold.wrapping_shr(1);
+      let left = self.buf.len().saturating_sub(shift);
+      if left <= half {
+        if shift > 0 && shift <= self.buf.len() {
+          #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+          {
+            self.compacted_bytes_moved = self
+              .compacted_bytes_moved
+              .saturating_add(u64::try_from(left).unwrap_or(u64::MAX));
+          }
+          self.buf.copy_within(shift.., 0);
+          self.buf.truncate(left);
+          for entry in &mut self.entries {
+            entry.name_off = entry.name_off.saturating_sub(min_off);
+            entry.val_off = entry.val_off.saturating_sub(min_off);
+          }
+        }
+      } else {
+        let mut packed = Vec::with_capacity(self.size);
+        for entry in &mut self.entries {
+          let n_start = u32_to_usize(entry.name_off);
+          let n_end = n_start.saturating_add(u32_to_usize(entry.name_len));
+          let v_start = u32_to_usize(entry.val_off);
+          let v_end = v_start.saturating_add(u32_to_usize(entry.val_len));
+          let new_n_off = u32::try_from(packed.len()).unwrap_or(u32::MAX);
+          if let Some(nb) = self.buf.get(n_start..n_end) {
+            packed.extend_from_slice(nb);
+          }
+          let new_v_off = u32::try_from(packed.len()).unwrap_or(u32::MAX);
+          if let Some(vb) = self.buf.get(v_start..v_end) {
+            packed.extend_from_slice(vb);
+          }
+          entry.name_off = new_n_off;
+          entry.val_off = new_v_off;
+        }
+        #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+        {
+          self.compacted_bytes_moved = self
+            .compacted_bytes_moved
+            .saturating_add(u64::try_from(packed.len()).unwrap_or(u64::MAX));
+        }
+        self.buf = packed;
+      }
     }
-    let limit = self.compact_threshold();
-    if self.buf.capacity() > limit.saturating_mul(2) {
-      self.buf.shrink_to(limit);
+    #[cfg(all(test, any(feature = "std", feature = "alloc")))]
+    {
+      self.last_compacted_len = self.buf.len();
+    }
+    let most = threshold.saturating_add(self.capacity);
+    if self.buf.capacity() > most {
+      self.buf.shrink_to(most);
     }
   }
 
