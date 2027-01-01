@@ -570,10 +570,12 @@ impl<P: Protocol> Inner<P> {
   /// Snapshots all slots currently in the origin map in creation order without holding the map
   /// lock afterwards.
   pub(super) fn snapshot_slots(&self) -> Vec<Arc<Slot<P>>> {
-    let map = sync::read(&self.origins);
-    #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
-    self.map_reads.fetch_add(1, Ordering::Relaxed);
-    let mut slots: Vec<Arc<Slot<P>>> = map.values().cloned().collect();
+    let mut slots: Vec<Arc<Slot<P>>> = {
+      let map = sync::read(&self.origins);
+      #[cfg(all(test, not(fulmar_loom), feature = "tokio"))]
+      self.map_reads.fetch_add(1, Ordering::Relaxed);
+      map.values().cloned().collect()
+    };
     slots.sort_unstable_by_key(|slot| slot.id);
     slots
   }
