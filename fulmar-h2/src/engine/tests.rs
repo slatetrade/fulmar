@@ -3268,22 +3268,67 @@ fn client_handles_unrecognized_status_codes_by_class() {
   let mut exposed = 0u64;
   handshake(&mut engine, &mut peer, t0, &mut exposed);
 
-  let cases: [(&str, Option<&str>, &str, u16, &[(&str, &str)], &[u8]); 5] = [
-    ("https://a.example/199", Some("199"), "200", 200, &[], b"ok"),
-    ("https://a.example/299", None, "299", 299, &[], b"299"),
-    (
-      "https://a.example/399",
-      None,
-      "399",
-      399,
-      &[("location", "/next")],
-      b"399",
-    ),
-    ("https://a.example/471", None, "471", 471, &[], b"471"),
-    ("https://a.example/599", None, "599", 599, &[], b"599"),
+  struct StatusCase<'a> {
+    uri: &'a str,
+    interim: Option<&'a str>,
+    status_str: &'a str,
+    expected_status: u16,
+    extra: &'a [(&'a str, &'a str)],
+    body: &'a [u8],
+  }
+
+  let cases = [
+    StatusCase {
+      uri: "https://a.example/199",
+      interim: Some("199"),
+      status_str: "200",
+      expected_status: 200,
+      extra: &[],
+      body: b"ok",
+    },
+    StatusCase {
+      uri: "https://a.example/299",
+      interim: None,
+      status_str: "299",
+      expected_status: 299,
+      extra: &[],
+      body: b"299",
+    },
+    StatusCase {
+      uri: "https://a.example/399",
+      interim: None,
+      status_str: "399",
+      expected_status: 399,
+      extra: &[("location", "/next")],
+      body: b"399",
+    },
+    StatusCase {
+      uri: "https://a.example/471",
+      interim: None,
+      status_str: "471",
+      expected_status: 471,
+      extra: &[],
+      body: b"471",
+    },
+    StatusCase {
+      uri: "https://a.example/599",
+      interim: None,
+      status_str: "599",
+      expected_status: 599,
+      extra: &[],
+      body: b"599",
+    },
   ];
 
-  for (uri, interim, status_str, expected_status, extra, body) in cases {
+  for StatusCase {
+    uri,
+    interim,
+    status_str,
+    expected_status,
+    extra,
+    body,
+  } in cases
+  {
     let key = engine
       .request(
         t0,

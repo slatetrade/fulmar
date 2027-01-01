@@ -1444,7 +1444,7 @@ fn no_precondition_at_all_proceeds() {
 #[test]
 fn if_match_and_if_none_match_absent_etag_and_multi_tag_lists() {
   let no_etag = Selected::present()
-    .with_last_modified(date(b"Sun, 06 Nov 1994 08:49:37 GMT"))
+    .with_strong_last_modified(parse_http_date(b"Sun, 06 Nov 1994 08:49:37 GMT").expect("§5.6.7"))
     .build();
 
   let if_match_single = push_all(&[(b"If-Match", br#""xyzzy""#)]);

@@ -2050,42 +2050,57 @@ fn client_handles_unrecognized_status_codes_by_class() {
   }
 
   // 2. Unrecognized 2xx, 3xx, 4xx, and 5xx final responses.
-  let cases: [(&str, &[(&[u8], &[u8])], u16, Option<&[u8]>, &[u8]); 4] = [
-    (
-      "https://localhost/299",
-      &[(b":status", b"299"), (b"content-length", b"3")],
-      299,
-      None,
-      b"299",
-    ),
-    (
-      "https://localhost/399",
-      &[
+  struct StatusCase<'a> {
+    uri: &'a str,
+    fields: &'a [(&'a [u8], &'a [u8])],
+    expected_code: u16,
+    expected_loc: Option<&'a [u8]>,
+    payload: &'a [u8],
+  }
+
+  let cases = [
+    StatusCase {
+      uri: "https://localhost/299",
+      fields: &[(b":status", b"299"), (b"content-length", b"3")],
+      expected_code: 299,
+      expected_loc: None,
+      payload: b"299",
+    },
+    StatusCase {
+      uri: "https://localhost/399",
+      fields: &[
         (b":status", b"399"),
         (b"location", b"/next"),
         (b"content-length", b"3"),
       ],
-      399,
-      Some(b"/next"),
-      b"399",
-    ),
-    (
-      "https://localhost/471",
-      &[(b":status", b"471"), (b"content-length", b"3")],
-      471,
-      None,
-      b"471",
-    ),
-    (
-      "https://localhost/599",
-      &[(b":status", b"599"), (b"content-length", b"3")],
-      599,
-      None,
-      b"599",
-    ),
+      expected_code: 399,
+      expected_loc: Some(b"/next"),
+      payload: b"399",
+    },
+    StatusCase {
+      uri: "https://localhost/471",
+      fields: &[(b":status", b"471"), (b"content-length", b"3")],
+      expected_code: 471,
+      expected_loc: None,
+      payload: b"471",
+    },
+    StatusCase {
+      uri: "https://localhost/599",
+      fields: &[(b":status", b"599"), (b"content-length", b"3")],
+      expected_code: 599,
+      expected_loc: None,
+      payload: b"599",
+    },
   ];
 
-  for (uri, fields, expected_code, expected_loc, payload) in cases {
+  for StatusCase {
+    uri,
+    fields,
+    expected_code,
+    expected_loc,
+    payload,
+  } in cases
+  {
     let key = client
       .request(
         net.now(),
