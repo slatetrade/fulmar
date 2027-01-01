@@ -1508,12 +1508,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodyWriterInner<T, C> {
   }
 
   pub(super) async fn send(&mut self, data: Bytes) -> Result<(), Error> {
-    if data.is_empty() {
-      return Ok(());
-    }
-    if self.response_forbids_body {
+    if data.is_empty() || self.response_forbids_body {
       let core = sync::lock(&self.link.core);
-      if core.closed || core.io_failed || core.turn == Turn::Gone {
+      if core.is_writer_gone(self.exchange_no) {
         return Err(core.write_error_or_closed());
       }
       return Ok(());
@@ -1538,11 +1535,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodyWriterInner<T, C> {
     poll_fn(|cx| {
       guard.armed = true;
       let poll = self.link.poll_party(Party::Writer, cx, |core, waker| {
-        if core.closed
-          || core.io_failed
-          || core.turn == Turn::Gone
-          || core.exchange_no != self.exchange_no
-        {
+        if core.is_writer_gone(self.exchange_no) {
           return (Some(Err(core.write_error_or_closed())), None, false);
         }
 

@@ -1074,6 +1074,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     }
   }
 
+  /// Whether a streaming writer for `exchange_no` can no longer write because the connection
+  /// closed, hit an I/O failure, reached [`Turn::Gone`], or moved on to another exchange.
+  pub(super) fn is_writer_gone(&self, exchange_no: u64) -> bool {
+    self.closed || self.io_failed || self.turn == Turn::Gone || self.exchange_no != exchange_no
+  }
+
   /// Error reported to a writer when the connection is closed or failed.
   pub(super) fn write_error_or_closed(&self) -> Error {
     if let Some(err) = &self.write_error {
