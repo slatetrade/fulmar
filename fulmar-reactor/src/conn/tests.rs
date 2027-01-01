@@ -5,7 +5,7 @@ use crate::duplex::{
   duplex_with_write_fault,
 };
 use agnostic_lite::tokio::TokioRuntime;
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 /// A waker that counts how many times it was woken — for poll-level wakeup tests.
 struct CountWaker(std::sync::atomic::AtomicUsize);
