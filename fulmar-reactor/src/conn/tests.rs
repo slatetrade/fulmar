@@ -3114,3 +3114,131 @@ async fn close_after_timed_out_send_completes_cleanly() {
     .unwrap();
   assert_eq!(echoed, 2);
 }
+
+/// Transport that returns one unmasked 1-byte server text frame per read up to `remaining`
+/// frames without ever yielding `Pending`, then EOF.
+struct FloodStream {
+  remaining: usize,
+  read_frames: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl futures_util::AsyncRead for FloodStream {
+  fn poll_read(
+    mut self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &mut [u8],
+  ) -> Poll<std::io::Result<usize>> {
+    if self.remaining == 0 {
+      return Poll::Ready(Ok(0));
+    }
+    const FRAME: [u8; 3] = [0x81, 0x01, b'x'];
+    let n = FRAME.len().min(buf.len());
+    buf[..n].copy_from_slice(&FRAME[..n]);
+    self.remaining -= 1;
+    self
+      .read_frames
+      .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Poll::Ready(Ok(n))
+  }
+}
+
+impl futures_util::AsyncWrite for FloodStream {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    _cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    Poll::Ready(Ok(buf.len()))
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn close_yields_under_message_flood_tokio() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let read_frames = Arc::new(AtomicUsize::new(0));
+  let stream = FloodStream {
+    remaining: 100_000,
+    read_frames: Arc::clone(&read_frames),
+  };
+  let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::after_handshake(
+    stream,
+    &Negotiated::none(),
+    &ClientOptions::new(),
+  );
+
+  let peer_turns = Arc::new(AtomicUsize::new(0));
+  let peer_turns_t = Arc::clone(&peer_turns);
+  let peer = tokio::spawn(async move {
+    peer_turns_t.fetch_add(1, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(5)).await;
+  });
+
+  let res = tokio::time::timeout(Duration::from_secs(1), ws.close(CloseCode::Normal, "")).await;
+  assert!(
+    res.is_err(),
+    "timeout around close() must fire under continuous flood"
+  );
+  assert!(
+    peer_turns.load(Ordering::SeqCst) >= 1,
+    "another task on the same thread must get a turn while close() discards messages"
+  );
+  let frames = read_frames.load(Ordering::SeqCst);
+  assert!(
+    frames < 1_000,
+    "close() must yield well before draining 100,000 messages; read {frames}"
+  );
+  peer.await.unwrap();
+}
+
+#[test]
+fn close_yields_under_message_flood_smol() {
+  use agnostic_lite::smol::SmolRuntime;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ex = smol::LocalExecutor::new();
+  smol::block_on(ex.run(async {
+    let read_frames = Arc::new(AtomicUsize::new(0));
+    let stream = FloodStream {
+      remaining: 100_000,
+      read_frames: Arc::clone(&read_frames),
+    };
+    let mut ws = WebSocket::<SmolRuntime, ClientRole, _>::after_handshake(
+      stream,
+      &Negotiated::none(),
+      &ClientOptions::new(),
+    );
+
+    let peer_turns = Arc::new(AtomicUsize::new(0));
+    let peer_turns_t = Arc::clone(&peer_turns);
+    let peer = ex.spawn(async move {
+      peer_turns_t.fetch_add(1, Ordering::SeqCst);
+      // Advance real time past the 1 ms timeout on the first yield so the next poll observes it.
+      std::thread::sleep(Duration::from_millis(5));
+    });
+
+    let res = SmolRuntime::timeout(Duration::from_millis(1), ws.close(CloseCode::Normal, "")).await;
+    assert!(
+      res.is_err(),
+      "timeout around close() must fire under continuous flood on smol"
+    );
+    assert!(
+      peer_turns.load(Ordering::SeqCst) >= 1,
+      "another task on the same thread must get a turn on smol"
+    );
+    let frames = read_frames.load(Ordering::SeqCst);
+    assert!(
+      frames < 1_000,
+      "close() must yield well before draining 100,000 messages on smol; read {frames}"
+    );
+    peer.await;
+  }));
+}
