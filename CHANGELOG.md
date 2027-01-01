@@ -132,6 +132,17 @@
 - **The encoder finds a field by its hash,** and no longer looks at every entry. For a table of 4,096 octets this takes
   512 octets more, which `Limits::max_memory` counts. `Encoder::from_buffers` still looks at every entry.
 
+## `websocket-proto`, `fulmar-h2` and `fulmar-h3` — three answers in the opening of a WebSocket
+
+### Fixed
+
+- **A server may answer with a larger window than the client has offered** (RFC 7692 §7.1.2.2). The client takes the
+  answer and keeps to the window that it has offered itself.
+- **Each member of `Upgrade` in a 101 has to be `websocket`** (RFC 6455 §4.1). An answer that names another protocol
+  beside it is refused with `ClientHandshakeError::NotAnUpgrade`.
+- **An extended CONNECT whose `Origin` is not UTF-8 is refused,** and the response that the error suggests is a 400. The
+  application never sees such a request as one without an origin.
+
 ## `h2-proto` — each field is looked at once
 
 ### Changed
