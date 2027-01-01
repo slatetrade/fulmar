@@ -989,10 +989,17 @@ async fn rfc6455_s4_2_into_websocket_refusals_and_subprotocol_omission() {
     },
     Case {
       label: "duplicate Origin",
-      raw: b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\
-             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\nOrigin: https://a.example\r\n\
-             Origin: https://b.example\r\n\r\n",
+      raw: concat!(
+        "GET /ws HTTP/1.1\r\n",
+        "Host: example.com\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "Origin: https://a.example\r\n",
+        "Origin: https://b.example\r\n\r\n",
+      )
+      .as_bytes(),
       expected_err: ServerHandshakeError::DuplicateHeader,
     },
     Case {
