@@ -200,6 +200,13 @@ struct Placement {
   compacts: bool,
 }
 
+/// Result of a single-pass bare-table scan for a field and its name.
+pub(super) enum ScanMatch<'a> {
+  Exact(usize, &'a EntryMeta),
+  NameOnly(usize, &'a EntryMeta),
+  None,
+}
+
 /// Metadata cursor state kept separate from the [`Memory`] so that the backing
 /// slices and the cursor are borrowed disjointly.
 #[derive(Copy, Clone)]
@@ -581,6 +588,57 @@ impl<M: Memory> Table<M> {
     same(its_name, name).then_some(entry)
   }
 
+  /// Single-pass scan over the table for a bare encoder without hash places,
+  /// returning an exact `(name, value)` match or the newest name-only match.
+  #[inline]
+  pub(super) fn scan_field_or_name(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    want_name: bool,
+  ) -> ScanMatch<'_> {
+    let mut first_name = None;
+    let (octets, entries) = self.memory.parts();
+    let cap = entries.len();
+    let count = self.state.count;
+    let head = self.state.head;
+    for rel_index in 0..count {
+      let offset = count.saturating_sub(1).saturating_sub(rel_index);
+      let Some(entry) = entries.get(ring_slot(head, offset, cap)) else {
+        continue;
+      };
+      if entry.name_len as usize != name.len() {
+        continue;
+      }
+      let val_matches_len = entry.value_len as usize == value.len();
+      if !val_matches_len && (!want_name || first_name.is_some()) {
+        continue;
+      }
+      let Some(slice) = octets.get(entry.name_offset as usize..) else {
+        continue;
+      };
+      let Some((its_name, rest)) = slice.split_at_checked(entry.name_len as usize) else {
+        continue;
+      };
+      if !same(its_name, name) {
+        continue;
+      }
+      if val_matches_len
+        && let Some(its_value) = rest.get(..entry.value_len as usize)
+        && same(its_value, value)
+      {
+        return ScanMatch::Exact(rel_index, entry);
+      }
+      if want_name && first_name.is_none() {
+        first_name = Some((rel_index, entry));
+      }
+    }
+    match first_name {
+      Some((at, entry)) => ScanMatch::NameOnly(at, entry),
+      None => ScanMatch::None,
+    }
+  }
+
   /// Notes `seen` with the entry at `rel_index`.
   #[inline]
   pub(super) fn remember(&mut self, rel_index: usize, seen: Seen) {
@@ -630,6 +688,46 @@ impl<M: Memory> Table<M> {
     let (octets, entries) = self.memory.parts();
     let have = octets.len();
     let places = entries.len();
+    // Twice the size of the table is the most that the octets take: then a move to
+    // the front frees at least as much as it moves.
+    let most = max
+      .saturating_mul(2)
+      .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+    // Once backing storage covers `max` and a ring slot is guaranteed free after
+    // eviction, eviction and compaction cannot fail, so skip the preflight walk.
+    let has_slot = self.state.count < places
+      || (places > 0 && self.state.count == places && self.state.size > target_size);
+    if have >= max && has_slot {
+      let fits_tail = self
+        .state
+        .write_pos
+        .checked_add(raw_len)
+        .is_some_and(|end| end <= have);
+      if fits_tail || !M::GROWS || have >= most {
+        return Ok(Some(Placement {
+          entry_size,
+          target_size,
+          compacts: !fits_tail,
+        }));
+      }
+    }
+    self.make_room_slow(raw_len, entry_size, target_size, max, most)
+  }
+
+  /// Preflight simulation and growth path for [`make_room`](Self::make_room)
+  /// when backing storage may still need to grow or reject an entry.
+  #[cold]
+  fn make_room_slow(
+    &mut self,
+    raw_len: usize,
+    entry_size: usize,
+    target_size: usize,
+    max: usize,
+    most: usize,
+  ) -> Result<Option<Placement>, HpackError> {
+    let (octets, entries) = self.memory.parts();
+    let have = octets.len();
+    let places = entries.len();
     let sim = self.state.simulate_insert(entries, raw_len, target_size)?;
 
     if sim.sim_count >= places {
@@ -647,11 +745,6 @@ impl<M: Memory> Table<M> {
       }
     }
 
-    // Twice the size of the table is the most that the octets take: then a move to
-    // the front frees at least as much as it moves.
-    let most = max
-      .saturating_mul(2)
-      .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
     let ample = have.saturating_mul(2).max(FIRST_OCTETS).min(most);
     let end = sim.sim_write_pos.saturating_add(raw_len);
     let compacts = if end <= have || (end <= most && self.memory.grow_octets(end, ample)) {
