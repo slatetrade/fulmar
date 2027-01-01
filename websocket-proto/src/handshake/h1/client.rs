@@ -2567,6 +2567,33 @@ mod tests {
     ));
   }
 
+  /// RFC 7692 §7.1.2.2: a server response raising `client_max_window_bits`
+  /// above the client's offered cap succeeds over HTTP/1.1 and clamps the
+  /// agreed client window to the offered cap.
+  #[cfg(feature = "deflate")]
+  #[test]
+  fn deflate_larger_client_max_window_bits_clamps_to_offer() {
+    use crate::negotiation::DeflateOffer;
+
+    let options = ClientOptions::new("h", "/")
+      .with_deflate(DeflateOffer::new().with_client_max_window_bits(Some(10)));
+    let hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let mut buf = [0u8; 1024];
+    let (_, mut hs) = hs.encode_request(&mut buf).unwrap();
+
+    let resp = response_for(
+      &hs,
+      "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits=12\r\n",
+    );
+    match hs.handle(&resp).unwrap() {
+      ClientProgress::Complete { complete: done, .. } => {
+        let d = done.negotiated().deflate().unwrap();
+        assert_eq!(d.client_max_window_bits(), 10);
+      }
+      other => panic!("complete, got {other:?}"),
+    }
+  }
+
   /// The offers are ONE field line, and the cliff they used to fall off is a
   /// local, documented byte limit instead.
   ///
