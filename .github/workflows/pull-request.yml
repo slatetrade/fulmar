@@ -113,7 +113,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
-        run: cargo check -p fulmar-proto -p fulmar-net --all-features --tests --release --keep-going
+        run: cargo check -p fulmar-proto -p fulmar-net -p fulmar-h1 -p fulmar-h2 -p fulmar-h3 --all-features --tests --release --keep-going
       - name: The fuzz targets
         if: ${{ !cancelled() }}
         env:
