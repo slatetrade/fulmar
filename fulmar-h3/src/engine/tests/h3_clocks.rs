@@ -6346,6 +6346,7 @@ fn a_thousand_exchanges() {
     default_test_limits(true),
     Timeouts::server()
       .with_idle(Some(Duration::from_secs(120)))
+      .with_request_head(Some(Duration::from_secs(120)))
       .with_body(Some(Duration::from_secs(120)))
       .with_write(Some(Duration::from_secs(120))),
   );
@@ -9593,6 +9594,7 @@ fn event_key(ev: &Event) -> Option<StreamKey> {
     | Event::Sent(k)
     | Event::Stopped(k)
     | Event::BodyLate(k)
+    | Event::Datagram(k)
     | Event::Failed(k) => Some(k),
     _ => None,
   }
