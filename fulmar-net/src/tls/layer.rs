@@ -47,7 +47,30 @@ use std::{
   io::{self, IoSlice},
   mem,
   num::NonZeroUsize,
+  sync::Arc,
+  task::{Wake, Waker},
 };
+
+/// Which direction is polling the transport's write side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteWaiter {
+  Writer,
+  Reader,
+}
+
+struct BothWakers(Waker, Waker);
+
+impl Wake for BothWakers {
+  fn wake(self: Arc<Self>) {
+    self.0.wake_by_ref();
+    self.1.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.wake_by_ref();
+    self.1.wake_by_ref();
+  }
+}
 
 /// How many parts of a write go into one batch at most.
 const PARTS: usize = 64;
@@ -204,8 +227,10 @@ pub(crate) struct Layer {
   is_open: bool,
   /// `open` queued a post-handshake record (key update or alert) that is not flushed yet.
   protocol_flush: bool,
-  /// The write side has unsent bytes or a pending transport operation and owns write readiness.
-  write_waiting: bool,
+  /// Waiting writer's waker when transport writes block.
+  writer_waker: Option<Waker>,
+  /// Waiting reader's waker when a read-side protocol flush blocks on transport writes.
+  reader_waker: Option<Waker>,
   /// The transport does not say how much it has sent when it fails.
   loses_count: bool,
 }
@@ -232,7 +257,8 @@ impl Layer {
       is_closed: false,
       is_open: false,
       protocol_flush: false,
-      write_waiting: false,
+      writer_waker: None,
+      reader_waker: None,
       loses_count,
     }
   }
@@ -487,7 +513,8 @@ impl Layer {
     self.output.sealed = Vec::new();
     (self.output.sent, self.output.counted) = (0, 0);
     self.protocol_flush = false;
-    self.write_waiting = false;
+    self.writer_waker = None;
+    self.reader_waker = None;
     let error = self.error(ErrorKind::Closed);
     self.read_error = Some(error.clone());
     self.write_error = Some(error);
@@ -506,32 +533,92 @@ impl Layer {
   }
 
   /// The handshake is over: [`Next::Established`] has come, and nothing waits.
-  pub(crate) const fn begin(&mut self) {
+  pub(crate) fn begin(&mut self) {
     self.is_open = true;
     self.protocol_flush = false;
-    self.write_waiting = false;
+    self.writer_waker = None;
+    self.reader_waker = None;
   }
 
   /// Whether `poll_open` should flush the transport after an [`open`](Self::open) step.
   ///
   /// During the handshake every flight (and a buffered transport) is flushed before waiting for
-  /// the peer. Once open, only a record queued by `open` itself (a key update or alert) is flushed
-  /// here, and never while the write side owns the transport's write readiness except on a fatal
-  /// read error so the peer still receives the alert.
+  /// the peer. Once open, any record queued by `open` itself (a key update or alert) is flushed
+  /// here.
   pub(super) fn should_flush_on_read(&self, is_read: bool, is_err: bool) -> bool {
     if self.is_open {
-      self.protocol_flush && (!self.write_waiting || is_err)
+      self.protocol_flush
     } else {
       !self.unsent().is_empty() || is_read || is_err
     }
   }
 
-  pub(super) const fn set_write_waiting(&mut self, waiting: bool) {
-    self.write_waiting = waiting;
+  /// Returns a combined waker when the other direction waits with a distinct task waker; returns
+  /// `None` when the caller's own waker can be handed directly to the transport without allocation.
+  #[inline]
+  pub(super) fn transport_write_waker(&self, who: WriteWaiter, current: &Waker) -> Option<Waker> {
+    let other = match who {
+      WriteWaiter::Writer => self.reader_waker.as_ref(),
+      WriteWaiter::Reader => self.writer_waker.as_ref(),
+    };
+    match other {
+      Some(other) if !other.will_wake(current) => Some(Waker::from(Arc::new(BothWakers(
+        current.clone(),
+        other.clone(),
+      )))),
+      _ => None,
+    }
   }
 
-  pub(super) const fn clear_protocol_flush(&mut self) {
+  #[inline]
+  pub(super) fn record_write_pending(&mut self, who: WriteWaiter, waker: &Waker) {
+    let slot = match who {
+      WriteWaiter::Writer => &mut self.writer_waker,
+      WriteWaiter::Reader => &mut self.reader_waker,
+    };
+    match slot {
+      Some(saved) => saved.clone_from(waker),
+      None => *slot = Some(waker.clone()),
+    }
+  }
+
+  #[inline]
+  pub(super) fn finish_write_flush(&mut self, who: WriteWaiter) {
     self.protocol_flush = false;
+    if self.reader_waker.is_some() {
+      self.reader_waker = None;
+    }
+    let writer = self.writer_waker.take();
+    if matches!(who, WriteWaiter::Reader)
+      && let Some(waker) = writer
+    {
+      waker.wake();
+    }
+  }
+
+  #[inline]
+  pub(super) fn finish_write_partial(&mut self) {
+    if self.writer_waker.is_some() {
+      self.writer_waker = None;
+    }
+    if self.protocol_flush
+      && let Some(waker) = self.reader_waker.take()
+    {
+      waker.wake();
+    }
+  }
+
+  pub(super) fn fail_write_waiters(&mut self, who: WriteWaiter) {
+    self.protocol_flush = false;
+    let writer = self.writer_waker.take();
+    let reader = self.reader_waker.take();
+    let other = match who {
+      WriteWaiter::Writer => reader,
+      WriteWaiter::Reader => writer,
+    };
+    if let Some(waker) = other {
+      waker.wake();
+    }
   }
 
   /// `None` once nothing is opened any more.

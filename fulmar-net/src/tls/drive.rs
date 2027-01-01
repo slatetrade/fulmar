@@ -3,7 +3,7 @@
 //! The functions have the names and the contracts of `NetStream`'s own. Each does what the layer asks
 //! for, and holds no state.
 
-use super::layer::{Layer, Next};
+use super::layer::{Layer, Next, WriteWaiter};
 use fulmar_proto::{Error, ErrorKind};
 use futures_util::io::{AsyncRead, AsyncWrite};
 use std::{
@@ -125,11 +125,15 @@ impl Layer {
     loop {
       let next = self.open(room);
       // During the handshake every flight (and a buffered transport) is flushed before waiting for
-      // the peer. Once open, only a record queued by `open` itself (a key update or alert) is
-      // flushed here, and not while the write side owns the transport's write readiness.
+      // the peer. Once open, any record queued by `open` itself (a key update or alert) is flushed
+      // here, and any waiting writer is woken because flushing may take the transport's write
+      // readiness.
       let is_read = matches!(next, Ok(Next::Read(_)));
       if self.should_flush_on_read(is_read, next.is_err()) {
-        let _ = self.poll_flush_transport(stream, cx);
+        let _ = self.poll_flush_as(stream, cx, WriteWaiter::Reader);
+        if next.is_err() {
+          self.fail_write_waiters(WriteWaiter::Reader);
+        }
       }
       let len = match next? {
         Next::Read(len) => len,
@@ -177,13 +181,13 @@ impl Layer {
       return Poll::Ready(Ok(0));
     }
     // One batch waits and no more. So `seal` is called only when nothing waits.
-    match self.poll_send(stream, cx) {
+    match self.poll_send(stream, cx, WriteWaiter::Writer) {
       Poll::Pending => {
-        self.set_write_waiting(true);
+        self.record_write_pending(WriteWaiter::Writer, cx.waker());
         return Poll::Pending;
       }
       Poll::Ready(Err(error)) => {
-        self.set_write_waiting(false);
+        self.fail_write_waiters(WriteWaiter::Writer);
         return Poll::Ready(Err(error));
       }
       Poll::Ready(Ok(())) => {}
@@ -191,8 +195,11 @@ impl Layer {
     let sealed = self.seal(parts);
     // The bytes are taken, whatever the transport says now. If it has failed, the next call says so.
     // And if `seal` has failed, what it has left goes out here or never.
-    let _ = self.poll_unsent(stream, cx);
-    self.set_write_waiting(!self.unsent().is_empty() && self.write_error().is_none());
+    match self.poll_unsent(stream, cx, WriteWaiter::Writer) {
+      Poll::Pending => self.record_write_pending(WriteWaiter::Writer, cx.waker()),
+      Poll::Ready(Ok(())) => self.finish_write_partial(),
+      Poll::Ready(Err(_)) => self.fail_write_waiters(WriteWaiter::Writer),
+    }
     Poll::Ready(sealed)
   }
 
@@ -205,31 +212,51 @@ impl Layer {
   where
     S: AsyncWrite + Unpin + ?Sized,
   {
-    let result = self.poll_flush_transport(stream, cx);
-    self.set_write_waiting(result.is_pending());
-    result
+    self.poll_flush_as(stream, cx, WriteWaiter::Writer)
   }
 
-  /// Flushes queued records and the transport without transferring write-readiness ownership.
-  fn poll_flush_transport<S>(
+  /// Flushes queued records and the transport on behalf of `who`.
+  fn poll_flush_as<S>(
     &mut self,
     stream: &mut S,
     cx: &mut Context<'_>,
+    who: WriteWaiter,
   ) -> Poll<Result<(), Error>>
   where
     S: AsyncWrite + Unpin + ?Sized,
   {
-    match self.poll_send(stream, cx) {
-      Poll::Pending => return Poll::Pending,
+    match self.poll_send(stream, cx, who) {
+      Poll::Pending => {
+        self.record_write_pending(who, cx.waker());
+        return Poll::Pending;
+      }
       Poll::Ready(Err(error)) => {
-        self.clear_protocol_flush();
+        self.fail_write_waiters(who);
         return Poll::Ready(Err(error));
       }
       Poll::Ready(Ok(())) => {}
     }
-    let flushed = ready!(Pin::new(stream).poll_flush(cx));
-    self.clear_protocol_flush();
-    Poll::Ready(flushed.map_err(|error| self.send_failed(error)))
+    let combined = self.transport_write_waker(who, cx.waker());
+    let mut write_cx = combined.as_ref().map(Context::from_waker);
+    let poll = match &mut write_cx {
+      Some(wcx) => Pin::new(stream).poll_flush(wcx),
+      None => Pin::new(stream).poll_flush(cx),
+    };
+    match poll {
+      Poll::Pending => {
+        self.record_write_pending(who, cx.waker());
+        Poll::Pending
+      }
+      Poll::Ready(Ok(())) => {
+        self.finish_write_flush(who);
+        Poll::Ready(Ok(()))
+      }
+      Poll::Ready(Err(error)) => {
+        let err = self.send_failed(error);
+        self.fail_write_waiters(who);
+        Poll::Ready(Err(err))
+      }
+    }
   }
 
   /// Our closure alert behind what waits, and then the end of the transport's side.
@@ -243,37 +270,66 @@ impl Layer {
   {
     self.close();
     ready!(self.poll_flush(stream, cx))?;
-    let closed = match Pin::new(stream).poll_close(cx) {
-      Poll::Pending => {
-        self.set_write_waiting(true);
-        return Poll::Pending;
-      }
-      Poll::Ready(res) => {
-        self.set_write_waiting(false);
-        res
-      }
+    let combined = self.transport_write_waker(WriteWaiter::Writer, cx.waker());
+    let mut write_cx = combined.as_ref().map(Context::from_waker);
+    let poll = match &mut write_cx {
+      Some(wcx) => Pin::new(stream).poll_close(wcx),
+      None => Pin::new(stream).poll_close(cx),
     };
-    Poll::Ready(closed.map_err(|error| self.send_failed(error)))
+    match poll {
+      Poll::Pending => {
+        self.record_write_pending(WriteWaiter::Writer, cx.waker());
+        Poll::Pending
+      }
+      Poll::Ready(Ok(())) => {
+        self.finish_write_flush(WriteWaiter::Writer);
+        Poll::Ready(Ok(()))
+      }
+      Poll::Ready(Err(error)) => {
+        let err = self.send_failed(error);
+        self.fail_write_waiters(WriteWaiter::Writer);
+        Poll::Ready(Err(err))
+      }
+    }
   }
 
   /// Sends what waits, unless our side has failed.
-  fn poll_send<S>(&mut self, stream: &mut S, cx: &mut Context<'_>) -> Poll<Result<(), Error>>
+  fn poll_send<S>(
+    &mut self,
+    stream: &mut S,
+    cx: &mut Context<'_>,
+    who: WriteWaiter,
+  ) -> Poll<Result<(), Error>>
   where
     S: AsyncWrite + Unpin + ?Sized,
   {
     match self.write_error() {
       Some(error) => Poll::Ready(Err(error.clone())),
-      None => self.poll_unsent(stream, cx),
+      None => self.poll_unsent(stream, cx, who),
     }
   }
 
   /// Sends what waits. Ready: the transport has all of it.
-  fn poll_unsent<S>(&mut self, stream: &mut S, cx: &mut Context<'_>) -> Poll<Result<(), Error>>
+  fn poll_unsent<S>(
+    &mut self,
+    stream: &mut S,
+    cx: &mut Context<'_>,
+    who: WriteWaiter,
+  ) -> Poll<Result<(), Error>>
   where
     S: AsyncWrite + Unpin + ?Sized,
   {
+    if self.unsent().is_empty() {
+      return Poll::Ready(Ok(()));
+    }
+    let combined = self.transport_write_waker(who, cx.waker());
+    let mut write_cx = combined.as_ref().map(Context::from_waker);
     while !self.unsent().is_empty() {
-      match ready!(Pin::new(&mut *stream).poll_write(cx, self.unsent())) {
+      let poll = match &mut write_cx {
+        Some(wcx) => Pin::new(&mut *stream).poll_write(wcx, self.unsent()),
+        None => Pin::new(&mut *stream).poll_write(cx, self.unsent()),
+      };
+      match ready!(poll) {
         Ok(0) => {
           let error = io::ErrorKind::WriteZero.into();
           return Poll::Ready(Err(self.send_failed(error)));
