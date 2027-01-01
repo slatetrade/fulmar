@@ -709,7 +709,7 @@ mod idle {
       let err = next.await.unwrap().expect_err("expected 408 timeout");
       assert_eq!(
         err.kind(),
-        ErrorKind::Timeout(fulmar_proto::Phase::RequestHead)
+        fulmar_proto::ErrorKind::Timeout(fulmar_proto::Phase::RequestHead)
       );
       let ans = caller.answer(false).await.expect("408 answer");
       assert_eq!(ans.status(), 408);

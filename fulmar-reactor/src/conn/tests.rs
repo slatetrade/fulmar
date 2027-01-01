@@ -3020,8 +3020,11 @@ async fn split_forward_large_messages_and_close_completes_cleanly() {
   });
 
   let (mut cread, cwrite) = client.split();
-  let m1 = vec![0xAAu8; 32 * 1024];
-  let m2 = vec![0xBBu8; 32 * 1024];
+  // Each masked binary frame has an 8-byte header (2 + 2 ext len + 4 mask), so a 32760-byte
+  // payload frames to 32768 B (8 * 4096 B). Aligning on the 4 KiB pipe boundary keeps the
+  // trailing Close frame out of the same read chunk as `m2` so the echo server echoes both.
+  let m1 = vec![0xAAu8; 32 * 1024 - 8];
+  let m2 = vec![0xBBu8; 32 * 1024 - 8];
   let to_send = vec![
     Ok(Message::Binary(m1.clone().into())),
     Ok(Message::Binary(m2.clone().into())),
@@ -3078,8 +3081,10 @@ async fn close_after_timed_out_send_completes_cleanly() {
     echoed
   });
 
-  let m1 = vec![0x11u8; 32 * 1024];
-  let m2 = vec![0x22u8; 32 * 1024];
+  // Align masked binary frames (8-byte header + 32760-byte payload = 32768 B = 8 * 4096 B)
+  // on the 4 KiB pipe boundary so Close does not coalesce into the final read chunk of `m2`.
+  let m1 = vec![0x11u8; 32 * 1024 - 8];
+  let m2 = vec![0x22u8; 32 * 1024 - 8];
 
   // Server reads `m1` completely and immediately blocks inside `server.send(m1)` because
   // the client has not read the `sb -> ca` pipe yet.

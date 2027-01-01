@@ -4552,7 +4552,7 @@ fn transmit_without_date_omits_date_header() {
       .handle(t0, b"GET / HTTP/1.1\r\nhost: h\r\n\r\n")
       .expect("request");
     assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
-    conn.abandon_request(t0);
+    conn.give_up(t0);
     let n = conn.transmit(t0, None, &mut out).expect("transmit 500");
     let wire = std::str::from_utf8(&out[..n]).expect("utf8");
     assert!(wire.starts_with("HTTP/1.1 500 "), "got {wire}");
