@@ -32,7 +32,7 @@ use fulmar_proto::RequestHead;
 use fulmar_proto::{
   Body, BodyLength, BodyParts, BodySender, Bytes, ConnectInfo, Error, ErrorKind, Fields,
   OptionsError, Request, Response, ResponseHead, RetryClass, StatusCode, Wait,
-  mux::{InboundCell, Inbox, PushError, Reply, Sharing, Threads},
+  mux::{InboundCell, Inbox, Lock, PushError, Reply, Sharing, Threads},
 };
 use std::{error::Error as StdError, io, net::SocketAddr, sync::Arc};
 
@@ -314,6 +314,7 @@ pub(crate) struct ServerConn<S: Sharing> {
   conn: ConnId,
   queue: Queue<ServerExchange<S>, S>,
   info: Arc<ConnectInfo>,
+  peer: S::Ref<S::Lock<SocketAddr>>,
   accepted: bool,
 }
 
@@ -323,12 +324,14 @@ impl<S: Sharing> ServerConn<S> {
     conn: ConnId,
     inbox: S::Ref<Inbox<Next<ServerExchange<S>>, S>>,
     info: Arc<ConnectInfo>,
+    peer: S::Ref<S::Lock<SocketAddr>>,
   ) -> Self {
     Self {
       hub,
       conn,
       queue: Queue::new(inbox),
       info,
+      peer,
       accepted: false,
     }
   }
@@ -1304,6 +1307,12 @@ impl ServerConnection {
   /// and TLS details with client certificates if presented.
   pub fn info(&self) -> &Arc<ConnectInfo> {
     &self.inner.info
+  }
+
+  /// Where the client is now. [`info`](Self::info) has where it was at the handshake. It may be
+  /// an address that nobody has confirmed yet: good for a log, and not to decide who somebody is.
+  pub fn peer(&self) -> SocketAddr {
+    self.inner.peer.with(|addr| *addr)
   }
 
   #[cfg(test)]

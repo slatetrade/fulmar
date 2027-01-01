@@ -100,6 +100,64 @@ pub(crate) fn frame_rx_heard(conn: &Connection) -> u64 {
     .saturating_add(stream)
 }
 
+/// Sums the frames that went out and ask for an answer: all but `ACK` and `CONNECTION_CLOSE`
+/// (RFC 9000 §13.2.1). Excludes PLPMTUD probes (each emits `PING` and, when the peer supports
+/// ACK frequency, `IMMEDIATE_ACK`) while still counting tail-loss `IMMEDIATE_ACK` probes.
+pub(crate) fn frame_tx_asks(conn: &Connection) -> u64 {
+  let stats = conn.stats();
+  let quinn_proto::FrameStats {
+    acks: _,
+    ack_frequency,
+    connection_close: _,
+    crypto,
+    data_blocked,
+    datagram,
+    handshake_done,
+    immediate_ack,
+    max_data,
+    max_stream_data,
+    max_streams_bidi,
+    max_streams_uni,
+    new_connection_id,
+    new_token,
+    path_challenge,
+    path_response,
+    ping,
+    reset_stream,
+    retire_connection_id,
+    stream_data_blocked,
+    streams_blocked_bidi,
+    streams_blocked_uni,
+    stop_sending,
+    stream,
+    ..
+  } = stats.frame_tx;
+  let probes = stats.path.sent_plpmtud_probes;
+  ping
+    .saturating_sub(probes)
+    .saturating_add(immediate_ack.saturating_sub(probes))
+    .saturating_add(ack_frequency)
+    .saturating_add(crypto)
+    .saturating_add(data_blocked)
+    .saturating_add(datagram)
+    .saturating_add(u64::from(handshake_done))
+    .saturating_add(max_data)
+    .saturating_add(max_stream_data)
+    .saturating_add(max_streams_bidi)
+    .saturating_add(max_streams_uni)
+    .saturating_add(new_connection_id)
+    .saturating_add(new_token)
+    .saturating_add(path_challenge)
+    .saturating_add(path_response)
+    .saturating_add(reset_stream)
+    .saturating_add(retire_connection_id)
+    .saturating_add(stream_data_blocked)
+    .saturating_add(streams_blocked_bidi)
+    .saturating_add(streams_blocked_uni)
+    .saturating_add(stop_sending)
+    .saturating_add(stream)
+}
+
 #[cfg(any(test, feature = "__test-harness"))]
 pub(crate) use seeded::{FixedTimeSource, SeededTokenKey};
 

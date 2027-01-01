@@ -159,6 +159,17 @@ pub(crate) struct Doubt {
   pub(crate) more: bool,
 }
 
+/// Role-specific path state: client silence tracking or server's last observed peer address.
+pub(crate) enum PathTrack {
+  Client {
+    asked_at: Option<Instant>,
+    asked_sum: u64,
+  },
+  Server {
+    peer: SocketAddr,
+  },
+}
+
 pub(crate) struct Conn<Ro> {
   pub(crate) id: ConnId,
   pub(crate) quic: Connection,
@@ -203,6 +214,7 @@ pub(crate) struct Conn<Ro> {
   pub(crate) closed_end: Option<End>,
   pub(crate) last_heard_sum: u64,
   pub(crate) last_heard_at: Option<Instant>,
+  pub(crate) path: PathTrack,
   pub(crate) given: u64,
   /// Server: number of held streams whose send half QUIC already received (`given && holds()`).
   pub(crate) kept: u32,
@@ -242,55 +254,57 @@ impl<Ro> Conn<Ro> {
   }
 }
 
+struct ServerRoleState {
+  config: Arc<ServerConfig>,
+  shard: ShardId,
+  foreign: VecDeque<(ShardId, RecvMeta, Vec<u8>)>,
+  #[cfg(feature = "net")]
+  track_unaccepted: bool,
+  #[cfg(feature = "net")]
+  unaccepted_closed: BTreeSet<ConnId>,
+}
+
 enum RoleState {
   Client {
     config: Arc<ClientConfig>,
     init_cid_rng: Option<Arc<Mutex<Prng>>>,
   },
-  Server {
-    config: Arc<ServerConfig>,
-    shard: ShardId,
-    foreign: VecDeque<(ShardId, RecvMeta, Vec<u8>)>,
-    #[cfg(feature = "net")]
-    track_unaccepted: bool,
-    #[cfg(feature = "net")]
-    unaccepted_closed: BTreeSet<ConnId>,
-  },
+  Server(Box<ServerRoleState>),
 }
 
 impl RoleState {
   fn limits(&self) -> Limits {
     match self {
       Self::Client { config, .. } => config.limits,
-      Self::Server { config, .. } => config.limits,
+      Self::Server(s) => s.config.limits,
     }
   }
 
   fn timeouts(&self) -> Timeouts {
     match self {
       Self::Client { config, .. } => config.timeouts,
-      Self::Server { config, .. } => config.timeouts,
+      Self::Server(s) => s.config.timeouts,
     }
   }
 
   fn keep_alive(&self) -> Option<Duration> {
     match self {
       Self::Client { config, .. } => config.keep_alive,
-      Self::Server { .. } => None,
+      Self::Server(_) => None,
     }
   }
 
   fn isolate_panics(&self) -> bool {
     match self {
       Self::Client { config, .. } => config.isolate_panics,
-      Self::Server { config, .. } => config.isolate_panics,
+      Self::Server(s) => s.config.isolate_panics,
     }
   }
 
   fn resets_enabled(&self) -> bool {
     match self {
       Self::Client { .. } => true,
-      Self::Server { config, .. } => config.stateless_resets,
+      Self::Server(s) => s.config.stateless_resets,
     }
   }
 
@@ -304,12 +318,12 @@ impl RoleState {
         }
         Core::new_client(config.h3_limits(), datagrams)
       }
-      Self::Server { config, .. } => {
+      Self::Server(s) => {
         #[cfg(feature = "__interop")]
-        if config.use_hq {
+        if s.config.use_hq {
           return Core::new_hq_server();
         }
-        Core::new_server(config.h3_limits(), config.extended_connect, datagrams)
+        Core::new_server(s.config.h3_limits(), s.config.extended_connect, datagrams)
       }
     }
   }
@@ -375,7 +389,7 @@ impl<Ro: Role> fmt::Debug for Engine<Ro> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let foreign_len = match &self.state {
       RoleState::Client { .. } => 0,
-      RoleState::Server { foreign, .. } => foreign.len(),
+      RoleState::Server(s) => s.foreign.len(),
     };
     f.debug_struct("Engine")
       .field("open", &self.open)
@@ -508,7 +522,7 @@ impl Engine<Client> {
         }
         (attempt, qcfg, config.isolate_panics)
       }
-      RoleState::Server { .. } => {
+      RoleState::Server(_) => {
         return Err(Error::new(ErrorKind::Internal, RetryClass::Unprocessed));
       }
     };
@@ -629,12 +643,32 @@ impl Engine<Client> {
     self.get(conn).is_some_and(|c| c.is_open())
   }
 
+  /// Reports that the operating system signalled a network change.
+  ///
+  /// On an open client connection, puts the path in doubt at once (returning waiting requests as
+  /// `Unprocessed`) and queues a `PING`; any already-in-flight packets do not end the doubt until
+  /// something arrives behind that `PING`. Does nothing during a handshake or once the connection
+  /// no longer takes requests.
+  pub fn network_changed(&mut self, now: Instant, conn: ConnId) {
+    self.now = now;
+    let _ = self.with_conn_wall(conn, "network_changed", true, |c, sc| {
+      if c.stage != Stage::Open || c.lost.is_some() || c.ended_local || c.drained_from_quic {
+        return;
+      }
+      c.begin_doubt(None, true, sc);
+      if let Some(d) = c.doubt.as_mut() {
+        d.given = None;
+      }
+      c.quic.ping();
+    });
+  }
+
   /// Reports that the client UDP socket was read empty (`WouldBlock` / `Poll::Pending`).
   ///
-  /// After [`handle_unreachable`](Self::handle_unreachable) is called with [`Unreachable::Local`]
-  /// on an open connection, nothing leaves that connection until the caller reports that it has
-  /// read its socket empty through this method. Once called, held packets may leave again and
-  /// later inbound packets can clear suspicion or doubt.
+  /// After [`handle_unreachable`](Self::handle_unreachable) is called on an open connection (with
+  /// either [`Unreachable::Local`] or [`Unreachable::Icmp`]), nothing leaves that connection until
+  /// the caller reports that it has read its socket empty through this method. Once called, held
+  /// packets may leave again and later inbound packets can clear suspicion or doubt.
   pub fn socket_is_empty(&mut self, conn: ConnId) {
     let touched = if let Some(c) = self.get_mut(conn)
       && let Some(d) = c.doubt.as_mut()
@@ -855,7 +889,7 @@ impl Engine<Server> {
       stopping: false,
       now,
       stats: Stats::default(),
-      state: RoleState::Server {
+      state: RoleState::Server(Box::new(ServerRoleState {
         config,
         shard,
         foreign: VecDeque::new(),
@@ -863,7 +897,7 @@ impl Engine<Server> {
         track_unaccepted: false,
         #[cfg(feature = "net")]
         unaccepted_closed: BTreeSet::new(),
-      },
+      })),
       role: PhantomData,
       #[cfg(test)]
       endpoint_panic_next: false,
@@ -878,11 +912,8 @@ impl Engine<Server> {
   /// accepted or dropped via [`mark_conn_accepted`](Self::mark_conn_accepted).
   #[cfg(feature = "net")]
   pub(crate) fn track_unaccepted_conns(&mut self) {
-    if let RoleState::Server {
-      track_unaccepted, ..
-    } = &mut self.state
-    {
-      *track_unaccepted = true;
+    if let RoleState::Server(s) = &mut self.state {
+      s.track_unaccepted = true;
     }
   }
 
@@ -892,11 +923,8 @@ impl Engine<Server> {
   pub(crate) fn mark_conn_accepted(&mut self, id: ConnId) {
     if let Some(conn) = self.conn_any_mut(id) {
       conn.accepted_by_driver = true;
-    } else if let RoleState::Server {
-      unaccepted_closed, ..
-    } = &mut self.state
-    {
-      unaccepted_closed.remove(&id);
+    } else if let RoleState::Server(s) = &mut self.state {
+      s.unaccepted_closed.remove(&id);
     }
   }
 
@@ -905,7 +933,7 @@ impl Engine<Server> {
   /// [`RecvMeta::with_forwarded(true)`](RecvMeta::with_forwarded).
   pub fn poll_foreign(&mut self) -> Option<(ShardId, RecvMeta, Vec<u8>)> {
     match &mut self.state {
-      RoleState::Server { foreign, .. } => foreign.pop_front(),
+      RoleState::Server(s) => s.foreign.pop_front(),
       RoleState::Client { .. } => None,
     }
   }
@@ -1089,10 +1117,10 @@ impl<Ro: Role> Engine<Ro> {
   /// Reports an ICMP or local routing unreachable error for `remote`.
   ///
   /// On a client, connections still in [`Stage::Handshake`] to `remote` fail immediately with
-  /// [`ErrorKind::Connect`]. On an open client connection, [`Unreachable::Local`] feeds path doubt
-  /// tracking and holds back all further transmits on that connection until the caller reports
-  /// that it has read its socket empty via [`Engine::socket_is_empty`], while
-  /// [`Unreachable::Icmp`] changes nothing. Servers only count the signal.
+  /// [`ErrorKind::Connect`]. On an open client connection, both [`Unreachable::Local`] and
+  /// [`Unreachable::Icmp`] feed path doubt tracking and hold back all further transmits on that
+  /// connection until the caller reports that it has read its socket empty via
+  /// [`Engine::socket_is_empty`]. Servers only count the signal.
   pub fn handle_unreachable(&mut self, now: Instant, remote: SocketAddr, who: Unreachable) {
     self.now = now;
     self.stats.unreachable = self.stats.unreachable.saturating_add(1);
@@ -1112,7 +1140,7 @@ impl<Ro: Role> Engine<Ro> {
         };
         if conn.stage == Stage::Handshake {
           matching.push(id);
-        } else if conn.stage == Stage::Open && who == Unreachable::Local {
+        } else if conn.stage == Stage::Open {
           open_matching.push(id);
         }
       }
@@ -1160,12 +1188,12 @@ impl<Ro: Role> Engine<Ro> {
       self.gone(id);
     }
     for id in open_matching {
-      self.refused(id, now);
+      self.refused(id, now, who);
     }
   }
 
-  /// Records a locally refused send on an open client connection.
-  fn refused(&mut self, id: ConnId, now: Instant) {
+  /// Records a locally refused send or ICMP unreachable error on an open client connection.
+  fn refused(&mut self, id: ConnId, now: Instant, who: Unreachable) {
     // One send that the system refuses is a suspicion, and a second one is a doubt.
     let isolate = self.state.isolate_panics();
     let limits = self.state.limits();
@@ -1218,16 +1246,18 @@ impl<Ro: Role> Engine<Ro> {
               && d.more
               && d
                 .given
-                .and_then(|at| at.checked_add(conn.quic.stats().path.min_rtt))
+                .and_then(|at| {
+                  // RFC 9000 §18.2: a peer may delay its ACK by up to max_ack_delay (25 ms).
+                  at.checked_add(conn.quic.rtt().saturating_add(Duration::from_millis(25)))
+                })
                 .is_some_and(|until| now < until) => {}
+          Some(d) if d.twice && who == Unreachable::Icmp => {
+            // Keep `given` when already in doubt without queueing another PING so a burst of
+            // forged ICMP errors cannot wedge an idle connection after its probe has left.
+            conn.doubt = Some(Doubt { empty: false, ..d });
+          }
           _ => {
-            if !was_twice {
-              let waiting = conn.wait_queue.drain_all();
-              for slot in waiting {
-                conn.fail_waiting_end(slot, End::Transport, None, &mut sc);
-              }
-              conn.reclaim_freed(sc.stats);
-            }
+            conn.begin_doubt(None, false, &mut sc);
             conn.doubt = Some(Doubt {
               twice: true,
               empty: false,
@@ -1355,6 +1385,9 @@ impl<Ro: Role> Engine<Ro> {
               } else {
                 d.more = true;
               }
+            }
+            if Ro::IS_CLIENT {
+              conn.note_asked(now);
             }
             need_touch = conn.after_sending(before, datagrams, last, &mut self.stats);
           }
@@ -1994,9 +2027,7 @@ impl<Ro: Role> Engine<Ro> {
     #[cfg(feature = "net")]
     {
       match &self.state {
-        RoleState::Server {
-          unaccepted_closed, ..
-        } => unaccepted_closed.len(),
+        RoleState::Server(s) => s.unaccepted_closed.len(),
         RoleState::Client { .. } => 0,
       }
     }
@@ -2010,13 +2041,10 @@ impl<Ro: Role> Engine<Ro> {
     #[cfg(feature = "net")]
     if conn.was_connected
       && !conn.accepted_by_driver
-      && let RoleState::Server {
-        track_unaccepted: true,
-        unaccepted_closed,
-        ..
-      } = &mut self.state
+      && let RoleState::Server(s) = &mut self.state
+      && s.track_unaccepted
     {
-      unaccepted_closed.insert(id);
+      s.unaccepted_closed.insert(id);
     }
     #[cfg(not(feature = "net"))]
     let _ = (id, conn);
@@ -2171,22 +2199,18 @@ impl<Ro: Role> Engine<Ro> {
     self.stats.datagrams_in = self.stats.datagrams_in.saturating_add(1);
     self.stats.bytes_in = self.stats.bytes_in.saturating_add(datagram.len() as u64);
 
-    if let RoleState::Server {
-      config,
-      shard,
-      foreign,
-      ..
-    } = &mut self.state
+    if let RoleState::Server(s) = &mut self.state
       && !meta.is_forwarded()
       && let Some(cid) = destination(&datagram)
-      && let Some(target) = config.cid_key.shard(cid)
-      && usize::from(target) < config.shards
-      && target != shard.get()
+      && let Some(target) = s.config.cid_key.shard(cid)
+      && usize::from(target) < s.config.shards
+      && target != s.shard.get()
     {
       let max_udp =
         usize::try_from(self.endpoint.config().get_max_udp_payload_size()).unwrap_or(usize::MAX);
-      if datagram.len() <= max_udp && foreign.len() < MAX_FOREIGN {
-        foreign.push_back((ShardId::new(target), meta.with_stride(0), datagram.to_vec()));
+      if datagram.len() <= max_udp && s.foreign.len() < MAX_FOREIGN {
+        s.foreign
+          .push_back((ShardId::new(target), meta.with_stride(0), datagram.to_vec()));
         self.stats.foreign = self.stats.foreign.saturating_add(1);
       } else {
         self.stats.foreign_dropped = self.stats.foreign_dropped.saturating_add(1);
@@ -2289,7 +2313,7 @@ impl<Ro: Role> Engine<Ro> {
       Admit::Retry
     } else {
       let admission = match &self.state {
-        RoleState::Server { config, .. } => config.admission.clone(),
+        RoleState::Server(s) => s.config.admission.clone(),
         RoleState::Client { .. } => None,
       };
       match admission {
@@ -2340,11 +2364,11 @@ impl<Ro: Role> Engine<Ro> {
 
   fn accept(&mut self, incoming: Incoming) {
     let (attempt, server_cfg, isolate) = match &self.state {
-      RoleState::Server { config, .. } => {
-        let attempt = config.tls.attempt();
-        let mut quic = config.quic.clone();
+      RoleState::Server(s) => {
+        let attempt = s.config.tls.attempt();
+        let mut quic = s.config.quic.clone();
         quic.crypto = attempt.clone();
-        (attempt, Arc::new(quic), config.isolate_panics)
+        (attempt, Arc::new(quic), s.config.isolate_panics)
       }
       RoleState::Client { .. } => {
         let _ = wall(self.state.isolate_panics(), || {
@@ -2407,6 +2431,16 @@ impl<Ro: Role> Engine<Ro> {
       let empty_send_space = quic.datagrams().send_buffer_space();
       Box::new(datagrams::ConnDatagrams::new(empty_send_space))
     });
+    let path = if Ro::IS_CLIENT {
+      PathTrack::Client {
+        asked_at: None,
+        asked_sum: 0,
+      }
+    } else {
+      PathTrack::Server {
+        peer: quic.remote_address(),
+      }
+    };
     let conn = Box::new(Conn {
       id,
       quic,
@@ -2455,6 +2489,7 @@ impl<Ro: Role> Engine<Ro> {
       closed_end: None,
       last_heard_sum: 0,
       last_heard_at: None,
+      path,
       given: 0,
       kept: 0,
       max_request_streams: self.state.limits().max_request_streams(),
@@ -2786,6 +2821,16 @@ impl<Ro: Role> Engine<Ro> {
       wall(isolate, || {
         conn.sync_keep_alive(sc.now, sc.timeouts, sc.keep_alive);
         conn.end_if_done(&mut sc);
+        if !Ro::IS_CLIENT
+          && conn.was_connected
+          && let PathTrack::Server { peer } = &mut conn.path
+        {
+          let current = conn.quic.remote_address();
+          if current != *peer {
+            *peer = current;
+            sc.events.push_back(Event::Moved(conn.id));
+          }
+        }
       })
     };
     if turn_end.is_err() {

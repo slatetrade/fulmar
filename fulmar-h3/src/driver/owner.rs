@@ -107,6 +107,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Datagrams(StreamKey),
   /// Graceful connection shutdown requested by a client handle.
   Shutdown,
+  /// Operating system signalled a network change on a client connection.
+  NetworkChanged,
   /// Interop-only request to initiate a QUIC 1-RTT key update on the client connection.
   #[cfg(feature = "__interop")]
   ForceKeyUpdate,
@@ -1551,7 +1553,8 @@ where
       SendErrorClass::Icmp
     } else if matches!(
       err.kind(),
-      io::ErrorKind::NetworkUnreachable
+      io::ErrorKind::NetworkDown
+        | io::ErrorKind::NetworkUnreachable
         | io::ErrorKind::HostUnreachable
         | io::ErrorKind::AddrNotAvailable
         | io::ErrorKind::PermissionDenied
@@ -1845,6 +1848,9 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
       Command::Shutdown => {
         self.engine.shutdown(now, self.conn);
       }
+      Command::NetworkChanged => {
+        self.engine.network_changed(now, self.conn);
+      }
       #[cfg(feature = "__interop")]
       Command::ForceKeyUpdate => {
         self.engine.force_key_update(self.conn);
@@ -1997,7 +2003,7 @@ impl<U: Udp, S: Sharing> Owner<Client, U, S> {
         }
         self.handle_client_failed(*key, now, lease);
       }
-      Event::Sent(_) => {}
+      Event::Sent(_) | Event::Moved(_) => {}
     }
     #[cfg(test)]
     if let Some(mut cb) = self.on_event.take() {
@@ -3529,9 +3535,24 @@ where
             }
             let info = Arc::new(info);
             let queue = S::Ref::from(Inbox::new());
-            let mut conn_handle =
-              ServerConn::new(self.hub.clone(), *id, queue.clone(), Arc::clone(&info));
-            state.conns.insert(*id, Conn { queue, info });
+            let peer_lock = S::Ref::from(S::Lock::new(
+              peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
+            ));
+            let mut conn_handle = ServerConn::new(
+              self.hub.clone(),
+              *id,
+              queue.clone(),
+              Arc::clone(&info),
+              peer_lock.clone(),
+            );
+            state.conns.insert(
+              *id,
+              Conn {
+                queue,
+                info,
+                peer: peer_lock,
+              },
+            );
             if state.stopping {
               conn_handle.mark_accepted();
               self.engine.mark_conn_accepted(*id);
@@ -3620,6 +3641,15 @@ where
             with_wake(lease, |wake| {
               served::part(*conn, state, ports, err, false, wake)
             });
+          }
+        }
+        Event::Moved(id) => {
+          if let Some(state) = self.extra.as_ref()
+            && let Some(conn) = state.conns.get(*id)
+            && let Some(view) = self.engine.info(*id)
+          {
+            let remote = view.remote();
+            conn.peer.with(|addr| *addr = remote);
           }
         }
         Event::Sent(_) | Event::Stopped(_) => {}

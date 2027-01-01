@@ -28,7 +28,7 @@ use fulmar_tls::rustls::{
 use loom::{
   future::block_on,
   sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
   },
   thread,
@@ -1147,7 +1147,14 @@ fn loom_first_read() {
     };
     let queue_inbox = Arc::new(Inbox::new());
     let info = StdArc::new(ConnectInfo::new(None));
-    let mut conn_handle = ServerConn::new(hub.clone(), conn_id, queue_inbox.clone(), info.clone());
+    let peer = Arc::new(Mutex::new("127.0.0.1:40000".parse().unwrap()));
+    let mut conn_handle = ServerConn::new(
+      hub.clone(),
+      conn_id,
+      queue_inbox.clone(),
+      info.clone(),
+      peer.clone(),
+    );
     let mut state = ServerState::new(
       accepts,
       shards,
@@ -1162,6 +1169,7 @@ fn loom_first_read() {
       Conn {
         queue: queue_inbox,
         info,
+        peer,
       },
     );
     let mut ports = Ports::<Threads, ServerPort<Threads>>::new();
@@ -1643,6 +1651,7 @@ fn loom_the_last_shard_ends_the_queue() {
             conn_id,
             Arc::new(Inbox::new()),
             std::sync::Arc::new(ConnectInfo::new(None)),
+            Arc::new(Mutex::new("127.0.0.1:40000".parse().unwrap())),
           );
           let _ = accepts.push(Next::One(conn), None);
           shards.leave(&accepts);

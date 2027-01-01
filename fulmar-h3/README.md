@@ -44,6 +44,19 @@ UDP tunnel with `ClientConnection::connect_udp` and `UdpTunnel`.
   requests are accepted, and include `capsule-protocol: ?1` on the `2xx` upgrade response
   (RFC 9297 §3.4).
 
+## Path Health and Network Changes
+
+- **Silence detection:** an open client connection doubts its path when an ACK-eliciting packet
+  goes unanswered for `max(3 s, 4 * rtt)`, shifting new requests onto a fresh connection while
+  in-flight exchanges continue and recover once any packet arrives.
+- **Closed peer port & network changes:** ICMP unreachable errors on an open client connection
+  follow the same suspicion-then-doubt flow as local routing errors; call
+  `ClientConnection::network_changed` or `H3::network_changed` when the operating system reports
+  a network change.
+- **Server peer address:** `ServerConnection::peer()` returns the client's current address (which
+  updates on peer migration and reverts if unconfirmed), while `info()` keeps the handshake
+  address.
+
 ## Features
 
 - `tokio` (default): enables the `tokio` UDP driver (`fulmar_h3::tokio`).
