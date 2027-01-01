@@ -952,7 +952,7 @@ impl<'a> Items<'a> {
                     }
                     hdr_cache.clear();
                     // The Push ID in front of the section takes up to 8 octets.
-                    if is_longer(hdr.length(), limits.bytes.saturating_add(8)) {
+                    if is_longer(hdr.length(), limits.bytes.saturating_add(16)) {
                       return Err(AdvanceError::TooLarge { leading: false });
                     }
                     *cur = Cur::PushPromise {

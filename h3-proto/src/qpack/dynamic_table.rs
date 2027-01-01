@@ -1035,16 +1035,13 @@ impl DynamicTable {
   pub(crate) fn get_pre_base_tagged(
     &self,
     base: u64,
-    ric: u64,
+    _ric: u64,
     rel: u64,
   ) -> Result<(&[u8], &[u8], FieldTag), QpackError> {
     let abs = base
       .checked_sub(1)
       .and_then(|top| top.checked_sub(rel))
       .ok_or(QpackError::BadDynamicIndex)?;
-    if abs >= ric {
-      return Err(QpackError::BadDynamicIndex);
-    }
     self.get_abs_tagged(abs)
   }
 
