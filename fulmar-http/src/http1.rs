@@ -176,6 +176,8 @@ pub(crate) struct Http<N: Net, D: Connector<N> = Dialer<N>> {
   versions: SmallVersions,
   #[cfg(feature = "h2")]
   prior_knowledge: bool,
+  #[cfg(feature = "h2")]
+  apply_h2_lowat: bool,
   /// `None` if nobody has named an origin that speaks HTTP/3.
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   h3: Option<Arc<Http3>>,
@@ -241,9 +243,17 @@ impl<N: Net, D: Connector<N>> Http<N, D> {
       h2,
       versions,
       prior_knowledge,
+      apply_h2_lowat: false,
       #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
       h3: None,
     }
+  }
+
+  /// Controls whether the default HTTP/2 `TCP_NOTSENT_LOWAT` option is applied when adopting an
+  /// HTTP/2 stream (disabled when the caller supplied explicit `DialOptions::with_tcp`).
+  pub(crate) const fn with_h2_lowat(mut self, yes: bool) -> Self {
+    self.apply_h2_lowat = yes;
+    self
   }
 }
 
@@ -331,6 +341,7 @@ impl<N: Net, D: Connector<N>> Http<N, D> {
     let h1 = self.h1.clone();
     let h2 = self.h2.clone();
     let prior_knowledge = self.prior_knowledge;
+    let apply_h2_lowat = self.apply_h2_lowat;
     let origin = to.clone();
 
     Box::pin(async move {
@@ -340,7 +351,10 @@ impl<N: Net, D: Connector<N>> Http<N, D> {
         let negotiated = stream.info().version();
         if has_h2 && has_h1 {
           match negotiated {
-            Some(Version::H2) => Ok(Established::Shared(SharedClient::H2(h2.adopt(stream)))),
+            Some(Version::H2) => {
+              apply_h2_tcp_options(&stream, apply_h2_lowat);
+              Ok(Established::Shared(SharedClient::H2(h2.adopt(stream))))
+            }
             Some(Version::Http11) | None => {
               Ok(Established::Exclusive(H1Connection::new(stream, &h1)))
             }
@@ -351,6 +365,7 @@ impl<N: Net, D: Connector<N>> Http<N, D> {
           }
         } else if has_h2 {
           if negotiated == Some(Version::H2) {
+            apply_h2_tcp_options(&stream, apply_h2_lowat);
             Ok(Established::Shared(SharedClient::H2(h2.adopt(stream))))
           } else {
             close_unwanted(stream);
@@ -363,6 +378,7 @@ impl<N: Net, D: Connector<N>> Http<N, D> {
         // Prior-knowledge HTTP/2 over `http` tunnels through CONNECT when proxied; never uses
         // `dial_forward`.
         let stream = dialer.dial(&origin, &[]).await?;
+        apply_h2_tcp_options(&stream, apply_h2_lowat);
         Ok(Established::Shared(SharedClient::H2(h2.adopt(stream))))
       } else {
         if let Some(forward) = dialer.dial_forward(&origin).await? {
@@ -421,6 +437,13 @@ impl<N: Net, D: Connector<N>> Protocol for Http<N, D> {
       return false;
     }
     !self.versions.contains(Version::H2) || (!to.is_tls() && !self.prior_knowledge)
+  }
+}
+
+#[cfg(feature = "h2")]
+fn apply_h2_tcp_options<T: agnostic_net::TcpStream>(stream: &NetStream<T>, apply_h2_lowat: bool) {
+  if apply_h2_lowat && let Some(bytes) = fulmar_h2::tcp_options().notsent_lowat() {
+    stream.__set_tcp_notsent_lowat(bytes);
   }
 }
 
