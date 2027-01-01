@@ -2446,6 +2446,7 @@ impl<S: Sharing> DriverRole<S> for Server {
 pub(crate) struct ServerConn<N: Net, S: Sharing> {
   pub(crate) owner: Owner<Server, N, S>,
   write_burst: usize,
+  max_concurrent_streams: u32,
   ended: bool,
   end_error: Option<Error>,
 }
@@ -2512,20 +2513,26 @@ impl<N: Net, S: Sharing> ServerConn<N, S> {
       info,
       clock,
     ));
+    let max_concurrent_streams = options.max_concurrent_streams();
     let ports = ServerPorts::new(
       options.stream_window(),
       default_body_limit,
       default_max_body,
       max_interim,
-      options.max_concurrent_streams(),
+      max_concurrent_streams,
     );
     let owner = Owner::new(engine, stream, now, hub, ports, published).with_linger(linger);
     Ok(Self {
       owner,
       write_burst,
+      max_concurrent_streams,
       ended: false,
       end_error: None,
     })
+  }
+
+  pub(crate) const fn max_concurrent_streams(&self) -> u32 {
+    self.max_concurrent_streams
   }
 
   fn try_pop_ready(&mut self) -> Option<ServerExchange<S>>
@@ -3465,6 +3472,11 @@ impl<N: Net> ServerConnection<N> {
   /// Current connection statistics.
   pub fn stats(&self) -> Stats {
     self.inner.stats()
+  }
+
+  /// Maximum number of concurrent peer-initiated streams configured for this connection.
+  pub const fn max_concurrent_streams(&self) -> u32 {
+    self.inner.max_concurrent_streams()
   }
 }
 

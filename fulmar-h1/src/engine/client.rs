@@ -543,8 +543,9 @@ impl ClientConnection {
       ),
     };
 
-    // RFC 9110 §10.1.1 forbids `expect: 100-continue` on requests without content.
-    let expect_continue = has_body && start.expect_continue;
+    // RFC 9110 §10.1.1 forbids `expect: 100-continue` on requests without content; trailers are
+    // not content.
+    let expect_continue = has_body && start.body != BodyLength::Exact(0) && start.expect_continue;
 
     let written = if start.fields.len() <= 10 {
       self.encode_request_slice::<16>(start, plan, framing, expect_continue, out)?

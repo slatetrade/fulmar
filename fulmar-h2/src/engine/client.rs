@@ -263,7 +263,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
     if end {
       flags |= FLAG_END_ANNOUNCED;
     }
-    if settings.expects_continue() && !end && !is_connect {
+    if settings.expects_continue() && !end && length != BodyLength::Exact(0) && !is_connect {
       flags |= FLAG_EXPECTS_CONTINUE;
     }
     if shares {
