@@ -124,6 +124,18 @@ impl FieldTag {
   pub(crate) const fn is_forbidden_capsule(self) -> bool {
     (self.0 & Self::FORBIDDEN_CAPSULE) != 0
   }
+
+  /// Raw bit representation (bits `0..=2`).
+  #[inline]
+  pub(crate) const fn raw(self) -> u8 {
+    self.0
+  }
+
+  /// Restores a tag from its raw bits.
+  #[inline]
+  pub(crate) const fn from_raw(bits: u8) -> Self {
+    Self(bits)
+  }
 }
 
 /// Owned `(name, value, never_index)` field used by QPACK dynamic-table tests.

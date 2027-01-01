@@ -84,12 +84,14 @@ impl CachedStr {
     ))
   }
 
+  #[inline]
   fn span(self) -> (usize, usize) {
     let start = u16::try_from(self.0.wrapping_shr(START_SHIFT) & SPAN_MASK).unwrap_or(u16::MAX);
     let len = u16::try_from(self.0 & SPAN_MASK).unwrap_or(u16::MAX);
     (usize::from(start), usize::from(len))
   }
 
+  #[inline]
   fn resolve_name<'a>(self, input: &'a [u8], scratch: &'a [u8]) -> Result<&'a str, QpackError> {
     match self.0.wrapping_shr(TAG_SHIFT) {
       TAG_STATIC_NAME => {
@@ -117,6 +119,7 @@ impl CachedStr {
     }
   }
 
+  #[inline]
   fn resolve_value<'a>(self, input: &'a [u8], scratch: &'a [u8]) -> Result<&'a [u8], QpackError> {
     match self.0.wrapping_shr(TAG_SHIFT) {
       TAG_STATIC_NAME => {
@@ -143,28 +146,52 @@ impl CachedStr {
   }
 }
 
-/// One validated `(name, value, never_index)` line stored in a [`SectionCache`].
+/// Bit in `CachedSection::flags` storing the RFC 9204 §7.1.3 never-indexed flag.
+const FLAG_NEVER_INDEX: u8 = 0x80;
+
+/// One validated `(name, value, never_index, tag)` line returned by `materialize_cached`.
 #[derive(Clone, Copy)]
-pub(crate) struct CachedLine {
+struct CachedLine {
   name: CachedStr,
   value: CachedStr,
-  never_index: bool,
-  tag: FieldTag,
+  flags: u8,
 }
 
 impl CachedLine {
-  const EMPTY: Self = Self {
-    name: CachedStr::EMPTY,
-    value: CachedStr::EMPTY,
-    never_index: false,
-    tag: FieldTag::UNKNOWN,
-  };
+  #[inline]
+  const fn new(name: CachedStr, value: CachedStr, never_index: bool, tag: FieldTag) -> Self {
+    let flags = if never_index {
+      FLAG_NEVER_INDEX | tag.raw()
+    } else {
+      tag.raw()
+    };
+    Self { name, value, flags }
+  }
+}
+
+/// Borrowed view of cached lines stored in [`CachedSection`].
+#[derive(Clone, Copy)]
+pub(crate) struct CachedLines<'a> {
+  names: &'a [CachedStr],
+  values: &'a [CachedStr],
+  flags: &'a [u8],
+}
+
+impl CachedLines<'_> {
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn len(&self) -> usize {
+    self.names.len()
+  }
 }
 
 /// Validated descriptor payload stored inside [`SectionCache`] once mandatory
-/// first-section decoding begins.
+/// first-section decoding begins. Stored structure-of-arrays (9 bytes per line
+/// instead of 12 padded bytes) to keep `SectionCache` and `Frames` compact.
 struct CachedSection {
-  lines: [CachedLine; SECTION_CACHE_CAP],
+  names: [CachedStr; SECTION_CACHE_CAP],
+  values: [CachedStr; SECTION_CACHE_CAP],
+  flags: [u8; SECTION_CACHE_CAP],
   len: usize,
   acc_end: NonZeroUsize,
 }
@@ -173,7 +200,9 @@ impl CachedSection {
   #[inline]
   const fn empty(acc_end: NonZeroUsize) -> Self {
     Self {
-      lines: [CachedLine::EMPTY; SECTION_CACHE_CAP],
+      names: [CachedStr::EMPTY; SECTION_CACHE_CAP],
+      values: [CachedStr::EMPTY; SECTION_CACHE_CAP],
+      flags: [0u8; SECTION_CACHE_CAP],
       len: 0,
       acc_end,
     }
@@ -216,6 +245,7 @@ impl SectionCache {
   }
 
   /// Whether cached lines are ready for the section of `acc_end` octets.
+  #[cfg(test)]
   #[inline]
   pub(crate) fn has_lines_for(&self, acc_end: usize) -> bool {
     self
@@ -224,12 +254,16 @@ impl SectionCache {
       .is_some_and(|section| section.acc_end.get() == acc_end)
   }
 
-  /// Returns the cached line slice when this cache holds validated lines for the section
+  /// Returns the cached line view when this cache holds validated lines for the section
   /// of `acc_end` octets.
   #[inline]
-  pub(crate) fn lines_for(&self, acc_end: usize) -> Option<&[CachedLine]> {
+  pub(crate) fn lines_for(&self, acc_end: usize) -> Option<CachedLines<'_>> {
     match &self.inner {
-      Some(section) if section.acc_end.get() == acc_end => section.lines.get(..section.len),
+      Some(section) if section.acc_end.get() == acc_end => Some(CachedLines {
+        names: section.names.get(..section.len)?,
+        values: section.values.get(..section.len)?,
+        flags: section.flags.get(..section.len)?,
+      }),
       _ => None,
     }
   }
@@ -345,7 +379,7 @@ enum FieldLinesInner<'a> {
   Cached {
     input: &'a [u8],
     scratch: &'a [u8],
-    lines: &'a [CachedLine],
+    lines: CachedLines<'a>,
     index: usize,
   },
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
@@ -456,23 +490,27 @@ fn next_stream<'a>(
   }))
 }
 
+#[inline]
 fn next_cached<'a>(
   input: &'a [u8],
   scratch: &'a [u8],
-  lines: &[CachedLine],
+  lines: CachedLines<'a>,
   index: &mut usize,
 ) -> Result<Option<Pair<'a>>, QpackError> {
-  let Some(&line) = lines.get(*index) else {
+  let i = *index;
+  let (Some(&name_src), Some(&value_src), Some(&flags)) =
+    (lines.names.get(i), lines.values.get(i), lines.flags.get(i))
+  else {
     return Ok(None);
   };
-  *index = index.saturating_add(1);
-  let name = line.name.resolve_name(input, scratch)?;
-  let value = line.value.resolve_value(input, scratch)?;
+  *index = i.saturating_add(1);
+  let name = name_src.resolve_name(input, scratch)?;
+  let value = value_src.resolve_value(input, scratch)?;
   Ok(Some(Pair {
     name,
     value,
-    never_index: line.never_index,
-    tag: line.tag,
+    never_index: (flags & FLAG_NEVER_INDEX) != 0,
+    tag: FieldTag::from_raw(flags & !FLAG_NEVER_INDEX),
   }))
 }
 
@@ -848,12 +886,7 @@ fn materialize_cached(
         CachedStr::scratch(scratch_used, name_written),
         CachedStr::scratch(value_start, value_written),
       ) {
-        (Some(name), Some(value)) => Some(CachedLine {
-          name,
-          value,
-          never_index,
-          tag,
-        }),
+        (Some(name), Some(value)) => Some(CachedLine::new(name, value, never_index, tag)),
         _ => None,
       };
       let cost = name_written
@@ -874,12 +907,7 @@ fn materialize_cached(
         .checked_add(written)
         .ok_or(QpackError::BadInteger)?;
       let line = match (CachedStr::scratch(scratch_used, written), value_cached) {
-        (Some(name), Some(value)) => Some(CachedLine {
-          name,
-          value,
-          never_index,
-          tag,
-        }),
+        (Some(name), Some(value)) => Some(CachedLine::new(name, value, never_index, tag)),
         _ => None,
       };
       let cost = written
@@ -899,12 +927,7 @@ fn materialize_cached(
         .checked_add(written)
         .ok_or(QpackError::BadInteger)?;
       let line = match (name_cached, CachedStr::scratch(scratch_used, written)) {
-        (Some(name), Some(value)) => Some(CachedLine {
-          name,
-          value,
-          never_index,
-          tag,
-        }),
+        (Some(name), Some(value)) => Some(CachedLine::new(name, value, never_index, tag)),
         _ => None,
       };
       let cost = name_len
@@ -916,12 +939,7 @@ fn materialize_cached(
       let (name_cached, name_len) = cached_non_huff_name(input, name_src)?;
       let (value_cached, val_len) = cached_non_huff_value(input, value_src)?;
       let line = match (name_cached, value_cached) {
-        (Some(name), Some(value)) => Some(CachedLine {
-          name,
-          value,
-          never_index,
-          tag,
-        }),
+        (Some(name), Some(value)) => Some(CachedLine::new(name, value, never_index, tag)),
         _ => None,
       };
       let cost = name_len
@@ -1054,9 +1072,15 @@ fn decode_into_slot(
               continue;
             }
             if let Some(cached_line) = cached_line
-              && let Some(entry) = slot.lines.get_mut(line_count)
+              && let (Some(n_slot), Some(v_slot), Some(f_slot)) = (
+                slot.names.get_mut(line_count),
+                slot.values.get_mut(line_count),
+                slot.flags.get_mut(line_count),
+              )
             {
-              *entry = cached_line;
+              *n_slot = cached_line.name;
+              *v_slot = cached_line.value;
+              *f_slot = cached_line.flags;
               line_count = line_count.saturating_add(1);
               scratch_used = new_used;
               continue;
@@ -1119,7 +1143,7 @@ fn decode_into_slot(
 pub(crate) fn field_lines_from_cache<'a>(
   input: &'a [u8],
   scratch: &'a [u8],
-  lines: &'a [CachedLine],
+  lines: CachedLines<'a>,
 ) -> FieldLines<'a> {
   FieldLines {
     inner: FieldLinesInner::Cached {

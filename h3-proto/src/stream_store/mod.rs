@@ -68,6 +68,18 @@ impl<S> SlabStore<S> {
     self.slab.get_mut(k).map(|(_, s)| (k, s))
   }
 
+  /// The slab slot index of `id`, if stored, updating the single-entry cache.
+  #[inline]
+  pub(crate) fn slot_of(&mut self, id: StreamId) -> Option<usize> {
+    if self.last_slot != EMPTY_SLOT && self.last_id == id {
+      return Some(self.last_slot);
+    }
+    let &k = self.index.get(&id)?;
+    self.last_id = id;
+    self.last_slot = k;
+    Some(k)
+  }
+
   /// A mutable reference to the stream in slot `index`, if any.
   #[inline]
   pub(crate) fn get_at_mut(&mut self, index: usize) -> Option<&mut S> {
