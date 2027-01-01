@@ -139,7 +139,7 @@ fuzz_target!(|data: &[u8]| {
       8 => {
         let _ = engine.handle_deadline(now, |_| {});
       }
-      9 | 10 => {
+      9 => {
         if !keys.is_empty() {
           let idx = u.int_in_range(0usize..=keys.len() - 1).unwrap_or(0);
           let status = match u.int_in_range(0u8..=5).unwrap_or(0) {
@@ -167,6 +167,46 @@ fuzz_target!(|data: &[u8]| {
           };
           if let Ok(rule) = engine.respond(now, keys[idx], head, length, end) {
             let _ = matches!(rule, BodyRule::Send | BodyRule::Omit);
+          }
+        }
+      }
+      10 => {
+        // Answers of one turn that are in hand, each in one step where the engine can.
+        for _ in 0..u.int_in_range(1u8..=4).unwrap_or(1) {
+          if keys.is_empty() {
+            break;
+          }
+          let key = keys[u.int_in_range(0usize..=keys.len() - 1).unwrap_or(0)];
+          let status = match u.int_in_range(0u8..=3).unwrap_or(0) {
+            0 => StatusCode::OK,
+            1 => StatusCode::NO_CONTENT,
+            2 => StatusCode::NOT_FOUND,
+            _ => StatusCode::EARLY_HINTS,
+          };
+          let head = ResponseHead::new(status);
+          let len = u.int_in_range(0usize..=20_000).unwrap_or(0);
+          let length = if u.arbitrary::<bool>().unwrap_or(true) {
+            BodyLength::Exact(len as u64)
+          } else {
+            BodyLength::Unknown
+          };
+          let open = engine.stats().open();
+          match engine.respond_whole(now, key, &head, length, Bytes::from(vec![b'w'; len])) {
+            Ok(()) => {
+              assert!(engine.outbound().len() <= burst);
+              assert!(engine.stats().open() < open);
+              let again = engine.respond(now, key, head, length, len == 0);
+              assert!(again.is_err(), "the stream is gone");
+            }
+            Err(body) => {
+              assert_eq!(body.len(), len);
+              assert_eq!(engine.stats().open(), open);
+              if engine.respond(now, key, head, length, len == 0) == Ok(BodyRule::Send) && len > 0 {
+                let _ = engine.send(now, key, body);
+                let _ = engine.finish(now, key, None);
+              }
+              engine.release(now, key);
+            }
           }
         }
       }
