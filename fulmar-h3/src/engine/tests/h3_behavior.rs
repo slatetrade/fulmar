@@ -4936,6 +4936,7 @@ fn two_request_streams_in_one_packet_with_first_breaking_protocol_frees_place_an
   server.release(net.now(), key2);
 }
 
+#[cfg(feature = "net")]
 #[test]
 fn proven_retry_address_cannot_exceed_max_per_address_without_finishing_handshake() {
   use crate::engine::{Entry, Place};
