@@ -10,7 +10,7 @@ use crate::{
     datagrams::TunnelDatagrams,
     owner::Hub,
     ports::{Port, Ports, ServerPort, Table},
-    server::{ServerConn, ServerExchange, ServerResponder},
+    server::{Inlined, ServerConn, ServerExchange, ServerResponder},
     tunnel::OutboundCell,
   },
   engine::{
@@ -406,6 +406,7 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
     content_length,
     state.body_limit,
   );
+  let mut inlined = None;
   let (body, responder) = if is_connect {
     let cell = InboundCell::<S>::new(state.body_buffer, hub.clock);
     let datagrams = (state.datagram_buffer != 0 && is_datagram_protocol(req_head.protocol()))
@@ -441,6 +442,10 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
               (first.len() as u64) <= lim && content_length.is_none_or(|cl| cl <= lim)
             }) =>
         {
+          inlined = Some(Inlined {
+            length: first.len() as u64,
+            is_declared: content_length.is_some(),
+          });
           known_body(Bytes::from(first), engine.take_trailers(key))
         }
         other => {
@@ -470,6 +475,8 @@ pub(crate) fn head<S: Sharing, E: ServerEngine>(
     responder,
     request: Request::from_parts(req_head, body, RequestOptions::default()),
     info: Arc::clone(&conn.info),
+    inlined,
+    too_long: None,
   };
   ports.insert(key, port);
   hand(conn, exchange);

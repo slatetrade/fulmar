@@ -1205,6 +1205,11 @@ fn loom_first_read() {
             Command::Unanswered(k) => served::unanswered(k, &mut ports, &mut fake, &mut wake),
             Command::Reset(k, c) => served::reset(k, c, &mut ports, &mut fake, &mut wake),
             Command::Begin(k) => served::begin(k, &mut ports, &mut fake, false),
+            Command::TooLong(k) => {
+              if let Some(p) = ports.get_mut(k) {
+                p.role.broken.get_or_insert(StatusCode::CONTENT_TOO_LARGE);
+              }
+            }
             Command::Room(k) => {
               if let Some(p) = ports.get_mut(k) {
                 p.is_stopped = false;

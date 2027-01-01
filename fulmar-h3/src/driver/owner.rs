@@ -126,6 +126,8 @@ pub(crate) enum Command<Ro: Role, S: Sharing> {
   Inform(Box<InformCmd>),
   /// First read of a server request body; judge `max_body` and emit `100 Continue` if expected.
   Begin(StreamKey),
+  /// A body that was handed over whole is longer than its limit, and the reader has been told.
+  TooLong(StreamKey),
   /// Override one per-wait timeout on a server exchange.
   SetLimit(Box<SetLimitCmd>),
   /// Override the maximum request body size on a server exchange.
@@ -3372,6 +3374,14 @@ where
             #[cfg(test)]
             panic_on_begin,
           );
+        }
+      }
+      Command::TooLong(key) => {
+        if let Some(port) = self.ports.as_mut().and_then(|p| p.get_mut(key)) {
+          port
+            .role
+            .broken
+            .get_or_insert(StatusCode::CONTENT_TOO_LARGE);
         }
       }
       Command::Room(key) => {

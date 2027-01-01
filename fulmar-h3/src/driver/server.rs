@@ -30,9 +30,9 @@ use fulmar_net::LazyTimer;
 #[cfg(feature = "websocket")]
 use fulmar_proto::RequestHead;
 use fulmar_proto::{
-  Body, BodyLength, BodyParts, BodySender, Bytes, ConnectInfo, Error, ErrorKind, Fields,
-  OptionsError, Request, Response, ResponseHead, RetryClass, StatusCode, Wait,
-  mux::{InboundCell, Inbox, PushError, Reply, Sharing, Threads},
+  Body, BodyLength, BodyParts, BodySender, BodySource, Bytes, ConnectInfo, Error, ErrorKind,
+  Fields, Limit, OptionsError, Request, Response, ResponseHead, RetryClass, StatusCode, Wait,
+  mux::{Flag, InboundCell, Inbox, PushError, Reply, Sharing, Threads},
 };
 use std::{error::Error as StdError, io, net::SocketAddr, sync::Arc};
 
@@ -361,12 +361,94 @@ impl<S: Sharing> Drop for ServerConn<S> {
   }
 }
 
+/// A body that was handed over whole with its request, and then got a limit below its length.
+///
+/// It is judged when it is read, as a body that is still coming is. So the last limit counts that
+/// was set before, and a body that nobody reads is not refused.
+pub(crate) struct HeldBody<S: Sharing> {
+  hub: S::Ref<Hub<Server, S>>,
+  key: StreamKey,
+  /// What the last limit says. The exchange sets it.
+  too_long: S::Ref<S::Flag>,
+  /// See [`Inlined`].
+  is_declared: bool,
+  body: Body,
+}
+
+impl<S: Sharing> BodySource for HeldBody<S>
+where
+  Self: Send,
+{
+  fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    if self.too_long.get() && !self.body.is_end() {
+      let _ = tell(&self.hub, Command::TooLong(self.key));
+      let error = Error::new(ErrorKind::Refused(Limit::Body), RetryClass::Unknown);
+      return Poll::Ready(Some(Err(error)));
+    }
+    self.body.poll_data(cx)
+  }
+
+  /// As a body that is still coming says it: only what was declared. So whoever collects this one
+  /// asks for its octets too, and meets the limit of the exchange there.
+  fn length(&self) -> BodyLength {
+    if self.is_declared {
+      self.body.length()
+    } else {
+      BodyLength::Unknown
+    }
+  }
+
+  fn trailers(&mut self) -> Option<Fields> {
+    self.body.trailers()
+  }
+}
+
+/// A body that was handed over whole with its request.
+#[derive(Clone, Copy)]
+pub(crate) struct Inlined {
+  pub(crate) length: u64,
+  /// Whether the request has a `content-length`.
+  pub(crate) is_declared: bool,
+}
+
 /// Generic internal server exchange; `responder` stands before `request` so dropping an unseen
 /// exchange rejects the request before releasing its body.
 pub(crate) struct ServerExchange<S: Sharing> {
   pub(crate) responder: ServerResponder<S>,
   pub(crate) request: Request,
   pub(crate) info: Arc<ConnectInfo>,
+  pub(crate) inlined: Option<Inlined>,
+  /// Shared with the [`HeldBody`] in the request, if there is one.
+  pub(crate) too_long: Option<S::Ref<S::Flag>>,
+}
+
+impl<S: Sharing> ServerExchange<S> {
+  pub(crate) fn set_max_body(&mut self, octets: Option<u64>)
+  where
+    HeldBody<S>: Send,
+  {
+    if let Some(inlined) = self.inlined {
+      let is_too_long = octets.is_some_and(|octets| inlined.length > octets);
+      if let Some(too_long) = &self.too_long {
+        too_long.set(is_too_long);
+      } else if is_too_long && !self.request.body().is_end() {
+        let too_long = S::Ref::from(<S::Flag as Flag>::new(true));
+        let body = mem::take(self.request.body_mut());
+        *self.request.body_mut() = Body::from_source(Box::new(HeldBody {
+          hub: self.responder.hub.clone(),
+          key: self.responder.key,
+          too_long: too_long.clone(),
+          is_declared: inlined.is_declared,
+          body,
+        }));
+        self.too_long = Some(too_long);
+      }
+    }
+    let _ = tell(
+      &self.responder.hub,
+      Command::SetMaxBody(Box::new((self.responder.key, octets))),
+    );
+  }
 }
 
 /// Generic internal responder for one incoming HTTP/3 request.
@@ -1370,12 +1452,9 @@ impl Exchange {
 
   /// Overrides the maximum request body size in octets for this exchange.
   ///
-  /// Call before the body is first read to raise the default limit.
+  /// Call it before the body is first read, taken out or replaced. The last limit counts.
   pub fn set_max_body(&mut self, octets: Option<u64>) {
-    let _ = tell(
-      &self.inner.responder.hub,
-      Command::SetMaxBody(Box::new((self.inner.responder.key, octets))),
-    );
+    self.inner.set_max_body(octets);
   }
 }
 
