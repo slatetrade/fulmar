@@ -467,7 +467,14 @@ jobs:
           }
 
           check_scoped() {
-            local job="$1" wanted="$2" result="$3"
+            local job="$1" flag_name="$2" wanted="$3" result="$4"
+            case "$wanted" in
+              true|false) ;;
+              *)
+                echo "::error::$flag_name for job '$job' must be 'true' or 'false', got '$wanted'"
+                failed=1
+                ;;
+            esac
             case "$result" in
               success) ;;
               skipped)
@@ -486,11 +493,11 @@ jobs:
           require_ok scope "$R_SCOPE"
           require_ok check "$R_CHECK"
           require_ok no-std "$R_NO_STD"
-          check_scoped protocols "$W_PROTOCOLS" "$R_PROTOCOLS"
-          check_scoped drivers "$W_DRIVERS" "$R_DRIVERS"
-          check_scoped ends "$W_ENDS" "$R_ENDS"
-          check_scoped h3-oracle "$W_H3_ORACLE" "$R_H3_ORACLE"
-          check_scoped h3-tls-diff "$W_H3_TLS_DIFF" "$R_H3_TLS_DIFF"
-          check_scoped no-panic "$W_NO_PANIC" "$R_NO_PANIC"
+          check_scoped protocols W_PROTOCOLS "$W_PROTOCOLS" "$R_PROTOCOLS"
+          check_scoped drivers W_DRIVERS "$W_DRIVERS" "$R_DRIVERS"
+          check_scoped ends W_ENDS "$W_ENDS" "$R_ENDS"
+          check_scoped h3-oracle W_H3_ORACLE "$W_H3_ORACLE" "$R_H3_ORACLE"
+          check_scoped h3-tls-diff W_H3_TLS_DIFF "$W_H3_TLS_DIFF" "$R_H3_TLS_DIFF"
+          check_scoped no-panic W_NO_PANIC "$W_NO_PANIC" "$R_NO_PANIC"
 
           exit "$failed"

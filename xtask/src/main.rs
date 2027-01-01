@@ -1159,4 +1159,164 @@ mod tests {
       "ci.yml `test` steps and pull-request.yml test steps have drifted"
     );
   }
+
+  fn parse_workflow_jobs(workflow: &str) -> BTreeSet<String> {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() && lines[i] != "jobs:" {
+      i += 1;
+    }
+    assert!(i < lines.len(), "missing `jobs:` section");
+    i += 1;
+
+    let mut jobs = BTreeSet::new();
+    while i < lines.len() {
+      let line = lines[i];
+      let trimmed = line.trim();
+      if trimmed.is_empty() || trimmed.starts_with('#') {
+        i += 1;
+        continue;
+      }
+      let indent = line.bytes().take_while(|&b| b == b' ').count();
+      if indent == 0 {
+        break;
+      }
+      if indent == 2 {
+        let code = trimmed.split('#').next().unwrap_or("").trim();
+        let name = code
+          .strip_suffix(':')
+          .unwrap_or_else(|| panic!("expected job header under `jobs:`, found `{line}`"));
+        assert!(!name.is_empty(), "empty job header under `jobs:`");
+        assert!(
+          jobs.insert(name.to_string()),
+          "duplicate job `{name}` under `jobs:`"
+        );
+      }
+      i += 1;
+    }
+
+    assert!(!jobs.is_empty(), "`jobs:` section has no jobs");
+    jobs
+  }
+
+  fn parse_job_needs(workflow: &str, job_name: &str) -> BTreeSet<String> {
+    let job_header = format!("  {job_name}:");
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() && lines[i] != "jobs:" {
+      i += 1;
+    }
+    assert!(i < lines.len(), "missing `jobs:` section");
+    i += 1;
+
+    while i < lines.len() {
+      let line = lines[i];
+      if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+        break;
+      }
+      if line == job_header {
+        break;
+      }
+      i += 1;
+    }
+    assert!(
+      i < lines.len() && lines[i] == job_header,
+      "missing job `{job_name}`"
+    );
+    i += 1;
+
+    let mut needs = BTreeSet::new();
+    let mut found_needs = false;
+    while i < lines.len() {
+      let line = lines[i];
+      let trimmed = line.trim();
+      if trimmed.is_empty() || trimmed.starts_with('#') {
+        i += 1;
+        continue;
+      }
+      let indent = line.bytes().take_while(|&b| b == b' ').count();
+      if indent <= 2 {
+        break;
+      }
+      if let Some(rest) = line.strip_prefix("    needs:") {
+        assert!(!found_needs, "duplicate `needs:` in job `{job_name}`");
+        found_needs = true;
+        let value = rest.split('#').next().unwrap_or("").trim();
+        if let Some(inner) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+          for item in inner.split(',') {
+            let dep = item.trim().trim_matches(['\'', '"']);
+            if !dep.is_empty() {
+              assert!(
+                needs.insert(dep.to_string()),
+                "duplicate `needs` entry `{dep}` in job `{job_name}`"
+              );
+            }
+          }
+          i += 1;
+        } else if !value.is_empty() {
+          let dep = value.trim_matches(['\'', '"']);
+          assert!(
+            needs.insert(dep.to_string()),
+            "duplicate `needs` entry `{dep}` in job `{job_name}`"
+          );
+          i += 1;
+        } else {
+          i += 1;
+          while i < lines.len() {
+            let item_line = lines[i];
+            let item_trimmed = item_line.trim();
+            if item_trimmed.is_empty() || item_trimmed.starts_with('#') {
+              i += 1;
+              continue;
+            }
+            let item_indent = item_line.bytes().take_while(|&b| b == b' ').count();
+            if item_indent < 6 {
+              break;
+            }
+            let code = item_trimmed.split('#').next().unwrap_or("").trim();
+            let dep = code
+              .strip_prefix("- ")
+              .unwrap_or_else(|| {
+                panic!("expected `- <job>` in `{job_name}.needs`, found `{item_line}`")
+              })
+              .trim()
+              .trim_matches(['\'', '"']);
+            assert!(!dep.is_empty(), "empty `needs` entry in job `{job_name}`");
+            assert!(
+              needs.insert(dep.to_string()),
+              "duplicate `needs` entry `{dep}` in job `{job_name}`"
+            );
+            i += 1;
+          }
+        }
+        continue;
+      }
+      i += 1;
+    }
+
+    assert!(found_needs, "job `{job_name}` has no `needs:` section");
+    assert!(!needs.is_empty(), "job `{job_name}` has empty `needs:`");
+    needs
+  }
+
+  #[test]
+  fn pull_request_ok_needs_every_other_job() {
+    let root = workspace_root().expect("workspace root");
+    let pr_workflow = fs::read_to_string(root.join(".github/workflows/pull-request.yml"))
+      .expect("read pull-request.yml");
+
+    let mut expected = parse_workflow_jobs(&pr_workflow);
+    assert!(
+      expected.remove("ok"),
+      "pull-request.yml must define an `ok` job"
+    );
+
+    let ok_needs = parse_job_needs(&pr_workflow, "ok");
+    assert_eq!(
+      ok_needs, expected,
+      "pull-request.yml job `ok` must list every other job in `needs`"
+    );
+  }
 }
