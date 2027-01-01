@@ -2,23 +2,22 @@
 
 use super::{
   Exchange, ServeOptions, ServerConnection, ServerOptions,
-  signal::{ConnectionGuard, Phase, ServeDropGuard, ServeState, WaitSignal},
+  signal::{Phase, ServeDropGuard, ServeState, TaskGuard, WaitSignal},
 };
 use agnostic_lite::RuntimeLite;
 use agnostic_net::Net;
+use fulmar_net::LazyTimer;
 #[cfg(all(test, feature = "tokio"))]
 use fulmar_net::NetStream;
 #[cfg(feature = "h2")]
 use fulmar_proto::Version;
-#[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-use futures_util::future::join;
-use futures_util::future::{Either, select};
+use futures_util::future::{Either, join, select};
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "h2")]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, atomic::AtomicUsize};
 use std::{
-  future::{Future, poll_fn},
+  future::{Future, poll_fn, ready},
   io,
   net::SocketAddr,
   panic::{AssertUnwindSafe, catch_unwind},
@@ -28,7 +27,7 @@ use std::{
     atomic::{AtomicBool, Ordering},
   },
   task::{Context, Poll, Wake, Waker},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 /// Backoff after a non-transient `accept` error (such as running out of file descriptors).
@@ -44,6 +43,15 @@ const MAX_STOPPING_PROBE_POLLS: usize = 8;
 /// Maximum immediately completed HTTP/2 handlers before moving the connection.
 #[cfg(feature = "h2")]
 const H2_READY_LIMIT: usize = 32;
+
+/// Requests in a row that nobody had to wait for, behind which a connection gives its thread back.
+///
+/// Without it a client that always has its next request ready keeps the thread for itself: a socket
+/// of smol asks the system first, and never waits of its own accord.
+const MAX_READY_REQUESTS: usize = 128;
+
+/// Fallback wait after `drain` expiry before giving up on unpolled external drivers.
+const UNPOLLED_GRACE: Duration = Duration::from_millis(500);
 
 #[cfg(all(test, feature = "h2"))]
 thread_local! {
@@ -93,11 +101,16 @@ impl<N: Net> AcceptSource<N> for TcpListenerSource<N::TcpListener> {
 /// handler is cut and dropped as at the end of `drain`.
 ///
 /// On both HTTP/1.1 and HTTP/2, a handler that computes for a long time before its first `.await`
-/// holds up its connection.
+/// holds up its connection. A handler that computes without an `.await` holds the end up, also
+/// behind `drain`.
 ///
-/// **Upgraded connections:** if a handler hands an [`Upgraded`](crate::Upgraded) stream or
-/// `WebSocket` to a task of its own and returns, this connection's slot is freed and
-/// `max_connections`, `drain`, and dropping `serve` no longer govern that socket.
+/// **Upgraded connections:**
+/// - **HTTP/1.1:** if a handler hands an [`Upgraded`](crate::Upgraded) stream or `WebSocket` to a
+///   task of its own and returns, this connection's slot is freed and `max_connections`, `drain`,
+///   and dropping `serve` no longer govern that socket.
+/// - **HTTP/2 and HTTP/3:** a tunnel is a stream of its connection; the connection's place stays
+///   taken while the tunnel is open, `stop` waits `drain` for it and then ends it, and dropping
+///   `serve` ends it too.
 ///
 /// ```rust,no_run
 /// # #[cfg(feature = "tokio")]
@@ -148,33 +161,33 @@ where
 /// **No client finds HTTP/3 without [`ServerOptions::with_alt_svc`].**
 ///
 /// If nobody runs the drivers of `endpoint`, shutdown waits until `drain` expires (and does not
-/// return when `drain` is `None`). Dropping this future drops `endpoint`, which stops it.
+/// return when `drain` is `None`). A handler that computes without an `.await` holds the end up,
+/// also behind `drain`. Dropping this future drops `endpoint`, which stops it.
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 #[cfg_attr(
   docsrs,
   doc(cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))
 )]
-pub async fn serve_with_http3<N, H, F, S>(
+pub fn serve_with_http3<N, H, F, S>(
   listener: N::TcpListener,
   endpoint: fulmar_h3::ServerEndpoint,
   options: ServeOptions<N>,
   handler: H,
   stop: S,
-) -> usize
+) -> impl Future<Output = usize>
 where
   N: Net,
   H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
   F: Future<Output = ()> + Send + 'static,
   S: Future<Output = ()> + Send,
 {
-  serve_with_endpoint::<N, _, H, F, S>(
+  serve_with_endpoint_inner::<N, _, H, F, S>(
     TcpListenerSource(listener),
     Some(endpoint),
     options,
     handler,
     stop,
   )
-  .await
 }
 
 pub(crate) async fn serve_with<N, A, H, F, S>(
@@ -192,11 +205,11 @@ where
 {
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   {
-    serve_with_endpoint::<N, A, H, F, S>(listener, None, options, handler, stop).await
+    serve_with_endpoint_inner::<N, A, H, F, S>(listener, None, options, handler, stop).await
   }
   #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
   {
-    serve_with_endpoint::<N, A, H, F, S>(listener, options, handler, stop).await
+    serve_with_endpoint_inner::<N, A, H, F, S>(listener, options, handler, stop).await
   }
 }
 
@@ -206,7 +219,8 @@ async fn run_tcp_accept_loop<N, A, H, F, S>(
   handler: H,
   state: Arc<ServeState>,
   stop: S,
-) where
+) -> Instant
+where
   N: Net,
   A: AcceptSource<N>,
   H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
@@ -262,18 +276,28 @@ async fn run_tcp_accept_loop<N, A, H, F, S>(
 
     match accepted {
       Ok((incoming, peer_addr)) => {
-        let Some(guard) = state.try_acquire(peer_addr.ip()) else {
-          drop(incoming);
-          if ready_streak >= MAX_ACCEPT_READY_STREAK {
-            ready_streak = 0;
-            if matches!(
-              select(stop.as_mut(), YieldOnce { yielded: false }).await,
-              Either::Left(_)
-            ) {
+        let guard = {
+          let place_fut = pin!(state.place_for(peer_addr.ip()));
+          match select(stop.as_mut(), place_fut).await {
+            Either::Left(((), _)) => {
+              drop(incoming);
               break;
             }
+            Either::Right((Some(guard), _)) => guard,
+            Either::Right((None, _)) => {
+              drop(incoming);
+              if ready_streak >= MAX_ACCEPT_READY_STREAK {
+                ready_streak = 0;
+                if matches!(
+                  select(stop.as_mut(), YieldOnce { yielded: false }).await,
+                  Either::Left(_)
+                ) {
+                  break;
+                }
+              }
+              continue;
+            }
           }
-          continue;
         };
 
         let Ok(handler) = catch_unwind(AssertUnwindSafe(|| handler.clone())) else {
@@ -293,9 +317,11 @@ async fn run_tcp_accept_loop<N, A, H, F, S>(
         };
         let server_options = server_options.clone();
         let task_state = Arc::clone(&state);
+        let task_guard = state.start_task();
         N::Runtime::spawn_detach(ConnectionTask::new(
           run_connection::<N, H, F>(incoming, server_options, handler, task_state),
           guard,
+          task_guard,
         ));
         if ready_streak >= MAX_ACCEPT_READY_STREAK {
           ready_streak = 0;
@@ -342,7 +368,9 @@ async fn run_tcp_accept_loop<N, A, H, F, S>(
 
   // Stop accepting immediately by dropping the listener before notifying active connections.
   drop(listener);
+  let stopped_at = LazyTimer::<N::Runtime>::now();
   state.set_phase(Phase::Stopping);
+  stopped_at
 }
 
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
@@ -350,7 +378,8 @@ async fn accept_h3_until_stopping<N, H, F>(
   mut endpoint: fulmar_h3::ServerEndpoint,
   handler: H,
   state: Arc<ServeState>,
-) -> Option<fulmar_h3::ServerEndpoint>
+  own_gate: bool,
+) -> fulmar_h3::ServerEndpoint
 where
   N: Net,
   H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
@@ -361,7 +390,7 @@ where
 
   loop {
     if state.phase() >= Phase::Stopping {
-      return Some(endpoint);
+      return endpoint;
     }
 
     let outcome = {
@@ -388,7 +417,7 @@ where
     };
     let (accepted, was_immediate) = match outcome {
       Either::Left(pair) => pair,
-      Either::Right(()) => return Some(endpoint),
+      Either::Right(()) => return endpoint,
     };
 
     ready_streak = if was_immediate {
@@ -399,17 +428,33 @@ where
 
     let Some(conn) = accepted else {
       fulmar_trace::warn!("HTTP/3 server endpoint ended before stop");
-      return None;
+      wait_sig.as_mut().await;
+      return endpoint;
     };
 
-    let peer_ip = conn
-      .info()
-      .peer()
-      .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |addr| addr.ip());
-    if let Some(guard) = state.try_acquire(peer_ip) {
-      match catch_unwind(AssertUnwindSafe(|| handler.clone())) {
-        Ok(handler) => {
+    match catch_unwind(AssertUnwindSafe(|| handler.clone())) {
+      Ok(handler) => {
+        // Connections admitted by our pre-handshake gate already share a place with the engine.
+        // Connections accepted before our gate (or under a foreign gate) acquire our place here
+        // and hand a share back to the engine via `__hold` so it stays held until retirement.
+        let place: Option<Arc<dyn fulmar_h3::Place>> = if own_gate { conn.__place() } else { None };
+        let place = match place {
+          Some(place) => Some(place),
+          None => {
+            let peer_ip = conn
+              .info()
+              .peer()
+              .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |addr| addr.ip());
+            state.try_acquire_h3(peer_ip).map(|guard| {
+              let place: Arc<dyn fulmar_h3::Place> = Arc::new(guard);
+              conn.__hold(Arc::clone(&place));
+              place
+            })
+          }
+        };
+        if let Some(place) = place {
           let task_state = Arc::clone(&state);
+          let task_guard = state.start_task();
           N::Runtime::spawn_detach(ConnectionTask::new(
             async move {
               if task_state.phase() == Phase::Over {
@@ -419,17 +464,17 @@ where
               run_shared_connection(ServerConnection::from(conn), handler, &task_state, wait_sig)
                 .await;
             },
-            guard,
+            place,
+            task_guard,
           ));
-        }
-        Err(_) => {
-          fulmar_trace::warn!("server handler clone panicked; dropping connection");
+        } else {
           drop(conn);
-          drop(guard);
         }
       }
-    } else {
-      drop(conn);
+      Err(_) => {
+        fulmar_trace::warn!("server handler clone panicked; dropping connection");
+        drop(conn);
+      }
     }
 
     if ready_streak >= MAX_ACCEPT_READY_STREAK {
@@ -439,14 +484,17 @@ where
         race_signal(yield_fut, wait_sig.as_mut()).await,
         Either::Right(_)
       ) {
-        return Some(endpoint);
+        return endpoint;
       }
     }
   }
 }
 
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-async fn shutdown_h3_endpoint(mut endpoint: fulmar_h3::ServerEndpoint, drain: Option<Duration>) {
+async fn shutdown_h3_endpoint(
+  mut endpoint: fulmar_h3::ServerEndpoint,
+  drain: Option<Duration>,
+) -> usize {
   let handle = endpoint.handle();
   let shutdown = pin!(handle.shutdown(drain));
   let drain_accepts = pin!(async move {
@@ -460,19 +508,87 @@ async fn shutdown_h3_endpoint(mut endpoint: fulmar_h3::ServerEndpoint, drain: Op
       }
     }
   });
-  if let Either::Right(((), shutdown)) = select(shutdown, drain_accepts).await {
-    let _ = shutdown.await;
+  match select(shutdown, drain_accepts).await {
+    Either::Left((left, _)) => left,
+    Either::Right(((), shutdown)) => shutdown.await,
   }
 }
 
-async fn serve_with_endpoint<N, A, H, F, S>(
+/// Waits until every connection has ended, for `limit` from `stopped_at` at most, and then cuts
+/// off what is left. Gives the number of connections that were still open at that moment.
+///
+/// `gently` is the end of the HTTP/3 endpoint as it comes by itself, and `at_once` the order to end
+/// now. Both are ready at once where there is none.
+async fn drain<N: Net>(
+  state: &ServeState,
+  stopped_at: Instant,
+  limit: Option<Duration>,
+  gently: impl Future<Output = ()>,
+  at_once: impl Future<Output = ()>,
+) -> usize {
+  let mut ended = pin!(join(state.wait_ended(), gently));
+  match limit {
+    None => {
+      ended.await;
+      return 0;
+    }
+    Some(limit) if !limit.is_zero() => {
+      if let Some(deadline) = stopped_at.checked_add(limit) {
+        let timer = pin!(sleep_until::<N::Runtime>(deadline));
+        if let Either::Left(_) = select(ended.as_mut(), timer).await {
+          return 0;
+        }
+      } else {
+        ended.await;
+        return 0;
+      }
+    }
+    // Nobody is waited for, so nobody is asked to come to an end by itself.
+    Some(_) => {}
+  }
+
+  let still_open = state.begin_over();
+  // A task of ours ends when the poll that it is in returns, however long that takes. What is left
+  // of HTTP/3 ends only if somebody still polls its drivers, and that is not in our hands.
+  let rest = async {
+    let all = pin!(join(at_once, ended));
+    let _ = select(all, pin!(sleep_for::<N::Runtime>(UNPOLLED_GRACE))).await;
+  };
+  join(state.wait_tasks(), rest).await;
+  still_open
+}
+
+#[cfg(all(
+  test,
+  feature = "tokio",
+  feature = "h3",
+  any(feature = "tls-aws-lc-rs", feature = "tls-ring")
+))]
+pub(crate) fn serve_with_endpoint<N, A, H, F, S>(
+  listener: A,
+  endpoint: Option<fulmar_h3::ServerEndpoint>,
+  options: ServeOptions<N>,
+  handler: H,
+  stop: S,
+) -> impl Future<Output = usize>
+where
+  N: Net,
+  A: AcceptSource<N>,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
+  S: Future<Output = ()> + Send,
+{
+  serve_with_endpoint_inner::<N, A, H, F, S>(listener, endpoint, options, handler, stop)
+}
+
+fn serve_with_endpoint_inner<N, A, H, F, S>(
   listener: A,
   #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
   endpoint: Option<fulmar_h3::ServerEndpoint>,
   options: ServeOptions<N>,
   handler: H,
   stop: S,
-) -> usize
+) -> impl Future<Output = usize>
 where
   N: Net,
   A: AcceptSource<N>,
@@ -483,99 +599,91 @@ where
   let drain_timeout = options.server().timeouts().drain();
   let server_options = options.server().clone();
   let state = ServeState::new(options.max_connections(), options.max_per_address());
-  let _drop_guard = ServeDropGuard::new(Arc::clone(&state));
+  let drop_guard = ServeDropGuard::new(
+    Arc::clone(&state),
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    endpoint.as_ref().map(fulmar_h3::ServerEndpoint::handle),
+  );
 
-  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  let h3_endpoint = match endpoint {
-    Some(endpoint) => {
-      join(
-        run_tcp_accept_loop(
-          listener,
-          server_options,
-          handler.clone(),
-          Arc::clone(&state),
-          stop,
-        ),
-        accept_h3_until_stopping::<N, H, F>(endpoint, handler, Arc::clone(&state)),
-      )
-      .await
-      .1
-    }
-    None => {
+  async move {
+    let _drop_guard = drop_guard;
+
+    #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+    let (stopped_at, h3_endpoint) = match endpoint {
+      Some(endpoint) => {
+        let gate_state = Arc::clone(&state);
+        let own_gate = endpoint.__count_with(Arc::new(move |proven| gate_state.h3_gate(proven)));
+        if !own_gate {
+          fulmar_trace::warn!(
+            "HTTP/3 endpoint already has a counting gate; counting connections on accept"
+          );
+        }
+        let (stopped_at, endpoint) = join(
+          run_tcp_accept_loop(
+            listener,
+            server_options,
+            handler.clone(),
+            Arc::clone(&state),
+            stop,
+          ),
+          accept_h3_until_stopping::<N, H, F>(endpoint, handler, Arc::clone(&state), own_gate),
+        )
+        .await;
+        (stopped_at, Some(endpoint))
+      }
+      None => {
+        let stopped_at =
+          run_tcp_accept_loop(listener, server_options, handler, Arc::clone(&state), stop).await;
+        (stopped_at, None)
+      }
+    };
+    #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
+    let stopped_at =
       run_tcp_accept_loop(listener, server_options, handler, Arc::clone(&state), stop).await;
-      None
-    }
-  };
-  #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
-  run_tcp_accept_loop(listener, server_options, handler, Arc::clone(&state), stop).await;
 
-  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
-  let has_h3 = h3_endpoint.is_some();
-  #[cfg(not(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring"))))]
-  let has_h3 = false;
-
-  if !has_h3 && state.active_count() == 0 {
-    return 0;
-  }
-
-  let wait_done = async {
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     if let Some(endpoint) = h3_endpoint {
-      let _ = join(
-        state.wait_empty(),
-        shutdown_h3_endpoint(endpoint, drain_timeout),
-      )
-      .await;
-      return;
+      let h3_handle = endpoint.handle();
+      let gently = async {
+        let _ = shutdown_h3_endpoint(endpoint, None).await;
+      };
+      let at_once = async {
+        let _ = h3_handle.shutdown(Some(Duration::ZERO)).await;
+      };
+      return drain::<N>(&state, stopped_at, drain_timeout, gently, at_once).await;
     }
-    state.wait_empty().await;
-  };
 
-  match drain_timeout {
-    Some(limit) => {
-      let drained = matches!(
-        select(pin!(wait_done), pin!(sleep_for::<N::Runtime>(limit))).await,
-        Either::Left(_)
-      );
-      if drained {
-        0
-      } else {
-        let still_open = state.begin_over();
-        state.wait_empty().await;
-        still_open
-      }
-    }
-    None => {
-      wait_done.await;
-      0
-    }
+    drain::<N>(&state, stopped_at, drain_timeout, ready(()), ready(())).await
   }
 }
 
 /// Wrapper future for each spawned connection task.
 ///
 /// Field declaration order is significant: `fut` (holding the incoming stream, `ServerConnection`,
-/// and any in-flight handler) is declared before `_guard`, so Rust drops `fut` before `_guard`
-/// even if the executor drops the task before its first poll.
-pub(crate) struct ConnectionTask<F> {
+/// and any in-flight handler) drops first, then `_place`, then `_task`, even if the executor drops
+/// the task before its first poll.
+pub(crate) struct ConnectionTask<F, P> {
   fut: Pin<Box<F>>,
-  _guard: ConnectionGuard,
+  _place: P,
+  _task: TaskGuard,
 }
 
-impl<F: Future<Output = ()>> ConnectionTask<F> {
-  pub(crate) fn new(fut: F, guard: ConnectionGuard) -> Self {
+impl<F: Future<Output = ()>, P> ConnectionTask<F, P> {
+  pub(crate) fn new(fut: F, place: P, task: TaskGuard) -> Self {
     Self {
       fut: Box::pin(fut),
-      _guard: guard,
+      _place: place,
+      _task: task,
     }
   }
 }
 
-impl<F: Future<Output = ()>> Future for ConnectionTask<F> {
+impl<F: Future<Output = ()>, P: Unpin> Future for ConnectionTask<F, P> {
   type Output = ();
 
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-    match catch_unwind(AssertUnwindSafe(|| self.fut.as_mut().poll(cx))) {
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    let this = self.get_mut();
+    match catch_unwind(AssertUnwindSafe(|| this.fut.as_mut().poll(cx))) {
       Ok(poll) => poll,
       Err(_) => {
         fulmar_trace::warn!("server connection task panicked");
@@ -765,6 +873,7 @@ async fn run_h1_connection<N, H, F>(
   let alt_svc = alt_svc.clone();
   let mut shut_down = false;
   let mut served_any = false;
+  let mut ready_requests: usize = 0;
 
   loop {
     let phase = state.phase();
@@ -775,6 +884,11 @@ async fn run_h1_connection<N, H, F>(
       h1_conn.shutdown();
       shut_down = true;
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+    }
+    if ready_requests >= MAX_READY_REQUESTS {
+      ready_requests = 0;
+      YieldOnce { yielded: false }.await;
+      continue;
     }
 
     // Before the first request has been served, if `Phase::Stopping` wins the race (either already
@@ -791,6 +905,7 @@ async fn run_h1_connection<N, H, F>(
         if let Poll::Ready(res) = req_fut.as_mut().poll(cx) {
           return Poll::Ready(H1Next::Ready(res));
         }
+        ready_requests = 0;
         if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
           return Poll::Ready(H1Next::Signal(phase));
         }
@@ -828,6 +943,7 @@ async fn run_h1_connection<N, H, F>(
         if let Poll::Ready(res) = req_fut.as_mut().poll(cx) {
           return Poll::Ready(H1Next::Ready(res));
         }
+        ready_requests = 0;
         if let Poll::Ready(phase) = wait_sig.as_mut().poll(cx) {
           return Poll::Ready(H1Next::Signal(phase));
         }
@@ -860,6 +976,7 @@ async fn run_h1_connection<N, H, F>(
       }
     };
     served_any = true;
+    ready_requests = ready_requests.saturating_add(1);
 
     // Recheck `Phase::Over` immediately before shutting down or invoking `handler(exchange)` in
     // case another task published `Over` while `next_request()` was completing synchronously.
@@ -942,49 +1059,82 @@ async fn run_h1_connection<N, H, F>(
   }
 }
 
-/// Active spawned-handler counter for one HTTP/2 connection so the connection holds its place in
-/// [`ServeState`] until both its socket and its last handler have ended.
+/// Active spawned-handler counter for one shared HTTP/2 or HTTP/3 connection so the connection
+/// holds its place in [`ServeState`] until both its socket and its last handler have ended, and
+/// never runs more handlers at once than the connection's concurrent-stream limit.
+#[cfg(feature = "h2")]
+struct ConnHandlersState {
+  count: usize,
+  wake_below: usize,
+  waker: Option<Waker>,
+}
+
 #[cfg(feature = "h2")]
 struct ConnHandlers {
-  inner: Mutex<(usize, Option<Waker>)>,
+  limit: usize,
+  active: AtomicUsize,
+  inner: Mutex<ConnHandlersState>,
 }
 
 #[cfg(feature = "h2")]
 impl ConnHandlers {
-  fn new() -> Arc<Self> {
+  fn new(limit: usize) -> Arc<Self> {
     Arc::new(Self {
-      inner: Mutex::new((0, None)),
+      limit: limit.max(1),
+      active: AtomicUsize::new(0),
+      inner: Mutex::new(ConnHandlersState {
+        count: 0,
+        wake_below: 0,
+        waker: None,
+      }),
     })
+  }
+
+  #[inline]
+  fn is_at_limit(&self) -> bool {
+    self.active.load(Ordering::Acquire) >= self.limit
   }
 
   fn acquire(self: &Arc<Self>) -> HandlerGuard {
     let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.0 = guard.0.saturating_add(1);
+    guard.count = guard.count.saturating_add(1);
+    self.active.store(guard.count, Ordering::Release);
     HandlerGuard {
       handlers: Arc::clone(self),
     }
   }
 
-  async fn wait_zero(&self) {
+  async fn wait_below(&self, target: usize) {
     struct ClearWaker<'a>(&'a ConnHandlers);
     impl Drop for ClearWaker<'_> {
       fn drop(&mut self) {
         let mut guard = self.0.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.1 = None;
+        guard.wake_below = 0;
+        guard.waker = None;
       }
     }
 
     let _clear = ClearWaker(self);
     poll_fn(|cx| {
       let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-      if guard.0 == 0 {
-        guard.1 = None;
+      if guard.count < target {
+        guard.wake_below = 0;
+        guard.waker = None;
         return Poll::Ready(());
       }
-      guard.1 = Some(cx.waker().clone());
+      guard.wake_below = target;
+      guard.waker = Some(cx.waker().clone());
       Poll::Pending
     })
     .await;
+  }
+
+  async fn wait_for_slot(&self) {
+    self.wait_below(self.limit).await;
+  }
+
+  async fn wait_zero(&self) {
+    self.wait_below(1).await;
   }
 }
 
@@ -1002,8 +1152,14 @@ impl Drop for HandlerGuard {
         .inner
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-      guard.0 = guard.0.saturating_sub(1);
-      if guard.0 == 0 { guard.1.take() } else { None }
+      guard.count = guard.count.saturating_sub(1);
+      self.handlers.active.store(guard.count, Ordering::Release);
+      if guard.count < guard.wake_below {
+        guard.wake_below = 0;
+        guard.waker.take()
+      } else {
+        None
+      }
     };
     if let Some(waker) = waker {
       waker.wake();
@@ -1070,12 +1226,14 @@ impl<F> Drop for SeatFuture<F> {
 async fn next_h2_request<N: Net, F>(
   connection: &mut ServerConnection<N>,
   ready_streak: &mut usize,
+  ready_requests: &mut usize,
   seat: &mut Option<Pin<Box<Option<F>>>>,
 ) -> Result<Option<Exchange<N>>, fulmar_proto::Error> {
   poll_fn(|cx| {
     let result = connection.poll_next_shared_request(cx);
     if result.is_pending() {
       *ready_streak = 0;
+      *ready_requests = 0;
       if seat.take().is_some() {
         #[cfg(test)]
         H2_SEAT_DROPS.with(|drops| drops.set(drops.get().saturating_add(1)));
@@ -1097,13 +1255,14 @@ async fn run_shared_connection<N, H, F>(
   H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
   F: Future<Output = ()> + Send + 'static,
 {
-  let handlers = ConnHandlers::new();
+  let handlers = ConnHandlers::new(connection.max_concurrent_streams());
   let mut seat: Option<Pin<Box<Option<F>>>> = None;
   let mut shut_down = false;
   let mut served_any = false;
   let mut ready_streak = 0usize;
+  let mut ready_requests = 0usize;
 
-  loop {
+  'outer: loop {
     let phase = state.phase();
     if phase == Phase::Over {
       break;
@@ -1112,6 +1271,37 @@ async fn run_shared_connection<N, H, F>(
       connection.shutdown();
       shut_down = true;
       wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+    }
+    if ready_requests >= MAX_READY_REQUESTS {
+      ready_requests = 0;
+      YieldOnce { yielded: false }.await;
+      continue;
+    }
+    if handlers.is_at_limit() {
+      ready_streak = 0;
+      ready_requests = 0;
+      while handlers.is_at_limit() {
+        let wait_slot = handlers.wait_for_slot();
+        let outcome = {
+          let mut drive_fut = pin!(connection.drive_with(wait_slot));
+          race_signal(drive_fut.as_mut(), wait_sig.as_mut()).await
+        };
+        match outcome {
+          Either::Left(()) => {}
+          Either::Right(Phase::Stopping) => {
+            if state.phase() == Phase::Over {
+              break 'outer;
+            }
+            if !shut_down {
+              connection.shutdown();
+              shut_down = true;
+              wait_sig.as_mut().get_mut().advance_to(Phase::Over);
+            }
+          }
+          Either::Right(Phase::Over | Phase::Running) => break 'outer,
+        }
+      }
+      continue;
     }
     if ready_streak == H2_READY_LIMIT {
       #[cfg(test)]
@@ -1126,6 +1316,7 @@ async fn run_shared_connection<N, H, F>(
         let mut req_fut = pin!(next_h2_request(
           &mut connection,
           &mut ready_streak,
+          &mut ready_requests,
           &mut seat
         ));
         match race_signal(req_fut.as_mut(), wait_sig.as_mut()).await {
@@ -1158,6 +1349,7 @@ async fn run_shared_connection<N, H, F>(
       let req_fut = pin!(next_h2_request(
         &mut connection,
         &mut ready_streak,
+        &mut ready_requests,
         &mut seat
       ));
       match race_signal(req_fut, wait_sig.as_mut()).await {
@@ -1175,6 +1367,7 @@ async fn run_shared_connection<N, H, F>(
       }
     };
     served_any = true;
+    ready_requests = ready_requests.saturating_add(1);
 
     if state.phase() == Phase::Over {
       drop(exchange);
@@ -1295,6 +1488,13 @@ async fn sleep_for<R: RuntimeLite>(duration: Duration) {
   let _ = R::sleep(duration).await;
 }
 
+async fn sleep_until<R: RuntimeLite>(deadline: Instant) {
+  if LazyTimer::<R>::now() >= deadline {
+    return;
+  }
+  let _ = R::sleep_until(deadline.into()).await;
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1389,6 +1589,152 @@ mod tests {
       raced.as_mut().poll(&mut cx),
       Poll::Ready(Either::Right(Phase::Over))
     ));
+  }
+
+  #[cfg(feature = "tokio")]
+  #[tokio::test]
+  async fn h1_connection_yields_after_ready_request_cap() {
+    use fulmar_net::{AcceptorOptions, NetStream};
+    use fulmar_proto::{ConnectInfo, Response, StatusCode};
+    use futures_util::io::{AsyncRead, AsyncWrite};
+
+    type TokioNet = agnostic_net::tokio::Net;
+    type TokioTcp = <TokioNet as Net>::TcpStream;
+
+    /// Stream that always has one more HTTP/1.1 request immediately readable (up to `limit`) and
+    /// always accepts writes synchronously without ever returning `Poll::Pending`.
+    struct EndlessReadyH1 {
+      request: &'static [u8],
+      offset: usize,
+      remaining: usize,
+    }
+
+    impl AsyncRead for EndlessReadyH1 {
+      fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        if self.remaining == 0 {
+          return Poll::Ready(Ok(0));
+        }
+        let mut written = 0usize;
+        while written < buf.len() && self.remaining > 0 {
+          let src = &self.request[self.offset..];
+          let take = src.len().min(buf.len() - written);
+          buf[written..written + take].copy_from_slice(&src[..take]);
+          written += take;
+          self.offset += take;
+          if self.offset == self.request.len() {
+            self.offset = 0;
+            self.remaining -= 1;
+          }
+        }
+        Poll::Ready(Ok(written))
+      }
+    }
+
+    impl AsyncWrite for EndlessReadyH1 {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    let duplex = EndlessReadyH1 {
+      request: b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      offset: 0,
+      remaining: 100_000,
+    };
+    let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    #[cfg(feature = "h2")]
+    let options = options.with_h2_prior_knowledge(false);
+    let stream = NetStream::<TokioTcp>::boxed(duplex, ConnectInfo::new(None));
+    let connection = options.accept_boxed(stream).await.unwrap();
+
+    let state = ServeState::new(1, None);
+    let handled = Arc::new(AtomicUsize::new(0));
+    let handled_h = Arc::clone(&handled);
+    let handler = move |exchange: Exchange<TokioNet>| {
+      let handled = Arc::clone(&handled_h);
+      async move {
+        handled.fetch_add(1, Ordering::SeqCst);
+        let (_, resp) = exchange.into_parts();
+        let _ = resp
+          .respond(Response::new(StatusCode::OK).with_body("ok"))
+          .await;
+      }
+    };
+
+    let mut wait = pin!(state.wait_for(Phase::Stopping));
+    let mut server = pin!(run_h1_connection(
+      connection,
+      handler,
+      &state,
+      wait.as_mut()
+    ));
+    let woken = CountingWaker::new();
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(
+      server.as_mut().poll(&mut cx).is_pending(),
+      "one poll of run_h1_connection must yield instead of draining all 100,000 requests"
+    );
+    let count = handled.load(Ordering::SeqCst);
+    assert!(
+      count > 0 && count <= 128,
+      "run_h1_connection handled {count} requests in one poll (expected 1..=128)"
+    );
+    assert!(
+      woken.count() >= 1,
+      "yielding run_h1_connection must wake its waker"
+    );
+  }
+
+  #[cfg(feature = "tokio")]
+  #[tokio::test(start_paused = true)]
+  async fn drain_counts_limit_from_stop_moment() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    type TokioNet = agnostic_net::tokio::Net;
+
+    let state = ServeState::new(1, None);
+    let _held = state
+      .try_acquire(IpAddr::V4(Ipv4Addr::LOCALHOST))
+      .expect("place");
+
+    // Simulate a `stop` moment that occurred 9 seconds before `drain` began.
+    let stopped_at = LazyTimer::<<TokioNet as Net>::Runtime>::now();
+    tokio::time::advance(Duration::from_secs(9)).await;
+
+    let t0 = tokio::time::Instant::now();
+    let still_open = drain::<TokioNet>(
+      &state,
+      stopped_at,
+      Some(Duration::from_secs(10)),
+      ready(()),
+      ready(()),
+    )
+    .await;
+    let waited = tokio::time::Instant::now().duration_since(t0);
+    assert_eq!(still_open, 1);
+    assert_eq!(
+      waited,
+      Duration::from_secs(1) + UNPOLLED_GRACE,
+      "drain must cut 1s after a stop moment that lies 9s behind a 10s limit (plus unpolled grace)"
+    );
   }
 
   #[cfg(all(feature = "h2", feature = "tokio"))]
@@ -2371,6 +2717,61 @@ mod tests {
           "second wait must release the newly allocated seat immediately"
         );
       });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_connection_yields_after_ready_request_cap() {
+      let (client_end, server_end) = link(949, Plan::new());
+      let mut client = H2Client::new(client_end);
+      const TOTAL: usize = 200;
+      for _ in 0..TOTAL {
+        get(&mut client, "/yield");
+      }
+      client.flush().await.unwrap();
+      let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_h2(fulmar_h2::Options::server().with_max_concurrent_streams(256))
+        .unwrap();
+      let stream = NetStream::<TokioTcp>::boxed(server_end, ConnectInfo::new(None));
+      let connection = options.accept_boxed(stream).await.unwrap();
+      assert_eq!(connection.version(), Version::H2);
+
+      let state = ServeState::new(1, None);
+      let handled = Arc::new(AtomicUsize::new(0));
+      let handled_h = Arc::clone(&handled);
+      let handler = move |exchange: Exchange<TokioNet>| {
+        let handled = Arc::clone(&handled_h);
+        async move {
+          handled.fetch_add(1, Ordering::SeqCst);
+          let (_, resp) = exchange.into_parts();
+          let _ = resp.respond(Response::new(StatusCode::OK)).await;
+        }
+      };
+
+      let mut wait = pin!(state.wait_for(Phase::Stopping));
+      let mut server = pin!(run_shared_connection(
+        connection,
+        handler,
+        &state,
+        wait.as_mut()
+      ));
+      let woken = CountingWaker::new();
+      let waker = Waker::from(Arc::clone(&woken));
+      let mut cx = Context::from_waker(&waker);
+
+      assert!(
+        server.as_mut().poll(&mut cx).is_pending(),
+        "one poll of run_shared_connection must yield instead of draining all {TOTAL} requests"
+      );
+      let count = handled.load(Ordering::SeqCst);
+      assert!(
+        count > 0 && count <= 128,
+        "run_shared_connection handled {count} requests in one poll (expected 1..=128)"
+      );
+      assert!(
+        woken.count() >= 1,
+        "yielding run_shared_connection must wake its waker"
+      );
     }
   }
 }

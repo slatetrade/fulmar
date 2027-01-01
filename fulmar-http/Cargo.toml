@@ -98,6 +98,7 @@ websocket-proto = { workspace = true, features = ["std", "deflate"] }
 miniz_oxide = { workspace = true, features = ["std", "with-alloc"] }
 proptest = "1"
 rcgen.workspace = true
+socket2 = "0.6"
 tracing = { workspace = true, features = ["std"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "net", "io-util", "signal"] }
 smol = "2"

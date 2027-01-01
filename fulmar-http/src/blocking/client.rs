@@ -162,8 +162,11 @@ impl<P: BlockingWire> BlockingClientCore<P> {
         None
       };
 
-      // Snapshot known bodies for a single 417 retry when Expect: 100-continue is requested.
-      let mut expect_backup = if request.options().expects_continue() && request.options().retries()
+      // Snapshot non-empty known bodies for a single 417 retry when Expect: 100-continue is
+      // requested (RFC 9110 §10.1.1 sends Expect only with content).
+      let mut expect_backup = if request.options().expects_continue()
+        && request.options().retries()
+        && matches!(request.body(), SendBody::Known(body) if !body.is_end())
       {
         redirect::clone_send_body(request.body_mut()).map(|cloned_body| {
           Box::new(
