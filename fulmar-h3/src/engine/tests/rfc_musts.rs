@@ -152,7 +152,7 @@ fn setup_server_with_peer(
   (net, server, sa, peer, sid, crit)
 }
 
-fn decode_first_response_status(raw: &[u8]) -> Option<String> {
+fn decode_first_response_headers(raw: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
   let (hdr_len, hdr) = frame::decode_header(raw).ok()?;
   if hdr.kind() != frame::FrameKind::Headers {
     return None;
@@ -161,12 +161,18 @@ fn decode_first_response_status(raw: &[u8]) -> Option<String> {
   let payload = raw.get(hdr_len..end)?;
   let mut scratch = [0u8; 512];
   let mut lines = qpack::decode_field_section_into(payload, &mut scratch).ok()?;
+  let mut out = Vec::new();
   while let Some(pair) = lines.next().ok()? {
-    if pair.name() == ":status" {
-      return String::from_utf8(pair.value().to_vec()).ok();
-    }
+    out.push((pair.name().to_owned(), pair.value().to_vec()));
   }
-  None
+  Some(out)
+}
+
+fn decode_first_response_status(raw: &[u8]) -> Option<String> {
+  decode_first_response_headers(raw)?
+    .into_iter()
+    .find(|(name, _)| name == ":status")
+    .and_then(|(_, val)| String::from_utf8(val).ok())
 }
 
 fn verify_client_sibling_ok(
@@ -1835,4 +1841,317 @@ fn engine_priority_update_id_errors_role_check_and_unknown_params() {
     server.release(net.now(), k4);
     assert_clean_engine(&mut server, &[sid]);
   }
+}
+
+// RFC 9110 §6.6.1: an origin server without a clock MUST NOT generate a Date
+// header field.
+#[test]
+fn server_without_date_omits_date_header() {
+  const DATE: [u8; 29] = *b"Thu, 01 Jan 1970 00:00:00 GMT";
+
+  let certs = Ed25519Certs::new(fast_provider());
+  let (mut net, mut server, sa, mut peer, sid, _) = setup_server_with_peer(
+    &certs,
+    40_900,
+    default_test_limits(true),
+    false,
+    Some(&[]),
+    None,
+  );
+
+  // Without set_date, the response head omits `date`.
+  let s0 = peer.open_bi().unwrap();
+  peer.write(s0, &encode_get_headers(b"/no-date")).unwrap();
+  peer.finish(s0);
+
+  let mut evs = Vec::new();
+  let dl = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+  );
+  let k0 = evs
+    .iter()
+    .find_map(|ev| match *ev {
+      Event::Head(k) => Some(k),
+      _ => None,
+    })
+    .unwrap();
+  let _ = server.take_request(k0).unwrap();
+  server
+    .respond(
+      net.now(),
+      k0,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .unwrap();
+  server.release(net.now(), k0);
+
+  let dl = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.streams.get(&s0).is_some_and(|s| s.fin),
+  );
+  let hdrs0 = decode_first_response_headers(&peer.streams.get(&s0).unwrap().recv).unwrap();
+  assert!(
+    hdrs0.iter().any(|(n, v)| n == ":status" && v == b"200"),
+    "expected 200 status: {hdrs0:?}"
+  );
+  assert!(
+    !hdrs0.iter().any(|(n, _)| n == "date"),
+    "server without clock must omit date header: {hdrs0:?}"
+  );
+
+  // Control: calling set_date emits `date` on subsequent responses.
+  server.set_date(DATE);
+  let s4 = peer.open_bi().unwrap();
+  peer.write(s4, &encode_get_headers(b"/with-date")).unwrap();
+  peer.finish(s4);
+
+  evs.clear();
+  let dl = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, _, e| e.iter().any(|ev| matches!(ev, Event::Head(_))),
+  );
+  let k4 = evs
+    .iter()
+    .find_map(|ev| match *ev {
+      Event::Head(k) => Some(k),
+      _ => None,
+    })
+    .unwrap();
+  let _ = server.take_request(k4).unwrap();
+  server
+    .respond(
+      net.now(),
+      k4,
+      &ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .unwrap();
+  server.release(net.now(), k4);
+
+  let dl = net.now() + Duration::from_secs(2);
+  drive_with_peer(
+    &mut net,
+    (&mut server, sa),
+    &mut peer,
+    dl,
+    &mut evs,
+    |_, p, _| p.streams.get(&s4).is_some_and(|s| s.fin),
+  );
+  let hdrs4 = decode_first_response_headers(&peer.streams.get(&s4).unwrap().recv).unwrap();
+  assert!(
+    hdrs4
+      .iter()
+      .any(|(n, v)| n == "date" && v.as_slice() == DATE),
+    "server with clock must emit date header: {hdrs4:?}"
+  );
+  assert_clean_engine(&mut server, &[sid]);
+}
+
+// RFC 9110 §15.1: a client MUST understand the class of any unrecognized status
+// code (1xx interim, 2xx..=5xx final) and treat it as equivalent to the x00
+// status code of that class.
+#[test]
+fn client_handles_unrecognized_status_codes_by_class() {
+  let certs = Ed25519Certs::new(fast_provider());
+  let (mut net, mut client, ca, mut peer, cid, _) = setup_client_with_peer(
+    &certs,
+    40_910,
+    default_test_limits(false),
+    Timeouts::client(),
+    Some(&[]),
+    None,
+  );
+
+  // 1. Unrecognized 199 interim followed by 200 final response.
+  {
+    let key = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, "https://localhost/199"),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_secs(2);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, p, _| !p.opened_bi.is_empty(),
+    );
+    let req_id = peer.opened_bi.pop_front().unwrap();
+    let interim = encode_headers_frame(&encode_qpack_literal_section(&[
+      (b":status", b"199"),
+      (b"x-note", b"hi"),
+    ]));
+    peer.write(req_id, &interim).unwrap();
+    peer
+      .write(req_id, &encode_response_headers(b"200", Some(2)))
+      .unwrap();
+    peer.write(req_id, &encode_data(b"ok")).unwrap();
+    peer.finish(req_id);
+
+    let mut interims = Vec::new();
+    let mut final_status = None;
+    let mut body = Vec::new();
+    let mut done = false;
+    let dl = net.now() + Duration::from_secs(2);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| {
+        while let Some(resp) = c.take_response(key) {
+          if resp.is_interim() {
+            interims.push(resp.head().status().code());
+          } else {
+            final_status = Some(resp.head().status().code());
+          }
+        }
+        if final_status.is_some() && !done {
+          match c.read_body_into(c.now, key, 64, &mut body).unwrap() {
+            BodyRead::End => done = true,
+            BodyRead::More | BodyRead::Wait => {}
+          }
+        }
+        done
+      },
+    );
+    assert_eq!(interims, vec![199]);
+    assert_eq!(final_status, Some(200));
+    assert_eq!(body, b"ok");
+    client.release(net.now(), key);
+  }
+
+  // 2. Unrecognized 2xx, 3xx, 4xx, and 5xx final responses.
+  let cases: [(&str, &[(&[u8], &[u8])], u16, Option<&[u8]>, &[u8]); 4] = [
+    (
+      "https://localhost/299",
+      &[(b":status", b"299"), (b"content-length", b"3")],
+      299,
+      None,
+      b"299",
+    ),
+    (
+      "https://localhost/399",
+      &[
+        (b":status", b"399"),
+        (b"location", b"/next"),
+        (b"content-length", b"3"),
+      ],
+      399,
+      Some(b"/next"),
+      b"399",
+    ),
+    (
+      "https://localhost/471",
+      &[(b":status", b"471"), (b"content-length", b"3")],
+      471,
+      None,
+      b"471",
+    ),
+    (
+      "https://localhost/599",
+      &[(b":status", b"599"), (b"content-length", b"3")],
+      599,
+      None,
+      b"599",
+    ),
+  ];
+
+  for (uri, fields, expected_code, expected_loc, payload) in cases {
+    let key = client
+      .request(
+        net.now(),
+        cid,
+        make_req(Method::GET, uri),
+        BodyLength::Exact(0),
+        true,
+        RequestSettings::default(),
+      )
+      .unwrap();
+    let mut evs = Vec::new();
+    let dl = net.now() + Duration::from_secs(2);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |_, p, _| !p.opened_bi.is_empty(),
+    );
+    let req_id = peer.opened_bi.pop_front().unwrap();
+    peer
+      .write(
+        req_id,
+        &encode_headers_frame(&encode_qpack_literal_section(fields)),
+      )
+      .unwrap();
+    peer.write(req_id, &encode_data(payload)).unwrap();
+    peer.finish(req_id);
+
+    let mut got_head = None;
+    let mut body = Vec::new();
+    let mut done = false;
+    let dl = net.now() + Duration::from_secs(2);
+    drive_with_peer(
+      &mut net,
+      (&mut client, ca),
+      &mut peer,
+      dl,
+      &mut evs,
+      |c, _, _| {
+        if got_head.is_none()
+          && let Some(resp) = c.take_response(key)
+        {
+          assert!(!resp.is_interim());
+          got_head = Some(resp.into_head());
+        }
+        if got_head.is_some() && !done {
+          match c.read_body_into(c.now, key, 64, &mut body).unwrap() {
+            BodyRead::End => done = true,
+            BodyRead::More | BodyRead::Wait => {}
+          }
+        }
+        done
+      },
+    );
+    let head = got_head.expect("response head");
+    assert_eq!(head.status().code(), expected_code);
+    if let Some(loc) = expected_loc {
+      assert_eq!(head.fields().get("location"), Some(loc));
+    }
+    assert_eq!(body, payload);
+    client.release(net.now(), key);
+  }
+
+  assert!(peer.lost.is_none());
+  assert_eq!(client.stage(cid), Stage::Open);
+  assert_clean_engine(&mut client, &[cid]);
 }
