@@ -1326,6 +1326,7 @@ mod shared {
       let udp_addr = udp.local_addr().unwrap();
       let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server));
       let (endpoint, drivers) = ServerEndpoint::new::<R::Udp>(vec![udp], h3_opts).unwrap();
+      let h3_handle = endpoint.handle();
 
       let kill_driver = StopSignal::new();
       let driver_gone = StopSignal::new();
@@ -1377,8 +1378,15 @@ mod shared {
         .unwrap();
       assert_eq!(resp.status(), StatusCode::OK);
       let _ = resp.into_body().collect(64).await.unwrap();
+      conn.shutdown();
       drop(conn);
       drop(h3_pool);
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().connections() == 0,
+        "closed H3 connection retired before dropping driver",
+      )
+      .await;
 
       // Drop the H3 driver while `serve_with_http3` is still running.
       kill_driver.trigger();
