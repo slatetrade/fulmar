@@ -6841,7 +6841,7 @@ async fn body_writer_checked_add_overflow_counts_as_overrun() {
       ErrorKind::Closed
     );
     assert_eq!(w.finish(None).await.unwrap_err().kind(), ErrorKind::Closed);
-    drop(sconn);
+    sconn
   });
 
   match bounded(cli.send_request(Request::get("https://localhost/overflow").unwrap())).await {
@@ -6869,9 +6869,10 @@ async fn body_writer_checked_add_overflow_counts_as_overrun() {
     }
   }
 
-  bounded(srv_task).await.unwrap();
+  let sconn = bounded(srv_task).await.unwrap();
   drop(cli);
   bounded(cli_drv).await.unwrap().unwrap();
+  drop(sconn);
   assert_eq!(
     bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
     0
@@ -6969,7 +6970,6 @@ async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
               ));
               let mut noop = Context::from_waker(Waker::noop());
               assert!(fut.as_mut().poll(&mut noop).is_pending());
-              drop(fut);
             }
             "/cut-head-omitted" => {
               let mut w = resp
