@@ -562,6 +562,10 @@ impl<S: Sharing> DriverRole<S> for Client {
     ports.maybe_shrink();
   }
 
+  fn has_grown(ports: &Self::Ports) -> bool {
+    ports.has_grown()
+  }
+
   fn finish_remaining(
     ports: &mut Self::Ports,
     commands: &mut VecDeque<Self::Command>,

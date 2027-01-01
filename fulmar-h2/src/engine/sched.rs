@@ -399,12 +399,15 @@ impl<A: Allocator> Scheduler<A> {
     }
   }
 
+  /// Whether storage grew past `keep_slots`.
+  #[inline]
+  pub(crate) fn is_over(&self, keep_slots: usize) -> bool {
+    self.nodes.capacity() > keep_slots || self.sequence.is_over(keep_slots)
+  }
+
   /// Releases backing memory when no stream is open if storage grew past `keep_slots`.
   pub(crate) fn shrink_if_over(&mut self, keep_slots: usize) {
-    if self.open_count == 0
-      && (self.nodes.capacity() > keep_slots
-        || self.sequence.capacity() > keep_slots.saturating_mul(2))
-    {
+    if self.open_count == 0 && self.is_over(keep_slots) {
       self.shrink();
     }
   }

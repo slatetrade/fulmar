@@ -1681,14 +1681,47 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       self.scheduler.close(key.index());
       if self.streams.is_empty() {
         self.max_slot_index = 0;
-        if !self.tables_shrunk
-          && matches!(self.stage, Stage::Handshake | Stage::Open | Stage::Draining)
-        {
-          self.shrink.start(self.last_now);
-          self.clocks.note(self.shrink.end());
+        if !self.tables_shrunk {
+          if self.has_grown() {
+            self.shrink_later(self.last_now);
+          } else {
+            self.tables_shrunk = true;
+          }
         }
       }
       self.check_server_slot_bound();
+    }
+  }
+
+  /// Whether a table of [`maybe_shrink`](Self::maybe_shrink) holds more than an idle connection
+  /// keeps.
+  ///
+  /// Asks for the memory alone and not whether the table is empty: when the last stream retires,
+  /// its octets are still in `out`, and a list of the round may be in the middle of its walk.
+  pub(crate) fn has_grown(&self) -> bool {
+    self.streams.is_over(RETAIN_SLOTS)
+      || self.scheduler.is_over(RETAIN_SLOTS)
+      || self.out.is_large(RETAIN_SLOTS)
+      || self.queue.is_over(RETAIN_SLOTS)
+      || self.owing.is_over(RETAIN_SLOTS)
+      || self.hungry.is_over(RETAIN_SLOTS)
+      || self.ended.is_over(RETAIN_SLOTS)
+      || self.round_discards.is_over(RETAIN_SLOTS)
+      || self.round_looks.is_over(RETAIN_SLOTS)
+      || self.round_attaches.is_over(RETAIN_SLOTS)
+      || self.pending_failures.is_over(RETAIN_SLOTS)
+      || self.early_priorities.is_over(RETAIN_SLOTS)
+  }
+
+  /// Starts the clock behind which [`maybe_shrink`](Self::maybe_shrink) runs, unless a stream is
+  /// open, the clock runs already, or the connection is about to end.
+  pub(crate) fn shrink_later(&mut self, now: Instant) {
+    if self.streams.is_empty()
+      && !self.shrink.runs()
+      && matches!(self.stage, Stage::Handshake | Stage::Open | Stage::Draining)
+    {
+      self.shrink.start(now);
+      self.clocks.note(self.shrink.end());
     }
   }
 

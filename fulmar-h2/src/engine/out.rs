@@ -615,6 +615,14 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
     }
   }
 
+  /// Whether a backing buffer grew beyond a table of `keep_slots` streams.
+  #[inline]
+  pub(crate) fn is_large(&self, keep_slots: usize) -> bool {
+    self.small.capacity() > keep_slots.saturating_mul(SMALL_LIMIT)
+      || self.parts.capacity() > keep_slots.saturating_mul(4)
+      || self.places.capacity() > keep_slots
+  }
+
   /// Releases empty backing buffers that grew beyond a table of `keep_slots` streams.
   pub(crate) fn shrink_if_large(&mut self, keep_slots: usize) {
     if self.batch_len == 0 && self.live_chunks == 0 {
