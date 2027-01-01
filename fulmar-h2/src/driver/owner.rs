@@ -1393,6 +1393,7 @@ mod overrun_tests {
       engine.stats(),
       Arc::new(ConnectInfo::new(None)),
       clock,
+      || 0,
     ));
     let ports = Ports::new(opts.stream_window(), opts.timeouts().body());
     let mut owner =

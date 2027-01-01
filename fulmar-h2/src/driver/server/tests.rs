@@ -366,8 +366,12 @@ async fn omit_feed_bounds_pieces_and_bytes_per_round_and_requeues_in_pulls() {
 
 #[test]
 fn jitter_max_age_follows_runtime_randomness_and_falls_back_without_it() {
+  use super::jitter_max_age;
   use agnostic_lite::{LocalRuntimeLite, RandomError};
-  use std::sync::atomic::{AtomicU64, Ordering};
+  use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+  };
 
   type BaseRt = <agnostic_net::tokio::Net as agnostic_net::Net>::Runtime;
 
