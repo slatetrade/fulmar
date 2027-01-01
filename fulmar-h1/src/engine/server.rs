@@ -1361,6 +1361,18 @@ impl ServerConnection {
     }
   }
 
+  /// Forces the connection immediately into [`Close::Abort`], discarding any
+  /// queued or owed output. Idempotent and a no-op once handed over.
+  pub(crate) fn abort(&mut self) {
+    if matches!(
+      self.state,
+      State::Over(OverClose::Abort) | State::HandedOver
+    ) {
+      return;
+    }
+    self.enter_abort();
+  }
+
   /// Whose event [`handle`](Self::handle) yields next.
   #[inline]
   pub fn input_for(&self) -> InputFor {

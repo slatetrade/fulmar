@@ -467,14 +467,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
 
   /// Runs steps 2 through 6 for a dropped handle or future.
   ///
-  /// `act` returns `(should_wake_and_clear, clear_slot, stream_to_drop)`.
-  /// Drops any taken waker or aborted stream after unlocking, wakes parties per
-  /// the wakeup table, and always wakes the loop when `party == Party::Writer`
+  /// `act` returns `(should_wake_and_clear, clear_slot, stream_to_close)`.
+  /// Closes and drops any taken waker or stream after unlocking, wakes parties
+  /// per the wakeup table, and always wakes the loop when `party == Party::Writer`
   /// so the loop finishes writing or closing what the writer left behind.
   pub(super) fn drop_party(
     &self,
     party: Party,
-    act: impl FnOnce(&mut Core<T, C>) -> (bool, bool, Option<NetStream<T>>),
+    act: impl FnOnce(&mut Core<T, C>) -> (bool, bool, Option<TakenIo<T>>),
   ) {
     #[cfg(fulmar_loom)]
     let early_turn = self.faults.early_turn;
@@ -496,7 +496,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       let now = core.now_monotonic();
       core.settle_turn(now, early_turn);
       if drop_io.is_none() && matches!(core.engine.closing(), Some(Close::Abort)) {
-        drop_io = core.take_and_abort();
+        drop_io = core.take_and_abort().map(TakenIo::aborted);
       }
       let taken_waker = if clear_slot {
         core.waiting &= !bit;
@@ -542,9 +542,54 @@ impl<T: agnostic_net::TcpStream, C: Clock> Link<T, C> {
       mask: wake_mask,
     };
     drop(taken_waker);
-    drop(drop_io);
+    close_taken_io(drop_io);
     drop(wakes);
   }
+}
+
+/// A transport taken out of [`Core`] to be closed and dropped after releasing `Link::core`.
+pub(super) struct TakenIo<T: agnostic_net::TcpStream> {
+  stream: NetStream<T>,
+  shutdown: bool,
+}
+
+impl<T: agnostic_net::TcpStream> TakenIo<T> {
+  #[inline]
+  pub(super) fn aborted(stream: NetStream<T>) -> Self {
+    Self {
+      stream,
+      shutdown: false,
+    }
+  }
+
+  #[inline]
+  pub(super) fn shutdown(stream: NetStream<T>) -> Self {
+    Self {
+      stream,
+      shutdown: true,
+    }
+  }
+}
+
+/// Closes a taken transport outside `Link::core` and in front of `Wakes::drop`.
+///
+/// Shared by [`Link::drop_party`] and `Core::drop`: a stream that was not
+/// aborted gets one non-blocking `poll_shutdown` with `Waker::noop()` before
+/// being dropped.
+fn close_taken_io<T: agnostic_net::TcpStream>(io: Option<TakenIo<T>>) {
+  let Some(TakenIo {
+    mut stream,
+    shutdown,
+  }) = io
+  else {
+    return;
+  };
+  if shutdown {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let _ = stream.poll_shutdown(&mut cx);
+  }
+  drop(stream);
 }
 
 /// Wakes the parties of `mask` when it is dropped, and so also if the transport or a waker that is
@@ -1043,9 +1088,21 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     self.fail_active_body(err);
   }
 
-  /// Takes `io` out of the core and marks it aborted so the caller can drop it
-  /// after releasing the mutex.
-  pub(super) fn take_and_abort(&mut self) -> Option<NetStream<T>> {
+  /// Whether closing the transport right now cuts off an unfinished response
+  /// or unsent output and therefore requires a reset (`SO_LINGER(0)`) instead
+  /// of a clean shutdown.
+  pub(super) fn is_cut(&self) -> bool {
+    matches!(self.engine.closing(), Some(Close::Abort))
+      || self.writer_state == WriterState::Sending
+      || !self.output.is_empty()
+      || self.unflushed
+      || self.io.as_ref().is_some_and(|io| io.waiting() > 0)
+      || self.engine.owes_output()
+  }
+
+  /// Clears transport-bound state, marks the connection closed, fails any
+  /// active body, and takes `io` out of `Core`.
+  pub(super) fn take_io(&mut self) -> Option<NetStream<T>> {
     self.output.clear();
     self.unflushed = false;
     self.lent = 0;
@@ -1057,7 +1114,13 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     }
     self.rare = self.rare.wrapping_add(1);
     self.fail_active_body(Error::new(ErrorKind::Closed, RetryClass::Unknown));
-    let mut io = self.io.take();
+    self.io.take()
+  }
+
+  /// Takes `io` out of the core and marks it aborted so the caller can drop it
+  /// after releasing the mutex.
+  pub(super) fn take_and_abort(&mut self) -> Option<NetStream<T>> {
+    let mut io = self.take_io();
     if let Some(stream) = io.as_mut() {
       stream.abort();
     }
@@ -2277,22 +2340,16 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 /// Never waits, spawns, panics, or touches the runtime timer.
 impl<T: agnostic_net::TcpStream, C: Clock> Drop for Core<T, C> {
   fn drop(&mut self) {
-    if let Some(mut io) = self.io.take() {
-      let cut = matches!(self.engine.closing(), Some(Close::Abort))
-        || self.writer_state == WriterState::Sending
-        || !self.output.is_empty()
-        || self.unflushed
-        || io.waiting() > 0
-        || self.engine.owes_output();
+    let cut = self.is_cut();
+    let taken = self.io.take().map(|mut io| {
       if cut {
         io.abort();
+        TakenIo::aborted(io)
       } else {
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let _ = io.poll_shutdown(&mut cx);
+        TakenIo::shutdown(io)
       }
-      drop(io);
-    }
+    });
+    close_taken_io(taken);
   }
 }
 
