@@ -3750,3 +3750,230 @@ async fn close_staging_defers_pongs_survives_ping_flood_and_preserves_order() {
     assert_eq!(frames[1].0, 0x8);
   }
 }
+
+#[tokio::test]
+async fn close_with_leftover_ping_from_upgrade_flushes_only_close_on_exact_budget() {
+  struct ExactBudgetState {
+    reads: VecDeque<Vec<u8>>,
+    written: Vec<u8>,
+    write_budget: usize,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+  }
+
+  struct ExactBudgetStream(Arc<Mutex<ExactBudgetState>>);
+
+  impl futures_util::AsyncRead for ExactBudgetStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      let Some(mut front) = st.reads.pop_front() else {
+        st.read_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      };
+      let n = front.len().min(buf.len());
+      buf[..n].copy_from_slice(&front[..n]);
+      if n < front.len() {
+        front.drain(..n);
+        st.reads.push_front(front);
+      }
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl futures_util::AsyncWrite for ExactBudgetStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+      let mut st = self.0.lock().unwrap();
+      if st.write_budget == 0 {
+        st.write_waker = Some(cx.waker().clone());
+        return Poll::Pending;
+      }
+      let n = buf.len().min(st.write_budget);
+      st.write_budget -= n;
+      st.written.extend_from_slice(&buf[..n]);
+      Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  fn parse_wire_frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut frames = Vec::new();
+    while !bytes.is_empty() {
+      let opcode = bytes[0] & 0x0F;
+      let masked = (bytes[1] & 0x80) != 0;
+      let mut len = usize::from(bytes[1] & 0x7F);
+      let mut pos = 2usize;
+      if len == 126 {
+        len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+        pos = 4;
+      } else if len == 127 {
+        len = usize::try_from(u64::from_be_bytes(bytes[2..10].try_into().unwrap())).unwrap();
+        pos = 10;
+      }
+      let mask = if masked {
+        let m = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+        pos += 4;
+        Some(m)
+      } else {
+        None
+      };
+      let mut payload = bytes[pos..pos + len].to_vec();
+      if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+          *b ^= m[i & 3];
+        }
+      }
+      frames.push((opcode, payload));
+      bytes = &bytes[pos + len..];
+    }
+    frames
+  }
+
+  // Masked client Close(Normal, "bye") is 2 hdr + 4 mask + 2 code + 3 reason = 11 octets.
+  const CLOSE_WIRE_LEN: usize = 11;
+  const LEFTOVER_PING: &[u8] = &[0x89, 0x04, b'p', b'i', b'n', b'g'];
+  const PEER_CLOSE: &[u8] = &[0x88, 0x02, 0x03, 0xE8];
+
+  // 1. Undivided WebSocket: upgrade left a Ping in the buffer, close() comes at once, transport
+  //    accepts exactly our Close octets and no more, and the peer's Close arrives.
+  {
+    let state = Arc::new(Mutex::new(ExactBudgetState {
+      reads: VecDeque::from([PEER_CLOSE.to_vec()]),
+      written: Vec::new(),
+      write_budget: CLOSE_WIRE_LEN,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let mut ws = WebSocket::<TokioRuntime, ClientRole, _>::client(
+      ExactBudgetStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+      LEFTOVER_PING.to_vec(),
+    );
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), ws.close(CloseCode::Normal, "bye"))
+      .await
+      .expect("close must not hang on a Pong queued behind our Close from upgrade leftover")
+      .unwrap();
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      1,
+      "only our Close may go out on the wire: {frames:?}"
+    );
+    assert_eq!(frames[0].0, 0x8);
+  }
+
+  // 2. Split halves: upgrade left a Ping in the buffer, write.close() comes at once with exact
+  //    Close write budget, and peer's Close arrives on read half.
+  {
+    let state = Arc::new(Mutex::new(ExactBudgetState {
+      reads: VecDeque::from([PEER_CLOSE.to_vec()]),
+      written: Vec::new(),
+      write_budget: CLOSE_WIRE_LEN,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let ws = WebSocket::<TokioRuntime, ClientRole, _>::client(
+      ExactBudgetStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+      LEFTOVER_PING.to_vec(),
+    );
+    let (mut read, mut write) = ws.split();
+
+    let (w_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+      futures_util::future::join(write.close(CloseCode::Normal, "bye"), async {
+        while let Some(item) = read.next().await {
+          item.expect("no read error during split close");
+        }
+      })
+      .await
+    })
+    .await
+    .expect("split close must not hang on a Pong queued from upgrade leftover");
+    w_res.unwrap();
+    let closed = read.closed().expect("read half must record clean close");
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      1,
+      "only our Close may go out on the wire through split halves: {frames:?}"
+    );
+    assert_eq!(frames[0].0, 0x8);
+  }
+
+  // 3. Split halves with blocked write during initial close poll, read decoding the leftover Ping
+  //    before writes open to exact Close budget + peer's Close arriving.
+  {
+    let state = Arc::new(Mutex::new(ExactBudgetState {
+      reads: VecDeque::new(),
+      written: Vec::new(),
+      write_budget: 0,
+      read_waker: None,
+      write_waker: None,
+    }));
+    let ws = WebSocket::<TokioRuntime, ClientRole, _>::client(
+      ExactBudgetStream(Arc::clone(&state)),
+      &Negotiated::none(),
+      &ClientOptions::new(),
+      LEFTOVER_PING.to_vec(),
+    );
+    let (mut read, mut write) = ws.split();
+
+    assert!(futures_util::poll!(Box::pin(write.close(CloseCode::Normal, "bye"))).is_pending());
+    assert!(futures_util::poll!(Box::pin(read.next())).is_pending());
+
+    {
+      let mut st = state.lock().unwrap();
+      st.write_budget = CLOSE_WIRE_LEN;
+      st.reads.push_back(PEER_CLOSE.to_vec());
+      if let Some(w) = st.write_waker.take() {
+        w.wake();
+      }
+      if let Some(w) = st.read_waker.take() {
+        w.wake();
+      }
+    }
+
+    let (w_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+      futures_util::future::join(write.close(CloseCode::Normal, "bye"), async {
+        while let Some(item) = read.next().await {
+          item.expect("no read error during split close");
+        }
+      })
+      .await
+    })
+    .await
+    .expect("blocked split close with leftover Ping must finish cleanly");
+    w_res.unwrap();
+    let closed = read.closed().expect("read half must record clean close");
+    assert!(closed.clean());
+    assert_eq!(closed.code(), CloseCode::Normal);
+    let frames = parse_wire_frames(&state.lock().unwrap().written);
+    assert_eq!(
+      frames.len(),
+      1,
+      "only our Close may go out after split close unblocks: {frames:?}"
+    );
+    assert_eq!(frames[0].0, 0x8);
+  }
+}
