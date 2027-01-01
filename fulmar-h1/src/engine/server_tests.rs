@@ -4500,9 +4500,10 @@ fn transmit_without_date_omits_date_header() {
 
   // 2. 414 URI Too Long (HeadLimit -> write_fixed_refusal).
   {
-    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
+    let small_limits = Limits::server().with_max_head_bytes(1024);
+    let mut conn = ServerConnection::new(&small_limits, &timeouts, t0);
     let mut long_line = b"GET /".to_vec();
-    long_line.resize(20_000, b'a');
+    long_line.resize(1024, b'a');
     let fault = conn
       .handle(t0, &long_line)
       .expect_err("overlong request line");
@@ -4516,13 +4517,11 @@ fn transmit_without_date_omits_date_header() {
 
   // 3. 431 Request Header Fields Too Large (HeadLimit -> write_fixed_refusal).
   {
-    let mut conn = ServerConnection::new(&Limits::server(), &timeouts, t0);
-    let mut many = b"GET / HTTP/1.1\r\nhost: h\r\n".to_vec();
-    for i in 0..70 {
-      many.extend_from_slice(format!("x-h-{i}: 1\r\n").as_bytes());
-    }
-    many.extend_from_slice(b"\r\n");
-    let fault = conn.handle(t0, &many).expect_err("too many headers");
+    let small_limits = Limits::server().with_max_head_bytes(1024);
+    let mut conn = ServerConnection::new(&small_limits, &timeouts, t0);
+    let mut many = b"GET / HTTP/1.1\r\nhost: h\r\nx-big: ".to_vec();
+    many.resize(1024, b'a');
+    let fault = conn.handle(t0, &many).expect_err("oversized headers");
     assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
     let n = conn.transmit(t0, None, &mut out).expect("transmit 431");
     assert_eq!(
