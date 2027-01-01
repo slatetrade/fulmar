@@ -9,13 +9,17 @@ Rules:
 3. Transitive reverse dependents are added over all workspace dependency kinds
    (normal, dev, and build).
 4. Root manifests, lockfile, `.cargo/`, toolchain files, this script,
-   `pull-request.yml`, `no-panic.yml`, and any unknown path select ALL crates.
-5. Only a fixed allowlist selects NO crate: out-of-workspace directories
-   (`ecosystem-bench/`, `tests/h3-oracle/`, `tests/h3-tls-diff/`), other
-   workflow files under `.github/workflows/`, root `*.md`, root licence files,
-   and top-level `*/fuzz/` directories of workspace members. A `README.md`
-   inside a crate counts as that crate.
-6. `--selftest` verifies every rule on small synthetic workspaces.
+   `pull-request.yml`, `no-panic.yml`, and any unknown path select ALL crates
+   and all standalone test workspaces.
+5. Standalone test workspaces (`tests/h3-oracle/`, `tests/h3-tls-diff/`) declare
+   their own path dependencies on workspace crates. A standalone workspace runs
+   when any file inside its folder changes, when any workspace crate it depends
+   on is selected, or when all crates are selected.
+6. Only a fixed allowlist selects NO crate and NO standalone workspace:
+   `ecosystem-bench/`, other workflow files under `.github/workflows/`, root
+   `*.md`, root licence files, and top-level `*/fuzz/` directories of workspace
+   members. A `README.md` inside a crate counts as that crate.
+7. `--selftest` verifies every rule on small synthetic workspaces.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 ALL_CRATES_EXACT = frozenset({
@@ -42,9 +47,14 @@ ALL_CRATES_PREFIXES = (".cargo/",)
 
 IGNORED_PREFIXES = (
     "ecosystem-bench/",
-    "tests/h3-oracle/",
-    "tests/h3-tls-diff/",
     ".github/workflows/",
+)
+
+# Standalone test workspaces outside the root Cargo workspace that depend on
+# workspace crates via `path = "../../..."`. Each tuple is (output_key, rel_dir).
+STANDALONE_WORKSPACES: tuple[tuple[str, str], ...] = (
+    ("h3_oracle", "tests/h3-oracle"),
+    ("h3_tls_diff", "tests/h3-tls-diff"),
 )
 
 ROOT_LICENCE_EXACT = frozenset({"COPYRIGHT", "LICENSE", "COPYING"})
@@ -191,34 +201,120 @@ def reverse_closure(seeds: set[str], rev_deps: dict[str, set[str]]) -> list[str]
     return sorted(seen)
 
 
-def select_crates(
+def load_standalone_workspace_deps(
+    workspace_root: Path, packages: list[dict]
+) -> dict[str, set[str]]:
+    """Read each standalone test workspace's Cargo.toml and find the workspace crates it depends on."""
+    root_real = Path(os.path.realpath(workspace_root))
+    ws_names = {pkg["name"] for pkg in packages}
+    dir_to_name: dict[Path, str] = {}
+    for pkg in packages:
+        dir_to_name[Path(os.path.realpath(pkg["manifest_path"])).parent] = pkg["name"]
+
+    result: dict[str, set[str]] = {}
+    for key, rel_dir in STANDALONE_WORKSPACES:
+        manifest = root_real / rel_dir / "Cargo.toml"
+        deps: set[str] = set()
+        if manifest.is_file():
+            with open(manifest, "rb") as f:
+                data = tomllib.load(f)
+            tables: list[dict] = []
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                sec = data.get(section)
+                if isinstance(sec, dict):
+                    tables.append(sec)
+            targets = data.get("target")
+            if isinstance(targets, dict):
+                for target_cfg in targets.values():
+                    if not isinstance(target_cfg, dict):
+                        continue
+                    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        sec = target_cfg.get(section)
+                        if isinstance(sec, dict):
+                            tables.append(sec)
+            for table in tables:
+                for dep_key, spec in table.items():
+                    if not isinstance(spec, dict):
+                        continue
+                    raw_path = spec.get("path")
+                    if isinstance(raw_path, str):
+                        target_dir = Path(os.path.realpath(manifest.parent / raw_path))
+                        if target_dir in dir_to_name:
+                            deps.add(dir_to_name[target_dir])
+                            continue
+                    pkg_name = spec.get("package", dep_key)
+                    if isinstance(pkg_name, str) and pkg_name in ws_names:
+                        deps.add(pkg_name)
+        result[key] = deps
+    return result
+
+
+def verify_standalone_workspaces(
+    workspace_root: Path, standalone_deps: dict[str, set[str]]
+) -> None:
+    root_real = Path(os.path.realpath(workspace_root))
+    for key, rel_dir in STANDALONE_WORKSPACES:
+        manifest = root_real / rel_dir / "Cargo.toml"
+        if not manifest.is_file():
+            raise RuntimeError(f"standalone workspace manifest missing: {rel_dir}/Cargo.toml")
+        if not standalone_deps.get(key):
+            raise RuntimeError(
+                f"standalone workspace {rel_dir} has no detected workspace dependencies"
+            )
+
+
+def owner_standalone(path: str) -> str | None:
+    for key, rel_dir in STANDALONE_WORKSPACES:
+        if path == rel_dir or path.startswith(rel_dir + "/"):
+            return key
+    return None
+
+
+def select_scope(
     changed_files: list[str], workspace_root: Path, packages: list[dict]
-) -> tuple[list[str], str]:
+) -> tuple[list[str], set[str], str]:
     sorted_dirs, rev_deps, top_level_dirs = build_workspace_graph(
         workspace_root, packages
     )
     all_names = sorted(pkg["name"] for pkg in packages)
+    all_standalone = {key for key, _ in STANDALONE_WORKSPACES}
     direct: set[str] = set()
+    direct_standalone: set[str] = set()
 
     for raw in changed_files:
         path = normalize_path(raw)
         if not path:
             continue
         if is_all_crates_path(path):
-            return all_names, f"all crates ({path})"
+            return all_names, all_standalone, f"all crates ({path})"
+        standalone = owner_standalone(path)
+        if standalone is not None:
+            direct_standalone.add(standalone)
+            continue
         if is_ignored_path(path, top_level_dirs):
             continue
         owner = owner_crate(path, sorted_dirs)
         if owner is None:
-            return all_names, f"all crates (unknown path: {path})"
+            return all_names, all_standalone, f"all crates (unknown path: {path})"
         direct.add(owner)
 
-    if not direct:
-        return [], "no crates affected"
+    if not direct and not direct_standalone:
+        return [], set(), "no crates affected"
 
-    selected = reverse_closure(direct, rev_deps)
-    direct_s = ", ".join(sorted(direct))
-    return selected, f"direct: [{direct_s}] -> {len(selected)} crate(s)"
+    selected = reverse_closure(direct, rev_deps) if direct else []
+    parts: list[str] = []
+    if direct:
+        parts.append(f"direct: [{', '.join(sorted(direct))}] -> {len(selected)} crate(s)")
+    if direct_standalone:
+        parts.append(f"standalone: [{', '.join(sorted(direct_standalone))}]")
+    return selected, direct_standalone, "; ".join(parts)
+
+
+def select_crates(
+    changed_files: list[str], workspace_root: Path, packages: list[dict]
+) -> tuple[list[str], str]:
+    selected, _, reason = select_scope(changed_files, workspace_root, packages)
+    return selected, reason
 
 
 def needs_no_panic(selected: list[str], packages: list[dict]) -> bool:
@@ -259,15 +355,23 @@ def verify_workspace_partition(packages: list[dict]) -> None:
 
 
 def compute_result(
-    selected: list[str], reason: str, packages: list[dict]
+    selected: list[str],
+    reason: str,
+    packages: list[dict],
+    direct_standalone: set[str] | None = None,
+    standalone_deps: dict[str, set[str]] | None = None,
 ) -> dict[str, object]:
     selected_set = set(selected)
+    ds = direct_standalone or set()
+    sdeps = standalone_deps or {}
     return {
         "crates": selected,
         "protocols": bool(selected_set & PROTOCOLS),
         "drivers": bool(selected_set & DRIVERS),
         "ends": bool(selected_set & ENDS),
         "no_panic": needs_no_panic(selected, packages),
+        "h3_oracle": ("h3_oracle" in ds) or bool(selected_set & sdeps.get("h3_oracle", set())),
+        "h3_tls_diff": ("h3_tls_diff" in ds) or bool(selected_set & sdeps.get("h3_tls_diff", set())),
         "reason": reason,
     }
 
@@ -280,6 +384,8 @@ def write_github_output(path: str, result: dict[str, object]) -> None:
         f.write(f"drivers={'true' if result['drivers'] else 'false'}\n")
         f.write(f"ends={'true' if result['ends'] else 'false'}\n")
         f.write(f"no_panic={'true' if result['no_panic'] else 'false'}\n")
+        f.write(f"h3_oracle={'true' if result['h3_oracle'] else 'false'}\n")
+        f.write(f"h3_tls_diff={'true' if result['h3_tls_diff'] else 'false'}\n")
 
 
 def _make_pkg(
@@ -359,6 +465,24 @@ def run_selftest() -> None:
         # Give `leaf` a `tests/no_panic.rs` file for Rule 6.
         (root / "leaf" / "tests").mkdir(parents=True, exist_ok=True)
         (root / "leaf" / "tests" / "no_panic.rs").write_text("", encoding="utf-8")
+
+        # Create synthetic standalone test workspaces for Rule 5.
+        (root / "tests" / "h3-oracle").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "h3-oracle" / "Cargo.toml").write_text(
+            '[package]\nname = "h3-oracle"\nversion = "0.0.0"\n\n'
+            '[dev-dependencies]\nmid = { path = "../../mid" }\n',
+            encoding="utf-8",
+        )
+        (root / "tests" / "h3-tls-diff").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "h3-tls-diff" / "Cargo.toml").write_text(
+            '[package]\nname = "h3-tls-diff"\nversion = "0.0.0"\n\n'
+            '[dependencies]\ntop = { path = "../../top" }\n',
+            encoding="utf-8",
+        )
+        standalone_deps = load_standalone_workspace_deps(root, packages)
+        assert standalone_deps == {"h3_oracle": {"mid"}, "h3_tls_diff": {"top"}}, (
+            f"Rule 5 standalone dep parse failed: {standalone_deps}"
+        )
         all_names = sorted(p["name"] for p in packages)
 
         # Rule 2: longest matching member directory & directory boundary check.
@@ -410,11 +534,46 @@ def run_selftest() -> None:
             sel, _ = select_crates([path], root, packages)
             assert sel == all_names, f"Rule 4 failed for {path!r}: {sel}"
 
-        # Rule 5: fixed allowlist selects no crate; crate README.md selects crate.
+        # Rule 5: standalone test workspaces follow transitive deps and own files.
+        sel, ds, reason = select_scope(["leaf/src/lib.rs"], root, packages)
+        res = compute_result(sel, reason, packages, ds, standalone_deps)
+        assert res["h3_oracle"] is True and res["h3_tls_diff"] is True, (
+            f"Rule 5 transitive dep failed for leaf: {res}"
+        )
+
+        sel, ds, reason = select_scope(["top/src/lib.rs"], root, packages)
+        res = compute_result(sel, reason, packages, ds, standalone_deps)
+        assert res["h3_oracle"] is False and res["h3_tls_diff"] is True, (
+            f"Rule 5 selective dep failed for top: {res}"
+        )
+
+        sel, ds, reason = select_scope(["island/src/lib.rs"], root, packages)
+        res = compute_result(sel, reason, packages, ds, standalone_deps)
+        assert res["h3_oracle"] is False and res["h3_tls_diff"] is False, (
+            f"Rule 5 unrelated crate failed for island: {res}"
+        )
+
+        sel, ds, reason = select_scope(["tests/h3-oracle/src/lib.rs"], root, packages)
+        res = compute_result(sel, reason, packages, ds, standalone_deps)
+        assert sel == [] and res["h3_oracle"] is True and res["h3_tls_diff"] is False, (
+            f"Rule 5 direct h3-oracle edit failed: {res}"
+        )
+
+        sel, ds, reason = select_scope(["tests/h3-tls-diff/src/lib.rs"], root, packages)
+        res = compute_result(sel, reason, packages, ds, standalone_deps)
+        assert sel == [] and res["h3_oracle"] is False and res["h3_tls_diff"] is True, (
+            f"Rule 5 direct h3-tls-diff edit failed: {res}"
+        )
+
+        sel, ds, reason = select_scope(["tests/h3-oracle-extra/src/lib.rs"], root, packages)
+        res = compute_result(sel, reason, packages, ds, standalone_deps)
+        assert sel == all_names and res["h3_oracle"] is True and res["h3_tls_diff"] is True, (
+            f"Rule 5 boundary failed for h3-oracle-extra: {res}"
+        )
+
+        # Rule 6: fixed allowlist selects no crate and no standalone workspace.
         for path in [
             "ecosystem-bench/bench-h1/src/main.rs",
-            "tests/h3-oracle/src/lib.rs",
-            "tests/h3-tls-diff/src/lib.rs",
             ".github/workflows/ci.yml",
             ".github/workflows/docs.yml",
             "README.md",
@@ -425,24 +584,27 @@ def run_selftest() -> None:
             "leaf/fuzz/Cargo.toml",
             "leaf/fuzz/fuzz_targets/parse.rs",
         ]:
-            sel, _ = select_crates([path], root, packages)
-            assert sel == [], f"Rule 5 ignore failed for {path!r}: {sel}"
+            sel, ds, reason = select_scope([path], root, packages)
+            res = compute_result(sel, reason, packages, ds, standalone_deps)
+            assert sel == [] and res["h3_oracle"] is False and res["h3_tls_diff"] is False, (
+                f"Rule 6 ignore failed for {path!r}: {res}"
+            )
 
         # Crate README.md counts as that crate (doctests).
         sel, _ = select_crates(["leaf/README.md"], root, packages)
-        assert sel == expected_leaf, f"Rule 5 crate README failed: {sel}"
+        assert sel == expected_leaf, f"Rule 6 crate README failed: {sel}"
 
         # Nested member `tests/nested/fuzz/...` is NOT top-level `*/fuzz/`,
         # so it falls through to `nested-test` rather than being ignored.
         sel, _ = select_crates(["tests/nested/fuzz/Cargo.toml"], root, packages)
-        assert sel == ["nested-test"], f"Rule 5 nested fuzz failed: {sel}"
+        assert sel == ["nested-test"], f"Rule 6 nested fuzz failed: {sel}"
 
-        # Rule 6: no-panic trigger (crate with tests/no_panic.rs, or xtask).
-        assert needs_no_panic(["leaf"], packages) is True, "Rule 6 no_panic crate failed"
-        assert needs_no_panic(["xtask"], packages) is True, "Rule 6 xtask failed"
-        assert needs_no_panic(["island", "mid"], packages) is False, "Rule 6 non-proof crate failed"
+        # Rule 7: no-panic trigger (crate with tests/no_panic.rs, or xtask).
+        assert needs_no_panic(["leaf"], packages) is True, "Rule 7 no_panic crate failed"
+        assert needs_no_panic(["xtask"], packages) is True, "Rule 7 xtask failed"
+        assert needs_no_panic(["island", "mid"], packages) is False, "Rule 7 non-proof crate failed"
 
-    print("changed_crates.py selftest: all 6 rules passed")
+    print("changed_crates.py selftest: all 7 rules passed")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -492,18 +654,25 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     workspace_root, packages = load_workspace_metadata(repo_root)
     verify_workspace_partition(packages)
+    standalone_deps = load_standalone_workspace_deps(workspace_root, packages)
+    verify_standalone_workspaces(workspace_root, standalone_deps)
 
     if args.all:
         selected = sorted(pkg["name"] for pkg in packages)
+        direct_standalone = {key for key, _ in STANDALONE_WORKSPACES}
         reason = "all crates (--all)"
     else:
         if args.files is not None:
             changed = [normalize_path(f) for f in args.files]
         else:
             changed = changed_files_from_git(repo_root, args.base, args.head)
-        selected, reason = select_crates(changed, workspace_root, packages)
+        selected, direct_standalone, reason = select_scope(
+            changed, workspace_root, packages
+        )
 
-    result = compute_result(selected, reason, packages)
+    result = compute_result(
+        selected, reason, packages, direct_standalone, standalone_deps
+    )
 
     if args.github_output:
         write_github_output(args.github_output, result)
@@ -518,6 +687,8 @@ def main(argv: list[str] | None = None) -> int:
             f"protocols={result['protocols']} "
             f"drivers={result['drivers']} "
             f"ends={result['ends']} "
+            f"h3_oracle={result['h3_oracle']} "
+            f"h3_tls_diff={result['h3_tls_diff']} "
             f"no_panic={result['no_panic']}"
         )
 

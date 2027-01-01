@@ -4,10 +4,11 @@ name: Pull request
 #
 # What runs where:
 #   * Pull requests run this workflow (`scope`, `check`, the test group(s) for
-#     changed crates and their dependents, `no-std`, and `no-panic` when a
-#     proof-bearing crate or `xtask` is in scope), plus `docs.yml`,
-#     `advisories.yml` (on manifest changes), and `perf.yml`'s `icount` (when a
-#     crate `perf` depends on changes).
+#     changed crates and their dependents, `no-std`, `h3-oracle` / `h3-tls-diff`
+#     when any crate they depend on changes, and `no-panic` when a proof-bearing
+#     crate or `xtask` is in scope), plus `docs.yml`, `advisories.yml` (on
+#     manifest changes), and `perf.yml`'s `icount` (when a crate `perf` depends
+#     on changes).
 #   * `main` runs the full suite: `ci.yml` (all platforms, feature powersets,
 #     Miri, sanitizers, Valgrind, fuzz smoke, loom, docs, fast checks, and
 #     `no-panic`), `perf.yml`, `docs.yml`, `loc.yml`, `ecosystem-bench.yml`,
@@ -66,6 +67,8 @@ jobs:
       drivers: ${{ steps.select.outputs.drivers }}
       ends: ${{ steps.select.outputs.ends }}
       no_panic: ${{ steps.select.outputs.no_panic }}
+      h3_oracle: ${{ steps.select.outputs.h3_oracle }}
+      h3_tls_diff: ${{ steps.select.outputs.h3_tls_diff }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -345,6 +348,46 @@ jobs:
       - run: cargo check -p h2-proto --no-default-features --features alloc --target i686-unknown-linux-gnu
       - run: cargo check -p websocket-proto --no-default-features --target i686-unknown-linux-gnu
       - run: cargo check -p websocket-proto --no-default-features --features alloc --target i686-unknown-linux-gnu
+
+  h3-oracle:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.h3_oracle == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fast-checks
+          save-if: false
+          workspaces: |
+            .
+            tests/h3-tls-diff
+            tests/h3-oracle
+      - name: h3-oracle — fulmar-h3 client vs h3 + quinn
+        working-directory: tests/h3-oracle
+        run: cargo test --release
+
+  h3-tls-diff:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.h3_tls_diff == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fast-checks
+          save-if: false
+          workspaces: |
+            .
+            tests/h3-tls-diff
+            tests/h3-oracle
+      - name: h3-tls-diff — fulmar-h3 vs quinn-proto TLS
+        working-directory: tests/h3-tls-diff
+        run: cargo test --release
 
   no-panic:
     needs: [scope]
