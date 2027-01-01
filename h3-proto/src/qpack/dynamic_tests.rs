@@ -1304,11 +1304,11 @@ fn dynamic_table_compaction_bounds_moved_bytes_under_duplicate_prefix_attack() {
         }
         old_bytes += n.len() + v.len() + 32;
       }
-      let y = old_bytes + cap - table.size() - 32;
+      let y = (old_bytes + cap).saturating_sub(table.size() + 32);
       if y > 0 && y + 32 <= cap {
         let big_val = std::vec![b'v'; y];
         table.insert(b"", &big_val).unwrap();
-        wire += 3 + ((y * 5 + 7) / 8) as u64;
+        wire += 3 + (y * 5).div_ceil(8) as u64;
       }
       let low = (table.dropped_count()..table.insert_count())
         .filter(|&abs| {
@@ -1420,14 +1420,14 @@ fn dynamic_table_compaction_bounds_arena_growth_under_name_ref_cascade() {
     }
 
     let s_tag_for = |i: usize| (i as u8).wrapping_mul(2).wrapping_add(1);
-    for i in 0..n {
-      let vr = find_rel(&table, v_tags[i]);
+    for (i, &v_tag) in v_tags.iter().enumerate() {
+      let vr = find_rel(&table, v_tag);
       table.duplicate(vr).unwrap();
       let sr = find_rel(&table, s_tag_for(i));
       table.duplicate(sr).unwrap();
     }
-    for i in 0..n {
-      let vr = find_rel(&table, v_tags[i]);
+    for (i, &v_tag) in v_tags.iter().enumerate() {
+      let vr = find_rel(&table, v_tag);
       table.duplicate(vr).unwrap();
       let sr = find_rel(&table, s_tag_for(i));
       table.duplicate(sr).unwrap();
