@@ -7,15 +7,6 @@ name: HTTP/3 Conformance (QIFS + h3spec + SFV)
 on:
   push:
     branches: [main]
-  pull_request:
-    paths:
-      - 'h3-proto/**'
-      - 'http-semantics/Cargo.toml'
-      - 'http-semantics/src/grammar/**'
-      - 'http-semantics/src/priority/**'
-      - 'http-semantics/tests/fixtures/**'
-      - 'http-semantics/tests/sf_priority_conformance.rs'
-      - '.github/workflows/h3-conformance.yml'
   workflow_dispatch:
   schedule: [cron: "0 6 * * 0"] # Sundays 06:00 UTC
 

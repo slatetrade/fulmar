@@ -1,7 +1,9 @@
 name: HTTP/2 Interoperability
 
 on:
-  pull_request:
+  push:
+    branches:
+      - main
     paths:
       - 'fulmar-h2/**'
       - 'h2-proto/**'

@@ -1,8 +1,9 @@
 name: HTTP/3 Interoperability
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches:
+      - main
     paths:
       - 'fulmar-h3/**'
       - 'fulmar-http/**'
@@ -23,7 +24,7 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.action == 'labeled' && 'full' || github.event.schedule || 'default' }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.schedule || 'default' }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 permissions:
@@ -45,7 +46,7 @@ env:
 
 jobs:
   quic-go:
-    if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -160,10 +161,7 @@ jobs:
   build-full:
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '0 4 * * *') ||
-      (github.event_name == 'workflow_dispatch' && !inputs.latest) ||
-      (github.event_name == 'pull_request' &&
-       github.event.action == 'labeled' &&
-       github.event.label.name == 'run-full-interop')
+      (github.event_name == 'workflow_dispatch' && !inputs.latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

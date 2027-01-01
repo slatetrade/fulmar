@@ -29,12 +29,6 @@ on:
       - 'LICENSE-*'
       - 'README.md'
       - '**/CHANGELOG.md'
-  pull_request:
-    paths-ignore:
-      - 'COPYRIGHT'
-      - 'LICENSE-*'
-      - 'README.md'
-      - '**/CHANGELOG.md'
   workflow_dispatch:
   schedule: 
     - cron: "0 1 1 * *"
@@ -48,26 +42,14 @@ env:
   RUSTFLAGS: -Dwarnings
   RUST_BACKTRACE: 1
 
-# One run per workflow and ref, and a newer push cancels the older one, except
-# on `main`, where each commit gets a group of its own and so a verdict of its
-# own. With one group per ref, a merge into `main` cancelled the run of the
-# merge before it whenever that run had not finished: on 2026-12-04, runs
-# 47308241001, 47313659771 and 47320792775 were each cancelled seconds after
-# the next merge was pushed, and none of those three commits got an answer.
-# Keying `main` on the SHA is what stops that. `cancel-in-progress: false`
-# alone would not: when a run joins a group that already has one in progress,
-# GitHub cancels whichever run was PENDING there, whatever that setting says.
-#
-# The cost is the other side of the same choice: merges that land close
-# together on `main` each run in full, where the later used to cancel the
-# earlier.
-#
-# The workflow name leads the group, so `CI`, `Docs`, `loc` and
-# `Autobahn TestSuite` never share one and no workflow cancels another's run.
-# A scheduled or dispatched run on `main` is keyed on the SHA as a push is.
+# One run per workflow, event, and ref, keeping only the newest run. A merge
+# into `main` cancels the run of the merge before it on purpose, since the
+# newest head holds both. Including `github.event_name` in the group keeps
+# pushes, monthly scheduled runs, and manual dispatches from cancelling one
+# another.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 # Two settings every job below carries, for one reason: the runners and the
 # cache are shared, and no job should hold either longer than it needs.
@@ -1590,287 +1572,16 @@ jobs:
           }
           echo "unsafe-canary: the fuzz build reported the canary's out-of-bounds read"
 
-  # Panic-freedom is enforced statically by the clippy lint wall above; this job
-  # adds the link-time half. `no-panic` proves the core leaf primitives compile
-  # to panic-free code by failing the LINK if a panic path survives, so it MUST
-  # run in release (the optimizer has to prune dead panic branches first; in
-  # debug the check is disabled and would false-positive).
-  #
-  # There is deliberately NO release-symbol panic *scan* over a LIBRARY: on
-  # current toolchains a `pub fn` with a guaranteed panic emits no symbols into
-  # the rlib at all (codegen is deferred to downstream binaries) and `cargo
-  # bloat` cannot read rlib-only crates, so symbol-grepping either artifact is
-  # silently blind. The `no-panic` link test acts at final-binary link time
-  # where codegen happens — and that is also where the first step below reads
-  # the symbols it reads. A TEST BINARY is not an rlib, so the blindness above
-  # is not a reason against reading one; it is the reason the link proof works
-  # there in the first place.
+  # Link-time panic-freedom proofs and their must-fail controls live in the
+  # reusable workflow `.github/workflows/no-panic.yml` so both `ci.yml` and
+  # `pull-request.yml` run the same definition, and a branch can run it alone
+  # via `gh workflow run no-panic.yml --ref <branch>`.
   no-panic:
     needs: [hack-2]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # FIRST, because it is the only step here that can tell a real proof from
-      # an empty one — and because it BUILDS what the steps below then run, so
-      # its cost is theirs and not an addition to them.
-      #
-      # `no-panic` proves a shim by failing the LINK, so a shim never
-      # instantiated over opaque input passes with an EMPTY proof: LLVM
-      # constant-folds a call made with literals, the body is never compiled for
-      # unknown input, and the symbol whose presence would fail the link is
-      # never emitted. `core::hint::black_box` at every argument is what stops
-      # that, and a consumed answer is what stops the whole call being deleted.
-      #
-      # The lie-checks below do NOT cover this, and that is measured rather than
-      # argued. Put `FrameHeader::encode`'s high-bit-length call site back to
-      # bare literals — the exact edit whose reachable panic used to hide — and
-      # websocket-proto's real step still links clean and reports `ok` on 6
-      # tests, while its lie step still exits 101 on the marker naming
-      # `shim_lie`. Both steps green, the crate's proof empty. `shim_lie` is its
-      # own subject: it proves that `no-panic`, the profile and `black_box` work
-      # FOR IT, and nothing about any real shim. This step is what reds on that
-      # edit, naming the shim and the line.
-      #
-      # It asks TWO questions from two places, and the split is why it is worth
-      # a step of its own. How each shim is WRITTEN it reads out of the source,
-      # because a symbol table cannot see an argument. Whether each shim was
-      # INSTANTIATED it asks the LINKER: it runs each crate's release
-      # `--no-run` build — the same invocation, feature and profile as the
-      # steps below, so those become cache hits — and requires, per declared
-      # shim, a DEFINED FUNCTION symbol whose mangled path is
-      # `no_panic::<shim>` in the test binary cargo reports. The whole path and
-      # the symbol's kind, not its name: an executable carries every
-      # dependency's symbols and every symbol it merely references, so a name
-      # alone is spelled by anything in the link. That second half used to
-      # be read out of the source too, and it was bypassed four separate times:
-      # a call inside `debug_assert!`, a call under a `#[cfg]` release turns
-      # off, a call in a helper nothing reaches, and a call spelled inside a raw
-      # string literal. Each left both controls in this job green. Reading the
-      # artifact has no fifth corner, because it does not read Rust at all.
-      #
-      # A must-fail mutation per real shim would prove the same thing and cost
-      # a release build per shim, the fat-LTO ones among them, growing with
-      # every shim added. This costs the five builds the job already does, and
-      # prints how many shims it examined, how many the linker instantiated and
-      # over how many symbols — so a green run here is distinguishable from a
-      # run that never looked.
-      - name: no-panic shim structure and instantiation — written opaque, and actually linked
-        run: cargo run -p xtask -- shim-check
-      # These two run WITHOUT fat LTO, unlike the steps below: what their shims
-      # call is `#[inline]` or generic, so the test crate compiles it itself. It
-      # has to be in the shim's own codegen unit, though, since LLVM sees no
-      # further and `no-panic` reports every call that it cannot see into. rustc
-      # divides a crate by the sizes of its functions, so with the default sixteen
-      # units these proofs fail when some function has grown. Hence one unit. What
-      # the missing LTO costs lands on their lie-checks, and is recorded with those.
-      - name: no-panic link-time verification (release, one codegen unit)
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-        run: |
-          cargo test -p websocket-proto --release --features test-no-panic --test no_panic
-          cargo test -p h3-proto --release --features test-no-panic --test no_panic
-      # h1-proto needs FAT LTO on top of `--release`, and the requirement is
-      # not cosmetic: its shims call leaves across the crate boundary, so under
-      # the default thin-local LTO the panic paths of `core` are still separate
-      # codegen units at link time and `no-panic` reports a panic in EVERY shim.
-      # Without this env the job would red on a correct crate; a copy of the two
-      # lines above is a known-broken shape. It is set per-step rather than on
-      # the job so the two crates above keep the profile they were verified
-      # under. LTO is not settable per-package in a workspace `Cargo.toml`,
-      # which is why this lives here rather than in checked-in config.
-      - name: no-panic link-time verification — h1-proto (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p h1-proto --release --features test-no-panic --test no_panic
-      - name: no-panic link-time verification — h1-proto + memspan (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p h1-proto --release --features test-no-panic,memspan --test no_panic
-      # http-semantics needs fat LTO for the same reason h1-proto does, and
-      # its steps are a gate the crate did not have rather than a repair of a
-      # broken one. Three of the shims here — the RFC 9110 §5.6.6 list walk, the
-      # §12.4.2 `qvalue` reader, the §12.5.1 weight selection — used to live in
-      # h1-proto's file and proved perfectly well from there across the crate
-      # boundary: measured, a panic injected into `media::parse_qvalue` reddened
-      # that link naming two shims. They moved so that a change to `grammar` or
-      # `media` and the proof covering it land in one crate, and so that
-      # `media::parse_qvalue` could stop being `pub` to serve another crate's
-      # test. And they moved because the coverage was CONTINGENT: it belonged
-      # to another crate's test file, and deleting those three shims there would
-      # have been a green diff in a crate that owes `http-semantics` nothing,
-      # with no gate of this crate's own reporting the loss. `http-semantics`
-      # publishes `panic-free` in its own description and README, as its three
-      # siblings do, and each of them owns its proof; this step and its entry in
-      # the lie-check below are how this one does. §5.6.7's two halves — the
-      # `HTTP-date` reader and the IMF-fixdate writer — joined them later and
-      # were measured the same way: with one bounds check replaced by an index,
-      # this step reds naming that shim and only that shim.
-      - name: no-panic link-time verification — http-semantics (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p http-semantics --release --features test-no-panic --test no_panic
-      - name: no-panic link-time verification — http-semantics + memspan (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p http-semantics --release --features test-no-panic,memspan --test no_panic
-      # formdata-proto is built with fat LTO as h1-proto and http-semantics
-      # are: its shims drive `http-semantics`'s framer, media type reader and
-      # `unescape_into` across the crate boundary, which is the shape that needs
-      # it there. Its entry in the lie-check below is how its proof is held to
-      # not being vacuous. Only one of its two shims reaches `media_type`, on
-      # purpose; the module doc of its `tests/no_panic.rs` says why.
-      - name: no-panic link-time verification — formdata-proto (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p formdata-proto --release --features test-no-panic --test no_panic
-      # uri-proto needs fat LTO for the same reason: its shims drive parsers and
-      # validators across the crate boundary from `tests/no_panic.rs`.
-      - name: no-panic link-time verification — uri-proto (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p uri-proto --release --features test-no-panic --test no_panic
-      # fulmar-tls needs fat LTO for the same reason: its shims drive the cursor
-      # and the walks over records across the crate boundary.
-      - name: no-panic link-time verification — fulmar-tls (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p fulmar-tls --release --features test-no-panic --test no_panic
-      # h2-proto needs fat LTO for the same reason: its shims exercise frame
-      # codecs and settings across the crate boundary from `tests/no_panic.rs`.
-      - name: no-panic link-time verification — h2-proto (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p h2-proto --release --features test-no-panic --test no_panic
-      # MUST-FAIL, and it is what makes every step above mean anything.
-      # `no-panic` proves a shim panic-free by failing the LINK, so a shim that
-      # was never instantiated over opaque input passes with an EMPTY proof and
-      # nothing in a green run says so — LLVM constant-folds a call made with
-      # literals, the body is never compiled for unknown input, and the symbol
-      # whose presence would fail the link is never emitted.
-      #
-      # Not hypothetical, and measured three times in this repository now. Once
-      # on a shim whose body was a guaranteed out-of-bounds index, which linked
-      # clean and reported "ok" until every argument was wrapped in
-      # `core::hint::black_box`. And once on each of the two crates whose steps
-      # run above without LTO: with their call sites still carrying bare
-      # literals, a reachable panic injected into `FrameHeader::encode`'s
-      # 63-bit-length refusal arm (websocket-proto) and one replacing
-      # `frame::decode_header`'s guarded re-slice with a bare index
-      # (h3-proto) BOTH linked clean and reported "ok". With every argument
-      # fed through `black_box` the same two injections red, naming
-      # `shim_encode` and `shim_frame_decode` respectively.
-      #
-      # `test-no-panic-lie` adds exactly one such shim to a crate's
-      # `tests/no_panic.rs` — a reachable panic, its argument through
-      # `black_box` like every real one — and the build has to FAIL. A green run
-      # for a crate here reports that ITS link proof has gone vacuous: a dropped
-      # `black_box`, a step that lost its fat LTO, a `no-panic` release that
-      # stopped emitting the symbol. It does not report that anything is fine.
-      #
-      # The failure is checked for its REASON, not merely for its exit code. "It
-      # did not build" is satisfied by a typo, a renamed feature, a dependency
-      # that stopped resolving, or any unrelated breakage in the crate — all of
-      # which would turn this step green while proving nothing, which is the same
-      # vacuity one layer up. So each build's output is captured and matched
-      # against `no-panic`'s own link-error marker naming the shim.
-      #
-      # For websocket-proto and h3-proto that grep is the WHOLE control
-      # rather than an extra check on top of one. Their steps carry no fat LTO,
-      # so there is no second, profile-shaped reason their lie build could fail
-      # for; drop the grep and nothing stands behind it.
-      #
-      # ONE assertion over FIVE subjects, deliberately. Five hand-copied copies
-      # of a must-fail check are five places for one to be weakened without the
-      # others disagreeing. Nothing is pooled but the assertion itself: each
-      # call runs its own crate under its own profile, captures its own log, and
-      # names its own crate in the `::error::` it raises — the checks are
-      # sequential, so the first crate to fail stops the step exactly as five
-      # separate steps would.
-      #
-      # Two shell notes, both load-bearing. `set -e` does NOT fire on a command
-      # whose status is inverted with `!` (POSIX: the errexit exemption list), so
-      # the negation needs its own `||` guard or a lie-check that BUILT would sail
-      # past. And stderr is redirected into the log rather than to /dev/null,
-      # because the marker is on it.
-      - name: no-panic lie-checks — the seven link proofs must not be vacuous (MUST FAIL)
-        run: |
-          # $1 is the crate; anything after it is an env assignment for that
-          # crate's build, which is how each keeps the profile its real step above
-          # was verified under.
-          lie_check() {
-            local crate="$1"
-            shift
-            local log
-            log="$(mktemp)"
-            ! env "$@" cargo test -p "$crate" --release --features test-no-panic-lie \
-              --test no_panic >"$log" 2>&1 || {
-              echo "::error::$crate's lie-check BUILT — its no-panic link proof is vacuous"
-              exit 1
-            }
-            grep -q 'ERROR\[no-panic\]: detected panic in function `shim_lie`' "$log" || {
-              echo "::error::$crate's lie-check failed to build, but not with no-panic's link error"
-              cat "$log"
-              exit 1
-            }
-            echo "$crate: lie-check refused to link, for the right reason"
-          }
-
-          lie_check websocket-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-          lie_check h3-proto CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-          lie_check h1-proto CARGO_PROFILE_RELEASE_LTO=fat
-          lie_check http-semantics CARGO_PROFILE_RELEASE_LTO=fat
-          lie_check formdata-proto CARGO_PROFILE_RELEASE_LTO=fat
-          lie_check uri-proto CARGO_PROFILE_RELEASE_LTO=fat
-          lie_check fulmar-tls CARGO_PROFILE_RELEASE_LTO=fat
-          lie_check h2-proto CARGO_PROFILE_RELEASE_LTO=fat
-      # MUST-FAIL, and the same argument one flag over. `assert-contracts` turns
-      # CALLER-CONTRACT violations into panics — a `now` that went backwards is
-      # the one error routed there so far — so with it on, the link proof has to
-      # go RED, and red naming the shim that reaches
-      # `contract::contract_violation`. A feature that turns on panics and has
-      # never been observed to produce one is a feature nothing checks: it could
-      # be misspelled in `Cargo.toml`, `cfg`'d out, or routed past by a later
-      # refactor, and every job here would stay green while the crate answered
-      # `Err` exactly as before. This step is what disagrees.
-      #
-      # `shim_assert_contracts` is the subject: a declared control in
-      # `shim-check`'s `PROOFS`, built only under this feature, over
-      # `handle_timeout` — the shallowest of the `now`-taking entry points and
-      # the only one this crate link-checks (`handle` and `poll_transmit` reach
-      # the same comparison; see `tests/no_panic.rs` for why their call trees
-      # are held by the lint wall instead). The production `shim_handle_timeout`
-      # is gated off the feature, so this build names the control and nothing
-      # else. Naming the SHIM rather than grepping for any failure is the same
-      # discipline as the lie-check above: "it did not build" is satisfied by a
-      # typo or an unrelated breakage, which would turn this step green while
-      # proving nothing.
-      #
-      # The default proof is untouched by this: the step above still runs
-      # `--features test-no-panic` with no `assert-contracts` and still links
-      # clean, and `shim-check` reads that same binary and requires the control
-      # ABSENT from it.
-      - name: assert-contracts turns the clock refusal into a real panic (MUST FAIL)
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-        run: |
-          log="$(mktemp)"
-          ! cargo test -p websocket-proto --release \
-            --features assert-contracts,test-no-panic --test no_panic >"$log" 2>&1 || {
-            echo "::error::websocket-proto linked WITH assert-contracts — the feature panics nowhere"
-            exit 1
-          }
-          grep -q 'ERROR\[no-panic\]: detected panic in function `shim_assert_contracts`' "$log" || {
-            echo "::error::the assert-contracts build failed, but not with no-panic's link error naming shim_assert_contracts"
-            cat "$log"
-            exit 1
-          }
-          echo "assert-contracts: the contract panic reached the linker, naming shim_assert_contracts"
+    uses: ./.github/workflows/no-panic.yml
+    with:
+      save_cache: ${{ github.ref == 'refs/heads/main' }}
 
   # Short stable-toolchain checks grouped into one job so they do not occupy
   # Wave-1 runner slots ahead of the long Miri, hack, test, sanitizer, and
