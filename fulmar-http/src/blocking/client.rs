@@ -219,6 +219,7 @@ impl<P: BlockingWire> BlockingClientCore<P> {
               version: Version::Http11,
               versions: &[Version::Http11],
               reused,
+              lost: false,
               options,
               came_back: returned.is_some(),
               attempt,

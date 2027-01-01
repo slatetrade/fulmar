@@ -8,6 +8,7 @@ pub(crate) struct Attempt<'a> {
   pub(crate) version: Version,
   pub(crate) versions: &'a [Version],
   pub(crate) reused: bool,
+  pub(crate) lost: bool,
   pub(crate) options: &'a RequestOptions,
   pub(crate) came_back: bool,
   pub(crate) attempt: u32,
@@ -30,6 +31,16 @@ pub(crate) fn again(ctx: Attempt<'_>) -> Option<Want> {
   let base = Want::new().with_lane(ctx.options.lane());
   let kind = ctx.error.kind();
   let class = ctx.error.retry_class();
+
+  // The connection over HTTP/3 takes nothing more. The one repeat goes the way that is sure.
+  if ctx.lost && matches!(kind, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Reset) {
+    let may = class == RetryClass::Unprocessed
+      || (class == RetryClass::IdleClosed && ctx.options.is_idempotent());
+    return may
+      .then(|| lower_version(ctx.version, ctx.versions))
+      .flatten()
+      .map(|lower| base.with_fresh(true).with_at_most(lower));
+  }
 
   // Peer explicitly refused this stream or left it unprocessed in a GOAWAY.
   if matches!(kind, ErrorKind::Closed | ErrorKind::Reset)

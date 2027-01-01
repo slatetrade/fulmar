@@ -3,7 +3,7 @@
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 pub(crate) use crate::http3::Beside;
 use fulmar_net::{Lease, Protocol};
-use fulmar_proto::{Origin, Request, Response, SendError, Version};
+use fulmar_proto::{Origin, Request, RequestHead, Response, SendError, Version};
 use std::{future::Future, time::Instant};
 
 /// Uninhabited per-exchange HTTP/3 handle when HTTP/3 is disabled.
@@ -39,11 +39,24 @@ pub(crate) trait Wire: Protocol + Sized {
     total: Option<Instant>,
   ) -> impl Future<Output = Result<Response, SendError>> + Send;
 
+  /// Whether the request is for the origin that its URI names. A `host` of the caller's may name
+  /// another one.
+  fn speaks(&self, head: &RequestHead) -> bool {
+    let _ = head;
+    true
+  }
+
   /// Called right before [`exchange`](Self::exchange) with the checked-out `lease`.
   ///
   /// `first_try` is `true` on the initial attempt of a request and `false` on automatic retries.
-  fn begin(&self, to: &Origin, lease: &Lease<Self>, first_try: bool) -> Option<Beside> {
-    let _ = (to, lease, first_try);
+  fn begin(
+    &self,
+    to: &Origin,
+    lease: &Lease<Self>,
+    first_try: bool,
+    speaks: bool,
+  ) -> Option<Beside> {
+    let _ = (to, lease, first_try, speaks);
     None
   }
 
@@ -53,8 +66,9 @@ pub(crate) trait Wire: Protocol + Sized {
     to: &Origin,
     beside: Option<Beside>,
     outcome: &Result<Response, SendError>,
+    speaks: bool,
   ) -> Ended {
-    let _ = (to, beside, outcome);
+    let _ = (to, beside, outcome, speaks);
     Ended::AsIt
   }
 
@@ -62,8 +76,8 @@ pub(crate) trait Wire: Protocol + Sized {
   ///
   /// The pool gives a request to an open HTTP/3 connection before any other. So one that a server has
   /// refused over HTTP/3 would go there again, unless its checkout asks for less.
-  fn highest(&self, to: &Origin) -> Version {
-    let _ = to;
+  fn highest(&self, to: &Origin, speaks: bool) -> Version {
+    let _ = (to, speaks);
     Version::H3
   }
 

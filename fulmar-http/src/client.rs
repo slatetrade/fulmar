@@ -123,12 +123,14 @@ impl<P: Wire> Client<P> {
     #[cfg(feature = "decompress")]
     let method_kind = PlanMethod::from_method(request.head().method());
     let lane = request.options().lane();
+    let speaks = self.pool.protocol().speaks(request.head());
 
     // Check out a connection bounded by `total`.
     let lease = match checkout_with_total(
       &self.pool,
       &prepared.origin,
       Want::new().with_lane(lane),
+      speaks,
       total,
     )
     .await
@@ -145,10 +147,16 @@ impl<P: Wire> Client<P> {
 
     // Record the lease's version and reuse flag before handing ownership to the exchange.
     let (version, reused) = lease_meta(&lease);
-    let beside = self.pool.protocol().begin(&prepared.origin, &lease, true);
+    let beside = self
+      .pool
+      .protocol()
+      .begin(&prepared.origin, &lease, true, speaks);
     let backup = take_response_backup(&request, beside.as_ref());
     let outcome = P::exchange(lease, request, total).await;
-    let ended = self.pool.protocol().end(&prepared.origin, beside, &outcome);
+    let ended = self
+      .pool
+      .protocol()
+      .end(&prepared.origin, beside, &outcome, speaks);
 
     let (retry_req, retry_want, first_class, held_response) = match outcome {
       Ok(response) => {
@@ -191,7 +199,8 @@ impl<P: Wire> Client<P> {
           send_err,
           version,
           self.config.versions.as_slice(),
-          reused || ended == Ended::Lost,
+          reused,
+          ended == Ended::Lost,
           total,
         ) {
           Ok((retry_req, retry_want)) => (retry_req, retry_want, first_class, None),
@@ -208,6 +217,7 @@ impl<P: Wire> Client<P> {
         prepared,
         #[cfg(feature = "decompress")]
         method_kind,
+        speaks,
         total,
         want: retry_want,
         request: retry_req,
@@ -239,6 +249,7 @@ impl<P: Wire> Client<P> {
         #[cfg(feature = "decompress")]
         let method_kind = PlanMethod::from_method(request.head().method());
         let lane = request.options().lane();
+        let speaks = self.pool.protocol().speaks(request.head());
 
         let mut redirect_backup = Box::new(redirect::snapshot_async(&request, &origin));
 
@@ -247,7 +258,7 @@ impl<P: Wire> Client<P> {
         let mut held_response: Option<Response> = None;
 
         let response = loop {
-          let lease = match checkout_with_total(&self.pool, &origin, want, total).await {
+          let lease = match checkout_with_total(&self.pool, &origin, want, speaks, total).await {
             Ok(lease) => {
               drop(held_response.take());
               lease
@@ -263,14 +274,17 @@ impl<P: Wire> Client<P> {
           };
 
           let (version, reused) = lease_meta(&lease);
-          let beside = self.pool.protocol().begin(&origin, &lease, attempt == 0);
+          let beside = self
+            .pool
+            .protocol()
+            .begin(&origin, &lease, attempt == 0, speaks);
           let backup = if attempt == 0 {
             take_response_backup(&request, beside.as_ref())
           } else {
             None
           };
           let outcome = P::exchange(lease, request, total).await;
-          let ended = self.pool.protocol().end(&origin, beside, &outcome);
+          let ended = self.pool.protocol().end(&origin, beside, &outcome, speaks);
           match outcome {
             Ok(response) => {
               if attempt == 0
@@ -306,7 +320,8 @@ impl<P: Wire> Client<P> {
                   send_err,
                   version,
                   self.config.versions.as_slice(),
-                  reused || ended == Ended::Lost,
+                  reused,
+                  ended == Ended::Lost,
                   total,
                 ) {
                   Ok((retry_req, retry_want)) => {
@@ -382,42 +397,50 @@ impl<P: Wire> Client<P> {
         prepared,
         #[cfg(feature = "decompress")]
         method_kind,
+        speaks,
         total,
         want,
         request,
         first_class,
         mut held_response,
       } = attempt;
-      let response = match checkout_with_total(&self.pool, &prepared.origin, want, total).await {
-        Ok(lease) => {
-          drop(held_response.take());
-          let beside = self.pool.protocol().begin(&prepared.origin, &lease, false);
-          let outcome = P::exchange(lease, *request, total).await;
-          let _ = self.pool.protocol().end(&prepared.origin, beside, &outcome);
-          match outcome {
-            Ok(response) => response,
-            Err(send_err) => {
-              let (err, returned) = send_err.into_parts();
+      let response =
+        match checkout_with_total(&self.pool, &prepared.origin, want, speaks, total).await {
+          Ok(lease) => {
+            drop(held_response.take());
+            let beside = self
+              .pool
+              .protocol()
+              .begin(&prepared.origin, &lease, false, speaks);
+            let outcome = P::exchange(lease, *request, total).await;
+            let _ = self
+              .pool
+              .protocol()
+              .end(&prepared.origin, beside, &outcome, speaks);
+            match outcome {
+              Ok(response) => response,
+              Err(send_err) => {
+                let (err, returned) = send_err.into_parts();
+                return Err(finish_send_err(
+                  err.with_worse_class(first_class),
+                  returned,
+                  prepared.asked_decompress,
+                ));
+              }
+            }
+          }
+          Err(err) => {
+            if let Some(prev) = held_response.take() {
+              prev
+            } else {
               return Err(finish_send_err(
                 err.with_worse_class(first_class),
-                returned,
+                Some(request),
                 prepared.asked_decompress,
               ));
             }
           }
-        }
-        Err(err) => {
-          if let Some(prev) = held_response.take() {
-            prev
-          } else {
-            return Err(finish_send_err(
-              err.with_worse_class(first_class),
-              Some(request),
-              prepared.asked_decompress,
-            ));
-          }
-        }
-      };
+        };
       #[cfg(feature = "decompress")]
       let response = if prepared.asked_decompress {
         decode::maybe_decode(
@@ -442,6 +465,7 @@ struct RetryAttempt {
   prepared: PreparedRequest,
   #[cfg(feature = "decompress")]
   method_kind: PlanMethod,
+  speaks: bool,
   total: Option<Instant>,
   want: Want,
   request: Box<Request>,
@@ -528,6 +552,7 @@ fn decide_retry<P: Wire>(
   version: Version,
   versions: &[Version],
   reused: bool,
+  lost: bool,
   total: Option<Instant>,
 ) -> Result<(Box<Request>, Want), SendError> {
   let (err, mut returned) = send_err.into_parts();
@@ -541,6 +566,7 @@ fn decide_retry<P: Wire>(
     version,
     versions,
     reused,
+    lost,
     options,
     came_back: returned.is_some(),
     attempt: 0,
@@ -574,9 +600,10 @@ async fn checkout_with_total<P: Wire>(
   pool: &ClientPool<P::Runtime, P>,
   origin: &Origin,
   want: Want,
+  speaks: bool,
   total: Option<Instant>,
 ) -> Result<Lease<P>, Error> {
-  let at_most = want.at_most().min(pool.protocol().highest(origin));
+  let at_most = want.at_most().min(pool.protocol().highest(origin, speaks));
   let want = want.with_at_most(at_most);
   let mut checkout = pin!(pool.checkout(origin, want));
   let mut timer = LazyTimer::<P::Runtime>::new();
