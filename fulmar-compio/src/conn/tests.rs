@@ -5808,3 +5808,251 @@ async fn role_free_wrapper_methods_compile_without_role_bound() {
 
   exercise(None, None, None).await;
 }
+
+/// RFC 6455 §5.1: client fails 1002 upon receiving a masked server frame (and
+/// transmits a masked Close 1002); server fails 1002 upon receiving an unmasked
+/// client control frame.
+#[compio::test]
+async fn rfc6455_s5_1_client_rejects_masked_frame_and_server_rejects_unmasked_control() {
+  use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+  use std::time::Duration;
+  use websocket_proto::frame::{Decoded, FrameHeader, Opcode, mask};
+
+  compio::time::timeout(Duration::from_secs(5), async {
+    // 1. Client receives masked server Text frame -> unclean 1002 + masked Close 1002 on wire.
+    let (client_pipe, raw_server_pipe) = duplex();
+    let mut raw_server = raw_server_pipe.into_duplex();
+    let mut client = WebSocket::client(
+      client_pipe.into_duplex(),
+      &Negotiated::none(),
+      &crate::options::ClientOptions::default(),
+      Vec::new(),
+    );
+
+    let key = [0x11u8, 0x22, 0x33, 0x44];
+    let masked_text = [
+      0x81,
+      0x82,
+      key[0],
+      key[1],
+      key[2],
+      key[3],
+      b'h' ^ key[0],
+      b'i' ^ key[1],
+    ];
+    raw_server.write_all(&masked_text).await.unwrap();
+    raw_server.flush().await.unwrap();
+
+    assert!(client.next().await.is_none());
+    let closed = client.closed().expect("client must publish Closed");
+    assert_eq!(closed.code(), CloseCode::ProtocolError);
+    assert!(!closed.clean());
+
+    let mut wire = Vec::new();
+    raw_server.read_to_end(&mut wire).await.unwrap();
+    let Decoded::Complete(dec) = FrameHeader::decode(&wire).unwrap() else {
+      panic!("expected complete client Close frame, got {wire:02x?}");
+    };
+    let hdr = dec.header();
+    assert_eq!(hdr.opcode(), Opcode::Close);
+    let reply_key = hdr.mask().expect("client failure Close must be masked");
+    let mut body = wire[dec.consumed()..dec.consumed() + hdr.payload_len() as usize].to_vec();
+    mask(&mut body, reply_key, 0);
+    assert_eq!(body, 1002u16.to_be_bytes());
+
+    // 2. Server receives unmasked client Ping -> unclean 1002.
+    let (raw_client_pipe, server_pipe) = duplex();
+    let mut raw_client = raw_client_pipe.into_duplex();
+    let mut server = WebSocket::server(
+      server_pipe.into_duplex(),
+      &Negotiated::none(),
+      &crate::options::AcceptOptions::default(),
+      Vec::new(),
+    );
+    raw_client
+      .write_all(&[0x89, 0x02, b'o', b'k'])
+      .await
+      .unwrap();
+    raw_client.flush().await.unwrap();
+    assert!(server.next().await.is_none());
+    let closed = server.closed().expect("server must publish Closed");
+    assert_eq!(closed.code(), CloseCode::ProtocolError);
+    assert!(!closed.clean());
+  })
+  .await
+  .unwrap();
+}
+
+/// RFC 6455 §7.4.1 & §5.5.1: driver `close` rejects forbidden wire codes
+/// (1005, 1006, 1015) and reasons longer than 123 bytes.
+#[compio::test]
+async fn rfc6455_s7_4_1_forbidden_close_codes_and_reason_cap_rejected() {
+  for code in [
+    CloseCode::NoStatusReceived,
+    CloseCode::AbnormalClosure,
+    CloseCode::TlsHandshake,
+  ] {
+    let (client, _server) = pair();
+    let err = client
+      .close(code, "")
+      .await
+      .expect_err("forbidden close code must fail");
+    assert!(
+      matches!(err, Error::Encode(EncodeError::InvalidCloseCode)),
+      "expected InvalidCloseCode for {code:?}, got {err:?}"
+    );
+  }
+
+  let (client, _server) = pair();
+  let too_long = "r".repeat(124);
+  let err = client
+    .close(CloseCode::Normal, &too_long)
+    .await
+    .expect_err("124-byte close reason must fail");
+  assert!(
+    matches!(err, Error::Encode(EncodeError::ReasonTooLong)),
+    "expected ReasonTooLong, got {err:?}"
+  );
+}
+
+/// RFC 6455 §5.5.1, §7.1.2, §7.2.1: close code and UTF-8 reason propagation,
+/// trailing frames behind a peer Close ignored, and unexpected EOF mid-fragment
+/// fails with `UnexpectedEof` without delivering a partial message.
+#[compio::test]
+async fn rfc6455_close_code_reason_trailing_frames_and_eof_mid_fragment() {
+  use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+  use std::time::Duration;
+  use websocket_proto::frame::{Decoded, FrameHeader, Opcode, mask};
+
+  compio::time::timeout(Duration::from_secs(5), async {
+    // 1. Client-initiated close propagates exact code (GoingAway) and UTF-8 reason.
+    {
+      let (client, mut server) = pair();
+      let srv = compio_runtime::spawn(async move {
+        assert!(server.next().await.is_none());
+        let closed = server.closed().unwrap();
+        assert_eq!(closed.code(), CloseCode::GoingAway);
+        assert!(closed.clean());
+      });
+      let closed = client.close(CloseCode::GoingAway, "cli-going").await.unwrap();
+      assert_eq!(closed.code(), CloseCode::GoingAway);
+      assert!(closed.clean());
+      srv.await.unwrap();
+    }
+
+    // Verify exact UTF-8 reason bytes appear on the wire in the client Close frame.
+    {
+      let (client_pipe, raw_server_pipe) = duplex();
+      let mut raw_server = raw_server_pipe.into_duplex();
+      let client = WebSocket::client(
+        client_pipe.into_duplex(),
+        &Negotiated::none(),
+        &crate::options::ClientOptions::default(),
+        Vec::new(),
+      );
+      let srv_task = compio_runtime::spawn(async move {
+        let mut buf = [0u8; 64];
+        let n = raw_server.read(&mut buf).await.unwrap();
+        let Decoded::Complete(dec) = FrameHeader::decode(&buf[..n]).unwrap() else {
+          panic!("expected complete close frame");
+        };
+        let hdr = dec.header();
+        assert_eq!(hdr.opcode(), Opcode::Close);
+        let key = hdr.mask().expect("client Close must be masked");
+        let mut body = buf[dec.consumed()..dec.consumed() + hdr.payload_len() as usize].to_vec();
+        mask(&mut body, key, 0);
+        assert_eq!(&body[..2], &CloseCode::Other(4000).as_u16().to_be_bytes());
+        assert_eq!(&body[2..], b"app-bye");
+        // Echo Close 4000 back so client completes cleanly.
+        raw_server
+          .write_all(&[0x88, 0x02, 0x0F, 0xA0])
+          .await
+          .unwrap();
+        raw_server.flush().await.unwrap();
+      });
+      let closed = client
+        .close(CloseCode::Other(4000), "app-bye")
+        .await
+        .unwrap();
+      assert_eq!(closed.code(), CloseCode::Other(4000));
+      assert!(closed.clean());
+      srv_task.await.unwrap();
+    }
+
+    // 2. Server-initiated close propagates exact code (Other(4000)) to client.
+    {
+      let (mut client, server) = pair();
+      let cli = compio_runtime::spawn(async move {
+        assert!(client.next().await.is_none());
+        let closed = client.closed().unwrap();
+        assert_eq!(closed.code(), CloseCode::Other(4000));
+        assert!(closed.clean());
+      });
+      let closed = server
+        .close(CloseCode::Other(4000), "srv-4000")
+        .await
+        .unwrap();
+      assert_eq!(closed.code(), CloseCode::Other(4000));
+      assert!(closed.clean());
+      cli.await.unwrap();
+    }
+
+    // 3. Trailing frames concatenated behind a peer Close are ignored cleanly.
+    {
+      let (client_pipe, raw_server_pipe) = duplex();
+      let mut raw_server = raw_server_pipe.into_duplex();
+      let mut client = WebSocket::client(
+        client_pipe.into_duplex(),
+        &Negotiated::none(),
+        &crate::options::ClientOptions::default(),
+        Vec::new(),
+      );
+      raw_server
+        .write_all(&[
+          0x88, 0x02, 0x03, 0xE8, // Close 1000
+          0x81, 0x05, b'a', b'f', b't', b'e', b'r', // Trailing Text frame
+        ])
+        .await
+        .unwrap();
+      raw_server.flush().await.unwrap();
+      assert!(
+        client.next().await.is_none(),
+        "trailing frame behind peer Close must be ignored"
+      );
+      let closed = client.closed().unwrap();
+      assert_eq!(closed.code(), CloseCode::Normal);
+      assert!(closed.clean());
+    }
+
+    // 4. Unexpected TCP EOF after a FIN=0 first fragment fails with UnexpectedEof
+    //    without delivering any partial message.
+    {
+      let (client_pipe, raw_server_pipe) = duplex();
+      let mut raw_server = raw_server_pipe.into_duplex();
+      let mut client = WebSocket::client(
+        client_pipe.into_duplex(),
+        &Negotiated::none(),
+        &crate::options::ClientOptions::default(),
+        Vec::new(),
+      );
+      // FIN=0 Text fragment "part1", then EOF without FIN=1 continuation.
+      raw_server
+        .write_all(&[0x01, 0x05, b'p', b'a', b'r', b't', b'1'])
+        .await
+        .unwrap();
+      raw_server.flush().await.unwrap();
+      drop(raw_server);
+
+      let outcome = client.next().await;
+      assert!(
+        matches!(
+          &outcome,
+          Some(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ),
+        "unexpected EOF mid-fragment must return UnexpectedEof without partial message, got {outcome:?}"
+      );
+    }
+  })
+  .await
+  .unwrap();
+}
