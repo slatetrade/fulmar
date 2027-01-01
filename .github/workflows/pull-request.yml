@@ -7,8 +7,8 @@ name: Pull request
 #     changed crates and their dependents, `no-std`, `h3-oracle` / `h3-tls-diff`
 #     when any crate they depend on changes, and `no-panic` when a proof-bearing
 #     crate or `xtask` is in scope), plus `docs.yml`, `advisories.yml` (on
-#     manifest changes), and `perf.yml`'s `icount` (when a crate `perf` depends
-#     on changes).
+#     manifest changes), and `perf.yml`'s `perf-alloc` and `icount` (when a
+#     crate `perf` depends on changes).
 #   * `main` runs the full suite: `ci.yml` (all platforms, feature powersets,
 #     Miri, sanitizers, Valgrind, fuzz smoke, loom, docs, fast checks, and
 #     `no-panic`), `perf.yml`, `docs.yml`, `loc.yml`, `ecosystem-bench.yml`,

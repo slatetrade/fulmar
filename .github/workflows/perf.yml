@@ -10,6 +10,7 @@ name: perf
 # and `perf/benches/workloads/mod.rs` the workloads and why each declares two
 # sizes.
 #
+#   perf-alloc    a pull request against its merge-base: peak allocation alone
 #   perf-floor    a push to `main`, or a dispatch without `base`: `--self`
 #   perf-against  a dispatch with `base`: the ref against that revision itself
 #   icount        every trigger, the counts alone, in a job of its own
@@ -51,7 +52,9 @@ name: perf
 #
 # ── INFORMATIONAL, AND WHAT WOULD CHANGE THAT ───────────────────────────────
 #
-# Every job is `continue-on-error: true`, as in smear, and each run writes its
+# `perf-alloc` has no `continue-on-error`: peak allocation is exact and a
+# growth fails the check. `perf-floor`, `perf-against` and `icount` carry
+# `continue-on-error: true`, as in smear, and each run writes its
 # per-workload deltas to the job summary, its first line saying what was
 # measured or why nothing was. A failing threshold on instruction counts is
 # the owner's decision, once readings are known to be stable: the count job's
@@ -149,6 +152,45 @@ env:
   # in the instrument is an error: its `clippy` job lints `perf`'s benches.
 
 jobs:
+  # ── PEAK ALLOCATION ON PULL REQUESTS ────────────────────────────────────────
+  #
+  # `ci/perf/run.sh`'s allocation stage alone (`PERF_ONLY=alloc`), against the
+  # pull request's merge-base. Kept apart from `icount` so `icount` stays on
+  # its single-codegen-unit build while this job keeps cargo's default 16 and
+  # shares the `perf` cache. No `continue-on-error`: a grown row fails the job.
+  perf-alloc:
+    name: perf-alloc
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PERF_ONLY: alloc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf
+          save-if: false
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/fulmar-perf/target-head
+            ${{ runner.temp }}/fulmar-perf/target-base
+      - name: ci/perf/run.sh ${{ github.base_ref }}, allocations only
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          status=0
+          ci/perf/run.sh "origin/$BASE_REF" || status=$?
+          if [ "$status" -ne 0 ] \
+            && ! git cat-file -e "$(git merge-base HEAD "origin/$BASE_REF"):perf/Cargo.toml" 2>/dev/null; then
+            echo "perf: the merge-base predates the perf member; reading the head against itself"
+            ci/perf/run.sh --self || true
+          fi
+          exit "$status"
+
   # ── THE FLOOR ───────────────────────────────────────────────────────────────
   #
   # `--self` builds the identical source twice, in two directories, into two
