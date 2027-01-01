@@ -23726,3 +23726,192 @@ fn http_authority_host_264_265_and_extended_connect_client_and_server() {
     assert!(saw_reset, "server must reset stream for ({label})");
   }
 }
+
+#[test]
+fn refused_dynamic_headers_clear_and_trim_qpack_staging() {
+  let big_val = "v".repeat(32 * 1024);
+  let mut sc = [0u8; 4096];
+
+  // 1 & 2. `write_head`: invalid headers (`check` failure) and full TX ring (`WouldBlock`).
+  {
+    let mut client = Connection::<Client, General>::new(Limits::new().with_qpack(4096, 8, 4096));
+    let mut server = Connection::<Server, General>::new(Limits::new().with_qpack(4096, 8, 4096));
+    client.start().unwrap();
+    server.start().unwrap();
+    client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+    client.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+    client.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+    server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+    server.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+    server.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+
+    for _ in 0..4 {
+      while let Some(tx) = client.poll_transmit() {
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut f = server.handle_stream(sid, tx.bytes(), &mut sc).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+      while let Some(tx) = server.poll_transmit() {
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut f = client.handle_stream(sid, tx.bytes(), &mut sc).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+    }
+    assert_eq!(client.qpack_encoder_table().unwrap().capacity(), 4096);
+
+    // Invalid header name rejected by `check(headers)` after staging 32 KiB.
+    let bad_req: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "staging.example"),
+      (":path", "/bad"),
+      ("X-Upper", big_val.as_str()),
+    ];
+    assert_eq!(
+      client.open_request(StreamId::new(0), bad_req),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    let (used, cap) = client.qpack_encoder_staged_usage().unwrap();
+    assert_eq!(used, 0, "check(headers) refusal must clear staged bytes");
+    assert!(
+      cap < 32 * 1024,
+      "check(headers) refusal must trim staging capacity (got {cap})"
+    );
+
+    // Fill the TX ring so `tx.enqueue` returns `WouldBlock` after staging 32 KiB.
+    let mut sid_raw = 4u64;
+    let mut hit_full = false;
+    for _ in 0..128 {
+      let sid = StreamId::new(sid_raw);
+      sid_raw += 4;
+      match client.open_request(sid, &GET_REQUEST[..]) {
+        Ok(()) => {}
+        Err(Error::WouldBlock) => {
+          hit_full = true;
+          break;
+        }
+        Err(other) => panic!("unexpected error while filling TX ring: {other:?}"),
+      }
+    }
+    assert!(hit_full, "TX ring must fill when transmits are not drained");
+    let big_req: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "staging.example"),
+      (":path", "/full"),
+      ("x-big", big_val.as_str()),
+    ];
+    assert_eq!(
+      client.open_request(StreamId::new(sid_raw), big_req),
+      Err(Error::WouldBlock)
+    );
+    let (used, cap) = client.qpack_encoder_staged_usage().unwrap();
+    assert_eq!(used, 0, "full TX ring refusal must clear staged bytes");
+    assert!(
+      cap < 32 * 1024,
+      "full TX ring refusal must trim staging capacity (got {cap})"
+    );
+  }
+
+  // 3. `accept_with`: non-2xx response rejected after staging 32 KiB on a dynamic Tunnel server.
+  {
+    let mut server = Connection::<Server>::new(Limits::new().with_qpack(4096, 8, 4096));
+    server.start().unwrap();
+    server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+    server.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+    server.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+    server.provide_stream(StreamRole::Request, StreamId::new(0));
+    while server.poll_transmit().is_some() {}
+
+    // Peer settings with QPACK table capacity 4096 (0x01 = 4096), blocked streams 8 (0x07 = 8),
+    // and extended CONNECT enabled (0x08 = 1).
+    let settings = peer_control_settings(&[0x01, 0x50, 0x00, 0x07, 0x08, 0x08, 0x01]);
+    {
+      let mut f = server
+        .handle_stream(StreamId::new(2), &settings, &mut sc)
+        .unwrap();
+      assert!(f.next().unwrap().is_none());
+    }
+    assert_eq!(server.qpack_encoder_table().unwrap().capacity(), 4096);
+    deliver_connect_request(&mut server, StreamId::new(0));
+
+    let bad_resp: &[(&str, &str)] = &[(":status", "404"), ("x-big", big_val.as_str())];
+    assert_eq!(
+      server.accept_with(bad_resp),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    let (used, cap) = server.qpack_encoder_staged_usage().unwrap();
+    assert_eq!(used, 0, "accept_with refusal must clear staged bytes");
+    assert!(
+      cap < 32 * 1024,
+      "accept_with refusal must trim staging capacity (got {cap})"
+    );
+  }
+
+  // 4. `send_push_promise`: non-safe/invalid promise rejected by `validator.finish()` after staging.
+  {
+    let mut client = Connection::<Client, General>::new(Limits::new().with_qpack(4096, 8, 4096));
+    let mut server = Connection::<Server, General>::new(Limits::new().with_qpack(4096, 8, 4096));
+    client.start().unwrap();
+    server.start().unwrap();
+    client.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+    client.provide_stream(StreamRole::QpackEncOut, StreamId::new(6));
+    client.provide_stream(StreamRole::QpackDecOut, StreamId::new(10));
+    server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+    server.provide_stream(StreamRole::QpackEncOut, StreamId::new(7));
+    server.provide_stream(StreamRole::QpackDecOut, StreamId::new(11));
+
+    for _ in 0..4 {
+      while let Some(tx) = client.poll_transmit() {
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut f = server.handle_stream(sid, tx.bytes(), &mut sc).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+      while let Some(tx) = server.poll_transmit() {
+        if let StreamKind::Existing(sid) = tx.kind() {
+          let mut f = client.handle_stream(sid, tx.bytes(), &mut sc).unwrap();
+          while f.next().unwrap().is_some() {}
+        }
+      }
+    }
+    client.set_max_push_id(4).unwrap();
+    let s0 = StreamId::new(0);
+    server.provide_stream(StreamRole::Request, s0);
+    client.open_request(s0, &GET_REQUEST[..]).unwrap();
+    while let Some(tx) = client.poll_transmit() {
+      if let StreamKind::Existing(sid) = tx.kind() {
+        let mut b = Vec::new();
+        for seg in tx.segments() {
+          b.extend_from_slice(seg);
+        }
+        let mut f = server.handle_stream(sid, &b, &mut sc).unwrap();
+        while let Some(frame) = f.next().unwrap() {
+          if let Frame::Request(mut hs) = frame {
+            while hs.next().unwrap().is_some() {}
+          }
+        }
+      }
+    }
+
+    let bad_promise: &[(&str, &str)] = &[
+      (":method", "POST"),
+      (":scheme", "https"),
+      (":authority", "staging.example"),
+      (":path", "/bad-push"),
+      ("x-big", big_val.as_str()),
+    ];
+    assert_eq!(
+      server.send_push_promise(s0, 0, bad_promise),
+      Err(Error::Protocol(H3Error::MessageError))
+    );
+    let (used, cap) = server.qpack_encoder_staged_usage().unwrap();
+    assert_eq!(used, 0, "send_push_promise refusal must clear staged bytes");
+    assert!(
+      cap < 32 * 1024,
+      "send_push_promise refusal must trim staging capacity (got {cap})"
+    );
+  }
+}
