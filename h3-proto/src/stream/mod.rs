@@ -724,9 +724,7 @@ impl<'a> Items<'a> {
     let scratch: &mut [u8] = scratch;
     let fs = section.octets(input, &fsm.held);
     if hdr_cache.has_lines_for(fs.len()) {
-      let lines = hdr_cache
-        .lines_for(fs.len())
-        .unwrap_or(qpack::CachedLines::EMPTY);
+      let lines = hdr_cache.lines_for(fs.len()).unwrap_or(&[]);
       Ok(qpack::field_lines_from_cache(fs, scratch, lines))
     } else {
       hdr_cache.clear();
