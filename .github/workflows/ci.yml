@@ -15,8 +15,8 @@ name: CI
 #   3. For a single crate's tests at any commit without a branch:
 #        gh workflow run check.yml -f ref=<sha> -f test=<crate>
 #
-# NEVER re-run a cancelled `main` run: it joins the same `CI-push-refs/heads/main`
-# concurrency group and cancels the newest run on `main`.
+# NEVER re-run an older `main` run, cancelled or red: it joins the same
+# `CI-push-refs/heads/main` concurrency group and cancels the newest run on `main`.
 
 on:
   push:
