@@ -476,3 +476,22 @@ fn clamp_h2_limits(limits: Limits) -> Limits {
   let head = limits.max_head_bytes().min(head_cap);
   limits.with_max_head_bytes(head).with_max_fields(fields)
 }
+
+#[cfg(all(test, feature = "h2", feature = "tokio"))]
+mod tests {
+  use super::*;
+  use fulmar_net::TcpOptions;
+
+  #[test]
+  fn apply_h2_lowat_respects_tcp_override() {
+    let default_opts =
+      ServerOptions::<agnostic_net::tokio::Net>::new(AcceptorOptions::new()).unwrap();
+    assert!(default_opts.apply_h2_lowat);
+
+    let custom_opts = ServerOptions::<agnostic_net::tokio::Net>::new(
+      AcceptorOptions::new().with_tcp(TcpOptions::new()),
+    )
+    .unwrap();
+    assert!(!custom_opts.apply_h2_lowat);
+  }
+}
