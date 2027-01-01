@@ -86,13 +86,14 @@ pub(crate) fn maybe_decode_blocking(
   method: &str,
   limits: &Limits,
   total: Option<Instant>,
+  now: fn() -> Instant,
 ) -> Response<fulmar_h1::blocking::BodyReader> {
   let Some((coding, limits)) = plan_decode(response.head_mut(), method, limits) else {
     return response;
   };
   response.map_body(|body| {
     fulmar_h1::blocking::BodyReader::__from_source(Box::new(DecodeBodyStream::new(
-      body, coding, limits, total,
+      body, coding, limits, total, now,
     )))
   })
 }
@@ -436,6 +437,7 @@ struct DecodeBodyStream {
   inner: Option<fulmar_h1::blocking::BodyReader>,
   trailers: Option<Fields>,
   total: Option<Instant>,
+  now: fn() -> Instant,
   decoder: Decoder,
 }
 
@@ -446,18 +448,20 @@ impl DecodeBodyStream {
     coding: Coding,
     limits: DecompressLimits,
     total: Option<Instant>,
+    now: fn() -> Instant,
   ) -> Self {
     Self {
       inner: Some(inner),
       trailers: None,
       total,
+      now,
       decoder: Decoder::new(coding, limits),
     }
   }
 
   fn check_total(&mut self) -> Result<(), Error> {
     if let Some(deadline) = self.total
-      && Instant::now() >= deadline
+      && (self.now)() >= deadline
     {
       self.inner = None;
       self.trailers = None;
@@ -550,4 +554,137 @@ fn map_decompress_error(err: DecompressError) -> Error {
     ErrorKind::Decode
   };
   Error::new(kind, RetryClass::Unknown).with_source(err)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use fulmar_proto::StatusCode;
+  use std::{cell::Cell, time::Duration};
+
+  const GZIP_HELLO: &[u8] = &[
+    31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 203, 72, 205, 201, 201, 7, 0, 134, 166, 16, 54, 5, 0, 0, 0,
+  ];
+
+  thread_local! {
+    static STOPPED_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+  }
+
+  fn stopped_now() -> Instant {
+    STOPPED_NOW.with(|c| c.get().expect("stopped clock not initialized"))
+  }
+
+  #[test]
+  fn async_decode_deadline_follows_injected_stopped_clock() {
+    let base = Instant::now();
+    // Put the stopped clock 10 minutes ahead of real wall time, and the deadline 5 minutes ahead
+    // of real wall time: real `Instant::now()` would say "not expired", while the injected clock
+    // says "expired".
+    let deadline = base + Duration::from_secs(300);
+    STOPPED_NOW.with(|c| c.set(Some(base + Duration::from_secs(600))));
+
+    let resp = Response::new(StatusCode::OK)
+      .with_field("content-encoding", "gzip")
+      .unwrap()
+      .with_body(GZIP_HELLO.to_vec());
+    let mut decoded = maybe_decode(resp, "GET", &Limits::client(), Some(deadline), stopped_now);
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let err = match decoded.body_mut().poll_data(&mut cx) {
+      Poll::Ready(Some(Err(err))) => err,
+      other => panic!("expected Timeout(Total) from stopped clock, got {other:?}"),
+    };
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+
+    // Conversely, with the stopped clock before the deadline, decoding succeeds cleanly.
+    STOPPED_NOW.with(|c| c.set(Some(base)));
+    let resp = Response::new(StatusCode::OK)
+      .with_field("content-encoding", "gzip")
+      .unwrap()
+      .with_body(GZIP_HELLO.to_vec());
+    let mut decoded = maybe_decode(resp, "GET", &Limits::client(), Some(deadline), stopped_now);
+    let mut out = Vec::new();
+    loop {
+      match decoded.body_mut().poll_data(&mut cx) {
+        Poll::Ready(Some(Ok(chunk))) => out.extend_from_slice(&chunk),
+        Poll::Ready(None) => break,
+        other => panic!("unexpected decode poll: {other:?}"),
+      }
+    }
+    assert_eq!(out, b"hello");
+  }
+
+  #[cfg(feature = "blocking")]
+  #[test]
+  fn blocking_decode_deadline_follows_injected_stopped_clock() {
+    struct SliceStream {
+      data: &'static [u8],
+      pos: usize,
+    }
+
+    impl fulmar_h1::blocking::__private::BodyStream for SliceStream {
+      fn read_bytes(&mut self, into: &mut [u8]) -> Result<usize, Error> {
+        let rest = self.data.get(self.pos..).unwrap_or(&[]);
+        let n = rest.len().min(into.len());
+        into[..n].copy_from_slice(&rest[..n]);
+        self.pos += n;
+        Ok(n)
+      }
+
+      fn length(&self) -> BodyLength {
+        BodyLength::Exact(self.data.len() as u64)
+      }
+
+      fn trailers(&mut self) -> Option<Fields> {
+        None
+      }
+
+      fn complete(self: Box<Self>) {}
+
+      fn abandon(self: Box<Self>) {}
+    }
+
+    let base = Instant::now();
+    let deadline = base + Duration::from_secs(300);
+    STOPPED_NOW.with(|c| c.set(Some(base + Duration::from_secs(600))));
+
+    let reader = fulmar_h1::blocking::BodyReader::__from_source(Box::new(SliceStream {
+      data: GZIP_HELLO,
+      pos: 0,
+    }));
+    let resp = Response::new(StatusCode::OK)
+      .with_field("content-encoding", "gzip")
+      .unwrap()
+      .map_body(|_| reader);
+    let mut decoded =
+      maybe_decode_blocking(resp, "GET", &Limits::client(), Some(deadline), stopped_now);
+    let mut buf = [0u8; 64];
+    let err = decoded
+      .body_mut()
+      .__read_error(&mut buf)
+      .expect_err("expected Timeout(Total) from stopped clock");
+    assert_eq!(err.kind(), ErrorKind::Timeout(Phase::Total));
+
+    // With the stopped clock before the deadline, blocking decode succeeds cleanly.
+    STOPPED_NOW.with(|c| c.set(Some(base)));
+    let reader = fulmar_h1::blocking::BodyReader::__from_source(Box::new(SliceStream {
+      data: GZIP_HELLO,
+      pos: 0,
+    }));
+    let resp = Response::new(StatusCode::OK)
+      .with_field("content-encoding", "gzip")
+      .unwrap()
+      .map_body(|_| reader);
+    let mut decoded =
+      maybe_decode_blocking(resp, "GET", &Limits::client(), Some(deadline), stopped_now);
+    let mut out = Vec::new();
+    loop {
+      let n = decoded.body_mut().__read_error(&mut buf).unwrap();
+      if n == 0 {
+        break;
+      }
+      out.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(out, b"hello");
+  }
 }
