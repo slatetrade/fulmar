@@ -518,7 +518,7 @@ async fn one_attempt() {
   let (quic, _, _, _) = h3.dial::<TokioRuntime>(&one, false).unwrap();
   let mut race = pin!(Race::<TokioRuntime, _, _, _>::new(quic, start));
   assert!(poll_once(race.as_mut()).is_pending());
-  let (late, _, target, permit) = h3
+  let (late, _, target, _permit) = h3
     .dial::<TokioRuntime>(&one, false)
     .expect("the entry is gone with the failure");
 

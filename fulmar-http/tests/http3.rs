@@ -4174,11 +4174,7 @@ async fn host_override_learns_nothing_and_skips_alternative() {
     let world = World::new(Setup {
       alt_port: true,
       advertise_alt_svc: true,
-      tcp: if expected_tcp == Version::Http11 {
-        OverTcp::Http11
-      } else {
-        OverTcp::Both
-      },
+      versions,
       ..Setup::default()
     });
     let client = ClientHandle::new(world.alt_svc_options().with_versions(versions)).unwrap();
@@ -4466,7 +4462,7 @@ async fn retired_connection_finishes_long_stream_beyond_drain_timeout_then_close
   );
   // Once 40 finishes, A shuts down and frees its place in the pool.
   eventually("retired H3 connection ends and frees its pool slot", || {
-    client.stats().shared() == 1 && world.book.closed() >= 1
+    client.stats().shared() == 1 && client.stats().draining() == 0 && world.book.closed() >= 1
   })
   .await;
 }
@@ -4535,11 +4531,11 @@ async fn single_permit_race_drops_quic_loser_and_after_421_next_goes_over_tcp() 
     let world = World::new(Setup {
       alt_port: true,
       advertise_alt_svc: true,
-      tcp: OverTcp::Http11,
+      versions: &[Version::Http11],
       closes: true,
-      gate: Gate::Shut,
       ..Setup::default()
     });
+    world.path.set_gate(Gate::Shut);
     let pool = PoolLimits::default()
       .with_max_connections(1)
       .with_max_idle(1);
@@ -4567,8 +4563,10 @@ async fn single_permit_race_drops_quic_loser_and_after_421_next_goes_over_tcp() 
       hear(n2, client.send_request(world.get(n2)).await).await,
       answer(200, Version::Http11)
     );
+    // Let any datagram already handed to UDP before TCP won land, then verify no further packets
+    // leave during QUIC's PTO window (the detached loser was dropped without a permit).
+    sleep(ms(50)).await;
     let arrived_at_win = world.path.arrived();
-    // Wait long enough for QUIC PTO retransmissions if the loser were still running.
     sleep(ms(400)).await;
     assert_eq!(
       world.path.arrived(),
@@ -4583,7 +4581,7 @@ async fn single_permit_race_drops_quic_loser_and_after_421_next_goes_over_tcp() 
     let world = World::new(Setup {
       alt_port: true,
       advertise_alt_svc: true,
-      tcp: OverTcp::Http11,
+      versions: &[Version::Http11],
       closes: true,
       tcp_delay: ms(40),
       script: Arc::new(|_| &[Step::Answer(421)]),

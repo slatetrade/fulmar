@@ -29,6 +29,9 @@ const LATE: Duration = Duration::from_secs(10);
 /// A dial over HTTP/3 that has an entry in [`Attempts`].
 type Attempted = Pin<Box<dyn QuicDial<ClientConnection>>>;
 
+#[cfg(test)]
+type BoxedQuicDial<Q> = Pin<Box<dyn QuicDial<Q>>>;
+
 /// Gives a connection to the pool for which nobody has asked, together with its reservation.
 type Offer = Box<dyn Fn(&Origin, ClientConnection, Arc<Found>, Reservation) + Send + Sync>;
 
@@ -231,8 +234,8 @@ impl Http3 {
   pub(crate) fn judge_dial<R: RuntimeLite, Q: Send + 'static>(
     &self,
     to: &Origin,
-    dial: Pin<Box<dyn QuicDial<Q>>>,
-  ) -> Option<(Pin<Box<dyn QuicDial<Q>>>, Target)> {
+    dial: BoxedQuicDial<Q>,
+  ) -> Option<(BoxedQuicDial<Q>, Target)> {
     let now = LazyTimer::<R>::now();
     let target = self.known.lookup(to, now, false)?;
     let attempt = self.attempts.begin(to, Arc::clone(&self.known), target)?;

@@ -763,10 +763,10 @@ fn known_memory_model_holds_three_invariants() {
         fresh.learn(&to, &f, now);
         let want = fresh.place(&to, now).map(|t| t.port);
         known.learn(&to, &f, now);
-        if let Some(want_port) = want {
-          if !known.is_blocked(&to, Some(want_port), now) {
-            assert_eq!(known.place(&to, now).map(|t| t.port), Some(want_port));
-          }
+        if let Some(want_port) = want
+          && !known.is_blocked(&to, Some(want_port), now)
+        {
+          assert_eq!(known.place(&to, now).map(|t| t.port), Some(want_port));
         }
       } else if op < 65 {
         let net = known.network();
