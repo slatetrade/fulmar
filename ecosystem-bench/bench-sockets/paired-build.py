@@ -81,6 +81,8 @@ def changed_allowed(comparison, changed):
     if comparison == "B":
         return (all(B_FILES.fullmatch(name) and "loom" not in name.lower() for name in changed)
                 and any(name.endswith(("/core.rs", "/futures.rs")) for name in changed))
+    if comparison == "D":
+        return True
     if comparison == "C":
         return all(C_FILES.fullmatch(name) for name in changed)
     return False
@@ -102,8 +104,8 @@ def prepare_pinned(baseline, candidate, harness, destination, base_sha, candidat
     destination = destination.resolve()
     if any(not re.fullmatch(r"[0-9a-f]{40}", value) for value in (base_sha, candidate_sha)):
         raise ValueError("base and candidate must be full lowercase commit SHAs")
-    if base_sha == candidate_sha or comparison not in ("A", "B", "C"):
-        raise ValueError("an A, B or C comparison needs distinct commits")
+    if base_sha == candidate_sha or comparison not in ("A", "B", "C", "D"):
+        raise ValueError("an A, B, C or D comparison needs distinct commits")
     if destination.exists() or any(destination.is_relative_to(source) or source.is_relative_to(destination)
                                    for source in (baseline, candidate, harness)):
         raise ValueError("destination must be new and separate from the checkouts")
@@ -115,12 +117,12 @@ def prepare_pinned(baseline, candidate, harness, destination, base_sha, candidat
     for checkout in (baseline, candidate, harness):
         if git(checkout, "status", "--porcelain", "--untracked-files=all"):
             raise ValueError("checkout has tracked or untracked modifications")
-    if comparison in ("A", "C"):
+    if comparison in ("A", "C", "D"):
         source = (candidate / SERVE).read_text()
         matches = list(LIMIT.finditer(source))
         if len(matches) != 1 or int(matches[0].group(1)) != 32:
             raise ValueError(f"comparison {comparison} requires the exact 32-limit candidate")
-    label = "32" if comparison in ("A", "C") else "h1"
+    label = "32" if comparison in ("A", "C", "D") else "h1"
     changed_hashes = {name: {"base_sha256": file_digest(baseline, name),
                              "candidate_sha256": file_digest(candidate, name)} for name in sorted(changed)}
     adapter = adapter_digest(harness)
@@ -199,7 +201,7 @@ def main():
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--candidate-sha", required=True)
     parser.add_argument("--base-sha", default=BASE)
-    parser.add_argument("--comparison", choices=("legacy", "A", "B", "C"), default="legacy")
+    parser.add_argument("--comparison", choices=("legacy", "A", "B", "C", "D"), default="legacy")
     parser.add_argument("--manifest", type=Path, required=True)
     args = parser.parse_args()
     if args.comparison == "legacy":

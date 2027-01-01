@@ -1358,7 +1358,7 @@ jobs:
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
           case "$COMPARISON" in
             legacy) [[ -z "$BASE_SHA" || "$BASE_SHA" = abfe0f1c1789193b18430cb884c6c454615c8f1e ]] ;;
-            A|B|C) [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ;;
+            A|B|C|D) [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ;;
             *) exit 1 ;;
           esac
       - uses: actions/checkout@v7
