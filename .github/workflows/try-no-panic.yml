@@ -1,0 +1,59 @@
+name: Try websocket-proto no-panic
+
+on:
+  push:
+    branches:
+      - try/no-panic-ws-answers
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  no-panic-ws:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: no-panic
+          save-if: false
+      - name: no-panic shim structure and instantiation
+        run: cargo run -p xtask -- shim-check
+      - name: no-panic link-time verification — websocket-proto (release, one codegen unit)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+        run: cargo test -p websocket-proto --release --features test-no-panic --test no_panic
+      - name: no-panic lie-check — websocket-proto (MUST FAIL)
+        run: |
+          log="$(mktemp)"
+          ! env CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo test -p websocket-proto --release --features test-no-panic-lie --test no_panic >"$log" 2>&1 || {
+            echo "::error::websocket-proto's lie-check BUILT"
+            exit 1
+          }
+          grep -q 'ERROR\[no-panic\]: detected panic in function `shim_lie`' "$log" || {
+            echo "::error::websocket-proto's lie-check failed for wrong reason"
+            cat "$log"
+            exit 1
+          }
+          echo "websocket-proto: lie-check refused to link, for the right reason"
+      - name: assert-contracts control — websocket-proto (MUST FAIL)
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+        run: |
+          log="$(mktemp)"
+          ! cargo test -p websocket-proto --release --features assert-contracts,test-no-panic --test no_panic >"$log" 2>&1 || {
+            echo "::error::websocket-proto linked WITH assert-contracts"
+            exit 1
+          }
+          grep -q 'ERROR\[no-panic\]: detected panic in function `shim_assert_contracts`' "$log" || {
+            echo "::error::assert-contracts failed for wrong reason"
+            cat "$log"
+            exit 1
+          }
+          echo "assert-contracts: the contract panic reached the linker, naming shim_assert_contracts"
