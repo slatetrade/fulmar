@@ -6645,7 +6645,9 @@ async fn response_date_follows_runtime_calendar() {
 
   impl<const SECS: u64> Udp for FixedDateUdp<SECS> {}
 
-  async fn exchange_date<const SECS: u64>(seed: u64) -> Vec<u8> {
+  async fn exchange_date<const SECS: u64>(
+    seed: u64,
+  ) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) {
     let certs = make_certs();
     let start = LazyTimer::<TokioRuntime>::now();
     let world = SimWorld::new(seed, start);
@@ -6659,20 +6661,25 @@ async fn response_date_follows_runtime_calendar() {
     let srv_io = SimSocket::bind(world.clone(), server_addr);
     let (mut ep, drv) = ServerEndpoint::with_socket::<FixedDateUdp<SECS>>(
       srv_io,
-      ServerOptions::new(certs.server.clone()),
+      ServerOptions::new(certs.server.clone()).with_limits(
+        Limits::server().with_common(fulmar_proto::Limits::server().with_max_head_bytes(256)),
+      ),
     )
     .unwrap();
     let handle = ep.handle();
     let drv_task = ::tokio::spawn(drv);
     let accept_task = ::tokio::spawn(async move {
-      if let Some(mut conn) = ep.accept().await
-        && let Ok(Some(ex)) = conn.next_request().await
-      {
-        let _ = ex
-          .into_parts()
-          .1
-          .respond(Response::new(StatusCode::OK).with_body("ok"))
-          .await;
+      if let Some(mut conn) = ep.accept().await {
+        while let Ok(Some(ex)) = conn.next_request().await {
+          let (req, resp) = ex.into_parts();
+          let mut response = Response::new(StatusCode::OK).with_body("ok");
+          if req.head().path() == "/custom" {
+            response = response
+              .with_field("date", "Wed, 21 Oct 2015 07:28:00 GMT")
+              .unwrap();
+          }
+          let _ = resp.respond(response).await;
+        }
       }
     });
 
@@ -6692,13 +6699,27 @@ async fn response_date_follows_runtime_calendar() {
       .await
       .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let date = resp
-      .head()
-      .fields()
-      .get("date")
-      .expect("date header")
-      .to_vec();
+    let date = resp.head().fields().get("date").map(<[u8]>::to_vec);
     let _ = bounded(resp.into_body().collect(64)).await.unwrap();
+
+    let custom_resp = bounded(cli.send_request(Request::get("https://localhost/custom").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(custom_resp.status(), StatusCode::OK);
+    let custom_date = custom_resp.head().fields().get("date").map(<[u8]>::to_vec);
+    let _ = bounded(custom_resp.into_body().collect(64)).await.unwrap();
+
+    let big_req = Request::get("https://localhost/big")
+      .unwrap()
+      .with_field("x-big", "a".repeat(512))
+      .unwrap();
+    let big_resp = bounded(cli.send_request(big_req)).await.unwrap();
+    assert_eq!(
+      big_resp.status(),
+      StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+    );
+    let big_date = big_resp.head().fields().get("date").map(<[u8]>::to_vec);
+    let _ = bounded(big_resp.into_body().collect(64)).await.unwrap();
 
     cli.shutdown();
     bounded(cli_drv_task).await.unwrap().unwrap();
@@ -6711,15 +6732,34 @@ async fn response_date_follows_runtime_calendar() {
     bounded(accept_task).await.unwrap();
     pump_stop.store(true, Ordering::Release);
     pump_task.abort();
-    date
+    (date, custom_date, big_date)
   }
 
+  let (fixed, fixed_custom, fixed_431) = exchange_date::<784_111_777>(9_201).await;
   assert_eq!(
-    exchange_date::<784_111_777>(9_201).await,
-    b"Sun, 06 Nov 1994 08:49:37 GMT"
+    fixed.as_deref(),
+    Some(b"Sun, 06 Nov 1994 08:49:37 GMT".as_slice())
   );
   assert_eq!(
-    exchange_date::<{ u64::MAX }>(9_202).await,
-    b"Thu, 01 Jan 1970 00:00:00 GMT"
+    fixed_custom.as_deref(),
+    Some(b"Wed, 21 Oct 2015 07:28:00 GMT".as_slice())
+  );
+  assert_eq!(
+    fixed_431.as_deref(),
+    Some(b"Sun, 06 Nov 1994 08:49:37 GMT".as_slice())
+  );
+
+  let (no_clock, no_clock_custom, no_clock_431) = exchange_date::<{ u64::MAX }>(9_202).await;
+  assert_eq!(
+    no_clock, None,
+    "HTTP/3 server without calendar must omit Date header"
+  );
+  assert_eq!(
+    no_clock_custom.as_deref(),
+    Some(b"Wed, 21 Oct 2015 07:28:00 GMT".as_slice())
+  );
+  assert_eq!(
+    no_clock_431, None,
+    "HTTP/3 431 without calendar must omit Date header"
   );
 }

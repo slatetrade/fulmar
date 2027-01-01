@@ -1994,7 +1994,7 @@ fn answers_that_no_application_gives() {
   let certs = Ed25519Certs::new(fast_provider());
   let mut server = make_server(&certs, default_test_limits(true), start);
   let date = *b"Sun, 06 Nov 1994 08:49:37 GMT";
-  server.set_date(date);
+  server.set_date(Some(date));
   let mut net = SimNet::new(11_000, start);
   let (sa, ca) = (addr("192.0.2.2:443"), client_addr(0));
   let (mut peer, sid) = connect_peer_to_server(

@@ -48,8 +48,8 @@ const QUERY_PREFIX_STACK: usize = 256;
 /// a deterministic manual clock under `cfg(fulmar_loom)`.
 pub(super) trait Clock: Send + 'static {
   fn now(&self) -> Instant;
-  fn unix_seconds(&self) -> u64 {
-    0
+  fn unix_seconds(&self) -> Option<u64> {
+    None
   }
   fn poll(&mut self, cx: &mut Context<'_>, now: Instant, deadline: Option<Instant>) -> Poll<()>;
 }
@@ -70,8 +70,8 @@ impl<N: Net> Clock for NetClock<N> {
   }
 
   #[inline]
-  fn unix_seconds(&self) -> u64 {
-    <N::Runtime as LocalRuntimeLite>::unix_time().map_or(0, |d| d.as_secs())
+  fn unix_seconds(&self) -> Option<u64> {
+    <N::Runtime as LocalRuntimeLite>::unix_time().map(|d| d.as_secs())
   }
 
   #[inline]
@@ -868,7 +868,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
 
   /// Current Unix time in whole seconds from the connection's clock.
   #[inline]
-  pub(super) fn unix_seconds(&self) -> u64 {
+  pub(super) fn unix_seconds(&self) -> Option<u64> {
     self.clock.unix_seconds()
   }
 

@@ -649,7 +649,7 @@ mod idle {
       type UdpSocket = StubIo<SECS>;
     }
 
-    async fn exchange_date<const SECS: u64>(seed: u64) -> String {
+    async fn exchange_date<const SECS: u64>(seed: u64, custom_date: Option<&str>) -> String {
       let (client, server) = link(seed, Plan::new());
       let mut caller = Caller::new(client);
       let mut conn = ServerConnection::<FixedDateNet<SECS>>::new(
@@ -662,26 +662,87 @@ mod idle {
         .unwrap();
       let ex = conn.next_request().await.unwrap().expect("exchange");
       let (_req, resp) = ex.into_parts();
-      resp
-        .respond(Response::new(StatusCode::OK).with_body("ok"))
-        .await
-        .unwrap();
+      let mut response = Response::new(StatusCode::OK).with_body("ok");
+      if let Some(val) = custom_date {
+        response = response.with_field("date", val).unwrap();
+      }
+      resp.respond(response).await.unwrap();
       let ans = caller.answer(false).await.expect("answer");
       assert_eq!(ans.status(), 200);
       std::str::from_utf8(ans.head()).unwrap().to_owned()
     }
 
-    let fixed_head = exchange_date::<784_111_777>(41).await;
+    let fixed_head = exchange_date::<784_111_777>(41, None).await;
     assert!(
       fixed_head.contains("\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\n"),
       "expected fixed calendar Date header, got: {fixed_head:?}"
     );
 
-    let fallback_head = exchange_date::<{ u64::MAX }>(42).await;
+    let no_clock_head = exchange_date::<{ u64::MAX }>(42, None).await;
     assert!(
-      fallback_head.contains("\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\n"),
-      "expected epoch Date header when unix_time() is None, got: {fallback_head:?}"
+      !no_clock_head.to_ascii_lowercase().contains("\r\ndate:"),
+      "server without calendar must omit Date header, got: {no_clock_head:?}"
     );
+
+    let custom_head =
+      exchange_date::<{ u64::MAX }>(43, Some("Wed, 21 Oct 2015 07:28:00 GMT")).await;
+    assert!(
+      custom_head.contains("\r\ndate: Wed, 21 Oct 2015 07:28:00 GMT\r\n"),
+      "handler-supplied Date must still go out without runtime calendar, got: {custom_head:?}"
+    );
+
+    // 408 Request Timeout and 431 Request Header Fields Too Large omit Date when unix_time() is None.
+    {
+      let (client, server) = link(44, Plan::new());
+      let mut caller = Caller::new(client);
+      let opts = ServerOptions::new().with_timeouts(
+        fulmar_proto::Timeouts::server().with_request_head(Some(Duration::from_secs(1))),
+      );
+      let mut conn = ServerConnection::<FixedDateNet<{ u64::MAX }>>::new(
+        NetStream::<StubIo<{ u64::MAX }>>::boxed(server, ConnectInfo::new(None)),
+        &opts,
+      );
+      caller.send(b"GET /half HTTP/1.1\r\n").await.unwrap();
+      let next = tokio::spawn(async move { conn.next_request().await });
+      tokio::task::yield_now().await;
+      tokio::time::advance(Duration::from_secs(2)).await;
+      let err = next.await.unwrap().expect_err("expected 408 timeout");
+      assert_eq!(
+        err.kind(),
+        ErrorKind::Timeout(fulmar_proto::Phase::RequestHead)
+      );
+      let ans = caller.answer(false).await.expect("408 answer");
+      assert_eq!(ans.status(), 408);
+      let head = std::str::from_utf8(ans.head()).unwrap();
+      assert!(
+        !head.to_ascii_lowercase().contains("\r\ndate:"),
+        "408 without calendar must omit Date header, got: {head:?}"
+      );
+    }
+
+    {
+      let (client, server) = link(45, Plan::new());
+      let mut caller = Caller::new(client);
+      let opts =
+        ServerOptions::new().with_limits(fulmar_proto::Limits::server().with_max_head_bytes(64));
+      let mut conn = ServerConnection::<FixedDateNet<{ u64::MAX }>>::new(
+        NetStream::<StubIo<{ u64::MAX }>>::boxed(server, ConnectInfo::new(None)),
+        &opts,
+      );
+      let big = format!(
+        "GET / HTTP/1.1\r\nHost: x\r\nX-Big: {}\r\n\r\n",
+        "a".repeat(256)
+      );
+      caller.send(big.as_bytes()).await.unwrap();
+      let _ = conn.next_request().await;
+      let ans = caller.answer(false).await.expect("431 answer");
+      assert_eq!(ans.status(), 431);
+      let head = std::str::from_utf8(ans.head()).unwrap();
+      assert!(
+        !head.to_ascii_lowercase().contains("\r\ndate:"),
+        "431 without calendar must omit Date header, got: {head:?}"
+      );
+    }
   }
 
   #[tokio::test(start_paused = true)]

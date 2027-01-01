@@ -215,9 +215,9 @@ fn a_request_and_its_copy_share_the_body() {
 
 #[test]
 fn the_date_takes_none() {
-  date::with_date(784_111_777, |_| ());
+  date::with_date(Some(784_111_777), |_| ());
   assert_eq!(
-    allocations(|| date::with_date(784_111_777, |date| date.len())),
+    allocations(|| date::with_date(Some(784_111_777), |date| date.map_or(0, |d| d.len()))),
     (0, 29)
   );
 }

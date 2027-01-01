@@ -157,7 +157,7 @@ fuzz_target!(|data: &[u8]| {
   let Ok(mut server) = Engine::<Server, Bytes>::new(&srv_opts, now) else {
     return;
   };
-  server.set_date(SAMPLE_DATE);
+  server.set_date(Some(SAMPLE_DATE));
 
   let mut c_to_s = Pipe::default();
   let mut s_to_c = Pipe::default();

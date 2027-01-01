@@ -373,7 +373,9 @@ fn server_faults_allocate_nothing() {
     for &(wire, expected_prefix) in bad_requests {
       let mut conn = ServerConnection::new(&limits, &timeouts, t0);
       let _fault = conn.handle(t0, wire).expect_err("broken request fails");
-      let n = conn.transmit(t0, DATE, &mut out).expect("transmit error");
+      let n = conn
+        .transmit(t0, Some(DATE), &mut out)
+        .expect("transmit error");
       assert!(out[..n].starts_with(expected_prefix));
       conn.handle_sent(t0, n, 0);
       assert!(conn.closing().is_some());
@@ -391,7 +393,9 @@ fn server_faults_allocate_nothing() {
       let mut conn = ServerConnection::new(&limits, &timeouts, t0);
       let fault = conn.handle(t0, wire).expect_err("oversized request fails");
       assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
-      let n = conn.transmit(t0, DATE, &mut out).expect("transmit 414/431");
+      let n = conn
+        .transmit(t0, Some(DATE), &mut out)
+        .expect("transmit 414/431");
       assert!(out[..n].starts_with(expected_prefix));
       conn.handle_sent(t0, n, 0);
       assert!(conn.closing().is_some());
@@ -413,7 +417,9 @@ fn server_faults_allocate_nothing() {
     let fault = conn.handle(t0, rest).expect_err("body too large");
     assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Body));
     conn.give_up(t0);
-    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 413");
+    let n = conn
+      .transmit(t0, Some(DATE), &mut out)
+      .expect("transmit 413");
     assert!(out[..n].starts_with(b"HTTP/1.1 413 "));
     conn.handle_sent(t0, n, 0);
 
@@ -431,7 +437,7 @@ fn server_faults_allocate_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::CONTENT_TOO_LARGE).with_date(DATE),
+        ResponseStart::new(StatusCode::CONTENT_TOO_LARGE).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond 413");
@@ -448,7 +454,9 @@ fn server_faults_allocate_nothing() {
     let fault = conn.handle(t0, rest).expect_err("bad chunk");
     assert_eq!(fault.kind(), ErrorKind::Protocol);
     conn.give_up(t0);
-    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 400");
+    let n = conn
+      .transmit(t0, Some(DATE), &mut out)
+      .expect("transmit 400");
     assert!(out[..n].starts_with(b"HTTP/1.1 400 "));
     conn.handle_sent(t0, n, 0);
 
@@ -459,7 +467,7 @@ fn server_faults_allocate_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -474,7 +482,7 @@ fn server_faults_allocate_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -490,7 +498,7 @@ fn server_faults_allocate_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::BAD_REQUEST).with_date(DATE),
+        ResponseStart::new(StatusCode::BAD_REQUEST).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -505,7 +513,7 @@ fn server_faults_allocate_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::BAD_REQUEST).with_date(DATE),
+        ResponseStart::new(StatusCode::BAD_REQUEST).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -549,7 +557,7 @@ fn server_faults_allocate_nothing() {
       let n = conn
         .respond(
           t0,
-          ResponseStart::new(StatusCode::OK).with_date(DATE),
+          ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
           &mut out,
         )
         .expect("respond");
@@ -576,7 +584,7 @@ fn server_faults_allocate_nothing() {
     let _ = conn.handle(t0, b"GET / HT").expect("half head");
     let due = conn.deadline().expect("half head deadline");
     assert_eq!(conn.handle_timeout(due), Some(Phase::RequestHead));
-    let n = conn.transmit(due, DATE, &mut out).expect("408");
+    let n = conn.transmit(due, Some(DATE), &mut out).expect("408");
     assert!(out[..n].starts_with(b"HTTP/1.1 408 "));
     conn.handle_sent(due, n, 0);
     assert_eq!(conn.closing(), Some(Close::Staged));
@@ -593,7 +601,7 @@ fn server_faults_allocate_nothing() {
     let due = conn.deadline().expect("body deadline");
     assert_eq!(conn.handle_timeout(due), Some(Phase::Body));
     conn.give_up(due);
-    let n = conn.transmit(due, DATE, &mut out).expect("408");
+    let n = conn.transmit(due, Some(DATE), &mut out).expect("408");
     assert!(out[..n].starts_with(b"HTTP/1.1 408 "));
     conn.handle_sent(due, n, 0);
 
@@ -604,7 +612,7 @@ fn server_faults_allocate_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -624,7 +632,7 @@ fn server_faults_allocate_nothing() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(8))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -641,7 +649,7 @@ fn server_faults_allocate_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -661,7 +669,7 @@ fn server_faults_allocate_nothing() {
       .handle(t0, b"GET /gu HTTP/1.1\r\nHost: h\r\n\r\n")
       .expect("head");
     conn.give_up(t0);
-    let n = conn.transmit(t0, DATE, &mut out).expect("500");
+    let n = conn.transmit(t0, Some(DATE), &mut out).expect("500");
     assert!(out[..n].starts_with(b"HTTP/1.1 500 "));
     conn.handle_sent(t0, n, 0);
     assert_eq!(conn.closing(), Some(Close::Staged));
@@ -676,7 +684,7 @@ fn server_faults_allocate_nothing() {
         t0,
         ResponseStart::new(StatusCode::OK)
           .with_body(BodyLength::Exact(10))
-          .with_date(DATE),
+          .with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -705,7 +713,7 @@ fn server_faults_allocate_nothing() {
     let n = conn
       .respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       )
       .expect("respond");
@@ -717,7 +725,7 @@ fn server_faults_allocate_nothing() {
     assert!(matches!(
       conn.respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut out,
       ),
       Err(OutError::Refused(_))
@@ -729,7 +737,7 @@ fn server_faults_allocate_nothing() {
     assert!(matches!(
       conn.respond(
         t0,
-        ResponseStart::new(StatusCode::OK).with_date(DATE),
+        ResponseStart::new(StatusCode::OK).with_date(Some(DATE)),
         &mut tiny,
       ),
       Err(OutError::Full(_))

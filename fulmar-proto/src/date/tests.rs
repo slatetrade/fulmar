@@ -35,8 +35,11 @@ fn a_second_is_formatted_once() {
 #[test]
 fn the_given_second_is_lent() {
   // A call inside of the closure is fine.
-  let (outer, inner) = with_date(784_111_777, |outer| {
-    (*outer, with_date(784_111_778, |inner| *inner))
+  let (outer, inner) = with_date(Some(784_111_777), |outer| {
+    (
+      *outer.expect("date"),
+      with_date(Some(784_111_778), |inner| *inner.expect("date")),
+    )
   });
   assert_eq!(
     str::from_utf8(&outer).unwrap(),
@@ -46,4 +49,5 @@ fn the_given_second_is_lent() {
     str::from_utf8(&inner).unwrap(),
     "Sun, 06 Nov 1994 08:49:38 GMT"
   );
+  assert_eq!(with_date(None, |date| date.copied()), None);
 }

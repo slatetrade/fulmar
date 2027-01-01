@@ -17,11 +17,18 @@ thread_local! {
   static LATEST: Cell<(u64, [u8; 29])> = const { Cell::new((0, EPOCH)) };
 }
 
-/// Lends `seconds` since the Unix epoch as an HTTP date (RFC 9110 §5.6.7).
+/// Lends `seconds` since the Unix epoch as an HTTP date (RFC 9110 §5.6.7), or `None` when the
+/// runtime has no calendar clock.
 ///
 /// It formats a date only when the second has changed, so at most once a second for each thread.
-pub fn with_date<R>(seconds: u64, f: impl FnOnce(&[u8; 29]) -> R) -> R {
-  f(&date_of(seconds))
+pub fn with_date<R>(seconds: Option<u64>, f: impl FnOnce(Option<&[u8; 29]>) -> R) -> R {
+  match seconds {
+    Some(seconds) => {
+      let date = date_of(seconds);
+      f(Some(&date))
+    }
+    None => f(None),
+  }
 }
 
 /// The date of a second since 1970.

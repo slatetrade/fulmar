@@ -135,7 +135,7 @@ impl Owner {
       engine.stats(),
       StdArc::new(ConnectInfo::new(None)),
       now,
-      || 0,
+      || None,
     );
     let mut owner = Self {
       engine,

@@ -207,7 +207,7 @@ pub(crate) struct Hub<Ro: DriverRole<S>, S: Sharing> {
   pub(crate) change: S::Lock<Told>,
   pub(crate) info: Arc<ConnectInfo>,
   pub(crate) clock: fn() -> Instant,
-  pub(crate) unix_seconds: fn() -> u64,
+  pub(crate) unix_seconds: fn() -> Option<u64>,
 }
 
 impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
@@ -218,7 +218,7 @@ impl<Ro: DriverRole<S>, S: Sharing> Hub<Ro, S> {
     stats: Stats,
     info: Arc<ConnectInfo>,
     clock: fn() -> Instant,
-    unix_seconds: fn() -> u64,
+    unix_seconds: fn() -> Option<u64>,
   ) -> Self {
     Self {
       inbox: Inbox::new(),
@@ -254,7 +254,7 @@ pub(crate) trait DriverRole<S: Sharing>: Role + Sized + 'static {
   type Ports;
 
   /// Per-round engine maintenance (for example, refreshing the HTTP `date` header on a server).
-  fn before_round(engine: &mut Engine<Self, Bytes>, unix_seconds: u64);
+  fn before_round(engine: &mut Engine<Self, Bytes>, unix_seconds: Option<u64>);
 
   /// Builds a server body-begin command for `key`, or `None` on a client.
   fn begin_cmd(key: StreamKey) -> Option<Self::Command>;
@@ -1393,7 +1393,7 @@ mod overrun_tests {
       engine.stats(),
       Arc::new(ConnectInfo::new(None)),
       clock,
-      || 0,
+      || None,
     ));
     let ports = Ports::new(opts.stream_window(), opts.timeouts().body());
     let mut owner =

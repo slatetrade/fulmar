@@ -223,7 +223,7 @@ impl<S: Sharing> DriverRole<S> for Client {
   type Command = Command<S>;
   type Ports = Ports<S>;
 
-  fn before_round(_engine: &mut Engine<Self, Bytes>, _unix_seconds: u64) {}
+  fn before_round(_engine: &mut Engine<Self, Bytes>, _unix_seconds: Option<u64>) {}
 
   fn begin_cmd(_key: StreamKey) -> Option<Self::Command> {
     None
@@ -667,7 +667,7 @@ impl<S: Sharing> Handle<S> {
       stats,
       info,
       clock,
-      || 0,
+      || None,
     ));
     let guard = <S::Ref<HandleGuard<S>>>::from(HandleGuard { hub: hub.clone() });
     let ports = Ports::new(options.stream_window(), options.timeouts().body());

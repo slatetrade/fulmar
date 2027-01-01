@@ -1049,9 +1049,10 @@ impl Engine<Server> {
       .unwrap_or(Err(SendRefused::Gone))
   }
 
-  /// Sets the HTTP `date` header value inserted into responses that omit one.
-  pub fn set_date(&mut self, date: [u8; 29]) {
-    self.date = Some(date);
+  /// Sets the HTTP `date` header value inserted into responses that omit one, or clears it when
+  /// `None` so responses without a handler-supplied `date` go out without one.
+  pub fn set_date(&mut self, date: Option<[u8; 29]>) {
+    self.date = date;
   }
 }
 

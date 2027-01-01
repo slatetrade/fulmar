@@ -980,7 +980,7 @@ async fn response_date_follows_runtime_calendar() {
     type UdpSocket = StubIo<SECS>;
   }
 
-  fn exchange_date<const SECS: u64>(seed: u64) -> Vec<u8> {
+  fn exchange_date<const SECS: u64>(seed: u64, custom_date: Option<&str>) -> Option<Vec<u8>> {
     let options = Options::server();
     let (client_end, server_end) = link(seed, Plan::new());
     let stream = NetStream::<StubIo<SECS>>::boxed(server_end, ConnectInfo::new(None));
@@ -1003,26 +1003,68 @@ async fn response_date_follows_runtime_calendar() {
       }
     }
     let (_, responder) = exchange.expect("request").into_parts();
-    server
-      .respond(responder, Response::new(StatusCode::OK).with_body("ok"))
-      .unwrap();
+    let mut response = Response::new(StatusCode::OK).with_body("ok");
+    if let Some(val) = custom_date {
+      response = response.with_field("date", val).unwrap();
+    }
+    server.respond(responder, response).unwrap();
     for _ in 0..8 {
       let _ = server.poll_next_request(&mut cx);
       step_client(&mut client);
     }
     let answer = client.stream(sid).expect("response");
     assert_eq!(answer.status(), Some("200"));
-    answer.header("date").expect("date header").to_vec()
+    answer.header("date").map(<[u8]>::to_vec)
   }
 
   assert_eq!(
-    exchange_date::<784_111_777>(71),
-    b"Sun, 06 Nov 1994 08:49:37 GMT"
+    exchange_date::<784_111_777>(71, None).as_deref(),
+    Some(b"Sun, 06 Nov 1994 08:49:37 GMT".as_slice())
   );
+  assert_eq!(exchange_date::<{ u64::MAX }>(72, None), None);
   assert_eq!(
-    exchange_date::<{ u64::MAX }>(72),
-    b"Thu, 01 Jan 1970 00:00:00 GMT"
+    exchange_date::<{ u64::MAX }>(73, Some("Wed, 21 Oct 2015 07:28:00 GMT")).as_deref(),
+    Some(b"Wed, 21 Oct 2015 07:28:00 GMT".as_slice())
   );
+
+  // Automatic 431 refusal omits Date when unix_time() is None.
+  {
+    let options =
+      Options::server().with_limits(fulmar_proto::Limits::server().with_max_head_bytes(64));
+    let (client_end, server_end) = link(74, Plan::new());
+    let stream = NetStream::<StubIo<{ u64::MAX }>>::boxed(server_end, ConnectInfo::new(None));
+    let mut server = ServerConnection::<FixedDateNet<{ u64::MAX }>>::new(stream, &options).unwrap();
+    let mut client = H2Client::new(client_end);
+    let mut cx = Context::from_waker(Waker::noop());
+    step_client(&mut client);
+    for _ in 0..4 {
+      assert!(server.poll_next_request(&mut cx).is_pending());
+      step_client(&mut client);
+    }
+    let big = "a".repeat(256);
+    let sid = client
+      .send_request(
+        "GET",
+        "http",
+        "sim.test",
+        "/big",
+        &[("x-big", big.as_str())],
+        Vec::new(),
+        None,
+      )
+      .unwrap();
+    for _ in 0..16 {
+      step_client(&mut client);
+      let _ = server.poll_next_request(&mut cx);
+    }
+    let answer = client.stream(sid).expect("431 response");
+    assert_eq!(answer.status(), Some("431"));
+    assert_eq!(
+      answer.header("date"),
+      None,
+      "HTTP/2 431 without calendar must omit Date header"
+    );
+  }
 }
 
 /// Saturating past `u64::MAX` in `ServerBodyWriter::send` counts as an exact-length overrun and
