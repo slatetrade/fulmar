@@ -46,14 +46,10 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     // Check connection write progress BEFORE `settle` so an empty batch resets the clock before
     // `settle` queues fresh bytes.
     self.update_conn_write_on_written(now);
-    self.settle(Some(now));
+    self.settle_all(now);
     if self.streams.is_empty() && self.out.is_empty() && self.tables_shrunk {
       self.out.shrink_if_large(RETAIN_SLOTS);
     }
-    self.update_conn_write_clock(now);
-    self.update_conn_window_clock(now);
-    self.update_idle_clock(now);
-    self.update_request_head_clock(now);
     self.maybe_transition_closing_to_closed();
   }
 

@@ -307,6 +307,23 @@ impl<A: Allocator> Slot<A> {
     !self.is_complete()
   }
 
+  /// Whether this server slot lacks its answer and nothing else: the request has ended and was
+  /// read, and the slot stores, owes and waits for nothing.
+  #[inline]
+  pub(crate) const fn lacks_answer_only(&self) -> bool {
+    const PLAIN: u32 = FLAG_COUNTED_CONCURRENCY | FLAG_REQ_METHOD_HEAD | FLAG_SHARES;
+    (self.flags & !PLAIN) == 0
+      && matches!(self.send_state, SendState::Head)
+      && matches!(self.recv_state, RecvState::Ended)
+      && matches!(self.head, SlotHead::None)
+      && self.unread == 0
+      && self.pending_credit == 0
+      && self.pending_discard == 0
+      && self.pending_reset.is_none()
+      && self.pending_priority.is_none()
+      && self.pending_failure.is_none()
+  }
+
   /// Whether this slot owes any deferred call to the protocol core.
   #[inline]
   pub(crate) const fn owes_work(&self) -> bool {

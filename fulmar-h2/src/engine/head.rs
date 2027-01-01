@@ -5,7 +5,7 @@ use crate::engine::types::{BodyRule, InvalidHead};
 use fulmar_proto::{
   BodyLength, Fields, HeadBuilder, Method, RequestHead, ResponseHead, StatusCode,
 };
-use h2_proto::{Error as H2ProtoError, HeaderField, Headers};
+use h2_proto::{Error as H2ProtoError, HeaderField, Headers, max_head_len};
 use http_semantics::{
   forwarding::{MessageSide, is_connection_specific},
   priority::{MAX_ENCODED_LEN as MAX_PRIORITY_LEN, Priority},
@@ -194,6 +194,19 @@ impl<'a, A: Allocator> ResponseHeaders<'a, A> {
       rule,
       req_method_head,
     }
+  }
+
+  /// The most octets that `head` can take on the wire, whatever the encoder knows of it.
+  #[inline]
+  pub(crate) fn max_len(head: &ResponseHead<A>) -> usize {
+    // `:status`, `date` and `content-length`, with the longest values that they can have.
+    const OWN_FIELDS: usize = 3;
+    const OWN_OCTETS: usize = (7 + 3) + (4 + 29) + (14 + 20);
+    let fields = head.fields();
+    max_head_len(
+      fields.text_len().saturating_add(OWN_OCTETS),
+      fields.len().saturating_add(OWN_FIELDS),
+    )
   }
 }
 
