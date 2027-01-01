@@ -259,6 +259,11 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
       if self.faults.stale_place && at >= table.len() {
         return Some((at, &EntryMeta::EMPTY));
       }
+      // Numbers in a place are ordered newest-first; once one is evicted, older
+      // slots behind it are evicted too.
+      if at >= table.len() {
+        break;
+      }
       if let Some(entry) = is_it(table, at) {
         return Some((at, entry));
       }
@@ -315,8 +320,13 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   ) -> Result<(), HpackError> {
     self.table.insert(name, value, tag)?;
     let want = places_for(self.table.max_size());
-    if self.places.all().len() < want && self.places.grow(want) {
-      self.lead_to_all();
+    let have = self.places.all().len();
+    if have < want && self.places.grow(want) {
+      if have == 0 && self.table.len() == 1 {
+        key.leave(self.places.all_mut(), self.table.number());
+      } else {
+        self.lead_to_all();
+      }
     } else {
       key.leave(self.places.all_mut(), self.table.number());
     }
