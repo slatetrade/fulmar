@@ -7288,3 +7288,164 @@ async fn body_writer_releases_stream_immediately_on_overrun_and_lost_channel() {
   drop(ep);
   env.stop_pump();
 }
+
+/// A `Body::from_source` response with `BodyLength::Exact(n)` counts emitted octets in its pump:
+/// an overrun or underrun abandons the source, returns `InvalidMessage` from `respond`, and resets
+/// the peer stream with `Code::INTERNAL_ERROR`, while exact matches (1 or 2 pieces) and `Unknown`
+/// sources succeed cleanly.
+#[::tokio::test(start_paused = true)]
+async fn source_backed_response_counts_announced_exact_length() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_118, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sconn = bounded(ep.accept()).await.unwrap();
+
+  let srv_task = ::tokio::spawn(async move {
+    while let Ok(Some(ex)) = sconn.next_request().await {
+      let path = ex.request().head().path().to_owned();
+      let (_req, resp) = ex.into_parts();
+      match path.as_str() {
+        "/overrun-one" => {
+          let mut src = VecSource::new(vec![Bytes::from_static(b"abc")], None, false);
+          src.length = BodyLength::Exact(2);
+          let abandoned = Arc::clone(&src.abandoned);
+          let completed = Arc::clone(&src.completed);
+          let err = resp
+            .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+            .await
+            .expect_err("source yielding 3 for Exact(2) must fail respond");
+          assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+          assert!(abandoned.load(Ordering::Acquire));
+          assert!(!completed.load(Ordering::Acquire));
+        }
+        "/overrun-two" => {
+          let mut src = VecSource::new(
+            vec![Bytes::from_static(b"a"), Bytes::from_static(b"bc")],
+            None,
+            false,
+          );
+          src.length = BodyLength::Exact(2);
+          let abandoned = Arc::clone(&src.abandoned);
+          let completed = Arc::clone(&src.completed);
+          let err = resp
+            .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+            .await
+            .expect_err("source yielding 1+2 for Exact(2) must fail respond");
+          assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+          assert!(abandoned.load(Ordering::Acquire));
+          assert!(!completed.load(Ordering::Acquire));
+        }
+        "/underrun" => {
+          let mut src = VecSource::new(vec![Bytes::from_static(b"a")], None, false);
+          src.length = BodyLength::Exact(2);
+          let abandoned = Arc::clone(&src.abandoned);
+          let completed = Arc::clone(&src.completed);
+          let err = resp
+            .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+            .await
+            .expect_err("source yielding 1 for Exact(2) must fail respond");
+          assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+          assert!(abandoned.load(Ordering::Acquire));
+          assert!(!completed.load(Ordering::Acquire));
+        }
+        "/exact-one" => {
+          let src = VecSource::new(vec![Bytes::from_static(b"ab")], None, true);
+          let abandoned = Arc::clone(&src.abandoned);
+          let completed = Arc::clone(&src.completed);
+          resp
+            .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+            .await
+            .unwrap();
+          assert!(completed.load(Ordering::Acquire));
+          assert!(!abandoned.load(Ordering::Acquire));
+        }
+        "/exact-two" => {
+          let src = VecSource::new(
+            vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+            None,
+            true,
+          );
+          let abandoned = Arc::clone(&src.abandoned);
+          let completed = Arc::clone(&src.completed);
+          resp
+            .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+            .await
+            .unwrap();
+          assert!(completed.load(Ordering::Acquire));
+          assert!(!abandoned.load(Ordering::Acquire));
+        }
+        "/unknown" => {
+          let src = VecSource::new(
+            vec![Bytes::from_static(b"a"), Bytes::from_static(b"bc")],
+            None,
+            false,
+          );
+          let abandoned = Arc::clone(&src.abandoned);
+          let completed = Arc::clone(&src.completed);
+          resp
+            .respond(Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src))))
+            .await
+            .unwrap();
+          assert!(completed.load(Ordering::Acquire));
+          assert!(!abandoned.load(Ordering::Acquire));
+        }
+        other => panic!("unexpected path {other}"),
+      }
+    }
+    sconn
+  });
+
+  for path in ["/overrun-one", "/overrun-two", "/underrun"] {
+    let uri = format!("https://localhost{path}");
+    match bounded(cli.send_request(Request::get(&uri).unwrap())).await {
+      Ok(resp) => {
+        let err = bounded(resp.into_body().collect(64))
+          .await
+          .expect_err("source length mismatch must reset stream");
+        assert_eq!(err.kind(), ErrorKind::Reset, "{path}");
+        assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()), "{path}");
+      }
+      Err(se) => {
+        assert_eq!(se.error().kind(), ErrorKind::Reset, "{path}");
+        assert_eq!(
+          se.error().code(),
+          Some(Code::INTERNAL_ERROR.get()),
+          "{path}"
+        );
+      }
+    }
+  }
+
+  for (path, expected) in [
+    ("/exact-one", &b"ab"[..]),
+    ("/exact-two", &b"ab"[..]),
+    ("/unknown", &b"abc"[..]),
+  ] {
+    let uri = format!("https://localhost{path}");
+    let resp = bounded(cli.send_request(Request::get(&uri).unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    assert_eq!(
+      bounded(resp.into_body().collect(64)).await.unwrap(),
+      Bytes::copy_from_slice(expected),
+      "{path}"
+    );
+  }
+
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  let sconn = bounded(srv_task).await.unwrap();
+  drop(sconn);
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
