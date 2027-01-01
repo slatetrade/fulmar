@@ -599,6 +599,17 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       || (self.wake.is_empty() && is_over(self.wake.capacity()))
   }
 
+  /// The capacities of `commands`, `taken`, `pulled` and `wake`.
+  #[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+  pub(crate) fn buffer_capacities(&self) -> [usize; 4] {
+    [
+      self.commands.capacity(),
+      self.taken.capacity(),
+      self.pulled.capacity(),
+      self.wake.capacity(),
+    ]
+  }
+
   /// Returns live engine statistics while active, or the final snapshot once finished.
   pub(crate) fn stats(&self) -> Stats {
     if self.finished {
