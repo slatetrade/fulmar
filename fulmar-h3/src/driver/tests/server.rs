@@ -6803,3 +6803,298 @@ async fn an_empty_send_fails_behind_a_reset() {
   drop(ep);
   env.stop_pump();
 }
+
+/// Saturating past `u64::MAX` in `BodyWriter::send` counts as an exact-length overrun and resets
+/// the stream with `Code::INTERNAL_ERROR`.
+#[::tokio::test(start_paused = true)]
+async fn body_writer_checked_add_overflow_counts_as_overrun() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_115, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sconn = bounded(ep.accept()).await.unwrap();
+
+  let srv_task = ::tokio::spawn(async move {
+    let ex = sconn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    let mut w = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        BodyLength::Exact(u64::MAX),
+      )
+      .await
+      .unwrap();
+    w.set_sent_for_test(u64::MAX - 2);
+    let err = w
+      .send(Bytes::from_static(b"abc"))
+      .await
+      .expect_err("checked_add overflow must be treated as overrun");
+    assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+    assert_eq!(
+      w.send(Bytes::new()).await.unwrap_err().kind(),
+      ErrorKind::Closed
+    );
+    assert_eq!(w.finish(None).await.unwrap_err().kind(), ErrorKind::Closed);
+    drop(sconn);
+  });
+
+  match bounded(cli.send_request(Request::get("https://localhost/overflow").unwrap())).await {
+    Ok(resp) => {
+      let mut body = resp.into_body();
+      let mut got = Vec::new();
+      let mut end_err = None;
+      while let Some(item) = bounded(body.data()).await {
+        match item {
+          Ok(chunk) => got.extend_from_slice(&chunk),
+          Err(err) => {
+            end_err = Some(err);
+            break;
+          }
+        }
+      }
+      assert!(got.is_empty(), "overrun must not send data");
+      let err = end_err.expect("overflow response must reset");
+      assert_eq!(err.kind(), ErrorKind::Reset);
+      assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()));
+    }
+    Err(se) => {
+      assert_eq!(se.error().kind(), ErrorKind::Reset);
+      assert_eq!(se.error().code(), Some(Code::INTERNAL_ERROR.get()));
+    }
+  }
+
+  bounded(srv_task).await.unwrap();
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
+
+/// Dropping a `BodyWriter` or `RespondFuture` before its end resets the stream immediately on
+/// `WriterReleased(Cut)` without feeding un-flushed chunks into the engine, while omitted answers
+/// (`HEAD`) stay clean.
+#[::tokio::test(start_paused = true)]
+async fn early_ended_body_writer_resets_before_flushing_queued_chunk() {
+  let (mut env, mut ep, drv) =
+    SimServerHarness::start(9_116, |c| ServerOptions::new(c.server.clone()));
+  let handle = ep.handle();
+  let drv_task = ::tokio::spawn(drv);
+  let (cli, cli_drv) = env
+    .connect_client(Limits::client(), Timeouts::client())
+    .await;
+  let mut sconn = bounded(ep.accept()).await.unwrap();
+
+  let (head_seen_tx, head_seen_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let head_seen_rx = Arc::new(::tokio::sync::Mutex::new(Some(head_seen_rx)));
+  let (ab_seen_tx, ab_seen_rx) = ::tokio::sync::oneshot::channel::<()>();
+  let ab_seen_rx = Arc::new(::tokio::sync::Mutex::new(Some(ab_seen_rx)));
+  let src_abandoned = Arc::new(AtomicBool::new(false));
+
+  let srv_task = ::tokio::spawn({
+    let head_seen_rx = Arc::clone(&head_seen_rx);
+    let ab_seen_rx = Arc::clone(&ab_seen_rx);
+    let src_abandoned = Arc::clone(&src_abandoned);
+    async move {
+      let mut handlers = Vec::new();
+      while let Ok(Some(ex)) = sconn.next_request().await {
+        let path = ex.request().head().path().to_owned();
+        let head_seen_rx = Arc::clone(&head_seen_rx);
+        let ab_seen_rx = Arc::clone(&ab_seen_rx);
+        let src_abandoned = Arc::clone(&src_abandoned);
+        handlers.push(::tokio::spawn(async move {
+          let (_req, resp) = ex.into_parts();
+          match path.as_str() {
+            "/cut-queued" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Unknown,
+                )
+                .await
+                .unwrap();
+              if let Some(rx) = head_seen_rx.lock().await.take() {
+                let _ = rx.await;
+              }
+              let mut noop = Context::from_waker(Waker::noop());
+              let mut send_fut = std::pin::pin!(w.send(Bytes::from_static(b"never-flush-me")));
+              assert!(matches!(
+                send_fut.as_mut().poll(&mut noop),
+                Poll::Ready(Ok(()))
+              ));
+              drop(send_fut);
+              drop(w);
+            }
+            "/cut-exact-partial" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from_static(b"ab")).await.unwrap();
+              if let Some(rx) = ab_seen_rx.lock().await.take() {
+                let _ = rx.await;
+              }
+              let mut noop = Context::from_waker(Waker::noop());
+              let mut send_fut = std::pin::pin!(w.send(Bytes::from_static(b"cd")));
+              assert!(matches!(
+                send_fut.as_mut().poll(&mut noop),
+                Poll::Ready(Ok(()))
+              ));
+              drop(send_fut);
+              drop(w);
+            }
+            "/cut-respond-source" => {
+              let src = PendingSource {
+                first: Some(Bytes::from_static(b"pending")),
+                abandoned: src_abandoned,
+              };
+              let mut fut = std::pin::pin!(resp.respond(
+                Response::new(StatusCode::OK).with_body(Body::from_source(Box::new(src)))
+              ));
+              let mut noop = Context::from_waker(Waker::noop());
+              assert!(fut.as_mut().poll(&mut noop).is_pending());
+              drop(fut);
+            }
+            "/cut-head-omitted" => {
+              let mut w = resp
+                .start(
+                  Response::new(StatusCode::OK).map_body(|_| ()),
+                  BodyLength::Exact(5),
+                )
+                .await
+                .unwrap();
+              w.send(Bytes::from_static(b"01234")).await.unwrap();
+              drop(w);
+            }
+            other => panic!("unexpected path {other}"),
+          }
+        }));
+      }
+      for h in handlers {
+        h.await.unwrap();
+      }
+    }
+  });
+
+  // 1. Cut queued chunk without flushing: 0 body_out octets and Reset(INTERNAL_ERROR).
+  {
+    let resp = bounded(cli.send_request(Request::get("https://localhost/cut-queued").unwrap()))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = head_seen_tx.send(());
+    let mut body = resp.into_body();
+    let mut got = Vec::new();
+    let mut end_err = None;
+    while let Some(item) = bounded(body.data()).await {
+      match item {
+        Ok(chunk) => got.extend_from_slice(&chunk),
+        Err(err) => {
+          end_err = Some(err);
+          break;
+        }
+      }
+    }
+    assert!(got.is_empty(), "cut chunk must not reach peer");
+    let err = end_err.expect("cut writer must reset stream");
+    assert_eq!(err.kind(), ErrorKind::Reset);
+    assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()));
+    assert_eq!(
+      handle.stats().body_out(),
+      0,
+      "cut writer must drop receiver before feeding queued chunk into engine"
+    );
+  }
+
+  // 2. Cut Exact(5) writer after 2 delivered octets and 2 queued octets: body_out stays 2.
+  {
+    let resp =
+      bounded(cli.send_request(Request::get("https://localhost/cut-exact-partial").unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut got = Vec::new();
+    let mut ab_seen_tx = Some(ab_seen_tx);
+    let mut end_err = None;
+    while let Some(item) = bounded(body.data()).await {
+      match item {
+        Ok(chunk) => {
+          got.extend_from_slice(&chunk);
+          if got == b"ab"
+            && let Some(tx) = ab_seen_tx.take()
+          {
+            let _ = tx.send(());
+          }
+        }
+        Err(err) => {
+          end_err = Some(err);
+          break;
+        }
+      }
+    }
+    assert_eq!(got, b"ab");
+    let err = end_err.expect("cut exact-length writer must reset stream");
+    assert_eq!(err.kind(), ErrorKind::Reset);
+    assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()));
+    assert_eq!(
+      handle.stats().body_out(),
+      2,
+      "queued chunk behind cut must not be fed into engine"
+    );
+  }
+
+  // 3. Dropped RespondFuture while pumping PendingSource -> Reset(INTERNAL_ERROR) + abandoned.
+  {
+    match bounded(cli.send_request(Request::get("https://localhost/cut-respond-source").unwrap()))
+      .await
+    {
+      Ok(resp) => {
+        let err = bounded(resp.into_body().collect(64))
+          .await
+          .expect_err("dropped RespondFuture must reset");
+        assert_eq!(err.kind(), ErrorKind::Reset);
+        assert_eq!(err.code(), Some(Code::INTERNAL_ERROR.get()));
+      }
+      Err(se) => {
+        assert_eq!(se.error().kind(), ErrorKind::Reset);
+        assert_eq!(se.error().code(), Some(Code::INTERNAL_ERROR.get()));
+      }
+    }
+    assert!(src_abandoned.load(Ordering::Acquire));
+  }
+
+  // 4. Dropped BodyWriter on HEAD (omitted) -> clean 200 with empty body, no reset.
+  {
+    let req = Request::new(Method::HEAD, "https://localhost/cut-head-omitted").unwrap();
+    let resp = bounded(cli.send_request(req)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+      bounded(resp.into_body().collect(64))
+        .await
+        .unwrap()
+        .is_empty()
+    );
+  }
+
+  drop(cli);
+  bounded(cli_drv).await.unwrap().unwrap();
+  assert_eq!(
+    bounded(handle.shutdown(Some(Duration::from_secs(5)))).await,
+    0
+  );
+  bounded(srv_task).await.unwrap();
+  bounded(drv_task).await.unwrap();
+  drop(ep);
+  env.stop_pump();
+}
