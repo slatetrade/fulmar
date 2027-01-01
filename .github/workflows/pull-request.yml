@@ -432,7 +432,7 @@ jobs:
       - h3-oracle
       - h3-tls-diff
       - no-panic
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
