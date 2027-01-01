@@ -941,22 +941,62 @@ fn overcounted_io_is_internal_and_stays() {
   assert_eq!(state.lock().unwrap().write_calls, 1);
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
+async fn run_set_tcp_notsent_lowat<N: agnostic_net::Net>() {
+  use agnostic_net::{TcpListener as _, TcpStream as _};
+  use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+  let (duplex, _) = MockDuplex::new();
+  let boxed: NetStream<N::TcpStream> = NetStream::boxed(duplex, test_info());
+  boxed.__set_tcp_notsent_lowat(131_072);
+
+  let bind_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let listener = N::TcpListener::bind(bind_v4).await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let (client_tcp, (_server_tcp, _)) =
+    futures_util::future::try_join(N::TcpStream::connect(addr), listener.accept())
+      .await
+      .unwrap();
+  let stream = NetStream::plain(client_tcp, test_info());
+  stream.__set_tcp_notsent_lowat(131_072);
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  {
+    let Transport::Tcp(tcp) = &stream.transport else {
+      panic!("expected Transport::Tcp");
+    };
+    assert_eq!(
+      socket2::SockRef::from(tcp).tcp_notsent_lowat().unwrap(),
+      131_072
+    );
+  }
+}
+
 #[cfg(feature = "tokio")]
 mod tokio {
-  use super::run_abort_vs_shutdown;
+  use super::{run_abort_vs_shutdown, run_set_tcp_notsent_lowat};
 
   #[::tokio::test]
   async fn abort_is_a_reset_and_shutdown_is_not() {
     run_abort_vs_shutdown::<agnostic_net::tokio::Net>().await;
   }
+
+  #[::tokio::test]
+  async fn set_tcp_notsent_lowat_applies_to_tcp_and_ignores_boxed() {
+    run_set_tcp_notsent_lowat::<agnostic_net::tokio::Net>().await;
+  }
 }
 
 #[cfg(feature = "smol")]
 mod smol {
-  use super::run_abort_vs_shutdown;
+  use super::{run_abort_vs_shutdown, run_set_tcp_notsent_lowat};
 
   #[test]
   fn abort_is_a_reset_and_shutdown_is_not() {
     ::smol::block_on(run_abort_vs_shutdown::<agnostic_net::smol::Net>());
+  }
+
+  #[test]
+  fn set_tcp_notsent_lowat_applies_to_tcp_and_ignores_boxed() {
+    ::smol::block_on(run_set_tcp_notsent_lowat::<agnostic_net::smol::Net>());
   }
 }
