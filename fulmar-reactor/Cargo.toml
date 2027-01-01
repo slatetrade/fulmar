@@ -35,10 +35,10 @@ fulmar-proto.workspace = true
 fulmar-net.workspace = true
 fulmar-trace.workspace = true
 agnostic-net = { workspace = true, features = ["std"] }
-agnostic-lite = { workspace = true, features = ["std", "time"] }
+agnostic-lite = { workspace = true, features = ["std", "time", "random"] }
 futures-channel = { version = "0.3", default-features = false, features = ["std", "sink"] }
 futures-util = { workspace = true, features = ["std", "async-await", "async-await-macro", "io", "sink"] }
-rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+rand = { workspace = true, features = ["std", "std_rng"] }
 thiserror = { workspace = true, features = ["std"] }
 smol_str = { workspace = true, features = ["std"] }
 bytes = { workspace = true, features = ["std"] }
@@ -46,6 +46,7 @@ bytes = { workspace = true, features = ["std"] }
 [dev-dependencies]
 agnostic-net = { workspace = true, features = ["std", "tokio", "smol"] }
 agnostic-lite = { workspace = true, features = ["std", "time", "tokio", "smol"] }
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
 fulmar-tls = { path = "../fulmar-tls" }
 futures-rustls = { workspace = true, features = ["ring", "aws-lc-rs"] }
 http-semantics = { workspace = true, features = ["std"] }

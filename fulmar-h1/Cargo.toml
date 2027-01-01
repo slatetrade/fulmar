@@ -12,7 +12,7 @@ categories = ["network-programming", "asynchronous", "web-programming"]
 
 [features]
 default = []
-net = ["dep:fulmar-net", "dep:agnostic-net", "dep:futures-util"]
+net = ["dep:fulmar-net", "dep:agnostic-net", "dep:agnostic-lite", "dep:futures-util"]
 blocking = ["dep:fulmar-net", "fulmar-net/blocking"]
 tokio = ["net", "fulmar-net/tokio"]
 smol = ["net", "fulmar-net/smol"]
@@ -32,6 +32,7 @@ fulmar-net = { workspace = true, optional = true }
 fulmar-reactor = { workspace = true, optional = true }
 websocket-proto = { workspace = true, features = ["std"], optional = true }
 agnostic-net = { workspace = true, features = ["std"], optional = true }
+agnostic-lite = { workspace = true, features = ["std"], optional = true }
 futures-util = { workspace = true, features = ["std", "io"], optional = true }
 
 [target.'cfg(fulmar_loom)'.dependencies]
