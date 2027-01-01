@@ -115,7 +115,12 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fulmar_loom
-        run: cargo check -p fulmar-proto -p fulmar-net -p fulmar-h1 -p fulmar-h2 -p fulmar-h3 --all-features --tests --release --keep-going
+        # fulmar-h3 declares loom as a dev-dependency and calls it from src/, so checking its
+        # integration tests compiles the non-test lib target without loom; --lib via test --no-run
+        # matches ci.yml's loom job.
+        run: |
+          cargo check -p fulmar-proto -p fulmar-net -p fulmar-h1 -p fulmar-h2 --all-features --tests --release --keep-going
+          cargo test --no-run -p fulmar-h3 --all-features --lib --release
       - name: The fuzz targets
         if: ${{ !cancelled() }}
         env:
