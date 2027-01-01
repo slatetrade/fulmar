@@ -1122,6 +1122,22 @@ impl<Ro: Role, A: Allocator + Clone> Connection<Ro, A> {
     this.continuation.take_all()?;
     Ok(this)
   }
+
+  /// Gives back the memory that the HPACK dynamic tables hold beyond their live
+  /// entries, together with the encoder's lookup index and the decoder's
+  /// scratch buffer.
+  ///
+  /// Live octets are compacted and both tables keep every entry they held,
+  /// leaving peer compression state unchanged. The encoder's lookup index is
+  /// rebuilt once on demand when a later head needs it.
+  ///
+  /// On a connection built with [`Connection::with_reserved`], this does
+  /// nothing. If the allocator refuses a smaller allocation, existing backing
+  /// storage stays intact.
+  pub fn shrink_to_fit(&mut self) {
+    self.core.hpack_decoder.shrink_to_fit();
+    self.core.hpack_encoder.shrink_to_fit();
+  }
 }
 
 /// How many items each part of a connection has at most, beyond those that say so

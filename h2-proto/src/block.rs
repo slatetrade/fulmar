@@ -100,6 +100,12 @@ impl<T, A: Allocator> Block<T, A> {
   pub(crate) const fn most(&self) -> usize {
     self.most
   }
+
+  /// Returns `true` when this block has taken all its memory and keeps it.
+  #[inline]
+  pub(crate) const fn is_kept(&self) -> bool {
+    self.is_kept
+  }
 }
 
 impl<T: Copy + Default, A: Allocator> Block<T, A> {
@@ -174,6 +180,35 @@ impl<T: Copy + Default, A: Allocator> Block<T, A> {
     self.items.clear();
     // To nothing, which is a deallocation and cannot fail.
     self.items.shrink_to(0);
+  }
+
+  /// Cuts the block down to its first `len` items and gives the rest back. One
+  /// that has taken all its memory keeps it. If the allocator refuses, the block
+  /// stays as it is.
+  #[cold]
+  pub(crate) fn shrink_to(&mut self, len: usize)
+  where
+    A: Clone,
+  {
+    if self.is_kept {
+      return;
+    }
+    if len == 0 {
+      self.release();
+      return;
+    }
+    if len >= self.items.capacity() {
+      return;
+    }
+    let Some(live) = self.items.get(..len) else {
+      return;
+    };
+    let mut fresh = Vec::new_in(self.items.allocator().clone());
+    if fresh.try_reserve_exact(len).is_err() {
+      return;
+    }
+    fresh.extend_from_slice(live);
+    self.items = fresh;
   }
 
   /// Gives the memory back if there is more than [`MOST_IDLE`] of it. Nobody needs

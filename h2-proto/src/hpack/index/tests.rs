@@ -1,7 +1,7 @@
 use std::{format, string::String, vec, vec::Vec};
 
 use super::*;
-use crate::hpack::{Decoder, IndexingPolicy, OwnedEncoder};
+use crate::hpack::{Decoder, HuffmanMode, IndexingPolicy, OwnedDecoder, OwnedEncoder};
 
 type Field = (Vec<u8>, Vec<u8>);
 
@@ -337,6 +337,196 @@ fn a_number_that_comes_round_again_leads_to_the_right_entry() {
   }
 }
 
+#[test]
+fn shrink_to_fit_preserves_entries_and_reclaims_memory() {
+  for huffman in [HuffmanMode::Always, HuffmanMode::Never, HuffmanMode::Auto] {
+    for table_size in [0u32, 64, 4_096] {
+      let mut encoder = OwnedEncoder::new_in(table_size, std::alloc::Global);
+      encoder.set_huffman_mode(huffman);
+      encoder
+        .set_peer_max_table_size(table_size)
+        .expect("peer max");
+      let mut decoder = OwnedDecoder::new_in(table_size, 65_536, std::alloc::Global);
+      decoder
+        .set_protocol_max_size(table_size)
+        .expect("protocol max");
+
+      let heads: Vec<Vec<(Field, IndexingPolicy)>> = vec![
+        vec![
+          (
+            (b"x-a".to_vec(), b"alpha-value".to_vec()),
+            IndexingPolicy::Index,
+          ),
+          (
+            (b"x-b".to_vec(), b"~~~~raw~~~~".to_vec()),
+            IndexingPolicy::Index,
+          ),
+          ((b"".to_vec(), b"".to_vec()), IndexingPolicy::Index),
+        ],
+        vec![
+          (
+            (b"x-a".to_vec(), b"alpha-value".to_vec()),
+            IndexingPolicy::Auto,
+          ),
+          (
+            (b"x-c".to_vec(), b"third-header-val".to_vec()),
+            IndexingPolicy::Index,
+          ),
+          (
+            (b"x-d".to_vec(), b"fourth-val".to_vec()),
+            IndexingPolicy::Index,
+          ),
+        ],
+        vec![
+          (
+            (b"x-b".to_vec(), b"~~~~raw~~~~".to_vec()),
+            IndexingPolicy::Auto,
+          ),
+          (
+            (b"x-e".to_vec(), b"evict-and-wrap-ring-around".to_vec()),
+            IndexingPolicy::Index,
+          ),
+        ],
+        vec![
+          (
+            (b"x-c".to_vec(), b"third-header-val".to_vec()),
+            IndexingPolicy::Auto,
+          ),
+          (
+            (b"x-a".to_vec(), b"alpha-value".to_vec()),
+            IndexingPolicy::Auto,
+          ),
+          (
+            (b"x-f".to_vec(), b"after-wakeup".to_vec()),
+            IndexingPolicy::Index,
+          ),
+        ],
+      ];
+
+      for head in &heads {
+        let mut wire = vec![0u8; 8_192];
+        let mut at = 0;
+        for ((name, value), policy) in head {
+          let n = encoder
+            .encode_field(name, value, *policy, &mut wire[at..], |tag| tag)
+            .expect("encode");
+          at += n;
+        }
+        let mut decoded = Vec::new();
+        decoder
+          .decode(&wire[..at], |field, tag| {
+            decoded.push((field.name().to_vec(), field.value().to_vec()));
+            tag
+          })
+          .expect("decode");
+        let sent: Vec<Field> = head.iter().map(|(f, _)| f.clone()).collect();
+        assert_eq!(decoded, sent);
+
+        let before_enc: Vec<_> = (0..encoder.table_len())
+          .map(|i| {
+            let (n, v) = encoder.table_entry(i).expect("enc entry");
+            (n.to_vec(), v.to_vec())
+          })
+          .collect();
+        let before_dec: Vec<_> = (0..decoder.table_len())
+          .map(|i| {
+            let (n, v) = decoder.table_entry(i).expect("dec entry");
+            (n.to_vec(), v.to_vec())
+          })
+          .collect();
+        assert_eq!(before_enc, before_dec);
+
+        encoder.shrink_to_fit();
+        decoder.shrink_to_fit();
+
+        assert_eq!(
+          encoder.capacities(),
+          (encoder.live_octets(), encoder.table_len(), 0),
+          "huffman={huffman:?} table_size={table_size}"
+        );
+        assert_eq!(
+          decoder.capacities(),
+          (decoder.live_octets(), decoder.table_len(), 0),
+          "huffman={huffman:?} table_size={table_size}"
+        );
+        let after_enc: Vec<_> = (0..encoder.table_len())
+          .map(|i| {
+            let (n, v) = encoder.table_entry(i).expect("enc entry after shrink");
+            (n.to_vec(), v.to_vec())
+          })
+          .collect();
+        let after_dec: Vec<_> = (0..decoder.table_len())
+          .map(|i| {
+            let (n, v) = decoder.table_entry(i).expect("dec entry after shrink");
+            (n.to_vec(), v.to_vec())
+          })
+          .collect();
+        assert_eq!(after_enc, before_enc);
+        assert_eq!(after_dec, before_dec);
+      }
+
+      // After waking up on a non-expected lookup with live entries, places come back once.
+      if table_size >= 64 && encoder.table_len() > 0 {
+        let mut wire = vec![0u8; 256];
+        let n = encoder
+          .encode_field(
+            b"x-lookup-miss",
+            b"val",
+            IndexingPolicy::WithoutIndexing,
+            &mut wire,
+            |tag| tag,
+          )
+          .expect("encode");
+        assert!(n > 0);
+        assert_eq!(encoder.capacities().2, places_for(table_size));
+      }
+    }
+  }
+
+  // A table whose only live entry is empty `("", "")` releases octets to 0
+  // while keeping the 1 metadata slot intact and usable on the next insert.
+  let mut enc = OwnedEncoder::new_in(64, std::alloc::Global);
+  enc.set_peer_max_table_size(64).expect("peer max");
+  let mut dec = OwnedDecoder::new_in(64, 65_536, std::alloc::Global);
+  dec.set_protocol_max_size(64).expect("protocol max");
+  let mut wire = [0u8; 64];
+  let n = enc
+    .encode_field(b"", b"", IndexingPolicy::Index, &mut wire, |tag| tag)
+    .expect("empty entry");
+  dec.decode(&wire[..n], |_, tag| tag).expect("decode empty");
+  enc.shrink_to_fit();
+  dec.shrink_to_fit();
+  assert_eq!(enc.capacities(), (0, 1, 0));
+  assert_eq!(dec.capacities(), (0, 1, 0));
+  assert_eq!(enc.table_entry(0), Some((&b""[..], &b""[..])));
+  assert_eq!(dec.table_entry(0), Some((&b""[..], &b""[..])));
+  let n = enc
+    .encode_field(b"x-after", b"ok", IndexingPolicy::Index, &mut wire, |tag| {
+      tag
+    })
+    .expect("after empty");
+  let mut got = Vec::new();
+  dec
+    .decode(&wire[..n], |f, tag| {
+      got.push((f.name().to_vec(), f.value().to_vec()));
+      tag
+    })
+    .expect("decode after empty");
+  assert_eq!(got, vec![(b"x-after".to_vec(), b"ok".to_vec())]);
+
+  // Fixed-memory tables (`take_all`) ignore `shrink_to_fit`.
+  let mut enc = OwnedEncoder::new_in(4_096, std::alloc::Global);
+  let mut dec = OwnedDecoder::new_in(4_096, 65_536, std::alloc::Global);
+  enc.take_all().expect("enc take_all");
+  dec.take_all().expect("dec take_all");
+  let enc_before = enc.capacities();
+  let dec_before = dec.capacities();
+  enc.shrink_to_fit();
+  dec.shrink_to_fit();
+  assert_eq!(enc.capacities(), enc_before);
+  assert_eq!(dec.capacities(), dec_before);
+}
+
 #[cfg(feature = "std")]
 mod prop_tests {
   use proptest::prelude::*;
@@ -429,6 +619,81 @@ mod prop_tests {
               pair.encoder.undo(mark);
             }
           }
+        }
+      }
+    }
+
+    // Calling `shrink_to_fit` between any two heads preserves every entry,
+    // keeps encoder and decoder synchronized with Huffman and without, and
+    // leaves both tables holding only their live content.
+    #[test]
+    fn shrink_to_fit_between_any_two_heads_keeps_tables_in_step(
+      table_size in prop::sample::select(vec![0u32, 64, 4_096]),
+      huffman in prop::sample::select(vec![
+        HuffmanMode::Always,
+        HuffmanMode::Never,
+        HuffmanMode::Auto,
+      ]),
+      steps in prop::collection::vec(
+        (
+          prop::collection::vec((0usize..12, 0usize..6, policy()), 1..=MAX_HEAD_FIELDS),
+          any::<bool>(),
+          any::<bool>(),
+        ),
+        1..=MAX_STEPS,
+      ),
+    ) {
+      let fields = fields();
+      let mut encoder = OwnedEncoder::new_in(table_size, std::alloc::Global);
+      encoder.set_huffman_mode(huffman);
+      encoder.set_peer_max_table_size(table_size).expect("peer max");
+      let mut decoder = OwnedDecoder::new_in(table_size, 65_536, std::alloc::Global);
+      decoder.set_protocol_max_size(table_size).expect("protocol max");
+
+      for (head, shrink_enc, shrink_dec) in steps {
+        let head: Vec<(Field, IndexingPolicy)> = head
+          .into_iter()
+          .map(|(name, value, policy)| {
+            let (name, values) = &fields[name];
+            let field = (name.as_bytes().to_vec(), values[value].as_bytes().to_vec());
+            (field, policy)
+          })
+          .collect();
+        let mut wire = vec![0u8; 8_192];
+        let mut at = 0;
+        for ((name, value), policy) in &head {
+          let written = encoder
+            .encode_field(name, value, *policy, &mut wire[at..], |tag| tag)
+            .expect("encode");
+          at += written;
+        }
+        let mut arrived = Vec::new();
+        decoder
+          .decode(&wire[..at], |field, tag| {
+            arrived.push((field.name().to_vec(), field.value().to_vec()));
+            tag
+          })
+          .expect("decode");
+        let sent: Vec<Field> = head.iter().map(|(field, _)| field.clone()).collect();
+        prop_assert_eq!(arrived, sent);
+        prop_assert_eq!(encoder.table_len(), decoder.table_len());
+
+        if shrink_enc {
+          encoder.shrink_to_fit();
+          prop_assert_eq!(
+            encoder.capacities(),
+            (encoder.live_octets(), encoder.table_len(), 0)
+          );
+        }
+        if shrink_dec {
+          decoder.shrink_to_fit();
+          prop_assert_eq!(
+            decoder.capacities(),
+            (decoder.live_octets(), decoder.table_len(), 0)
+          );
+        }
+        for i in 0..encoder.table_len() {
+          prop_assert_eq!(encoder.table_entry(i), decoder.table_entry(i));
         }
       }
     }

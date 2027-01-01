@@ -430,6 +430,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       self.shrink.stop();
       if self.streams.is_empty() {
         self.maybe_shrink();
+        self.core.shrink_to_fit();
         self.tables_shrunk = true;
         self.shrink_epoch = self.shrink_epoch.wrapping_add(1);
       }

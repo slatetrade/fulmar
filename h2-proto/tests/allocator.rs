@@ -5,7 +5,7 @@
 use std::{
   alloc::{AllocError, Allocator, GlobalAlloc, Layout, System},
   cell::Cell,
-  collections::BTreeMap,
+  collections::{BTreeMap, VecDeque},
   ptr::NonNull,
 };
 
@@ -13,6 +13,7 @@ use h2_proto::{
   Client, Connection, Error, Event, H2Error, HeaderField, Headers, InboundItem, Limits, NoMemory,
   Priority, Role, Server, SettingsUpdate, StreamId,
   frame::{encode_headers, encode_ping, encode_window_update},
+  hpack::{ENTRY_OVERHEAD, EntryMeta, huffman},
 };
 use proptest::prelude::*;
 
@@ -1076,4 +1077,363 @@ fn credit_waits_for_memory() {
   let frames = server.conn.poll_transmit().expect("credit");
   assert_eq!(frames.len(), 2 * 13);
   assert_eq!(server.conn.conn_recv_window_pending_update(), 0);
+}
+
+/// Reference FIFO dynamic table used to compute the exact live-entry memory an
+/// idle connection's HPACK table needs behind `shrink_to_fit`.
+struct RefTable {
+  max_size: usize,
+  size: usize,
+  live_octets: usize,
+  entries: VecDeque<(Vec<u8>, Vec<u8>)>,
+}
+
+impl RefTable {
+  fn new(max_size: u32) -> Self {
+    Self {
+      max_size: max_size as usize,
+      size: 0,
+      live_octets: 0,
+      entries: VecDeque::new(),
+    }
+  }
+
+  /// Models `IndexingPolicy::Auto` for fields whose policy is either `Always`
+  /// (`cookie`) or a distinct custom name (`ByUse` with no prior entry).
+  fn observe(&mut self, name: &[u8], value: &[u8], is_always: bool) {
+    if self
+      .entries
+      .iter()
+      .any(|(n, v)| n.as_slice() == name && v.as_slice() == value)
+    {
+      return;
+    }
+    let most = if is_always {
+      self.max_size
+    } else {
+      self.max_size.saturating_sub(self.max_size.div_ceil(4))
+    };
+    let entry_size = name.len() + value.len() + ENTRY_OVERHEAD;
+    if entry_size > most {
+      return;
+    }
+    while self.size + entry_size > self.max_size {
+      let Some((old_name, old_value)) = self.entries.pop_back() else {
+        break;
+      };
+      let old_raw = old_name.len() + old_value.len();
+      self.live_octets -= old_raw;
+      self.size -= old_raw + ENTRY_OVERHEAD;
+    }
+    self.entries.push_front((name.to_vec(), value.to_vec()));
+    self.live_octets += name.len() + value.len();
+    self.size += entry_size;
+  }
+
+  /// Exact `(octets, pieces)` that a compacted table holds in `Heap` behind
+  /// `shrink_to_fit` (each non-empty piece rounded up to 16).
+  fn need(&self) -> (usize, usize) {
+    let mut octets = 0;
+    let mut pieces = 0;
+    if self.live_octets > 0 {
+      octets += self.live_octets.next_multiple_of(16);
+      pieces += 1;
+    }
+    if !self.entries.is_empty() {
+      octets += (self.entries.len() * size_of::<EntryMeta>()).next_multiple_of(16);
+      pieces += 1;
+    }
+    (octets, pieces)
+  }
+}
+
+fn add_out(a: (usize, usize), b: (usize, usize)) -> (usize, usize) {
+  (a.0 + b.0, a.1 + b.1)
+}
+
+/// Runs handshake and one never-indexed warm-up exchange so non-HPACK resting
+/// buffers (`tx`, `streams`, `events`) are already allocated while both HPACK
+/// tables remain empty, then returns the pair and resting `heap.out()` baselines.
+fn warmed_pair<'h>(
+  client_heap: &'h Heap,
+  server_heap: &'h Heap,
+  table_size: u32,
+) -> (
+  End<'h, Client>,
+  End<'h, Server>,
+  (usize, usize),
+  (usize, usize),
+) {
+  let c_limits = Limits::for_client()
+    .with_header_table_size(table_size)
+    .with_encoder_table_size(table_size);
+  let s_limits = Limits::for_server()
+    .with_header_table_size(table_size)
+    .with_encoder_table_size(table_size);
+  let mut client = End::new(c_limits, client_heap);
+  let mut server = End::new(s_limits, server_heap);
+  handshake(&mut client, &mut server, usize::MAX);
+
+  let pad = "a".repeat(256);
+  let mut warm_req = request("GET", &[]);
+  warm_req.push(HeaderField::never_indexed(b"x-warm", pad.as_bytes()));
+  let stream = client
+    .conn
+    .send_request(&warm_req.as_slice(), true)
+    .expect("warm request");
+  carry(&mut client, &mut server, usize::MAX);
+  let warm_resp = [
+    HeaderField::new(b":status", b"200"),
+    HeaderField::never_indexed(b"x-warm", pad.as_bytes()),
+  ];
+  server
+    .conn
+    .send_response(stream, &warm_resp.as_slice(), true)
+    .expect("warm response");
+  carry(&mut server, &mut client, usize::MAX);
+  client.conn.shrink_to_fit();
+  server.conn.shrink_to_fit();
+  client.heads.clear();
+  server.heads.clear();
+  client.events.clear();
+  server.events.clear();
+  let base_client = client_heap.out();
+  let base_server = server_heap.out();
+  (client, server, base_client, base_server)
+}
+
+#[test]
+fn shrink_to_fit_holds_only_live_table_entries_and_preserves_heads() {
+  // Lowercase ASCII shrinks under Huffman (`Auto` sends Huffman); tilde strings
+  // expand under Huffman (`Auto` sends raw octets).
+  assert!(huffman::encoded_len(b"alpha=one") < b"alpha=one".len());
+  assert!(huffman::encoded_len(b"~~~~~~~~~") >= b"~~~~~~~~~".len());
+
+  for table_size in [0u32, 64, 4_096] {
+    for use_huffman in [true, false] {
+      let heaps = (Heap::default(), Heap::default());
+      let (mut client, mut server, base_client, base_server) =
+        warmed_pair(&heaps.0, &heaps.1, table_size);
+      let mut c2s = RefTable::new(table_size);
+      let mut s2c = RefTable::new(table_size);
+
+      let req_vals: Vec<String> = if use_huffman {
+        vec![
+          "alpha=one".into(),
+          "beta=two".into(),
+          "gamma=three".into(),
+          "alpha=one".into(),
+          "".into(),
+          "delta=four".into(),
+          "epsilon=five".into(),
+          "gamma=three".into(),
+        ]
+      } else {
+        vec![
+          "~~~1~~~".into(),
+          "~~~2~~~".into(),
+          "~~~3~~~".into(),
+          "~~~1~~~".into(),
+          "".into(),
+          "~~~4~~~".into(),
+          "~~~5~~~".into(),
+          "~~~3~~~".into(),
+        ]
+      };
+
+      for (i, rv) in req_vals.iter().enumerate() {
+        let req = request("GET", &[("cookie", rv.as_str())]);
+        let stream = inside(|| client.conn.send_request(&req.as_slice(), true)).expect("request");
+        carry(&mut client, &mut server, usize::MAX);
+        assert_eq!(server.heads.last(), Some(&(stream, owned(&req.as_slice()))));
+        c2s.observe(b"cookie", rv.as_bytes(), true);
+
+        // Shrink between request and response heads.
+        inside(|| client.conn.shrink_to_fit());
+        inside(|| server.conn.shrink_to_fit());
+        let expected_hpack = add_out(c2s.need(), s2c.need());
+        assert_eq!(
+          heaps.0.out(),
+          add_out(base_client, expected_hpack),
+          "client after req {i} (table_size={table_size}, huffman={use_huffman})"
+        );
+        assert_eq!(
+          heaps.1.out(),
+          add_out(base_server, expected_hpack),
+          "server after req {i} (table_size={table_size}, huffman={use_huffman})"
+        );
+
+        let (resp_name, resp_val) = if i == 5 {
+          // Repeat an earlier response header to exercise indexed lookup after shrink.
+          (
+            "x-r1".to_string(),
+            if use_huffman {
+              "resp-1".to_string()
+            } else {
+              "~~~1~~".to_string()
+            },
+          )
+        } else {
+          (
+            format!("x-r{i}"),
+            if use_huffman {
+              format!("resp-{i}")
+            } else {
+              format!("~~~{i}~~")
+            },
+          )
+        };
+        let resp = [
+          HeaderField::new(b":status", b"200"),
+          HeaderField::new(resp_name.as_bytes(), resp_val.as_bytes()),
+        ];
+        inside(|| server.conn.send_response(stream, &resp.as_slice(), true)).expect("response");
+        carry(&mut server, &mut client, usize::MAX);
+        assert_eq!(
+          client.heads.last(),
+          Some(&(stream, owned(&resp.as_slice())))
+        );
+        s2c.observe(resp_name.as_bytes(), resp_val.as_bytes(), false);
+
+        inside(|| client.conn.shrink_to_fit());
+        inside(|| server.conn.shrink_to_fit());
+        let expected_hpack = add_out(c2s.need(), s2c.need());
+        assert_eq!(
+          heaps.0.out(),
+          add_out(base_client, expected_hpack),
+          "client after resp {i} (table_size={table_size}, huffman={use_huffman})"
+        );
+        assert_eq!(
+          heaps.1.out(),
+          add_out(base_server, expected_hpack),
+          "server after resp {i} (table_size={table_size}, huffman={use_huffman})"
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn shrink_to_fit_is_a_noop_on_reserved_and_safe_when_allocator_refuses() {
+  // 1. Fixed memory (`with_reserved`): `shrink_to_fit` does nothing at all.
+  let heaps = (Heap::default(), Heap::default());
+  let c_limits = Limits::for_client();
+  let s_limits = Limits::for_server();
+  let client = inside(|| Conn::<Client>::with_reserved(c_limits, &heaps.0)).expect("client");
+  let server = inside(|| Conn::<Server>::with_reserved(s_limits, &heaps.1)).expect("server");
+  let mut client = End::around(client, &heaps.0);
+  let mut server = End::around(server, &heaps.1);
+  heaps.0.refuse();
+  heaps.1.refuse();
+  handshake(&mut client, &mut server, usize::MAX);
+  let req = request("GET", &[("cookie", "reserved=1")]);
+  let stream = inside(|| client.conn.send_request(&req.as_slice(), true)).expect("request");
+  carry(&mut client, &mut server, usize::MAX);
+  let before_out = (heaps.0.out(), heaps.1.out());
+  let before_traffic = (heaps.0.traffic(), heaps.1.traffic());
+  inside(|| client.conn.shrink_to_fit());
+  inside(|| server.conn.shrink_to_fit());
+  assert_eq!((heaps.0.out(), heaps.1.out()), before_out);
+  assert_eq!((heaps.0.traffic(), heaps.1.traffic()), before_traffic);
+  assert_eq!((heaps.0.refusals.get(), heaps.1.refusals.get()), (0, 0));
+  let resp = [
+    HeaderField::new(b":status", b"200"),
+    HeaderField::new(b"x-kept", b"yes"),
+  ];
+  inside(|| server.conn.send_response(stream, &resp.as_slice(), true)).expect("response");
+  carry(&mut server, &mut client, usize::MAX);
+  assert_eq!(
+    client.heads.last(),
+    Some(&(stream, owned(&resp.as_slice())))
+  );
+
+  // 2. Growing connection while allocator refuses: never aborts or loses entries.
+  let heaps = (Heap::default(), Heap::default());
+  let (mut client, mut server, _, _) = warmed_pair(&heaps.0, &heaps.1, 4_096);
+  let req1 = request("GET", &[("cookie", "stay=alive"), ("x-tag", "one")]);
+  let s1 = inside(|| client.conn.send_request(&req1.as_slice(), true)).expect("req1");
+  carry(&mut client, &mut server, usize::MAX);
+  assert_eq!(server.heads.last(), Some(&(s1, owned(&req1.as_slice()))));
+  heaps.0.refuse();
+  heaps.1.refuse();
+  // Pure deallocations (`places`, `scratch`) still run; shrinking non-empty
+  // blocks gracefully retains existing storage without panicking or aborting.
+  inside(|| client.conn.shrink_to_fit());
+  inside(|| server.conn.shrink_to_fit());
+  assert!(heaps.0.refusals.get() > 0);
+  assert!(heaps.1.refusals.get() > 0);
+  // Existing entries still decode cleanly even before allocator allows again.
+  let s2 = inside(|| client.conn.send_request(&req1.as_slice(), true)).expect("req2");
+  carry(&mut client, &mut server, usize::MAX);
+  assert_eq!(server.heads.last(), Some(&(s2, owned(&req1.as_slice()))));
+  heaps.0.allow();
+  heaps.1.allow();
+  let req3 = request("GET", &[("cookie", "stay=alive"), ("cookie", "next=two")]);
+  let s3 = inside(|| client.conn.send_request(&req3.as_slice(), true)).expect("req3");
+  carry(&mut client, &mut server, usize::MAX);
+  assert_eq!(server.heads.last(), Some(&(s3, owned(&req3.as_slice()))));
+}
+
+proptest! {
+  #![proptest_config(ProptestConfig {
+    cases: if cfg!(miri) { 1 } else { 36 },
+    failure_persistence: None,
+    ..ProptestConfig::default()
+  })]
+
+  #[test]
+  fn shrink_to_fit_between_any_two_connection_heads(
+    table_size in prop::sample::select(vec![0u32, 64, 4_096]),
+    use_huffman in any::<bool>(),
+    ops in prop::collection::vec((0usize..8, any::<bool>(), any::<bool>()), 1..=20),
+  ) {
+    let heaps = (Heap::default(), Heap::default());
+    let (mut client, mut server, base_client, base_server) =
+      warmed_pair(&heaps.0, &heaps.1, table_size);
+    let mut c2s = RefTable::new(table_size);
+    let mut s2c = RefTable::new(table_size);
+    let vals: [&str; 8] = if use_huffman {
+      ["a=1", "b=22", "ccc=333", "dddd=4444", "e=five", "f=six", "g=seven", ""]
+    } else {
+      ["~1~", "~~2~", "~~~3~~", "~~~~4~~~", "~!5!~", "~@6@~", "~#7#~", ""]
+    };
+
+    for (step, (idx, shrink_between, shrink_after)) in ops.into_iter().enumerate() {
+      let rv = vals[idx];
+      let req = request("GET", &[("cookie", rv)]);
+      let stream = client.conn.send_request(&req.as_slice(), true).expect("req");
+      carry(&mut client, &mut server, usize::MAX);
+      prop_assert_eq!(server.heads.last(), Some(&(stream, owned(&req.as_slice()))));
+      c2s.observe(b"cookie", rv.as_bytes(), true);
+
+      if shrink_between {
+        client.conn.shrink_to_fit();
+        server.conn.shrink_to_fit();
+        let need = add_out(c2s.need(), s2c.need());
+        prop_assert_eq!(heaps.0.out(), add_out(base_client, need));
+        prop_assert_eq!(heaps.1.out(), add_out(base_server, need));
+      }
+
+      let rname = format!("x-s{step}");
+      let resp = [
+        HeaderField::new(b":status", b"200"),
+        HeaderField::new(rname.as_bytes(), rv.as_bytes()),
+      ];
+      server
+        .conn
+        .send_response(stream, &resp.as_slice(), true)
+        .expect("resp");
+      carry(&mut server, &mut client, usize::MAX);
+      prop_assert_eq!(client.heads.last(), Some(&(stream, owned(&resp.as_slice()))));
+      s2c.observe(rname.as_bytes(), rv.as_bytes(), false);
+
+      if shrink_after {
+        client.conn.shrink_to_fit();
+        server.conn.shrink_to_fit();
+        let need = add_out(c2s.need(), s2c.need());
+        prop_assert_eq!(heaps.0.out(), add_out(base_client, need));
+        prop_assert_eq!(heaps.1.out(), add_out(base_server, need));
+      }
+    }
+  }
 }

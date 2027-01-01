@@ -628,6 +628,16 @@ cfg_heap! {
       self.scratch.take_all()
     }
 
+    /// Gives back the memory that the dynamic table and scratch hold beyond
+    /// live entries. In fixed memory it does nothing.
+    pub(crate) fn shrink_to_fit(&mut self)
+    where
+      A: Clone,
+    {
+      self.table.shrink_to_fit();
+      self.scratch.release();
+    }
+
     /// The entry of the table with 0-based index `rel_index`, `0` being the newest.
     #[cfg(test)]
     pub(crate) fn table_tag(&self, rel_index: usize) -> Option<Tag> {
@@ -637,6 +647,22 @@ cfg_heap! {
     #[cfg(test)]
     pub(crate) fn table_entry(&self, rel_index: usize) -> Option<(&[u8], &[u8])> {
       self.table.get(rel_index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_len(&self) -> usize {
+      self.table.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_octets(&self) -> usize {
+      self.table.live_octets()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacities(&self) -> (usize, usize, usize) {
+      let (octets, entries) = self.table.capacities();
+      (octets, entries, self.scratch.len())
     }
 
     /// As [`Decoder::set_max_header_list_size`].
