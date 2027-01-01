@@ -31,8 +31,10 @@ close timers, pong echoes, and queued writes from a split writer.
 - It spawns no background tasks: a split writer's sends and connection timers
   make progress only while the read half (`next()`) is polled.
 - Outbound and inbound traffic share one pump, so a large queued write to a
-  slow peer delays delivery of buffered inbound frames until it drains (use
-  `fulmar-reactor` when read and write directions must progress independently).
+  slow peer delays delivery of buffered inbound frames until it drains. Because
+  it reads nothing while a write waits, two peers that both send more than the
+  socket buffers hold wait for each other forever; give such a send a `timeout`,
+  or use `fulmar-reactor`.
 - Its `tls` features use rustls 0.23 through [compio-tls] with Mozilla roots
   ([webpki-roots]) and do not offer `platform-roots`; supply a custom
   `TlsConnector` if you need system roots or custom verification.
@@ -94,9 +96,9 @@ contract the timers have (and the same contract tungstenite documents).
 
 The flip side of one pump: outbound and inbound share it. A large queued
 write headed for a slow-reading peer is flushed before already-buffered
-inbound messages are handed out, so delivery can wait on that drain (bounded by the peer's read pace, like any
-backpressured write). Workload shapes that need full independence of the two
-directions are what [`fulmar-reactor`] is for.
+inbound messages are handed out, and nothing is read while a write waits: if
+both sides send more than the socket buffers hold, they wait for each other
+forever — give such a send a `timeout`, or use [`fulmar-reactor`].
 
 ## Cancellation safety
 
