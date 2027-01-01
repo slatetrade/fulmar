@@ -8,9 +8,10 @@ run-name: >-
 # permission by default, and each job asks for the one it needs:
 #
 #   verify   reads. It refuses a dispatch whose ref has moved, checks that
-#            CI and Docs passed on the commit, tests every publishable crate,
-#            asks crates.io what it already holds, and runs
-#            `cargo publish --dry-run` over the rest. No secret, no OIDC.
+#            CI, Docs, and every workflow started by a push to `main` passed on
+#            the commit, tests every publishable crate, asks crates.io what it
+#            already holds, and runs `cargo publish --dry-run` over the rest.
+#            No secret, no OIDC.
 #   publish  runs only when `dry_run` is false, in the `crates-io`
 #            environment, with `id-token: write`. It repeats verify's reads,
 #            exchanges this workflow's OIDC identity for a crates.io token that
@@ -83,9 +84,9 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
   RUST_BACKTRACE: 1
-  # The workflows that must have SUCCEEDED on the exact commit before a real
-  # publish: the full gate set, three operating systems and Miri among it,
-  # which verify's own test step does not repeat.
+  # The workflows that must ALWAYS have SUCCEEDED on the exact commit before a
+  # real publish, in addition to every workflow started by a push to `main` for
+  # that commit (conformance, interop, perf, and the rest).
   RELEASE_GATES: ci.yml docs.yml
 
 jobs:
@@ -152,15 +153,37 @@ jobs:
         id: order
         run: python3 .github/workflows/release_plan.py order
 
-      - name: CI and Docs succeeded on this exact commit
+      - name: Required and push-to-main workflows succeeded on this exact commit
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ inputs.commit }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          missing=()
+          workflows=()
+          add_workflow() {
+            local candidate="$1" existing
+            for existing in ${workflows[@]+"${workflows[@]}"}; do
+              if [ "$existing" = "$candidate" ]; then
+                return 0
+              fi
+            done
+            workflows+=("$candidate")
+          }
           for workflow in $RELEASE_GATES; do
+            add_workflow "$workflow"
+          done
+          push_paths="$(
+            gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$RELEASE_COMMIT&event=push&branch=main&per_page=100" \
+              --jq '.workflow_runs[].path' | sort -u
+          )"
+          while IFS= read -r wf_path; do
+            [ -n "$wf_path" ] || continue
+            add_workflow "$(basename "$wf_path")"
+          done <<< "$push_paths"
+          missing=()
+          for workflow in "${workflows[@]}"; do
             passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$RELEASE_COMMIT&status=success&per_page=1" --jq '.total_count')"
             if [ "$passed" -gt 0 ]; then
               echo "ok: $workflow succeeded on $RELEASE_COMMIT"
