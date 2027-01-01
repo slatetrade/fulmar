@@ -638,7 +638,9 @@ struct SniRecordingResolver {
 
 impl ServerCredentialResolver for SniRecordingResolver {
   fn resolve(&self, client_hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
-    *self.server_name.lock().unwrap() = client_hello.server_name().map(str::to_owned);
+    *self.server_name.lock().unwrap() = client_hello
+      .server_name()
+      .map(|name| name.as_ref().to_owned());
     self.inner.resolve(client_hello)
   }
 }
