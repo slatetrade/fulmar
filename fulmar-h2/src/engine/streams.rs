@@ -322,12 +322,15 @@ impl<S, A: Allocator> Streams<S, A> {
     }
   }
 
+  /// Whether the table grew past `keep_slots`.
+  #[inline]
+  pub(crate) fn is_over(&self, keep_slots: usize) -> bool {
+    self.slots.capacity() > keep_slots || self.by_id.is_over(keep_slots)
+  }
+
   /// Releases backing memory when empty if the table grew past `keep_slots`.
   pub(crate) fn shrink_if_over(&mut self, keep_slots: usize) {
-    if self.is_empty()
-      && (self.slots.capacity() > keep_slots
-        || self.by_id.capacity() > keep_slots.saturating_mul(2))
-    {
+    if self.is_empty() && self.is_over(keep_slots) {
       self.shrink();
     }
   }

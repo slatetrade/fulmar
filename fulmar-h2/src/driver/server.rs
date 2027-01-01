@@ -10,7 +10,7 @@ use crate::{
     },
     credit::{self, EngineCredit},
     owner::{DriverRole, Hub, Owner, OwnerParts, Published},
-    ports::{RETAIN_PORTS, empty, known_body, parse_content_length},
+    ports::{empty, is_over, known_body, parse_content_length},
     tunnel::{OutboundCell, Tunnel, TunnelInner},
   },
   engine::{BodyRule, Engine, Fault, Inbound, SendRefused, Server, Stage, Stats, StreamKey},
@@ -2128,9 +2128,21 @@ impl<S: Sharing> ServerPorts<S> {
     empty(&mut self.consumed_keys);
     empty(&mut self.late_keys);
     empty(&mut self.stop_reading_keys);
-    if self.ready.is_empty() && self.ready.capacity() > RETAIN_PORTS {
+    if self.ready.is_empty() && is_over(self.ready.capacity()) {
       self.ready.shrink_to_fit();
     }
+  }
+
+  /// Whether [`maybe_shrink`](Self::maybe_shrink) would give memory back.
+  pub(crate) fn has_grown(&self) -> bool {
+    self.live == 0
+      && (is_over(self.slots.capacity())
+        || is_over(self.news_keys.capacity())
+        || (self.refused_keys.is_empty() && is_over(self.refused_keys.capacity()))
+        || is_over(self.consumed_keys.capacity())
+        || is_over(self.late_keys.capacity())
+        || is_over(self.stop_reading_keys.capacity())
+        || (self.ready.is_empty() && is_over(self.ready.capacity())))
   }
 }
 
@@ -2395,6 +2407,10 @@ impl<S: Sharing> DriverRole<S> for Server {
 
   fn maybe_shrink(ports: &mut Self::Ports) {
     ports.maybe_shrink();
+  }
+
+  fn has_grown(ports: &Self::Ports) -> bool {
+    ports.has_grown()
   }
 
   fn finish_remaining(
