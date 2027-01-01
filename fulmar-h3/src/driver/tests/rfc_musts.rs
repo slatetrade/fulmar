@@ -733,3 +733,164 @@ async fn websocket_rejects_forbidden_h1_headers_and_sends_request_cancelled_on_b
   }
   let _ = bounded(pump_task).await;
 }
+
+#[cfg(feature = "websocket")]
+#[::tokio::test(start_paused = true)]
+async fn rfc9220_server_rejects_non_utf8_origin_in_extended_connect() {
+  use crate::ServerEndpoint;
+  use fulmar_reactor::AcceptOptions;
+  use std::collections::BTreeMap;
+
+  let start = LazyTimer::<TokioRuntime>::now();
+  let world = SimWorld::new(7301, start);
+  world.lock().unwrap().set_plan(Plan::new());
+  let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+  let certs = make_certs();
+  let s_addr = sim_addr(31, 443);
+  let c_addr = sim_addr(32, 44_100);
+
+  let srv_io = SimSocket::bind(Arc::clone(&world), s_addr);
+  let (mut ep, srv_drv) = ServerEndpoint::with_socket::<SimUdp>(
+    srv_io,
+    ServerOptions::new(certs.server.clone()).with_extended_connect(true),
+  )
+  .unwrap();
+  let handle = ep.handle();
+  let srv_drv_task = ::tokio::spawn(srv_drv);
+
+  let outcomes = Arc::new(Mutex::new(BTreeMap::<String, Result<(), StatusCode>>::new()));
+  let outcomes_srv = Arc::clone(&outcomes);
+  let srv_task = ::tokio::spawn(async move {
+    let Ok(mut sconn) = ep.accept().await else {
+      return;
+    };
+    while let Ok(Some(ex)) = sconn.next_request().await {
+      let outcomes_h = Arc::clone(&outcomes_srv);
+      ::tokio::spawn(async move {
+        let (req, responder) = ex.into_parts();
+        let path = req.head().path_and_query().to_owned();
+        match responder
+          .into_websocket::<TokioRuntime>(AcceptOptions::new())
+          .await
+        {
+          Ok(ws) => {
+            outcomes_h.lock().unwrap().insert(path, Ok(()));
+            drop(ws);
+          }
+          Err(upgrade_err) => {
+            let suggested = upgrade_err.suggested_response();
+            let status = suggested.head().status();
+            assert!(
+              suggested
+                .head()
+                .fields()
+                .get("sec-websocket-version")
+                .is_none(),
+              "non-UTF-8 origin refusal must not carry sec-websocket-version"
+            );
+            let responder = upgrade_err
+              .into_responder()
+              .expect("responder must be returned on rejected offer");
+            outcomes_h.lock().unwrap().insert(path, Err(status));
+            let _ = responder.respond(suggested).await;
+          }
+        }
+      });
+    }
+  });
+
+  let peer_sock = SimSocket::bind(Arc::clone(&world), c_addr);
+  let now = LazyTimer::<TokioRuntime>::now();
+  let mut tcfg = BarePeer::transport_from_limits(Limits::client());
+  tcfg.max_idle_timeout(None);
+  let mut peer = BarePeer::client_with_tls(now, certs.client.clone(), c_addr, tcfg, s_addr);
+
+  for _ in 0..40 {
+    pump_bare_peer(&mut peer, &peer_sock);
+    if peer.connected {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(peer.connected, "bare client must complete QUIC handshake");
+
+  peer.open_h3_critical(&[(0x08, 1)]);
+  for _ in 0..10 {
+    pump_bare_peer(&mut peer, &peer_sock);
+    ::tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+
+  let cases: &[&[(&[u8], &[u8])]] = &[
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", b"/non-utf8-origin"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://caf\xe9.example"),
+    ],
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", b"/dup-non-utf8-origin"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://good.example"),
+      (b"origin", b"https://bad\xff.example"),
+    ],
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", b"/non-utf8-unrelated"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://good.example"),
+      (b"x-custom", b"val\xe9"),
+    ],
+  ];
+
+  for headers in cases {
+    let sid = peer.open_bi().expect("open bidi stream");
+    let frame = encode_headers_frame(&encode_qpack_literal_section(headers));
+    peer.write(sid, &frame).expect("write HEADERS frame");
+  }
+
+  for _ in 0..100 {
+    pump_bare_peer(&mut peer, &peer_sock);
+    if outcomes.lock().unwrap().len() == cases.len() {
+      break;
+    }
+    ::tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+
+  let got = outcomes.lock().unwrap().clone();
+  assert_eq!(got.len(), 3, "all three streams must be handled");
+  assert_eq!(
+    got.get("/non-utf8-origin"),
+    Some(&Err(StatusCode::BAD_REQUEST)),
+    "single non-UTF-8 origin must be rejected with 400"
+  );
+  assert_eq!(
+    got.get("/dup-non-utf8-origin"),
+    Some(&Err(StatusCode::BAD_REQUEST)),
+    "duplicate origin with non-UTF-8 second line must be rejected with 400"
+  );
+  assert_eq!(
+    got.get("/non-utf8-unrelated"),
+    Some(&Ok(())),
+    "unrelated non-UTF-8 header must still be accepted"
+  );
+
+  drop(peer);
+  let _ = bounded(handle.shutdown(Some(Duration::from_secs(0)))).await;
+  srv_task.abort();
+  let _ = bounded(srv_drv_task).await;
+  pump_stop.store(true, Ordering::Release);
+  if let Some(w) = world.lock().unwrap().wake_pump() {
+    w.wake();
+  }
+  let _ = bounded(pump_task).await;
+}
