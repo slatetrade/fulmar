@@ -50,19 +50,16 @@ name: perf
 #   3. It needs `fetch-depth: 0`, because a merge-base cannot be computed from
 #      a shallow checkout.
 #
-# ── INFORMATIONAL, AND WHAT WOULD CHANGE THAT ───────────────────────────────
+# ── GATING AND INFORMATIONAL JOBS ───────────────────────────────────────────
 #
-# `perf-alloc` has no `continue-on-error`: peak allocation is exact and a
-# growth fails the check. `perf-floor`, `perf-against` and `icount` carry
-# `continue-on-error: true`, as in smear, and each run writes its
-# per-workload deltas to the job summary, its first line saying what was
-# measured or why nothing was. A failing threshold on instruction counts is
-# the owner's decision, once readings are known to be stable: the count job's
-# `--self` on the trunk reading +0.000% on every row, push after push, is the
-# property the counts assume, and a drift sample (merged commits replayed
-# against their parents with `-f base=<parent>`) is what their +1% line would
-# rest on. The allocation reading's own evidence is `perf-floor` reading
-# exactly zero; the clock's floor is whatever `perf-floor` reports.
+# The two exact gates — `perf-alloc` and `icount` — have no `continue-on-error`:
+# a grown allocation or instruction-count row (or an unmeasurable run) fails the
+# job and the workflow run. `perf-floor` and `perf-against`, which also include
+# the coarse wall-clock stage, keep `continue-on-error: true`. Each run writes
+# its per-workload deltas to the job summary, its first line saying what was
+# measured or why nothing was. The allocation reading's own evidence is
+# `perf-floor` reading exactly zero; the clock's floor is whatever `perf-floor`
+# reports.
 #
 # ── PYTHON ──────────────────────────────────────────────────────────────────
 #
@@ -304,7 +301,6 @@ jobs:
             label: ubuntu-24.04 (memspan)
             suffix: -memspan
     runs-on: ${{ matrix.image }}
-    continue-on-error: true
     # Two builds and the count stage. Each callgrind run has its own bound in
     # `run.sh`, `PERF_ICOUNT_TIMEOUT`, so a run that hangs costs its row and not
     # the job; this is for the rest.
