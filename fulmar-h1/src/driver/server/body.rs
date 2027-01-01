@@ -613,6 +613,7 @@ mod tests {
   use fulmar_proto::{Bytes, ConnectInfo, Response, StatusCode};
   use futures_util::{AsyncRead, AsyncWrite};
   use std::{
+    alloc::Global,
     io,
     pin::Pin,
     task::{Context, Poll, Waker},
@@ -720,6 +721,25 @@ mod tests {
       .collect()
   }
 
+  fn assert_exact_owned_chunk(chunk: Bytes, label: &str) -> Vec<u8> {
+    let len = chunk.len();
+    let vec = chunk
+      .try_into_vec()
+      .unwrap_or_else(|_| panic!("{label}: {len}-byte piece pinned an Arc slab"));
+    let baseline = Bytes::try_copy_from_slice_in(&vec, Global)
+      .unwrap()
+      .try_into_vec()
+      .unwrap()
+      .capacity();
+    assert_eq!(
+      vec.capacity(),
+      baseline,
+      "{label}: {len}-byte piece held capacity {} instead of exact-copy baseline {baseline}",
+      vec.capacity()
+    );
+    vec
+  }
+
   #[tokio::test(flavor = "current_thread")]
   async fn large_counted_body_reuses_direct_chunk_buffer() {
     let body1 = pattern(200 * 1024, 1);
@@ -780,11 +800,7 @@ mod tests {
         large_ptrs.push(chunk.as_ptr() as usize);
       } else if chunk.len() < SMALL_MIN_PIECE {
         saw_small_tail = true;
-        let len = chunk.len();
-        let vec = chunk
-          .try_into_vec()
-          .unwrap_or_else(|_| panic!("expected exact-sized Vec for {len}-byte tail"));
-        assert!(vec.capacity() <= len * 2);
+        let _ = assert_exact_owned_chunk(chunk, "small tail");
       } else {
         assert!(SMALL_CHUNK_BUF + ARC_OVERHEAD <= chunk.len() * 2);
       }
@@ -820,17 +836,8 @@ mod tests {
         let chunk = chunk.unwrap();
         got.extend_from_slice(&chunk);
         if chunk.len() < SMALL_MIN_PIECE {
-          // Small piece must be backed by an exact-sized Vec, never a 16/64 KiB Arc.
-          let len = chunk.len();
-          let vec = chunk
-            .try_into_vec()
-            .unwrap_or_else(|_| panic!("small {len}-byte piece (step={step}) pinned an Arc slab"));
-          assert!(
-            vec.capacity() <= len * 2,
-            "backing capacity {} > 2x len {} (step={step})",
-            vec.capacity(),
-            len
-          );
+          // Small piece must match exact-copy storage, never a 16/64 KiB Arc slab.
+          let vec = assert_exact_owned_chunk(chunk, &format!("step={step}"));
           kept_small.push(vec);
         }
       }
@@ -880,16 +887,10 @@ mod tests {
       } else if saw_large && !saw_demoted_12k {
         assert_eq!(len, 12 * 1024);
         // Read occurred into a 64 KiB buffer, so it must have been copied to an exact Vec.
-        let vec = chunk
-          .try_into_vec()
-          .expect("12 KiB piece read into 64 KiB buffer must not pin 64 KiB Arc");
-        assert!(vec.capacity() <= len * 2);
+        let _ = assert_exact_owned_chunk(chunk, "demoted 12 KiB");
         saw_demoted_12k = true;
       } else if len < SMALL_MIN_PIECE {
-        let vec = chunk
-          .try_into_vec()
-          .unwrap_or_else(|_| panic!("{len}-byte piece must not pin an Arc slab"));
-        assert!(vec.capacity() <= len * 2);
+        let _ = assert_exact_owned_chunk(chunk, "post-demote small piece");
         if len == 100 {
           saw_100b = true;
         }
