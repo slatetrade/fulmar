@@ -378,6 +378,25 @@ cfg_heap! {
       self.places.release();
     }
 
+    /// Rebuilds the lookup index all at once when the table holds live entries
+    /// whose places were released by [`shrink_to_fit`](Self::shrink_to_fit).
+    #[inline]
+    pub(crate) fn ensure_places(&mut self) {
+      if self.places.len() == 0 && self.table.len() > 0 {
+        self.restore_places();
+      }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_places(&mut self) {
+      #[cfg(test)]
+      let mut table = Indexed::with_faults(&mut self.table, &mut self.places, self.faults);
+      #[cfg(not(test))]
+      let mut table = Indexed::new(&mut self.table, &mut self.places);
+      table.restore_places();
+    }
+
     /// What the encoder is now, for [`undo`](Self::undo).
     #[inline]
     pub(crate) fn mark(&self) -> Mark {

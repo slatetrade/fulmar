@@ -404,6 +404,7 @@ fn shrink_to_fit_preserves_entries_and_reclaims_memory() {
       ];
 
       for head in &heads {
+        encoder.ensure_places();
         let mut wire = vec![0u8; 8_192];
         let mut at = 0;
         for ((name, value), policy) in head {
@@ -465,8 +466,10 @@ fn shrink_to_fit_preserves_entries_and_reclaims_memory() {
         assert_eq!(after_dec, before_dec);
       }
 
-      // After waking up on a non-expected lookup with live entries, places come back once.
+      // After waking up with live entries, `ensure_places` brings places back once.
       if table_size >= 64 && encoder.table_len() > 0 {
+        encoder.ensure_places();
+        assert_eq!(encoder.capacities().2, places_for(table_size));
         let mut wire = vec![0u8; 256];
         let n = encoder
           .encode_field(
@@ -651,6 +654,7 @@ mod prop_tests {
       decoder.set_protocol_max_size(table_size).expect("protocol max");
 
       for (head, shrink_enc, shrink_dec) in steps {
+        encoder.ensure_places();
         let head: Vec<(Field, IndexingPolicy)> = head
           .into_iter()
           .map(|(name, value, policy)| {

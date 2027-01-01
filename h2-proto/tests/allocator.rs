@@ -1101,6 +1101,11 @@ impl RefTable {
   /// Models `IndexingPolicy::Auto` for fields whose policy is either `Always`
   /// (`cookie`) or a distinct custom name (`ByUse` with no prior entry).
   fn observe(&mut self, name: &[u8], value: &[u8], is_always: bool) {
+    // RFC 7541 Appendix A entry 32 matches `("cookie", "")` in the static table,
+    // so it is emitted as a static index rather than inserted dynamically.
+    if name == b"cookie" && value.is_empty() {
+      return;
+    }
     if self
       .entries
       .iter()
@@ -1151,6 +1156,13 @@ fn add_out(a: (usize, usize), b: (usize, usize)) -> (usize, usize) {
   (a.0 + b.0, a.1 + b.1)
 }
 
+struct WarmedPair<'h> {
+  client: End<'h, Client>,
+  server: End<'h, Server>,
+  base_client: (usize, usize),
+  base_server: (usize, usize),
+}
+
 /// Runs handshake and one never-indexed warm-up exchange so non-HPACK resting
 /// buffers (`tx`, `streams`, `events`) are already allocated while both HPACK
 /// tables remain empty, then returns the pair and resting `heap.out()` baselines.
@@ -1158,12 +1170,7 @@ fn warmed_pair<'h>(
   client_heap: &'h Heap,
   server_heap: &'h Heap,
   table_size: u32,
-) -> (
-  End<'h, Client>,
-  End<'h, Server>,
-  (usize, usize),
-  (usize, usize),
-) {
+) -> WarmedPair<'h> {
   let c_limits = Limits::for_client()
     .with_header_table_size(table_size)
     .with_encoder_table_size(table_size);
@@ -1199,7 +1206,12 @@ fn warmed_pair<'h>(
   server.events.clear();
   let base_client = client_heap.out();
   let base_server = server_heap.out();
-  (client, server, base_client, base_server)
+  WarmedPair {
+    client,
+    server,
+    base_client,
+    base_server,
+  }
 }
 
 #[test]
@@ -1212,8 +1224,12 @@ fn shrink_to_fit_holds_only_live_table_entries_and_preserves_heads() {
   for table_size in [0u32, 64, 4_096] {
     for use_huffman in [true, false] {
       let heaps = (Heap::default(), Heap::default());
-      let (mut client, mut server, base_client, base_server) =
-        warmed_pair(&heaps.0, &heaps.1, table_size);
+      let WarmedPair {
+        mut client,
+        mut server,
+        base_client,
+        base_server,
+      } = warmed_pair(&heaps.0, &heaps.1, table_size);
       let mut c2s = RefTable::new(table_size);
       let mut s2c = RefTable::new(table_size);
 
@@ -1349,7 +1365,11 @@ fn shrink_to_fit_is_a_noop_on_reserved_and_safe_when_allocator_refuses() {
 
   // 2. Growing connection while allocator refuses: never aborts or loses entries.
   let heaps = (Heap::default(), Heap::default());
-  let (mut client, mut server, _, _) = warmed_pair(&heaps.0, &heaps.1, 4_096);
+  let WarmedPair {
+    mut client,
+    mut server,
+    ..
+  } = warmed_pair(&heaps.0, &heaps.1, 4_096);
   let req1 = request("GET", &[("cookie", "stay=alive"), ("x-tag", "one")]);
   let s1 = inside(|| client.conn.send_request(&req1.as_slice(), true)).expect("req1");
   carry(&mut client, &mut server, usize::MAX);
@@ -1362,12 +1382,13 @@ fn shrink_to_fit_is_a_noop_on_reserved_and_safe_when_allocator_refuses() {
   inside(|| server.conn.shrink_to_fit());
   assert!(heaps.0.refusals.get() > 0);
   assert!(heaps.1.refusals.get() > 0);
-  // Existing entries still decode cleanly even before allocator allows again.
+  // Client keeps encoding cleanly without places while its allocator still refuses;
+  // server allows scratch allocation to decode the Huffman-coded `:authority`.
+  heaps.1.allow();
   let s2 = inside(|| client.conn.send_request(&req1.as_slice(), true)).expect("req2");
   carry(&mut client, &mut server, usize::MAX);
   assert_eq!(server.heads.last(), Some(&(s2, owned(&req1.as_slice()))));
   heaps.0.allow();
-  heaps.1.allow();
   let req3 = request("GET", &[("cookie", "stay=alive"), ("cookie", "next=two")]);
   let s3 = inside(|| client.conn.send_request(&req3.as_slice(), true)).expect("req3");
   carry(&mut client, &mut server, usize::MAX);
@@ -1388,8 +1409,12 @@ proptest! {
     ops in prop::collection::vec((0usize..8, any::<bool>(), any::<bool>()), 1..=20),
   ) {
     let heaps = (Heap::default(), Heap::default());
-    let (mut client, mut server, base_client, base_server) =
-      warmed_pair(&heaps.0, &heaps.1, table_size);
+    let WarmedPair {
+      mut client,
+      mut server,
+      base_client,
+      base_server,
+    } = warmed_pair(&heaps.0, &heaps.1, table_size);
     let mut c2s = RefTable::new(table_size);
     let mut s2c = RefTable::new(table_size);
     let vals: [&str; 8] = if use_huffman {

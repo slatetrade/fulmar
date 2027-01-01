@@ -3720,6 +3720,7 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
     max_frag: usize,
   ) -> Result<(usize, ValidatedMeta), Error> {
     let (tx, encoder) = (&mut self.tx, &mut self.hpack_encoder);
+    encoder.ensure_places();
     let mut room = tx.begin_header_block(max_frag);
     let most_listed = self.peer_settings.max_header_list_size();
     let most_listed = most_listed.map_or(u64::MAX, u64::from);

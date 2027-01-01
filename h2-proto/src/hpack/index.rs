@@ -250,23 +250,15 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   /// Without places that is any entry.
   #[inline]
   fn find<'a>(
-    &'a mut self,
+    &'a self,
     hash: u64,
     is_it: impl Fn(&'a Table<M>, usize) -> Option<&'a EntryMeta>,
   ) -> Option<(usize, &'a EntryMeta)> {
-    let has_places = if self.places.all().is_empty() {
-      if self.table.len() == 0 {
-        return None;
-      }
-      self.restore_places()
-    } else {
-      true
-    };
     let table: &Table<M> = self.table;
-    if !has_places {
+    let places = self.places.all();
+    if places.is_empty() {
       return (0..table.len()).find_map(|at| Some((at, is_it(table, at)?)));
     }
-    let places = self.places.all();
     let mut numbers = *places.get(place_of(hash, places.len()))?;
     while numbers != 0 {
       let at = self.at(numbers as u16);
@@ -284,17 +276,14 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
 
   /// Brings the places back all at once when the table has entries and no places.
   #[cold]
-  #[inline(never)]
-  fn restore_places(&mut self) -> bool {
-    if !P::HAS_PLACES {
-      return false;
+  pub(super) fn restore_places(&mut self) {
+    if !P::HAS_PLACES || self.table.len() == 0 {
+      return;
     }
     let want = places_for(self.table.max_size());
-    if want == 0 || !self.places.grow(want) {
-      return false;
+    if self.places.all().len() < want && self.places.grow(want) {
+      self.lead_to_all();
     }
-    self.lead_to_all();
-    true
   }
 
   /// Where the entry with this number is, if it is alive.
@@ -312,7 +301,7 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
   /// Finds the entry with this name and value.
   #[inline]
   pub(super) fn find_field(
-    &mut self,
+    &self,
     key: Key,
     name: &[u8],
     value: &[u8],
@@ -326,7 +315,7 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
 
   /// Finds the newest entry with this name.
   #[inline]
-  pub(super) fn find_name(&mut self, key: Key, name: &[u8]) -> Option<(usize, &EntryMeta)> {
+  pub(super) fn find_name(&self, key: Key, name: &[u8]) -> Option<(usize, &EntryMeta)> {
     self.find(key.name, |table, at| table.with_name(at, name))
   }
 
