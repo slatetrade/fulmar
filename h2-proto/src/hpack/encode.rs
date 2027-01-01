@@ -15,7 +15,7 @@ use super::{
   index::{Indexed, Key, NoPlaces, Places},
   int,
   static_table::{self, STATIC_TABLE_LEN},
-  table::{AnyTable, Memory, validate_buffers},
+  table::{AnyTable, Memory, ScanMatch, validate_buffers},
 };
 #[cfg(any(feature = "alloc", feature = "std"))]
 use super::{
@@ -816,41 +816,55 @@ impl EncoderState {
     if choice == Choice::Secret {
       literal.flags = Literal::NEVER_INDEXED;
       if known.is_none() {
-        let key = Key::new(0, name, &[]);
+        let key = if P::HAS_PLACES {
+          Key::new(0, name, &[])
+        } else {
+          Key::default()
+        };
         let last = table.find_name(key, name);
         literal.name_index = last.map_or(0, |(at, _)| hpack_index(at));
       }
     } else if choice == Choice::Never && policy == IndexingPolicy::Auto && known.is_some() {
       // Nothing with this name goes in, so nobody asks.
     } else if fits || table.table().len() > 0 {
-      let key = Key::new(known.unwrap_or(0), name, value);
-      if let Some((at, entry)) = table.find_field(key, name, value) {
-        let seen = entry.seen();
-        check(entry.tag());
-        let next = if has_changed {
-          next
-        } else {
-          table.number_at(at).wrapping_add(1)
-        };
-        return self.write_entry(table, (at, seen), next, out);
-      }
-      let mut last = None;
-      if known.is_none() || choice == Choice::ByUse {
-        last = table.find_name(key, name);
-      }
-      if known.is_none()
-        && let Some((at, _)) = last
-      {
-        literal.name_index = hpack_index(at);
-      }
-      if choice == Choice::ByUse
-        && let Some((at, entry)) = last
-        && let Err(seen) = entry.seen().admits(key.field())
-      {
-        refused = Some((at, seen));
-      } else if fits {
-        literal.flags = Literal::INDEXED;
-        new_key = Some(key);
+      let want_name = known.is_none() || choice == Choice::ByUse;
+      match Self::find_in_table(table, known, name, value, want_name) {
+        (ScanMatch::Exact(at, entry), _) => {
+          let seen = entry.seen();
+          check(entry.tag());
+          let next = if has_changed {
+            next
+          } else {
+            table.number_at(at).wrapping_add(1)
+          };
+          return self.write_entry(table, (at, seen), next, out);
+        }
+        (ScanMatch::NameOnly(at, entry), key) => {
+          if known.is_none() {
+            literal.name_index = hpack_index(at);
+          }
+          let field_hash = if P::HAS_PLACES {
+            key.field()
+          } else if choice == Choice::ByUse {
+            Key::new(known.unwrap_or(0), name, value).field()
+          } else {
+            0
+          };
+          if choice == Choice::ByUse
+            && let Err(seen) = entry.seen().admits(field_hash)
+          {
+            refused = Some((at, seen));
+          } else if fits {
+            literal.flags = Literal::INDEXED;
+            new_key = Some(key);
+          }
+        }
+        (ScanMatch::None, key) => {
+          if fits {
+            literal.flags = Literal::INDEXED;
+            new_key = Some(key);
+          }
+        }
       }
     }
 
@@ -861,6 +875,32 @@ impl EncoderState {
     }
     self.expected = next;
     Ok(written)
+  }
+
+  /// Looks up `(name, value)` or its newest name-only match in `table`, using a
+  /// single pass when the encoder has no hash places.
+  #[inline(always)]
+  fn find_in_table<'a, M: Memory, P: Places>(
+    table: &'a Indexed<'_, M, P>,
+    known: Option<usize>,
+    name: &[u8],
+    value: &[u8],
+    want_name: bool,
+  ) -> (ScanMatch<'a>, Key) {
+    if !P::HAS_PLACES {
+      return (
+        table.scan_field_or_name(name, value, want_name),
+        Key::default(),
+      );
+    }
+    let key = Key::new(known.unwrap_or(0), name, value);
+    if let Some((at, entry)) = table.find_field(key, name, value) {
+      return (ScanMatch::Exact(at, entry), key);
+    }
+    if want_name && let Some((at, entry)) = table.find_name(key, name) {
+      return (ScanMatch::NameOnly(at, entry), key);
+    }
+    (ScanMatch::None, key)
   }
 
   /// Whether an update of the table's size waits for the next block.
