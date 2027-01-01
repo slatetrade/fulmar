@@ -20,7 +20,7 @@ use super::{
   choose::Seen,
   octets::ends,
   static_table,
-  table::{EntryMeta, Memory, Table, max_entries_for_size},
+  table::{EntryMeta, Memory, ScanMatch, Table, max_entries_for_size},
 };
 #[cfg(any(feature = "alloc", feature = "std"))]
 use crate::block::Block;
@@ -44,6 +44,9 @@ pub(super) const fn places_for(max_size: u32) -> usize {
 
 /// The memory of the places.
 pub(super) trait Places {
+  /// Whether this storage holds hash places rather than falling back to scans.
+  const HAS_PLACES: bool;
+
   fn all(&self) -> &[u64];
   fn all_mut(&mut self) -> &mut [u64];
 
@@ -58,6 +61,8 @@ pub(super) trait Places {
 pub(super) struct NoPlaces;
 
 impl Places for NoPlaces {
+  const HAS_PLACES: bool = false;
+
   #[inline]
   fn all(&self) -> &[u64] {
     &[]
@@ -79,6 +84,8 @@ impl Places for NoPlaces {
 
 cfg_heap! {
   impl<A: Allocator> Places for Block<u64, A> {
+    const HAS_PLACES: bool = true;
+
     #[inline]
     fn all(&self) -> &[u64] {
       self.as_slice()
@@ -300,6 +307,17 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     self.find(key.name, |table, at| table.with_name(at, name))
   }
 
+  /// Single-pass scan for bare encoders without hash places.
+  #[inline]
+  pub(super) fn scan_field_or_name(
+    &self,
+    name: &[u8],
+    value: &[u8],
+    want_name: bool,
+  ) -> ScanMatch<'_> {
+    self.table.scan_field_or_name(name, value, want_name)
+  }
+
   #[inline]
   pub(super) fn remember(&mut self, at: usize, seen: Seen) {
     self.table.remember(at, seen);
@@ -314,6 +332,9 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     key: Key,
   ) -> Result<(), HpackError> {
     self.table.insert(name, value, tag)?;
+    if !P::HAS_PLACES {
+      return Ok(());
+    }
     let want = places_for(self.table.max_size());
     if self.places.all().len() < want && self.places.grow(want) {
       self.lead_to_all();
