@@ -1756,7 +1756,7 @@ mod tests {
       stopped_at,
       Some(Duration::from_secs(10)),
       ready(()),
-      ready(()),
+      ready(0),
     )
     .await;
     let waited = tokio::time::Instant::now().duration_since(t0);
