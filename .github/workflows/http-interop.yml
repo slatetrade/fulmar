@@ -1,7 +1,9 @@
 name: HTTP Interoperability
 
 on:
-  pull_request:
+  push:
+    branches:
+      - main
     paths:
       - 'fulmar-http/**'
       - 'fulmar-h1/**'

@@ -1,0 +1,503 @@
+name: Pull request
+
+# Fast check for pull requests.
+#
+# What runs where:
+#   * Pull requests run this workflow (`scope`, `check`, the test group(s) for
+#     changed crates and their dependents, `no-std`, `h3-oracle` / `h3-tls-diff`
+#     when any crate they depend on changes, `no-panic` when a proof-bearing
+#     crate or `xtask` is in scope, and a final `ok` job over all of them), plus
+#     `docs.yml`, `advisories.yml` (on manifest changes), and `perf.yml`'s
+#     `perf-alloc` and `icount` (when a crate `perf` depends on changes).
+#   * `main` runs the full suite: `ci.yml` (all platforms, feature powersets,
+#     Miri, sanitizers, Valgrind, fuzz smoke, loom, docs, fast checks, and
+#     `no-panic`), `perf.yml`, `docs.yml`, `loc.yml`, `ecosystem-bench.yml`,
+#     the conformance suites (`http1-conformance.yml`, `h2spec.yml`,
+#     `h3-conformance.yml`), and the interop suites (`http-interop.yml`,
+#     `h2-interop.yml`, `h3-interop.yml`).
+#   * Scheduled runs keep `ci.yml` (monthly), `advisories.yml` (daily),
+#     `h3-interop.yml` (nightly and weekly), and `autobahn.yml` / conformance
+#     workflows (weekly) running on `main`.
+#
+# Editing another workflow under `.github/workflows/` does not trigger that
+# workflow on a pull request (only `actionlint` in `check` lints it). Whoever
+# changes another workflow starts it by hand on their branch:
+#
+#     gh workflow run pull-request.yml --ref <branch>
+#     gh workflow run ci.yml --ref <branch>
+#     gh workflow run no-panic.yml --ref <branch>
+#     gh workflow run perf.yml --ref <branch> -f base=main
+#     gh workflow run check.yml -f ref=<branch>
+#     gh workflow run http1-conformance.yml --ref <branch>
+#     gh workflow run h2spec.yml --ref <branch>
+#     gh workflow run h3-conformance.yml --ref <branch>
+#     gh workflow run http-interop.yml --ref <branch>
+#     gh workflow run h2-interop.yml --ref <branch>
+#     gh workflow run h3-interop.yml --ref <branch>
+#     gh workflow run ecosystem-bench.yml --ref <branch> -f check_only=true
+on:
+  pull_request:
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'README.md'
+      - '**/CHANGELOG.md'
+  workflow_dispatch:
+
+# Read the repository and nothing else.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 1
+
+# Every job restores the matching cache saved on `main` and saves nothing new
+# (`save-if: false`), keeping the repository cache within GitHub's 10 GB limit.
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      crates: ${{ steps.select.outputs.crates }}
+      protocols: ${{ steps.select.outputs.protocols }}
+      drivers: ${{ steps.select.outputs.drivers }}
+      ends: ${{ steps.select.outputs.ends }}
+      no_panic: ${{ steps.select.outputs.no_panic }}
+      h3_oracle: ${{ steps.select.outputs.h3_oracle }}
+      h3_tls_diff: ${{ steps.select.outputs.h3_tls_diff }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Self-test ci/changed_crates.py
+        run: python3 ci/changed_crates.py --selftest
+      - name: Select crates to test
+        id: select
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            python3 ci/changed_crates.py --all --github-output "$GITHUB_OUTPUT"
+          else
+            python3 ci/changed_crates.py --github-output "$GITHUB_OUTPUT"
+          fi
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy
+          save-if: false
+      - name: Format check
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all -- --check
+      - name: Clippy — workspace with all features
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-features --tests --examples -- -D warnings
+      - name: Clippy — perf benches
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p perf --benches -- -D warnings
+      - name: Clippy — perf benches (memspan)
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p perf --benches --features memspan -- -D warnings
+      - name: The tests under loom
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fulmar_loom
+        # fulmar-h3 declares loom as a dev-dependency and calls it from src/, so checking its
+        # integration tests compiles the non-test lib target without loom; --lib via test --no-run
+        # matches ci.yml's loom job.
+        run: |
+          cargo check -p fulmar-proto -p fulmar-net -p fulmar-h1 -p fulmar-h2 --all-features --tests --release --keep-going
+          cargo test --no-run -p fulmar-h3 --all-features --lib --release
+      - name: The fuzz targets
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg fuzzing
+        shell: bash
+        run: |
+          failed=0
+          for manifest in */fuzz/Cargo.toml; do
+            echo "::group::$manifest"
+            cargo check --manifest-path "$manifest" --keep-going || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: xtask tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p xtask
+      - name: Workflow lint (actionlint)
+        if: ${{ !cancelled() }}
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/actionlint"
+          mkdir -p "$dir"
+          archive="$dir/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "$archive"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$dir" actionlint
+          "$dir/actionlint" -shellcheck="" -pyflakes=""
+
+  protocols:
+    name: test (protocols)
+    needs: [scope]
+    if: ${{ needs.scope.outputs.protocols == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      - run: cargo test -p websocket-proto --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'websocket-proto') }}
+      - run: cargo test -p http-semantics --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'http-semantics') }}
+      - run: cargo test -p formdata-proto --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'formdata-proto') }}
+      - run: cargo test -p jsonrpc-proto --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'jsonrpc-proto') }}
+      - run: cargo test -p uri-proto --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'uri-proto') }}
+      - run: cargo test -p h1-proto --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'h1-proto') }}
+      - name: The index oracle in full
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'h1-proto') }}
+        env:
+          H1_INDEX_FULL: 1
+        run: cargo test -p h1-proto --release --features memspan --lib index_oracle
+      - run: cargo test -p h2-proto --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'h2-proto') }}
+      - run: cargo test -p h3-proto --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'h3-proto') }}
+      - run: cargo test -p fulmar-trace --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-trace') }}
+      - run: cargo test -p auth-corpus
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'auth-corpus') }}
+      - run: cargo test -p coding-corpus
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'coding-corpus') }}
+      - run: cargo test -p jsonrpc-oracle
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'jsonrpc-oracle') }}
+      - name: handshake-corpus generates its records
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'handshake-corpus') }}
+        shell: bash
+        run: |
+          out="${RUNNER_TEMP:-.}/handshake-corpus.tsv"
+          cargo run -p handshake-corpus --features deflate > "$out"
+          records=$(wc -l < "$out")
+          echo "handshake-corpus emitted $records records"
+          test "$records" -gt 0
+
+  drivers:
+    name: test (drivers)
+    needs: [scope]
+    if: ${{ needs.scope.outputs.drivers == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      - run: cargo test -p fulmar-h1 --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-h1') }}
+      - run: cargo test -p http-sim --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'http-sim') }}
+      - run: cargo test -p fulmar-h2 --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-h2') }}
+      - run: cargo test -p grpc-probe
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'grpc-probe') }}
+      - name: The simulated HTTP/2 network
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-h2') }}
+        env:
+          H2_SIM_SEEDS: 5000
+        run: cargo test -p fulmar-h2 --release --test sim -- --nocapture
+      - run: cargo test -p fulmar-h3 --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-h3') }}
+      - name: HTTP/3 driver without UDP offload
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-h3') }}
+        run: FULMAR_H3_NO_OFFLOAD=1 cargo test -p fulmar-h3 --all-features --lib driver
+      - name: The seam between QUIC and HTTP/3
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-h3') }}
+        env:
+          H3_SEAM_SEEDS: 1000
+        run: cargo test -p fulmar-h3 --release --all-features --lib engine::tests::seam -- --nocapture
+      - run: cargo test -p quic-sim
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'quic-sim') }}
+      - run: cargo test -p h3-interop
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'h3-interop') }}
+
+  ends:
+    name: test (ends)
+    needs: [scope]
+    if: ${{ needs.scope.outputs.ends == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      - run: cargo test -p fulmar-proto --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-proto') }}
+      - name: The pool of fulmar-proto in its model
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-proto') }}
+        env:
+          POOL_RUNS: 20000
+        run: cargo test -p fulmar-proto --release --lib --test pool_model
+      - run: cargo test -p fulmar-net --all-features --no-fail-fast
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-net') }}
+      - run: cargo test -p fulmar-net --all-features --lib against_openssl -- --ignored
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-net') }}
+      - run: cargo test -p fulmar-http --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-http') }}
+      - run: cargo test -p fulmar-tls --all-features --no-fail-fast
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-tls') }}
+      - run: cargo test -p fulmar-compio --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-compio') }}
+      - run: cargo test -p fulmar-reactor --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-reactor') }}
+      - run: cargo test -p fulmar --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar') }}
+      - run: cargo test -p fulmar-jsonrpc --all-features
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'fulmar-jsonrpc') }}
+      - run: cargo test -p unsafe-canary
+        if: ${{ !cancelled() && contains(fromJson(needs.scope.outputs.crates), 'unsafe-canary') }}
+
+  no-std:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf, thumbv6m-none-eabi, wasm32-unknown-unknown, i686-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: no-std
+          save-if: false
+      - run: cargo check -p websocket-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p websocket-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p websocket-proto --no-default-features --features alloc,deflate --target thumbv7em-none-eabihf
+      - run: cargo check -p websocket-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - env:
+          RUSTFLAGS: --cfg portable_atomic_unsafe_assume_single_core
+        run: cargo check -p websocket-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p websocket-proto --no-default-features --target thumbv6m-none-eabi
+      - run: "! cargo check -p websocket-proto --no-default-features --features no-atomic,deflate 2>/dev/null"
+      - run: cargo check -p http-semantics --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features decompress --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features alloc,decompress --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features alloc,decompress --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features no-atomic,decompress --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features memspan --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features memspan --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --features alloc,memspan --target thumbv7em-none-eabihf
+      - run: cargo check -p http-semantics --no-default-features --features alloc,memspan --target wasm32-unknown-unknown
+      - run: cargo check -p http-semantics --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
+      - run: cargo check -p formdata-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p formdata-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p formdata-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p formdata-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p formdata-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p jsonrpc-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p jsonrpc-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p jsonrpc-proto --no-default-features --features alloc --target thumbv6m-none-eabi
+      - run: cargo check -p uri-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p uri-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p uri-proto --no-default-features --target wasm32-unknown-unknown
+      - run: cargo check -p uri-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p uri-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p uri-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p h1-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p h1-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p h1-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p h1-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p h1-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p h1-proto --no-default-features --features memspan --target thumbv7em-none-eabihf
+      - run: cargo check -p h1-proto --no-default-features --features memspan --target thumbv6m-none-eabi
+      - run: cargo check -p h1-proto --no-default-features --features alloc,memspan --target thumbv7em-none-eabihf
+      - run: cargo check -p h1-proto --no-default-features --features alloc,memspan --target wasm32-unknown-unknown
+      - run: cargo check -p h1-proto --no-default-features --features no-atomic,memspan --target thumbv6m-none-eabi
+      - run: cargo check -p h2-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p h2-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target thumbv6m-none-eabi
+      - run: cargo check -p h3-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p h3-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p h3-proto --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo check -p h3-proto --no-default-features --features alloc --target wasm32-unknown-unknown
+      - run: cargo check -p h3-proto --no-default-features --features no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar-tls --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar-tls --no-default-features --features alloc,rustls --target thumbv7em-none-eabihf
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace --target thumbv7em-none-eabihf
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,alloc --target wasm32-unknown-unknown
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,h1-proto,h2-proto,h3-proto,formdata,uri,websocket,trace,no-atomic --target thumbv6m-none-eabi
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,decompress --target thumbv6m-none-eabi
+      - run: cargo check -p http-semantics --no-default-features --target i686-unknown-linux-gnu
+      - run: cargo check -p http-semantics --no-default-features --features alloc --target i686-unknown-linux-gnu
+      - run: cargo check -p h1-proto --no-default-features --target i686-unknown-linux-gnu
+      - run: cargo check -p h1-proto --no-default-features --features alloc --target i686-unknown-linux-gnu
+      - run: cargo check -p h2-proto --no-default-features --target i686-unknown-linux-gnu
+      - run: cargo check -p h2-proto --no-default-features --features alloc --target i686-unknown-linux-gnu
+      - run: cargo check -p websocket-proto --no-default-features --target i686-unknown-linux-gnu
+      - run: cargo check -p websocket-proto --no-default-features --features alloc --target i686-unknown-linux-gnu
+
+  h3-oracle:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.h3_oracle == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fast-checks
+          save-if: false
+          workspaces: |
+            .
+            tests/h3-tls-diff
+            tests/h3-oracle
+      - name: h3-oracle — fulmar-h3 client vs h3 + quinn
+        working-directory: tests/h3-oracle
+        run: cargo test --release
+
+  h3-tls-diff:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.h3_tls_diff == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fast-checks
+          save-if: false
+          workspaces: |
+            .
+            tests/h3-tls-diff
+            tests/h3-oracle
+      - name: h3-tls-diff — fulmar-h3 vs quinn-proto TLS
+        working-directory: tests/h3-tls-diff
+        run: cargo test --release
+
+  no-panic:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.no_panic == 'true' }}
+    uses: ./.github/workflows/no-panic.yml
+
+  ok:
+    name: ok
+    needs:
+      - scope
+      - check
+      - protocols
+      - drivers
+      - ends
+      - no-std
+      - h3-oracle
+      - h3-tls-diff
+      - no-panic
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify every selected job succeeded
+        shell: bash
+        env:
+          R_SCOPE: ${{ needs.scope.result }}
+          R_CHECK: ${{ needs.check.result }}
+          R_NO_STD: ${{ needs.no-std.result }}
+          R_PROTOCOLS: ${{ needs.protocols.result }}
+          R_DRIVERS: ${{ needs.drivers.result }}
+          R_ENDS: ${{ needs.ends.result }}
+          R_H3_ORACLE: ${{ needs.h3-oracle.result }}
+          R_H3_TLS_DIFF: ${{ needs.h3-tls-diff.result }}
+          R_NO_PANIC: ${{ needs.no-panic.result }}
+          W_PROTOCOLS: ${{ needs.scope.outputs.protocols }}
+          W_DRIVERS: ${{ needs.scope.outputs.drivers }}
+          W_ENDS: ${{ needs.scope.outputs.ends }}
+          W_H3_ORACLE: ${{ needs.scope.outputs.h3_oracle }}
+          W_H3_TLS_DIFF: ${{ needs.scope.outputs.h3_tls_diff }}
+          W_NO_PANIC: ${{ needs.scope.outputs.no_panic }}
+        run: |
+          set -euo pipefail
+          failed=0
+
+          require_ok() {
+            local job="$1" result="$2"
+            if [ "$result" != "success" ]; then
+              echo "::error::job '$job' ended with '$result' (expected 'success')"
+              failed=1
+            fi
+          }
+
+          check_scoped() {
+            local job="$1" flag_name="$2" wanted="$3" result="$4"
+            case "$wanted" in
+              true|false) ;;
+              *)
+                echo "::error::$flag_name for job '$job' must be 'true' or 'false', got '$wanted'"
+                failed=1
+                ;;
+            esac
+            case "$result" in
+              success) ;;
+              skipped)
+                if [ "$wanted" = "true" ]; then
+                  echo "::error::job '$job' was skipped although scope selected it"
+                  failed=1
+                fi
+                ;;
+              *)
+                echo "::error::job '$job' ended with '$result'"
+                failed=1
+                ;;
+            esac
+          }
+
+          require_ok scope "$R_SCOPE"
+          require_ok check "$R_CHECK"
+          require_ok no-std "$R_NO_STD"
+          check_scoped protocols W_PROTOCOLS "$W_PROTOCOLS" "$R_PROTOCOLS"
+          check_scoped drivers W_DRIVERS "$W_DRIVERS" "$R_DRIVERS"
+          check_scoped ends W_ENDS "$W_ENDS" "$R_ENDS"
+          check_scoped h3-oracle W_H3_ORACLE "$W_H3_ORACLE" "$R_H3_ORACLE"
+          check_scoped h3-tls-diff W_H3_TLS_DIFF "$W_H3_TLS_DIFF" "$R_H3_TLS_DIFF"
+          check_scoped no-panic W_NO_PANIC "$W_NO_PANIC" "$R_NO_PANIC"
+
+          exit "$failed"

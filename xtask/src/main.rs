@@ -919,3 +919,404 @@ fn rust_string_literal(value: &str) -> String {
   out.push('"');
   out
 }
+
+#[cfg(test)]
+mod tests {
+  use super::workspace_root;
+  use std::{collections::BTreeSet, fs};
+
+  struct WorkflowStep {
+    condition: Option<String>,
+    run: Option<String>,
+  }
+
+  fn parse_python_frozenset(src: &str, name: &str) -> BTreeSet<String> {
+    let header = format!("{name} = frozenset({{");
+    let mut lines = src.lines();
+    let found = lines.any(|line| line.trim() == header);
+    assert!(found, "missing `{header}` in ci/changed_crates.py");
+    let mut set = BTreeSet::new();
+    for line in lines {
+      let trimmed = line.trim();
+      if trimmed.starts_with("})") {
+        break;
+      }
+      let code = trimmed.split('#').next().unwrap_or("").trim();
+      let item = code.trim_end_matches(',').trim();
+      if item.is_empty() {
+        continue;
+      }
+      let unquoted = item
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or_else(|| panic!("expected quoted crate name in `{name}`, found `{item}`"));
+      assert!(
+        set.insert(unquoted.to_string()),
+        "duplicate crate `{unquoted}` in `{name}`"
+      );
+    }
+    assert!(!set.is_empty(), "`{name}` in ci/changed_crates.py is empty");
+    set
+  }
+
+  fn parse_job_steps(workflow: &str, job_name: &str) -> Vec<WorkflowStep> {
+    let job_header = format!("  {job_name}:");
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() && lines[i] != "jobs:" {
+      i += 1;
+    }
+    assert!(i < lines.len(), "missing `jobs:` section");
+    i += 1;
+
+    while i < lines.len() {
+      let line = lines[i];
+      if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+        break;
+      }
+      if line == job_header {
+        break;
+      }
+      i += 1;
+    }
+    assert!(
+      i < lines.len() && lines[i] == job_header,
+      "missing job `{job_name}`"
+    );
+    i += 1;
+
+    let mut found_steps = false;
+    while i < lines.len() {
+      let line = lines[i];
+      let trimmed = line.trim();
+      if trimmed.is_empty() || trimmed.starts_with('#') {
+        i += 1;
+        continue;
+      }
+      if line == "    steps:" {
+        found_steps = true;
+        i += 1;
+        break;
+      }
+      let indent = line.bytes().take_while(|&b| b == b' ').count();
+      if indent <= 2 {
+        break;
+      }
+      i += 1;
+    }
+    assert!(found_steps, "job `{job_name}` has no `steps:` section");
+
+    let mut steps = Vec::new();
+    let mut current: Option<WorkflowStep> = None;
+
+    while i < lines.len() {
+      let line = lines[i];
+      let trimmed = line.trim();
+      if trimmed.is_empty() || trimmed.starts_with('#') {
+        i += 1;
+        continue;
+      }
+      let indent = line.bytes().take_while(|&b| b == b' ').count();
+      if indent < 6 {
+        break;
+      }
+
+      let field = if let Some(rest) = line.strip_prefix("      - ") {
+        if let Some(step) = current.take() {
+          steps.push(step);
+        }
+        current = Some(WorkflowStep {
+          condition: None,
+          run: None,
+        });
+        rest
+      } else if indent == 8 {
+        &line[8..]
+      } else {
+        i += 1;
+        continue;
+      };
+
+      if let Some(rest) = field.strip_prefix("if:") {
+        if let Some(step) = current.as_mut() {
+          step.condition = Some(rest.trim().to_string());
+        }
+        i += 1;
+      } else if let Some(rest) = field.strip_prefix("run:") {
+        let value = rest.trim();
+        let command = if value == "|" || value == "|-" {
+          i += 1;
+          let mut block = Vec::new();
+          while i < lines.len() {
+            let block_line = lines[i];
+            if block_line.trim().is_empty() {
+              i += 1;
+              continue;
+            }
+            let block_indent = block_line.bytes().take_while(|&b| b == b' ').count();
+            if block_indent < 10 {
+              break;
+            }
+            block.push(block_line.trim());
+            i += 1;
+          }
+          block.join("\n")
+        } else {
+          i += 1;
+          value.to_string()
+        };
+        if let Some(step) = current.as_mut() {
+          step.run = Some(command);
+        }
+      } else {
+        i += 1;
+      }
+    }
+
+    if let Some(step) = current.take() {
+      steps.push(step);
+    }
+    assert!(!steps.is_empty(), "job `{job_name}` has no steps");
+    steps
+  }
+
+  fn parse_gated_crate(condition: &str) -> Option<&str> {
+    let prefix = "contains(fromJson(needs.scope.outputs.crates), '";
+    let (_, rest) = condition.split_once(prefix)?;
+    let (krate, _) = rest.split_once('\'')?;
+    Some(krate)
+  }
+
+  fn run_references_crate(run: &str, krate: &str) -> bool {
+    let words: Vec<&str> = run.split_whitespace().collect();
+    words.windows(2).any(|pair| pair == ["-p", krate])
+  }
+
+  #[test]
+  fn pull_request_and_ci_test_steps_match_changed_crates() {
+    let root = workspace_root().expect("workspace root");
+    let selector =
+      fs::read_to_string(root.join("ci/changed_crates.py")).expect("read ci/changed_crates.py");
+    let pr_workflow = fs::read_to_string(root.join(".github/workflows/pull-request.yml"))
+      .expect("read pull-request.yml");
+    let ci_workflow =
+      fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
+
+    let mut pr_test_runs = BTreeSet::new();
+    for (job, set_name) in [
+      ("protocols", "PROTOCOLS"),
+      ("drivers", "DRIVERS"),
+      ("ends", "ENDS"),
+    ] {
+      let expected = parse_python_frozenset(&selector, set_name);
+      let mut seen = BTreeSet::new();
+      for step in parse_job_steps(&pr_workflow, job) {
+        let Some(run) = step.run else {
+          continue;
+        };
+        let cond = step
+          .condition
+          .as_deref()
+          .unwrap_or_else(|| panic!("ungated run step in `{job}`: {run}"));
+        let krate = parse_gated_crate(cond)
+          .unwrap_or_else(|| panic!("step in `{job}` is not gated on scope.crates: {cond}"));
+        assert!(
+          run_references_crate(&run, krate),
+          "step in `{job}` gated on `{krate}` does not target `-p {krate}`: {run}"
+        );
+        seen.insert(krate.to_string());
+        pr_test_runs.insert(run);
+      }
+      assert_eq!(
+        seen, expected,
+        "pull-request.yml job `{job}` crates do not match `{set_name}` in ci/changed_crates.py"
+      );
+    }
+
+    let check_runs: BTreeSet<String> = parse_job_steps(&pr_workflow, "check")
+      .into_iter()
+      .filter_map(|step| step.run)
+      .collect();
+    assert!(
+      check_runs.contains("cargo test -p xtask"),
+      "pull-request.yml job `check` must run `cargo test -p xtask`"
+    );
+
+    let ci_test_runs: BTreeSet<String> = parse_job_steps(&ci_workflow, "test")
+      .into_iter()
+      .filter_map(|step| step.run)
+      .collect();
+    assert!(
+      ci_test_runs.contains("cargo test -p xtask"),
+      "ci.yml job `test` must run `cargo test -p xtask`"
+    );
+
+    let mut expected_ci_runs = pr_test_runs;
+    expected_ci_runs.insert("cargo test -p xtask".to_string());
+    assert_eq!(
+      ci_test_runs, expected_ci_runs,
+      "ci.yml `test` steps and pull-request.yml test steps have drifted"
+    );
+  }
+
+  fn parse_workflow_jobs(workflow: &str) -> BTreeSet<String> {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() && lines[i] != "jobs:" {
+      i += 1;
+    }
+    assert!(i < lines.len(), "missing `jobs:` section");
+    i += 1;
+
+    let mut jobs = BTreeSet::new();
+    while i < lines.len() {
+      let line = lines[i];
+      let trimmed = line.trim();
+      if trimmed.is_empty() || trimmed.starts_with('#') {
+        i += 1;
+        continue;
+      }
+      let indent = line.bytes().take_while(|&b| b == b' ').count();
+      if indent == 0 {
+        break;
+      }
+      if indent == 2 {
+        let code = trimmed.split('#').next().unwrap_or("").trim();
+        let name = code
+          .strip_suffix(':')
+          .unwrap_or_else(|| panic!("expected job header under `jobs:`, found `{line}`"));
+        assert!(!name.is_empty(), "empty job header under `jobs:`");
+        assert!(
+          jobs.insert(name.to_string()),
+          "duplicate job `{name}` under `jobs:`"
+        );
+      }
+      i += 1;
+    }
+
+    assert!(!jobs.is_empty(), "`jobs:` section has no jobs");
+    jobs
+  }
+
+  fn parse_job_needs(workflow: &str, job_name: &str) -> BTreeSet<String> {
+    let job_header = format!("  {job_name}:");
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() && lines[i] != "jobs:" {
+      i += 1;
+    }
+    assert!(i < lines.len(), "missing `jobs:` section");
+    i += 1;
+
+    while i < lines.len() {
+      let line = lines[i];
+      if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#') {
+        break;
+      }
+      if line == job_header {
+        break;
+      }
+      i += 1;
+    }
+    assert!(
+      i < lines.len() && lines[i] == job_header,
+      "missing job `{job_name}`"
+    );
+    i += 1;
+
+    let mut needs = BTreeSet::new();
+    let mut found_needs = false;
+    while i < lines.len() {
+      let line = lines[i];
+      let trimmed = line.trim();
+      if trimmed.is_empty() || trimmed.starts_with('#') {
+        i += 1;
+        continue;
+      }
+      let indent = line.bytes().take_while(|&b| b == b' ').count();
+      if indent <= 2 {
+        break;
+      }
+      if let Some(rest) = line.strip_prefix("    needs:") {
+        assert!(!found_needs, "duplicate `needs:` in job `{job_name}`");
+        found_needs = true;
+        let value = rest.split('#').next().unwrap_or("").trim();
+        if let Some(inner) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+          for item in inner.split(',') {
+            let dep = item.trim().trim_matches(['\'', '"']);
+            if !dep.is_empty() {
+              assert!(
+                needs.insert(dep.to_string()),
+                "duplicate `needs` entry `{dep}` in job `{job_name}`"
+              );
+            }
+          }
+          i += 1;
+        } else if !value.is_empty() {
+          let dep = value.trim_matches(['\'', '"']);
+          assert!(
+            needs.insert(dep.to_string()),
+            "duplicate `needs` entry `{dep}` in job `{job_name}`"
+          );
+          i += 1;
+        } else {
+          i += 1;
+          while i < lines.len() {
+            let item_line = lines[i];
+            let item_trimmed = item_line.trim();
+            if item_trimmed.is_empty() || item_trimmed.starts_with('#') {
+              i += 1;
+              continue;
+            }
+            let item_indent = item_line.bytes().take_while(|&b| b == b' ').count();
+            if item_indent < 6 {
+              break;
+            }
+            let code = item_trimmed.split('#').next().unwrap_or("").trim();
+            let dep = code
+              .strip_prefix("- ")
+              .unwrap_or_else(|| {
+                panic!("expected `- <job>` in `{job_name}.needs`, found `{item_line}`")
+              })
+              .trim()
+              .trim_matches(['\'', '"']);
+            assert!(!dep.is_empty(), "empty `needs` entry in job `{job_name}`");
+            assert!(
+              needs.insert(dep.to_string()),
+              "duplicate `needs` entry `{dep}` in job `{job_name}`"
+            );
+            i += 1;
+          }
+        }
+        continue;
+      }
+      i += 1;
+    }
+
+    assert!(found_needs, "job `{job_name}` has no `needs:` section");
+    assert!(!needs.is_empty(), "job `{job_name}` has empty `needs:`");
+    needs
+  }
+
+  #[test]
+  fn pull_request_ok_needs_every_other_job() {
+    let root = workspace_root().expect("workspace root");
+    let pr_workflow = fs::read_to_string(root.join(".github/workflows/pull-request.yml"))
+      .expect("read pull-request.yml");
+
+    let mut expected = parse_workflow_jobs(&pr_workflow);
+    assert!(
+      expected.remove("ok"),
+      "pull-request.yml must define an `ok` job"
+    );
+
+    let ok_needs = parse_job_needs(&pr_workflow, "ok");
+    assert_eq!(
+      ok_needs, expected,
+      "pull-request.yml job `ok` must list every other job in `needs`"
+    );
+  }
+}

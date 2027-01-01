@@ -10,7 +10,7 @@ name: perf
 # and `perf/benches/workloads/mod.rs` the workloads and why each declares two
 # sizes.
 #
-#   perf          a pull request against its merge-base: allocation and clock
+#   perf-alloc    a pull request against its merge-base: peak allocation alone
 #   perf-floor    a push to `main`, or a dispatch without `base`: `--self`
 #   perf-against  a dispatch with `base`: the ref against that revision itself
 #   icount        every trigger, the counts alone, in a job of its own
@@ -22,10 +22,9 @@ name: perf
 #
 # What changed from smear's, and why:
 #
-#   * the workflow style `ci.yml` has had since #103: a concurrency group (each
-#     commit on `main` keyed on its SHA and never cancelled, a newer push to
-#     any other ref cancelling the older run), `timeout-minutes` on every job,
-#     `permissions: contents: read`, and a cache only `main` saves;
+#   * the workflow style `ci.yml` uses: a concurrency group per workflow,
+#     event, and ref (`cancel-in-progress: true`), `timeout-minutes` on every
+#     job, `permissions: contents: read`, and a cache only `main` saves;
 #   * the action pins `ci.yml` uses: `actions/checkout@v7`,
 #     `dtolnay/rust-toolchain@stable` and `Swatinem/rust-cache@v2`, where
 #     smear runs `rustup` and `actions/cache`. The cache keeps the registry and
@@ -51,17 +50,16 @@ name: perf
 #   3. It needs `fetch-depth: 0`, because a merge-base cannot be computed from
 #      a shallow checkout.
 #
-# ── INFORMATIONAL, AND WHAT WOULD CHANGE THAT ───────────────────────────────
+# ── GATING AND INFORMATIONAL JOBS ───────────────────────────────────────────
 #
-# Every job is `continue-on-error: true`, as in smear, and each run writes its
-# per-workload deltas to the job summary, its first line saying what was
-# measured or why nothing was. A failing threshold on instruction counts is
-# the owner's decision, once readings are known to be stable: the count job's
-# `--self` on the trunk reading +0.000% on every row, push after push, is the
-# property the counts assume, and a drift sample (merged commits replayed
-# against their parents with `-f base=<parent>`) is what their +1% line would
-# rest on. The allocation reading's own evidence is `perf-floor` reading
-# exactly zero; the clock's floor is whatever `perf-floor` reports.
+# The two exact gates — `perf-alloc` and `icount` — have no `continue-on-error`:
+# a grown allocation or instruction-count row (or an unmeasurable run) fails the
+# job and the workflow run. `perf-floor` and `perf-against`, which also include
+# the coarse wall-clock stage, keep `continue-on-error: true`. Each run writes
+# its per-workload deltas to the job summary, its first line saying what was
+# measured or why nothing was. The allocation reading's own evidence is
+# `perf-floor` reading exactly zero; the clock's floor is whatever `perf-floor`
+# reports.
 #
 # ── PYTHON ──────────────────────────────────────────────────────────────────
 #
@@ -87,11 +85,22 @@ on:
       - 'README.md'
       - '**/CHANGELOG.md'
   pull_request:
-    paths-ignore:
-      - 'COPYRIGHT'
-      - 'LICENSE-*'
-      - 'README.md'
-      - '**/CHANGELOG.md'
+    paths:
+      - 'perf/**'
+      - 'ci/perf/**'
+      - 'formdata-proto/**'
+      - 'fulmar-proto/**'
+      - 'fulmar-trace/**'
+      - 'h1-proto/**'
+      - 'h2-proto/**'
+      - 'h3-proto/**'
+      - 'http-semantics/**'
+      - 'jsonrpc-proto/**'
+      - 'uri-proto/**'
+      - 'websocket-proto/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/perf.yml'
   workflow_dispatch:
     # Empty, a dispatch is the self-comparison. Set, it is `perf-against`, and
     # the count job against the same revision.
@@ -113,15 +122,14 @@ on:
 permissions:
   contents: read
 
-# `ci.yml`'s rule, and its comment says why: each commit on `main` gets a group
-# of its own and a verdict of its own, and a newer push to any other ref cancels
-# the older run. One addition, smear's: a dispatch with `base` carries the base
-# in its group, so dispatches of different bases on one ref run side by side,
-# while a repeat of the same base replaces the one before it. Without the input
-# the suffix is empty.
+# `ci.yml`'s rule: one run per workflow, event, and ref, keeping only the
+# newest run. A dispatch with `base` carries the base in its group, so
+# dispatches of different bases on one ref run side by side, while a repeat of
+# the same base replaces the one before it. Without the input the suffix is
+# empty.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}${{ inputs.base && format('-against-{0}', inputs.base) || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ inputs.base && format('-against-{0}', inputs.base) || '' }}
+  cancel-in-progress: true
 
 # Every `run:` here is bash, with `-o pipefail`, which the multi-line steps
 # below rely on.
@@ -141,59 +149,33 @@ env:
   # in the instrument is an error: its `clippy` job lints `perf`'s benches.
 
 jobs:
-  # ── THE PULL-REQUEST GATE ───────────────────────────────────────────────────
+  # ── PEAK ALLOCATION ON PULL REQUESTS ────────────────────────────────────────
   #
-  # One build of each side serves allocation and clock, which is why they share
-  # a job: the build is the expensive half. The counts are the exception, for
-  # the reasons the `icount` job gives.
-  perf:
-    name: perf
+  # `ci/perf/run.sh`'s allocation stage alone (`PERF_ONLY=alloc`), against the
+  # pull request's merge-base. Kept apart from `icount` so `icount` stays on
+  # its single-codegen-unit build while this job keeps cargo's default 16 and
+  # shares the `perf` cache. No `continue-on-error`: a grown row fails the job.
+  perf-alloc:
+    name: perf-alloc
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    continue-on-error: true
-    # Two release builds of the five crates and the instrument, and two runs of
-    # each binary; twice that where the bootstrap below runs as well.
     timeout-minutes: 45
+    env:
+      PERF_ONLY: alloc
     steps:
       - uses: actions/checkout@v7
         with:
-          # A merge-base cannot be computed from a shallow clone, and checkout
-          # is shallow by default. Without this the gate does not fail: it
-          # computes a merge-base of the wrong commit and reports a delta over
-          # a range nobody asked about.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      # The registry, and both sides' target directories, which `run.sh` builds
-      # under `$RUNNER_TEMP/fulmar-perf`. They are worth caching for the
-      # registry crates alone, which cargo fingerprints by version. They do not
-      # spare the WORKSPACE MEMBERS, and must not: `run.sh` extracts each side
-      # with `tar -m`, so every source is newer than anything restored and cargo
-      # compiles every member on both sides, and `sides.py compiled` stops the
-      # run if it did not. Not `cache-targets`: nothing builds into `./target`.
-      # One `shared-key` for the three jobs that build at cargo's 16 codegen
-      # units; the count job builds at one, and keeps its own.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: perf
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
           cache-targets: false
           cache-directories: |
             ${{ runner.temp }}/fulmar-perf/target-head
             ${{ runner.temp }}/fulmar-perf/target-base
-      - name: ci/perf/run.sh ${{ github.base_ref }}
-        # `origin/` prefixed, because checkout leaves the base branch as a
-        # REMOTE ref. The branch name reaches the script through `env:` and a
-        # quoted variable, never through the text of the command.
-        #
-        # THE BOOTSTRAP. When the merge-base has no `perf/Cargo.toml`, `run.sh`
-        # declines, rightly: the merge-base has no instrument to build. That
-        # leaves the pull request that adds the instrument, and a branch cut
-        # before it, with no evidence that the instrument builds and runs. So in
-        # that case alone the head is also read against itself, `--self`, after
-        # the decline. The decline stays this step's verdict, first in the
-        # summary; the self-comparison follows it, and says in its own first
-        # line that it compared the head with itself. On a merge-base that has
-        # the member this never runs.
+      - name: ci/perf/run.sh ${{ github.base_ref }}, allocations only
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
@@ -319,7 +301,6 @@ jobs:
             label: ubuntu-24.04 (memspan)
             suffix: -memspan
     runs-on: ${{ matrix.image }}
-    continue-on-error: true
     # Two builds and the count stage. Each callgrind run has its own bound in
     # `run.sh`, `PERF_ICOUNT_TIMEOUT`, so a run that hangs costs its row and not
     # the job; this is for the rest.

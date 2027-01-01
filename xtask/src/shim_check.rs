@@ -3349,8 +3349,8 @@ mod tests {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
       .parent()
       .expect("the workspace root");
-    let workflow =
-      std::fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("the workflow");
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/no-panic.yml"))
+      .expect("the no-panic workflow");
     let mut demonstrated = 0usize;
     for proof in PROOFS {
       for control in proof.controls {
@@ -3389,6 +3389,19 @@ mod tests {
       );
     }
     assert!(demonstrated > 0, "no declared control was checked");
+
+    for caller in [
+      ".github/workflows/ci.yml",
+      ".github/workflows/pull-request.yml",
+    ] {
+      let text = std::fs::read_to_string(root.join(caller)).expect("the caller workflow");
+      assert!(
+        text
+          .lines()
+          .any(|line| line.trim() == "uses: ./.github/workflows/no-panic.yml"),
+        "{caller} does not call `./.github/workflows/no-panic.yml`"
+      );
+    }
   }
 
   // Any OTHER gate is a shim outside the build this reads, and this half will

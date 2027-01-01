@@ -25,22 +25,6 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/http1-conformance.yml'
       - '.github/workflows/h1_wire_probe.py'
-  pull_request:
-    paths:
-      - 'h1-proto/**'
-      - 'h2-proto/**'
-      - 'http-semantics/**'
-      - 'uri-proto/**'
-      - 'fulmar-h1/**'
-      - 'fulmar-h2/**'
-      - 'fulmar-http/**'
-      - 'fulmar-net/**'
-      - 'fulmar-proto/**'
-      - 'ci/h1_clients.sh'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/http1-conformance.yml'
-      - '.github/workflows/h1_wire_probe.py'
   workflow_dispatch:
   schedule: [cron: "0 5 * * 0"] # Sundays 05:00 UTC
 
