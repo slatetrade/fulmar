@@ -35,11 +35,11 @@ fn tls(cert: &Path, key: &Path, protocol: Protocol) -> Result<TlsServer> {
   config.session_storage = Arc::new(NoServerSessionStorage {});
   config.ticketer = None;
   config.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
-  let version = match protocol {
-    Protocol::H1 => Version::Http11,
-    Protocol::H2 => Version::H2,
+  let versions: &[Version] = match protocol {
+    Protocol::H1 => &[Version::H2, Version::Http11],
+    Protocol::H2 => &[Version::H2],
   };
-  Ok(TlsServer::from_config(config, &[version])?)
+  Ok(TlsServer::from_config(config, versions)?)
 }
 
 fn response(body: &'static [u8]) -> Response {
@@ -110,7 +110,6 @@ async fn main() -> Result<()> {
     None => AcceptorOptions::new(),
   };
   let options = ServerOptions::new(accept)?
-    .with_h2_prior_knowledge(protocol == Protocol::H2)
     .with_limits(Limits::server().with_max_body_bytes(Some(2 * 1024 * 1024)));
   let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind(addr).await?;
   socket_server_common::start_counter();
