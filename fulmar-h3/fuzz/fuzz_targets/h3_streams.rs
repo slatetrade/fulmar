@@ -74,7 +74,8 @@ static FIXTURE: LazyLock<(Arc<RustlsClientConfig>, Arc<ServerConfig>)> = LazyLoc
           .with_max_request_streams(MAX_REQ_STREAMS)
           .with_stream_window(64 * 1024)
           .with_connection_window(512 * 1024)
-          .with_qpack(4_096, 4),
+          .with_qpack(4_096, 4)
+          .with_datagram_buffer(16 * 1024),
       )
       .with_extended_connect(true)
       .isolate_panics(false),
@@ -152,14 +153,25 @@ fn push_prefixed_int(out: &mut Vec<u8>, prefix_bits: u8, high_mask: u8, value: u
   }
 }
 
-fn encode_extended_connect_headers() -> Vec<u8> {
-  let fields: &[(&[u8], &[u8])] = &[
-    (b":method", b"CONNECT"),
-    (b":scheme", b"https"),
-    (b":authority", b"localhost"),
-    (b":path", b"/t"),
-    (b":protocol", b"chat"),
-  ];
+fn encode_extended_connect_headers(udp: bool) -> Vec<u8> {
+  let fields: &[(&[u8], &[u8])] = if udp {
+    &[
+      (b":method", b"CONNECT"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", b"/.well-known/masque/udp/127.0.0.1/443/"),
+      (b":protocol", b"connect-udp"),
+      (b"capsule-protocol", b"?1"),
+    ]
+  } else {
+    &[
+      (b":method", b"CONNECT"),
+      (b":scheme", b"https"),
+      (b":authority", b"localhost"),
+      (b":path", b"/t"),
+      (b":protocol", b"chat"),
+    ]
+  };
   let mut qpack = vec![0x00, 0x00];
   for &(name, value) in fields {
     push_prefixed_int(&mut qpack, 3, 0x20, name.len() as u64);
@@ -185,7 +197,9 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
   let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
   let tls = fulmar_h3::harness::client(client_tls.clone()).unwrap();
   let mut qcfg = QuicClientConfig::new(tls);
-  qcfg.transport_config(Arc::new(TransportConfig::default()));
+  let mut tcfg = TransportConfig::default();
+  tcfg.datagram_receive_buffer_size(Some(65_536));
+  qcfg.transport_config(Arc::new(tcfg));
   let (handle, mut conn) = ep.connect(now, qcfg, sa, NAME).unwrap();
 
   // Complete TLS/QUIC handshake first so fuzz bytes reach HTTP/3 streams directly.
@@ -207,14 +221,15 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
   let mut held: Vec<StreamKey> = Vec::new();
   let mut body_out = Vec::new();
   let mut control_opened = false;
+  let mut connect_count: u32 = 0;
 
   let steps = u.int_in_range(1..=48)?;
   for _ in 0..steps {
     if u.is_empty() {
       break;
     }
-    now += Duration::from_millis(u.int_in_range(0..=50)?);
-    match u.int_in_range(0..=13)? {
+    now += Duration::from_millis(u.int_in_range(0..=15)?);
+    match u.int_in_range(0..=15)? {
       0 => {
         if let Some(id) = conn.streams().open(Dir::Bi) {
           streams.push(id);
@@ -300,12 +315,13 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
       10 => {
         if !control_opened && let Some(ctrl) = conn.streams().open(Dir::Uni) {
           control_opened = true;
-          // Control stream type 0x00 + empty SETTINGS frame (type 0x04, len 0).
-          let mut slice = [QBytes::from_static(&[0x00, 0x04, 0x00])];
+          // Control stream type 0x00 + SETTINGS frame (type 0x04, len 2: H3_DATAGRAM 0x33 = 1).
+          let mut slice = [QBytes::from_static(&[0x00, 0x04, 0x02, 0x33, 0x01])];
           let _ = conn.send_stream(ctrl).write_chunks(&mut slice);
         }
         if let Some(id) = conn.streams().open(Dir::Bi) {
-          let hdr = encode_extended_connect_headers();
+          connect_count = connect_count.wrapping_add(1);
+          let hdr = encode_extended_connect_headers(connect_count.is_multiple_of(2));
           let mut slice = [QBytes::from(hdr)];
           let _ = conn.send_stream(id).write_chunks(&mut slice);
           streams.push(id);
@@ -323,6 +339,21 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
         if !held.is_empty() {
           let k = held[u.int_in_range(0..=held.len() - 1)?];
           let _ = server.finish(now, k, None);
+        }
+      }
+      13 => {
+        // Send arbitrary QUIC DATAGRAM frame from the bare peer.
+        let len = u.int_in_range(0..=256)?;
+        let bytes = u.bytes(len.min(u.len()))?;
+        let _ = conn.datagrams().send(QBytes::copy_from_slice(bytes), true);
+      }
+      14 => {
+        // Send an outbound HTTP datagram from the server on a held stream.
+        if !held.is_empty() {
+          let k = held[u.int_in_range(0..=held.len() - 1)?];
+          let len = u.int_in_range(0..=256)?;
+          let bytes = u.bytes(len.min(u.len()))?;
+          let _ = server.send_datagram(now, k, Bytes::copy_from_slice(bytes));
         }
       }
       _ => {
@@ -344,6 +375,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
             let _ = server.take_trailers(k);
           }
         }
+        Event::Datagram(k) => while server.take_datagram(k).is_some() {},
         Event::Failed(k) => {
           let _ = server.failure(k);
         }
