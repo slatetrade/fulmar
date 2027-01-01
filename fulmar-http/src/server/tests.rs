@@ -898,10 +898,10 @@ async fn newly_admitted_buffered_request_survives_immediate_stop() {
   let stop_calls_f = Arc::clone(&stop_calls);
   let stop_after_first_accept = poll_fn(move |cx| {
     // Poll 1: `wait_for_slot` select; Poll 2: `accept_next` select (returns ready immediately on
-    // our pre-queued connection); Poll 3: next loop iteration's `wait_for_slot` select -> stop now,
-    // before the spawned connection task has ever been polled!
+    // our pre-queued connection); Poll 3: `place_for` select; Poll 4: next loop iteration's
+    // `wait_for_slot` select -> stop now, before the spawned connection task has ever been polled!
     let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
-    if n >= 2 {
+    if n >= 3 {
       Poll::Ready(())
     } else {
       cx.waker().wake_by_ref();
@@ -943,7 +943,7 @@ async fn silent_newly_admitted_connection_closes_immediately_on_stop() {
   let stop_calls_f = Arc::clone(&stop_calls);
   let stop_after_first_accept = poll_fn(move |cx| {
     let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
-    if n >= 2 {
+    if n >= 3 {
       Poll::Ready(())
     } else {
       cx.waker().wake_by_ref();
@@ -1060,6 +1060,7 @@ fn connection_task_drops_future_before_guard_even_when_unpolled() {
   let guard = state
     .try_acquire(IpAddr::V4(Ipv4Addr::LOCALHOST))
     .expect("slot available");
+  let task_guard = state.start_task();
   let saw_active_on_drop = Arc::new(AtomicUsize::new(99));
   let task = ConnectionTask::new(
     CheckGuardStillHeld {
@@ -1067,6 +1068,7 @@ fn connection_task_drops_future_before_guard_even_when_unpolled() {
       saw_active_on_drop: Arc::clone(&saw_active_on_drop),
     },
     guard,
+    task_guard,
   );
 
   // Drop the task without ever polling it: the inner future (owning the socket) must drop while
@@ -1253,7 +1255,7 @@ async fn self_waking_transport_on_immediate_stop_is_served() {
   let stop_calls_f = Arc::clone(&stop_calls);
   let stop_after_first_accept = poll_fn(move |cx| {
     let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
-    if n >= 2 {
+    if n >= 3 {
       Poll::Ready(())
     } else {
       cx.waker().wake_by_ref();
@@ -1539,7 +1541,7 @@ async fn silent_pending_accept_closes_immediately_on_stop() {
     let stop_calls_f = Arc::clone(&stop_calls);
     let stop_after_first_accept = poll_fn(move |cx| {
       let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
-      if n >= 2 {
+      if n >= 3 {
         Poll::Ready(())
       } else {
         cx.waker().wake_by_ref();
@@ -1578,7 +1580,7 @@ async fn silent_pending_accept_closes_immediately_on_stop() {
     let stop_calls_f = Arc::clone(&stop_calls);
     let stop_after_first_accept = poll_fn(move |cx| {
       let n = stop_calls_f.fetch_add(1, Ordering::SeqCst);
-      if n >= 2 {
+      if n >= 3 {
         Poll::Ready(())
       } else {
         cx.waker().wake_by_ref();
@@ -1703,6 +1705,240 @@ async fn first_request_interrupted_by_stopping_completes_via_probe() {
     "answer during shutdown must carry connection: close: {resp:?}"
   );
   assert!(resp.ends_with("\r\n\r\nok"), "{resp:?}");
+}
+
+#[cfg(all(feature = "h3", any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+#[tokio::test]
+async fn tcp_accept_holds_socket_when_h3_takes_last_place_before_accept() {
+  use super::serve::serve_with_endpoint;
+  use fulmar_h3::{
+    ClientOptions as H3ClientOptions, Connecting, ServerEndpoint, ServerOptions as H3ServerOptions,
+    engine::ClientConfig as H3ClientConfig,
+  };
+  use fulmar_tls::{
+    SystemClock,
+    rustls::{
+      ClientConfig as RustlsClientConfig, RootCertStore, ServerConfig as RustlsServerConfig,
+      crypto::{CryptoProvider, Identity},
+      pki_types::{CertificateDer, PrivateKeyDer},
+    },
+  };
+  use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+  use std::net::UdpSocket;
+
+  #[cfg(feature = "tls-aws-lc-rs")]
+  let provider: CryptoProvider = fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER;
+  #[cfg(all(not(feature = "tls-aws-lc-rs"), feature = "tls-ring"))]
+  let provider: CryptoProvider = fulmar_tls::rustls_ring::DEFAULT_PROVIDER;
+
+  let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  ca_params
+    .distinguished_name
+    .push(DnType::CommonName, "place-for-test-ca");
+  let ca_key = KeyPair::generate().unwrap();
+  let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+  let leaf_params =
+    CertificateParams::new(["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+  let leaf_key = KeyPair::generate().unwrap();
+  let leaf_cert: CertificateDer<'static> =
+    leaf_params.signed_by(&leaf_key, &issuer).unwrap().into();
+  let identity = Arc::new(Identity::from_cert_chain(vec![leaf_cert]).unwrap());
+
+  let mut roots = RootCertStore::empty();
+  roots.add(issuer.der().clone()).unwrap();
+
+  let provider = Arc::new(provider);
+  let client_tls =
+    RustlsClientConfig::builder_with_details(Arc::clone(&provider), Arc::new(SystemClock))
+      .with_root_certificates(roots)
+      .with_no_client_auth()
+      .unwrap();
+  let server_tls = RustlsServerConfig::builder_with_details(provider, Arc::new(SystemClock))
+    .with_no_client_auth()
+    .with_single_cert(identity, PrivateKeyDer::from(leaf_key))
+    .unwrap();
+
+  let quic_client = Arc::new(fulmar_tls::quic_client_config(&client_tls));
+  let quic_server = Arc::new(fulmar_tls::quic_server_config(&server_tls));
+
+  let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+  let udp_addr = udp.local_addr().unwrap();
+  let (endpoint, drivers) =
+    ServerEndpoint::new::<fulmar_h3::tokio::TokioUdp>(vec![udp], H3ServerOptions::new(quic_server))
+      .unwrap();
+  let h3_handle = endpoint.handle();
+  let mut drv_tasks = Vec::new();
+  for drv in drivers {
+    drv_tasks.push(tokio::spawn(drv));
+  }
+
+  let (accept_polled_tx, accept_polled_rx) = oneshot::channel::<()>();
+  let (deliver_tcp_tx, deliver_tcp_rx) = oneshot::channel::<(Incoming<TokioNet>, SocketAddr)>();
+
+  struct GatedAccept {
+    polled_tx: Option<oneshot::Sender<()>>,
+    deliver_rx: Option<oneshot::Receiver<(Incoming<TokioNet>, SocketAddr)>>,
+  }
+
+  impl AcceptSource<TokioNet> for GatedAccept {
+    async fn accept_next(&mut self) -> io::Result<(Incoming<TokioNet>, SocketAddr)> {
+      if let Some(tx) = self.polled_tx.take() {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = self.deliver_rx.take()
+        && let Ok(pair) = rx.await
+      {
+        return Ok(pair);
+      }
+      pending().await
+    }
+  }
+
+  let h3_entered = Arc::new(AtomicUsize::new(0));
+  let h3_entered_h = Arc::clone(&h3_entered);
+  let (release_h3_tx, release_h3_rx) = oneshot::channel::<()>();
+  let release_h3_rx = Arc::new(Mutex::new(Some(release_h3_rx)));
+  let release_h3_h = Arc::clone(&release_h3_rx);
+
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+  let options =
+    ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap()).with_max_connections(1);
+
+  let srv = tokio::spawn(serve_with_endpoint::<TokioNet, _, _, _, _>(
+    GatedAccept {
+      polled_tx: Some(accept_polled_tx),
+      deliver_rx: Some(deliver_tcp_rx),
+    },
+    Some(endpoint),
+    options,
+    move |ex: Exchange<TokioNet>| {
+      let h3_entered = Arc::clone(&h3_entered_h);
+      let release_rx = Arc::clone(&release_h3_h);
+      async move {
+        let (req, resp) = ex.into_parts();
+        if req.head().path() == "/h3-hold" {
+          h3_entered.fetch_add(1, Ordering::SeqCst);
+          let rx = release_rx.lock().unwrap().take();
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
+          let _ = resp
+            .respond(Response::new(StatusCode::OK).with_body("h3-done"))
+            .await;
+        } else {
+          let _ = resp
+            .respond(Response::new(StatusCode::OK).with_body("tcp-served"))
+            .await;
+        }
+      }
+    },
+    async move {
+      let _ = stop_rx.await;
+    },
+  ));
+
+  // Wait until the TCP accept loop has passed `wait_for_slot()` and is parked inside `accept_next`.
+  accept_polled_rx.await.unwrap();
+
+  // While TCP is inside `accept_next`, HTTP/3 client 1 takes the single global place.
+  let h3_cfg = H3ClientConfig::new(
+    H3ClientOptions::new(Arc::clone(&quic_client))
+      .with_timeouts(fulmar_proto::Timeouts::client().with_connect(Some(Duration::from_secs(2)))),
+  )
+  .unwrap();
+  let (h3_conn1, h3_drv1) =
+    Connecting::<fulmar_h3::tokio::TokioUdp>::new(udp_addr, "localhost", Arc::clone(&h3_cfg))
+      .await
+      .unwrap();
+  let h3_drv1_task = tokio::spawn(async move {
+    let _ = h3_drv1.await;
+  });
+  let h3_req_url = format!("https://127.0.0.1:{}/h3-hold", udp_addr.port());
+  let h3_req1 = tokio::spawn(async move {
+    let resp = h3_conn1
+      .send_request(fulmar_proto::Request::get(&h3_req_url).unwrap())
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"h3-done");
+    drop(h3_conn1);
+  });
+
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while h3_entered.load(Ordering::SeqCst) == 0 {
+    assert!(
+      tokio::time::Instant::now() < deadline,
+      "H3 client 1 did not enter /h3-hold"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+
+  // Deliver the accepted TCP socket now while the sole place is occupied by H3 client 1.
+  let tcp_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41099);
+  let (mut tcp_client, tcp_server_end) = link(709, Plan::new());
+  write_all_and_flush(
+    &mut tcp_client,
+    b"GET /tcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  )
+  .await;
+  let tcp_stream = NetStream::<TokioTcp>::boxed(tcp_server_end, ConnectInfo::new(Some(tcp_peer)));
+  deliver_tcp_tx
+    .send((Incoming::Boxed(tcp_stream), tcp_peer))
+    .ok()
+    .unwrap();
+
+  // Give `run_tcp_accept_loop` a moment to register its `claim` on `place_for`.
+  tokio::time::sleep(Duration::from_millis(30)).await;
+  assert!(
+    matches!(try_read_now(&mut tcp_client, &mut [0u8; 64]), Poll::Pending),
+    "accepted TCP client must wait for a place instead of being cut off"
+  );
+
+  // Hammer the server with competing HTTP/3 connection attempts while releasing H3 client 1:
+  // the freed place belongs to the waiting TCP socket, not to a competing HTTP/3 client.
+  let stop_competitors = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let mut comp_tasks = Vec::new();
+  for _ in 0..4 {
+    let flag = Arc::clone(&stop_competitors);
+    let cfg = Arc::clone(&h3_cfg);
+    comp_tasks.push(tokio::spawn(async move {
+      while !flag.load(Ordering::Acquire) {
+        if let Ok((c, d)) =
+          Connecting::<fulmar_h3::tokio::TokioUdp>::new(udp_addr, "localhost", Arc::clone(&cfg))
+            .await
+        {
+          drop(c);
+          let _ = d.await;
+        }
+      }
+    }));
+  }
+
+  let _ = release_h3_tx.send(());
+  h3_req1.await.unwrap();
+  h3_drv1_task.await.unwrap();
+
+  // Wait for TCP client to receive its 200 OK answer (not EOF / disconnect!).
+  let resp = tokio::time::timeout(Duration::from_secs(5), read_to_eof_str(&mut tcp_client))
+    .await
+    .expect("TCP client timed out waiting for response after H3 place freed");
+  assert!(
+    resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.ends_with("\r\n\r\ntcp-served"),
+    "accepted TCP socket must be served once place returns: {resp:?}"
+  );
+
+  stop_competitors.store(true, Ordering::Release);
+  let _ = stop_tx.send(());
+  assert_eq!(srv.await.unwrap(), 0);
+  for t in comp_tasks {
+    let _ = t.await;
+  }
+  for t in drv_tasks {
+    t.await.unwrap();
+  }
+  let _ = h3_handle;
 }
 
 #[tokio::test(start_paused = true)]

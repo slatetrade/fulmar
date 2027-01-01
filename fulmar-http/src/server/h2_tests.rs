@@ -865,3 +865,417 @@ fn h2_responder_stays_compact() {
     std::mem::size_of::<super::Responder<TokioNet>>()
   );
 }
+
+#[tokio::test(start_paused = true)]
+async fn serve_caps_concurrent_h2_handlers_and_handles_peer_reset() {
+  use fulmar_h2::{ClientConnection, Options as H2Options, proto::H2Error};
+  use fulmar_proto::Request;
+
+  struct Gate(Mutex<(bool, Vec<Waker>)>);
+  impl Gate {
+    fn new() -> Arc<Self> {
+      Arc::new(Self(Mutex::new((false, Vec::new()))))
+    }
+    fn open(&self) {
+      let wakers = {
+        let mut g = self.0.lock().unwrap();
+        g.0 = true;
+        std::mem::take(&mut g.1)
+      };
+      for w in wakers {
+        w.wake();
+      }
+    }
+    async fn wait(&self) {
+      poll_fn(|cx| {
+        let mut g = self.0.lock().unwrap();
+        if g.0 {
+          Poll::Ready(())
+        } else {
+          g.1.push(cx.waker().clone());
+          Poll::Pending
+        }
+      })
+      .await;
+    }
+  }
+
+  const LIMIT: u32 = 4;
+  const TOTAL: usize = (LIMIT as usize) * 10;
+
+  // Part A: handler answers immediately then waits on a gate; 10 * limit requests over one H2
+  // connection must never exceed `limit` concurrent handlers and must all be answered once open.
+  {
+    let accept = MockAccept::new();
+    let client_end = accept.push_sim(SocketAddr::from((Ipv4Addr::LOCALHOST, 40_001)), 8_101);
+    let opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+      .unwrap()
+      .with_h2(H2Options::server().with_max_concurrent_streams(LIMIT))
+      .unwrap();
+
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let gate = Gate::new();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let running_h = Arc::clone(&running);
+    let peak_h = Arc::clone(&peak);
+    let gate_h = Arc::clone(&gate);
+    let srv = tokio::spawn(async move {
+      serve_with(
+        accept,
+        ServeOptions::new(opts),
+        move |exchange: Exchange<TokioNet>| {
+          let running = Arc::clone(&running_h);
+          let peak = Arc::clone(&peak_h);
+          let gate = Arc::clone(&gate_h);
+          async move {
+            let (req, responder) = exchange.into_parts();
+            if req.head().path() == "/warmup" {
+              let _ = responder
+                .respond(Response::new(StatusCode::OK).with_body("warm"))
+                .await;
+              return;
+            }
+            let cur = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            let _ = responder
+              .respond(Response::new(StatusCode::OK).with_body("ok"))
+              .await;
+            gate.wait().await;
+            running.fetch_sub(1, Ordering::SeqCst);
+          }
+        },
+        async move {
+          let _ = stop_rx.await;
+        },
+      )
+      .await
+    });
+
+    let c_stream = NetStream::<TokioTcp>::boxed(client_end, ConnectInfo::new(None));
+    let (cli, drv) = ClientConnection::new::<TokioNet>(c_stream, &H2Options::client()).unwrap();
+    let drv_task = tokio::spawn(drv);
+
+    // Warm up once so the client receives the server's initial SETTINGS (MAX_CONCURRENT_STREAMS)
+    // before sending the burst of `TOTAL` requests.
+    let warm = cli
+      .send_request(Request::get("http://localhost/warmup").unwrap())
+      .await
+      .unwrap();
+    assert_eq!(warm.status(), StatusCode::OK);
+    assert_eq!(warm.into_body().collect(64).await.unwrap(), b"warm");
+
+    let mut req_tasks = Vec::with_capacity(TOTAL);
+    for i in 0..TOTAL {
+      let cli = cli.clone();
+      req_tasks.push(tokio::spawn(async move {
+        let resp = cli
+          .send_request(Request::get(&format!("http://localhost/req-{i}")).unwrap())
+          .await
+          .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+      }));
+    }
+
+    for _ in 0..200 {
+      if running.load(Ordering::SeqCst) >= LIMIT as usize {
+        break;
+      }
+      tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    settle().await;
+
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert_eq!(running.load(Ordering::SeqCst), LIMIT as usize);
+    assert!(
+      observed_peak <= LIMIT as usize,
+      "peak concurrent H2 handlers ({observed_peak}) exceeded stream limit ({LIMIT})"
+    );
+
+    gate.open();
+    for task in req_tasks {
+      task.await.unwrap();
+    }
+    assert!(
+      peak.load(Ordering::SeqCst) <= LIMIT as usize,
+      "peak concurrent H2 handlers ({}) exceeded stream limit ({LIMIT})",
+      peak.load(Ordering::SeqCst)
+    );
+
+    cli.shutdown();
+    drop(cli);
+    drv_task.await.unwrap().unwrap();
+    let _ = stop_tx.send(());
+    assert_eq!(srv.await.unwrap(), 0);
+  }
+
+  // Part B: peer resets streams while handlers are still running -> handlers stay capped at
+  // `limit`, and streams beyond the connection's concurrency cap are refused.
+  {
+    let accept = MockAccept::new();
+    let client_end = accept.push_sim(SocketAddr::from((Ipv4Addr::LOCALHOST, 40_002)), 8_102);
+    let opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+      .unwrap()
+      .with_h2(H2Options::server().with_max_concurrent_streams(LIMIT))
+      .unwrap();
+
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let saw_closed = Arc::new(AtomicUsize::new(0));
+    let gate = Gate::new();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let running_h = Arc::clone(&running);
+    let peak_h = Arc::clone(&peak);
+    let saw_closed_h = Arc::clone(&saw_closed);
+    let gate_h = Arc::clone(&gate);
+    let srv = tokio::spawn(async move {
+      serve_with(
+        accept,
+        ServeOptions::new(opts),
+        move |exchange: Exchange<TokioNet>| {
+          let running = Arc::clone(&running_h);
+          let peak = Arc::clone(&peak_h);
+          let saw_closed = Arc::clone(&saw_closed_h);
+          let gate = Arc::clone(&gate_h);
+          async move {
+            let cur = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            let (req, mut responder) = exchange.into_parts();
+            if req.head().path().starts_with("/reset-") {
+              responder.peer_closed().await;
+              drop(responder);
+              drop(req);
+              saw_closed.fetch_add(1, Ordering::SeqCst);
+              gate.wait().await;
+            } else {
+              let _ = responder
+                .respond(Response::new(StatusCode::OK).with_body("ok"))
+                .await;
+            }
+            running.fetch_sub(1, Ordering::SeqCst);
+          }
+        },
+        async move {
+          let _ = stop_rx.await;
+        },
+      )
+      .await
+    });
+
+    let mut h2 = H2Client::new(client_end);
+    let mut reset_sids = Vec::new();
+    for i in 0..LIMIT {
+      let sid = h2
+        .send_request(
+          "GET",
+          "http",
+          "localhost",
+          &format!("/reset-{i}"),
+          &[],
+          Vec::new(),
+          None,
+        )
+        .unwrap();
+      reset_sids.push(sid);
+    }
+    h2.flush().await.unwrap();
+    for _ in 0..200 {
+      if running.load(Ordering::SeqCst) == LIMIT as usize {
+        break;
+      }
+      tokio::task::yield_now().await;
+    }
+    assert_eq!(running.load(Ordering::SeqCst), LIMIT as usize);
+
+    // Peer resets all `LIMIT` streams; handlers drop `Responder` and stay blocked on `gate`.
+    for &sid in &reset_sids {
+      h2.reset_stream(sid, H2Error::Cancel).unwrap();
+    }
+    h2.flush().await.unwrap();
+    for _ in 0..200 {
+      if saw_closed.load(Ordering::SeqCst) == LIMIT as usize {
+        break;
+      }
+      tokio::task::yield_now().await;
+    }
+    assert_eq!(saw_closed.load(Ordering::SeqCst), LIMIT as usize);
+
+    // Now send `LIMIT` queued requests plus 1 extra stream beyond `max_concurrent_streams`.
+    let mut queued_sids = Vec::new();
+    for i in 0..LIMIT {
+      let sid = h2
+        .send_request(
+          "GET",
+          "http",
+          "localhost",
+          &format!("/ok-{i}"),
+          &[],
+          Vec::new(),
+          None,
+        )
+        .unwrap();
+      queued_sids.push(sid);
+    }
+    let extra_sid = h2
+      .send_request(
+        "GET",
+        "http",
+        "localhost",
+        "/ok-extra",
+        &[],
+        Vec::new(),
+        None,
+      )
+      .unwrap();
+    h2.flush().await.unwrap();
+
+    // Pump until the extra stream is refused while the first `LIMIT` handlers remain gated.
+    let mut extra_refused = false;
+    for _ in 0..20 {
+      if let Ok(events) = tokio::time::timeout(Duration::from_millis(20), h2.next_events()).await {
+        for ev in events {
+          if matches!(
+            ev,
+            PeerEvent::Reset {
+              stream_id,
+              code: H2Error::RefusedStream,
+            } if stream_id == extra_sid
+          ) {
+            extra_refused = true;
+          }
+        }
+      }
+      if extra_refused {
+        break;
+      }
+    }
+    assert!(
+      extra_refused,
+      "stream beyond max_concurrent_streams must receive REFUSED_STREAM while handlers stay capped"
+    );
+    assert!(
+      peak.load(Ordering::SeqCst) <= LIMIT as usize,
+      "peak concurrent H2 handlers ({}) exceeded limit ({LIMIT}) after peer reset",
+      peak.load(Ordering::SeqCst)
+    );
+
+    gate.open();
+    let mut done_ok = 0usize;
+    while done_ok < LIMIT as usize {
+      let events = h2.next_events().await;
+      assert!(!events.is_empty(), "unexpected EOF waiting for queued /ok");
+      for ev in events {
+        if let PeerEvent::StreamEnded(id) = ev
+          && queued_sids.contains(&id)
+        {
+          assert_eq!(h2.stream(id).unwrap().status(), Some("200"));
+          assert_eq!(h2.stream(id).unwrap().data, b"ok");
+          done_ok += 1;
+        }
+      }
+    }
+    assert!(peak.load(Ordering::SeqCst) <= LIMIT as usize);
+
+    drop(h2);
+    let _ = stop_tx.send(());
+    assert_eq!(srv.await.unwrap(), 0);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn h2_open_tunnel_held_in_spawned_task_is_counted_and_ended_on_drain() {
+  use fulmar_h2::{ClientConnection as H2ClientConnection, Options as H2Options, Switch};
+  use fulmar_proto::{Request, Timeouts};
+  use futures_util::io::AsyncReadExt as _;
+
+  let accept = MockAccept::new();
+  let client_end = accept.push_sim(SocketAddr::from((Ipv4Addr::LOCALHOST, 40_003)), 8_103);
+  let opts = ServerOptions::<TokioNet>::new(AcceptorOptions::new())
+    .unwrap()
+    .with_h2(H2Options::server().with_extended_connect(true))
+    .unwrap()
+    .with_timeouts(Timeouts::server().with_drain(Some(Duration::from_millis(50))));
+
+  let (opened_tx, opened_rx) = oneshot::channel::<()>();
+  let opened_tx = Arc::new(Mutex::new(Some(opened_tx)));
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+  let (tunnel_eof_tx, tunnel_eof_rx) = oneshot::channel::<()>();
+  let tunnel_eof_tx = Arc::new(Mutex::new(Some(tunnel_eof_tx)));
+
+  let srv = tokio::spawn(async move {
+    serve_with(
+      accept,
+      ServeOptions::new(opts),
+      move |exchange: Exchange<TokioNet>| {
+        let opened_tx = Arc::clone(&opened_tx);
+        let tunnel_eof_tx = Arc::clone(&tunnel_eof_tx);
+        async move {
+          let (_req, resp) = exchange.into_parts();
+          let mut upgraded = resp
+            .upgrade(Response::new(StatusCode::OK).map_body(|_| ()))
+            .await
+            .unwrap();
+          if let Some(tx) = opened_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+          }
+          // Hand the HTTP/2 tunnel to a detached task and return from the handler right away:
+          // unlike HTTP/1.1, the HTTP/2 connection stays open and `serve` still governs it.
+          tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = upgraded.read(&mut buf).await;
+            if let Some(tx) = tunnel_eof_tx.lock().unwrap().take() {
+              let _ = tx.send(());
+            }
+          });
+        }
+      },
+      async move {
+        let _ = stop_rx.await;
+      },
+    )
+    .await
+  });
+
+  let c_stream = NetStream::<TokioTcp>::boxed(client_end, ConnectInfo::new(None));
+  let (cli, drv) = H2ClientConnection::new::<TokioNet>(c_stream, &H2Options::client()).unwrap();
+  let drv_task = tokio::spawn(drv);
+
+  let Switch::Switched(_head, mut client_tunnel) = cli
+    .open_tunnel(
+      Request::get("http://localhost/tun")
+        .unwrap()
+        .with_upgrade("echo")
+        .unwrap(),
+    )
+    .await
+    .unwrap()
+  else {
+    panic!("expected HTTP/2 tunnel switch");
+  };
+  opened_rx.await.unwrap();
+  settle().await;
+
+  let _ = stop_tx.send(());
+  let still_open = srv.await.unwrap();
+  assert_eq!(
+    still_open, 1,
+    "serve must count an open HTTP/2 tunnel when drain expires"
+  );
+
+  // Both sides of the tunnel observe closure once `serve` cuts the connection.
+  let mut buf = [0u8; 64];
+  let client_read = client_tunnel.read(&mut buf).await;
+  assert!(
+    matches!(client_read, Ok(0) | Err(_)),
+    "client tunnel must end once serve cuts it: {client_read:?}"
+  );
+  tunnel_eof_rx.await.unwrap();
+
+  drop(client_tunnel);
+  drop(cli);
+  let _ = drv_task.await;
+}

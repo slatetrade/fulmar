@@ -1937,3 +1937,47 @@ fn buffered_decompression_stops_at_total_deadline() {
   drop(client);
   srv.join().unwrap();
 }
+
+#[test]
+fn empty_post_with_expect_continue_does_not_retry_417() {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let hits_srv = Arc::clone(&hits);
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 2048];
+    loop {
+      match sock.read(&mut buf) {
+        Ok(0) | Err(_) => break,
+        Ok(n) => {
+          hits_srv.fetch_add(1, Ordering::SeqCst);
+          let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+          assert!(
+            !head.contains("expect:"),
+            "empty blocking POST must not send expect header: {head:?}"
+          );
+          let _ =
+            sock.write_all(b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 5\r\n\r\nno-go");
+          let _ = sock.flush();
+        }
+      }
+    }
+  });
+
+  let client = Client::new(ClientOptions::new()).unwrap();
+  let req = Request::post(&format!("http://{addr}/empty-417"))
+    .unwrap()
+    .with_expect_continue(true);
+  let resp = client.send_request(req).unwrap();
+  assert_eq!(resp.status(), StatusCode::EXPECTATION_FAILED);
+  assert_eq!(resp.into_body().collect(64).unwrap(), b"no-go");
+  drop(client);
+  srv.join().unwrap();
+  assert_eq!(
+    hits.load(Ordering::SeqCst),
+    1,
+    "empty POST receiving 417 must hit the server only once"
+  );
+}
