@@ -24,7 +24,7 @@ const ARC_OVERHEAD: usize = 2 * std::mem::size_of::<usize>();
 /// Reusable buffer size for direct request body reads (`16 KiB`).
 /// Matches HTTP/1.1 initial body prefixes and 16 KiB TLS records, keeping every
 /// `>= 8,200`-byte piece within `2x` of its backing block (`16,400` bytes on 64-bit).
-const CHUNK_BUF: usize = 16 * 1024;
+pub(super) const CHUNK_BUF: usize = 16 * 1024;
 
 /// Minimum piece length that may share a `CHUNK_BUF` `Arc<[u8]>` without keeping
 /// a backing block larger than `2x` the piece (`16,400 / 2 = 8,200` bytes on 64-bit).
@@ -32,7 +32,7 @@ const MIN_PIECE: usize = (CHUNK_BUF + ARC_OVERHEAD).div_ceil(2);
 
 /// Minimum declared request body length that uses the reusable direct-read chunk
 /// buffer. Smaller bodies keep the exact-sized `BodyBytes` path.
-const DIRECT_CHUNK_MIN: u64 = 16 * 1024;
+pub(super) const DIRECT_CHUNK_MIN: u64 = 16 * 1024;
 
 /// Number of reusable `16 KiB` body chunk buffers cached per worker thread.
 #[cfg(not(fulmar_loom))]
@@ -49,7 +49,7 @@ thread_local! {
 
 /// Borrows a uniquely-owned `CHUNK_BUF` buffer from the current thread's cache,
 /// or allocates one if the cache is empty.
-fn lend_chunk_buf() -> Arc<[u8]> {
+pub(super) fn lend_chunk_buf() -> Arc<[u8]> {
   #[cfg(not(fulmar_loom))]
   {
     let kept = CHUNK_BUFS.try_with(|bufs| {
@@ -67,7 +67,7 @@ fn lend_chunk_buf() -> Arc<[u8]> {
 
 /// Returns `buf` to the current thread's cache only when no other owner holds it.
 #[cfg(not(fulmar_loom))]
-fn give_back_chunk_buf(mut buf: Arc<[u8]>) {
+pub(super) fn give_back_chunk_buf(mut buf: Arc<[u8]>) {
   if buf.len() != CHUNK_BUF || Arc::get_mut(&mut buf).is_none() {
     return;
   }
@@ -81,7 +81,84 @@ fn give_back_chunk_buf(mut buf: Arc<[u8]>) {
 }
 
 #[cfg(fulmar_loom)]
-fn give_back_chunk_buf(_buf: Arc<[u8]>) {}
+pub(super) fn give_back_chunk_buf(_buf: Arc<[u8]>) {}
+
+/// Initial bytes of a counted request body moved out of the receive window
+/// right after head parsing so `NetStream::settle` can return the window's
+/// thread-local buffer without allocating or copying twice.
+pub(super) struct BodyPrefix {
+  buf: Option<Arc<[u8]>>,
+  pos: u16,
+  len: u16,
+}
+
+impl BodyPrefix {
+  /// Copies `slice` into a reusable `CHUNK_BUF` buffer if non-empty and within
+  /// `CHUNK_BUF`.
+  pub(super) fn copy_from(slice: &[u8]) -> Option<Self> {
+    if slice.is_empty() || slice.len() > CHUNK_BUF {
+      return None;
+    }
+    let len = u16::try_from(slice.len()).ok()?;
+    let mut buf = lend_chunk_buf();
+    let dst = Arc::get_mut(&mut buf)?.get_mut(..slice.len())?;
+    dst.copy_from_slice(slice);
+    Some(Self {
+      buf: Some(buf),
+      pos: 0,
+      len,
+    })
+  }
+
+  /// Unread bytes remaining in the prefix.
+  #[inline]
+  pub(super) fn remaining(&self) -> usize {
+    usize::from(self.len.saturating_sub(self.pos))
+  }
+
+  /// Slice of unread bytes remaining in the prefix.
+  #[inline]
+  pub(super) fn as_slice(&self) -> &[u8] {
+    let start = usize::from(self.pos);
+    let end = usize::from(self.len);
+    self
+      .buf
+      .as_deref()
+      .and_then(|b| b.get(start..end))
+      .unwrap_or_default()
+  }
+
+  /// Advances the read cursor by `n` bytes and returns `true` once empty.
+  #[inline]
+  pub(super) fn advance(&mut self, n: usize) -> bool {
+    let step = u16::try_from(n).unwrap_or(u16::MAX);
+    self.pos = self.pos.saturating_add(step).min(self.len);
+    self.pos >= self.len
+  }
+
+  /// Moves the backing buffer out without copying when `pos == 0`, or shifts
+  /// the remaining slice to offset `0` in place when a leading slice was
+  /// already consumed.
+  pub(super) fn take_buf_aligned(&mut self) -> Option<Arc<[u8]>> {
+    let start = usize::from(self.pos);
+    let end = usize::from(self.len);
+    self.pos = self.len;
+    let mut buf = self.buf.take()?;
+    if start > 0 && start < end {
+      let slice = Arc::get_mut(&mut buf)?;
+      slice.copy_within(start..end, 0);
+    }
+    Some(buf)
+  }
+}
+
+impl Drop for BodyPrefix {
+  fn drop(&mut self) {
+    if let Some(buf) = self.buf.take() {
+      give_back_chunk_buf(buf);
+    }
+  }
+}
 
 /// Server-side request body source implementing [`BodySource`] and [`DirectRead`].
 ///
@@ -117,14 +194,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
     }
   }
 
-  /// Acquires a uniquely-owned buffer for a direct body read, reusing the
-  /// previous chunk's buffer once the caller drops it. If the remaining body is
-  /// too small to satisfy the `<= 2x` backing-size bound or the caller retained
-  /// an earlier chunk across polls, returns `None` so exact-sized `BodyBytes`
-  /// handles the read.
-  fn take_reusable_buf(&mut self) -> Option<Arc<[u8]>> {
+  /// Checks whether this poll may use the reusable `CHUNK_BUF` path, verifying
+  /// any retained previous buffer is uniquely owned before entering `Core::pump`.
+  /// Does not borrow a fresh buffer ahead of time so `Core` can hand over a
+  /// stashed [`BodyPrefix`] buffer without allocating or copying a second time.
+  fn prepare_reusable_buf(&mut self) -> bool {
     if !self.large_body || self.chunk_retained {
-      return None;
+      self.release_chunk_buf();
+      return false;
     }
     let min_piece = u64::try_from(MIN_PIECE).unwrap_or(u64::MAX);
     let enough = matches!(self.to_come, BodyLength::Exact(rem) if rem >= min_piece);
@@ -132,19 +209,17 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
     if let Some(mut buf) = self.chunk_buf.take() {
       if Arc::get_mut(&mut buf).is_some() {
         if enough {
-          return Some(buf);
+          self.chunk_buf = Some(buf);
+          return true;
         }
         give_back_chunk_buf(buf);
-        return None;
+        return false;
       }
       drop(buf);
       self.chunk_retained = true;
-      return None;
+      return false;
     }
-    if !enough {
-      return None;
-    }
-    Some(lend_chunk_buf())
+    enough
   }
 
   fn release_chunk_buf(&mut self) {
@@ -234,49 +309,47 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
     #[cfg(fulmar_loom)]
     let faults = self.link.faults;
 
-    if let Some(mut buf) = self.take_reusable_buf() {
+    if self.prepare_reusable_buf() {
       let to_come = &mut self.to_come;
-      let outcome = {
-        let Some(into) = Arc::get_mut(&mut buf) else {
-          give_back_chunk_buf(buf);
-          let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
-          self.failed = Some(err.clone());
-          return Poll::Ready(Some(Err(err)));
+      let chunk_buf = &mut self.chunk_buf;
+      let outcome = self.link.poll_party(Party::Reader, cx, |core, waker| {
+        let (out, drop_io, wake_self) = core.pump(
+          Party::Reader,
+          waker,
+          PumpGoal::BodyReusable {
+            exchange_no,
+            buf: chunk_buf,
+            to_come,
+          },
+          #[cfg(fulmar_loom)]
+          faults,
+        );
+        let ready = match out {
+          PumpOutcome::Pending => None,
+          PumpOutcome::BodyEnd => {
+            let trailers = if core.exchange_no == exchange_no {
+              core.body_trailers.take().map(|boxed| *boxed)
+            } else {
+              None
+            };
+            Some((PumpOutcome::BodyEnd, trailers))
+          }
+          other => Some((other, None)),
         };
-        self.link.poll_party(Party::Reader, cx, |core, waker| {
-          let (out, drop_io, wake_self) = core.pump(
-            Party::Reader,
-            waker,
-            PumpGoal::BodyDirect {
-              exchange_no,
-              into,
-              to_come,
-            },
-            #[cfg(fulmar_loom)]
-            faults,
-          );
-          let ready = match out {
-            PumpOutcome::Pending => None,
-            PumpOutcome::BodyEnd => {
-              let trailers = if core.exchange_no == exchange_no {
-                core.body_trailers.take().map(|boxed| *boxed)
-              } else {
-                None
-              };
-              Some((PumpOutcome::BodyEnd, trailers))
-            }
-            other => Some((other, None)),
-          };
-          (ready, drop_io, wake_self)
-        })
-      };
+        (ready, drop_io, wake_self)
+      });
 
       return match outcome {
         Poll::Pending => {
-          give_back_chunk_buf(buf);
+          self.release_chunk_buf();
           Poll::Pending
         }
         Poll::Ready((PumpOutcome::BodyDirect(n), _)) => {
+          let Some(buf) = self.chunk_buf.take() else {
+            let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+            self.failed = Some(err.clone());
+            return Poll::Ready(Some(Err(err)));
+          };
           if n >= MIN_PIECE {
             let bytes = match Bytes::try_from_arc(Arc::clone(&buf)) {
               Ok(mut bytes) => {
@@ -313,8 +386,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
             }
           }
         }
+        Poll::Ready((PumpOutcome::BodyBytes(bytes), _)) => {
+          self.release_chunk_buf();
+          Poll::Ready(Some(Ok(bytes)))
+        }
         Poll::Ready((PumpOutcome::BodyEnd, trailers)) => {
-          give_back_chunk_buf(buf);
+          self.release_chunk_buf();
           self.finished = true;
           self.to_come = BodyLength::Exact(0);
           if trailers.is_some() {
@@ -323,12 +400,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
           Poll::Ready(None)
         }
         Poll::Ready((PumpOutcome::BodyErr(err), _)) => {
-          give_back_chunk_buf(buf);
+          self.release_chunk_buf();
           self.failed = Some(err.clone());
           Poll::Ready(Some(Err(err)))
         }
         Poll::Ready(_) => {
-          give_back_chunk_buf(buf);
+          self.release_chunk_buf();
           let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
           self.failed = Some(err.clone());
           Poll::Ready(Some(Err(err)))
@@ -530,12 +607,16 @@ mod tests {
   use super::{ARC_OVERHEAD, CHUNK_BUF, MIN_PIECE};
   use crate::driver::server::{ServerConnection, ServerOptions};
   use fulmar_net::NetStream;
-  use fulmar_proto::{Bytes, ConnectInfo, Response, StatusCode};
+  use fulmar_proto::{Bytes, ConnectInfo, ErrorKind, Limit, Response, StatusCode};
   use futures_util::{AsyncRead, AsyncWrite};
   use std::{
     alloc::Global,
     io,
     pin::Pin,
+    sync::{
+      Arc,
+      atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
   };
 
@@ -545,8 +626,10 @@ mod tests {
     input: Vec<u8>,
     pos: usize,
     step: usize,
+    steps: Vec<usize>,
     pause_after: Option<usize>,
     reads: usize,
+    read_counter: Option<Arc<AtomicUsize>>,
   }
 
   impl PacedStream {
@@ -555,13 +638,32 @@ mod tests {
         input,
         pos: 0,
         step,
+        steps: Vec::new(),
         pause_after: None,
         reads: 0,
+        read_counter: None,
+      }
+    }
+
+    fn with_steps(input: Vec<u8>, steps: Vec<usize>, tail_step: usize) -> Self {
+      Self {
+        input,
+        pos: 0,
+        step: tail_step,
+        steps,
+        pause_after: None,
+        reads: 0,
+        read_counter: None,
       }
     }
 
     fn with_pause_after(mut self, reads: usize) -> Self {
       self.pause_after = Some(reads);
+      self
+    }
+
+    fn with_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+      self.read_counter = Some(counter);
       self
     }
   }
@@ -579,11 +681,15 @@ mod tests {
         this.pause_after = None;
         return Poll::Pending;
       }
+      if let Some(counter) = &this.read_counter {
+        counter.fetch_add(1, Ordering::Relaxed);
+      }
       let rem = this.input.get(this.pos..).unwrap_or_default();
       if rem.is_empty() {
         return Poll::Ready(Ok(0));
       }
-      let n = rem.len().min(this.step).min(buf.len());
+      let limit = this.steps.get(this.reads).copied().unwrap_or(this.step);
+      let n = rem.len().min(limit).min(buf.len());
       if let (Some(src), Some(dst)) = (rem.get(..n), buf.get_mut(..n)) {
         dst.copy_from_slice(src);
       }
@@ -818,5 +924,178 @@ mod tests {
 
     assert_eq!(got, expected);
     resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn body_prefix_behind_head_reuses_same_buffer_without_extra_copy() {
+    let expected = pattern(200 * 1024, 53);
+    let wire = post_wire(&expected);
+
+    let stream = NetStream::boxed(PacedStream::new(wire, 16 * 1024), ConnectInfo::new(None));
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+    let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+    let mut body = req.into_body();
+
+    let mut got = Vec::with_capacity(expected.len());
+    let mut ptrs = Vec::new();
+    while let Some(chunk) = body.data().await {
+      let chunk = chunk.unwrap();
+      if chunk.len() >= MIN_PIECE {
+        ptrs.push(chunk.as_ptr() as usize);
+      }
+      got.extend_from_slice(&chunk);
+    }
+    assert_eq!(got, expected);
+    assert!(ptrs.len() >= 10);
+    // Chunk 1 (stashed body prefix behind the head) and every subsequent direct
+    // chunk must share the exact same 16 KiB backing buffer.
+    assert!(
+      ptrs.windows(2).all(|pair| pair[0] == pair[1]),
+      "stashed prefix and direct reads should share one buffer: {ptrs:?}"
+    );
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn body_prefix_respects_set_max_body_before_first_read() {
+    let expected = pattern(32 * 1024, 61);
+    let wire = post_wire(&expected);
+
+    let stream = NetStream::boxed(PacedStream::new(wire, 16 * 1024), ConnectInfo::new(None));
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+    let mut exchange = conn.next_request().await.unwrap().unwrap();
+    exchange.set_max_body(Some(4 * 1024));
+    let (req, _resp) = exchange.into_parts();
+    let mut body = req.into_body();
+
+    let err = body
+      .data()
+      .await
+      .expect("expected body error")
+      .expect_err("body larger than per-exchange limit must fail");
+    assert_eq!(err.kind(), ErrorKind::Refused(Limit::Body));
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn body_prefix_drains_cleanly_when_abandoned_or_detached_before_next_request() {
+    for detach_by_responding in [false, true] {
+      let first_body = pattern(16 * 1024, 71);
+      let mut wire = post_wire(&first_body);
+      wire.extend_from_slice(b"GET /after HTTP/1.1\r\nHost: example.com\r\n\r\n");
+
+      let stream = NetStream::boxed(PacedStream::new(wire, 16 * 1024), ConnectInfo::new(None));
+      let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+
+      let (req1, resp1) = conn.next_request().await.unwrap().unwrap().into_parts();
+      if detach_by_responding {
+        resp1.respond(Response::new(StatusCode::OK)).await.unwrap();
+        drop(req1);
+      } else {
+        drop(req1);
+        resp1.respond(Response::new(StatusCode::OK)).await.unwrap();
+      }
+
+      let (req2, resp2) = conn.next_request().await.unwrap().unwrap().into_parts();
+      assert_eq!(req2.head().path(), "/after");
+      resp2.respond(Response::new(StatusCode::OK)).await.unwrap();
+    }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn body_prefix_small_prefix_obeys_two_x_backing_bound() {
+    let expected = pattern(32 * 1024, 83);
+    let head = format!(
+      "POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: {}\r\n\r\n",
+      expected.len()
+    );
+    let head_len = head.len();
+    let mut wire = head.into_bytes();
+    wire.extend_from_slice(&expected);
+
+    // First read delivers the head plus only 100 bytes of body (< MIN_PIECE).
+    let stream = NetStream::boxed(
+      PacedStream::with_steps(wire, vec![head_len + 100], 16 * 1024),
+      ConnectInfo::new(None),
+    );
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+    let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+    let mut body = req.into_body();
+
+    let first = body.data().await.unwrap().unwrap();
+    assert_eq!(first.len(), 100);
+    let mut got = assert_exact_owned_chunk(first, "small stashed prefix");
+    while let Some(chunk) = body.data().await {
+      got.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(got, expected);
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn bodiless_and_sixteen_pipelined_requests_make_one_read_each() {
+    // 1. Single bodiless request arriving in one piece makes exactly 1 read.
+    {
+      let counter = Arc::new(AtomicUsize::new(0));
+      let wire = b"GET /small HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec();
+      let stream = NetStream::boxed(
+        PacedStream::new(wire, 16 * 1024).with_counter(Arc::clone(&counter)),
+        ConnectInfo::new(None),
+      );
+      let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+      let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+      assert_eq!(req.head().path(), "/small");
+      resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+      assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    // 2. Sixteen pipelined bodiless requests arriving in one piece make 1 read total.
+    {
+      let counter = Arc::new(AtomicUsize::new(0));
+      let mut wire = Vec::new();
+      for i in 0..16 {
+        wire.extend_from_slice(
+          format!("GET /p/{i} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes(),
+        );
+      }
+      assert!(wire.len() < 16 * 1024);
+      let stream = NetStream::boxed(
+        PacedStream::new(wire, 16 * 1024).with_counter(Arc::clone(&counter)),
+        ConnectInfo::new(None),
+      );
+      let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+      for i in 0..16 {
+        let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+        assert_eq!(req.head().path(), format!("/p/{i}"));
+        resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+      }
+      assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    // 3. Sixteen pipelined small POST requests arriving in one piece make 1 read total.
+    {
+      let counter = Arc::new(AtomicUsize::new(0));
+      let payload = b"0123456789abcdef".repeat(8); // 128 B each; 16 * ~195 B < 4 KiB
+      let mut wire = Vec::new();
+      for _ in 0..16 {
+        wire.extend_from_slice(&post_wire(&payload));
+      }
+      assert!(wire.len() < 16 * 1024);
+      let stream = NetStream::boxed(
+        PacedStream::new(wire, 16 * 1024).with_counter(Arc::clone(&counter)),
+        ConnectInfo::new(None),
+      );
+      let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+      for _ in 0..16 {
+        let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+        let mut body = req.into_body();
+        let mut got = Vec::new();
+        while let Some(chunk) = body.data().await {
+          got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, payload);
+        resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+      }
+      assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
   }
 }

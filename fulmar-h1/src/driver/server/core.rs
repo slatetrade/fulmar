@@ -1,5 +1,6 @@
 //! Shared connection state, three-party fan-out waker, and pump for the HTTP/1.1 server driver.
 
+use super::body::{BodyPrefix, CHUNK_BUF, give_back_chunk_buf, lend_chunk_buf};
 use crate::{
   driver::{
     output::{Output, StageError},
@@ -643,6 +644,11 @@ pub(super) enum PumpGoal<'a> {
     exchange_no: u64,
     to_come: &'a mut BodyLength,
   },
+  BodyReusable {
+    exchange_no: u64,
+    buf: &'a mut Option<Arc<[u8]>>,
+    to_come: &'a mut BodyLength,
+  },
   BodyDirect {
     exchange_no: u64,
     into: &'a mut [u8],
@@ -653,6 +659,14 @@ pub(super) enum PumpGoal<'a> {
   WriteOnce,
   PeerClosed,
   UpgradeFlush,
+}
+
+/// Control action produced while advancing [`Core::body_prefix`].
+enum PrefixAction {
+  Return(PumpOutcome),
+  Continue,
+  Moved,
+  Idle,
 }
 
 /// Result of one [`Core::pump`] call.
@@ -687,6 +701,7 @@ pub(super) struct Core<T: agnostic_net::TcpStream, C: Clock> {
   pub(super) body_state: BodyState,
   pub(super) writer_state: WriterState,
   pub(super) lent: usize,
+  pub(super) body_prefix: Option<BodyPrefix>,
   pub(super) max_head_bytes: usize,
   pub(super) send_high_water: usize,
   pub(super) default_write_timeout: Option<Duration>,
@@ -741,6 +756,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
       body_state: BodyState::None,
       writer_state: WriterState::Idle,
       lent: 0,
+      body_prefix: None,
       max_head_bytes: limits.max_head_bytes().max(1),
       send_high_water: limits.send_high_water().max(1),
       default_write_timeout: timeouts.write(),
@@ -887,7 +903,11 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
   /// Number of unconsumed plaintext bytes currently buffered in `io`.
   #[inline]
   fn window_len(&mut self) -> usize {
-    self.io.as_mut().map_or(0, |io| io.filled().len())
+    self
+      .io
+      .as_mut()
+      .map_or(0, |io| io.filled().len())
+      .saturating_add(self.body_prefix.as_ref().map_or(0, BodyPrefix::remaining))
   }
 
   /// Captures the current level snapshot for cross-party wakeup comparisons.
@@ -1049,6 +1069,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     self.output.clear();
     self.unflushed = false;
     self.lent = 0;
+    self.body_prefix = None;
     self.write_wait_deadline = None;
     self.closed = true;
     #[cfg(feature = "websocket")]
@@ -1151,8 +1172,9 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     let mut io_cx = Context::from_waker(waker);
     let mut drop_io: Option<NetStream<T>> = None;
 
-    if let PumpGoal::BodyBytes { exchange_no, .. } | PumpGoal::BodyDirect { exchange_no, .. } =
-      &goal
+    if let PumpGoal::BodyBytes { exchange_no, .. }
+    | PumpGoal::BodyReusable { exchange_no, .. }
+    | PumpGoal::BodyDirect { exchange_no, .. } = &goal
       && *exchange_no == self.exchange_no
       && self.body_state == BodyState::Comes
     {
@@ -1280,7 +1302,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
             {
               self.now_checked_unread = true;
               let mut switched_to_staged = false;
-              if let Some(io) = self.io.as_mut() {
+              if let Some(prefix) = self.body_prefix.as_ref() {
+                let _ = self.engine.handle(now, prefix.as_slice());
+                if self.engine.closing() != Some(Close::Now) {
+                  switched_to_staged = true;
+                }
+              } else if let Some(io) = self.io.as_mut() {
                 if io.filled().is_empty() {
                   let noop = Waker::noop();
                   let mut ncx = Context::from_waker(noop);
@@ -1323,6 +1350,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                   drop_io = self.io.take();
                 }
                 self.lent = 0;
+                self.body_prefix = None;
                 self.write_wait_deadline = None;
                 self.closed = true;
                 self.rare = self.rare.wrapping_add(1);
@@ -1339,6 +1367,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                   drop_io = self.io.take();
                 }
                 self.lent = 0;
+                self.body_prefix = None;
                 self.write_wait_deadline = None;
                 self.closed = true;
                 self.rare = self.rare.wrapping_add(1);
@@ -1373,26 +1402,35 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                 self.fail_active_body(Error::new(ErrorKind::Closed, RetryClass::Unknown));
               }
               if self.engine.wants_read() {
-                let discard_res = self.io.as_mut().map(|io| io.poll_discard(&mut io_cx));
-                match discard_res {
-                  Some(Poll::Ready(Ok(0))) => {
-                    let end = self
-                      .io
-                      .as_ref()
-                      .and_then(NetStream::input_end)
-                      .unwrap_or(InputEnd::Clean);
-                    self.note_peer_eof(now, end);
-                    moved = true;
-                  }
-                  Some(Poll::Ready(Ok(n))) => {
+                if let Some(prefix) = self.body_prefix.take() {
+                  let n = prefix.remaining();
+                  drop(prefix);
+                  if n > 0 {
                     self.engine.handle_discarded(n);
                     moved = true;
                   }
-                  Some(Poll::Ready(Err(err))) => {
-                    self.fail(now, err, true);
-                    moved = true;
+                } else {
+                  let discard_res = self.io.as_mut().map(|io| io.poll_discard(&mut io_cx));
+                  match discard_res {
+                    Some(Poll::Ready(Ok(0))) => {
+                      let end = self
+                        .io
+                        .as_ref()
+                        .and_then(NetStream::input_end)
+                        .unwrap_or(InputEnd::Clean);
+                      self.note_peer_eof(now, end);
+                      moved = true;
+                    }
+                    Some(Poll::Ready(Ok(n))) => {
+                      self.engine.handle_discarded(n);
+                      moved = true;
+                    }
+                    Some(Poll::Ready(Err(err))) => {
+                      self.fail(now, err, true);
+                      moved = true;
+                    }
+                    None | Some(Poll::Pending) => {}
                   }
-                  None | Some(Poll::Pending) => {}
                 }
               }
             }
@@ -1419,7 +1457,14 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
             }
           };
 
-        if mine {
+        if mine && self.body_prefix.is_some() && input_for != InputFor::Head {
+          match self.step_body_prefix(party, now, input_for, &mut goal, early_turn) {
+            PrefixAction::Return(outcome) => return (outcome, drop_io, false),
+            PrefixAction::Continue => continue,
+            PrefixAction::Moved => moved = true,
+            PrefixAction::Idle => {}
+          }
+        } else if mine {
           if input_for == InputFor::Head
             && !self.peer_eof
             && self.engine.wants_read()
@@ -1586,6 +1631,24 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                     } else {
                       BodyState::Ended
                     };
+                    if has_body
+                      && head.protocol().is_none()
+                      && let BodyLength::Exact(rem) = body_len
+                      && rem >= DIRECT_CHUNK_MIN
+                      && self.body_prefix.is_none()
+                      && let Some(io) = self.io.as_mut()
+                    {
+                      let filled = io.filled();
+                      let take = filled.len();
+                      if take > 0
+                        && take <= CHUNK_BUF
+                        && u64::try_from(take).unwrap_or(u64::MAX) <= rem
+                        && let Some(prefix) = BodyPrefix::copy_from(filled)
+                      {
+                        io.consume(take);
+                        self.body_prefix = Some(prefix);
+                      }
+                    }
                     self.settle_windows();
                     return (
                       PumpOutcome::Request {
@@ -1658,10 +1721,22 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
                   moved = true;
                 } else if self.engine.wants_read() {
                   let direct_limit = self.direct_read_limit(input_for, &goal);
-                  if let Some(limit) = direct_limit
-                    && let PumpGoal::BodyDirect { into, to_come, .. } = &mut goal
-                  {
-                    let dst = into.get_mut(..limit).unwrap_or_default();
+                  let direct_target = if let Some(limit) = direct_limit {
+                    match &mut goal {
+                      PumpGoal::BodyDirect { into, to_come, .. } => {
+                        Some((into.get_mut(..limit).unwrap_or_default(), to_come))
+                      }
+                      PumpGoal::BodyReusable { buf, to_come, .. } => {
+                        let arc = buf.get_or_insert_with(lend_chunk_buf);
+                        Arc::get_mut(arc)
+                          .map(|into| (into.get_mut(..limit).unwrap_or_default(), to_come))
+                      }
+                      _ => None,
+                    }
+                  } else {
+                    None
+                  };
+                  if let Some((dst, to_come)) = direct_target {
                     let read_res = self.io.as_mut().map(|io| io.poll_read(&mut io_cx, dst));
                     match read_res {
                       Some(Poll::Ready(Ok(0))) => {
@@ -1955,6 +2030,65 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
           BodyState::Comes | BodyState::None | BodyState::Detached => None,
         }
       }
+      PumpGoal::BodyReusable {
+        exchange_no,
+        buf,
+        to_come,
+      } => {
+        if *exchange_no != self.exchange_no
+          || matches!(self.body_state, BodyState::Detached | BodyState::None)
+        {
+          return Some(PumpOutcome::BodyErr(Error::new(
+            ErrorKind::Closed,
+            RetryClass::Unknown,
+          )));
+        }
+        if self.lent > 0 && self.io.is_some() {
+          let arc = buf.get_or_insert_with(lend_chunk_buf);
+          let Some(into) = Arc::get_mut(arc) else {
+            self.consume_lent();
+            let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+            self.body_state = BodyState::Abandoned;
+            self.body_error = Some(err.clone());
+            self.engine.abandon_body(now);
+            self.rare = self.rare.wrapping_add(1);
+            self.settle_turn(now, early_turn);
+            return Some(PumpOutcome::BodyErr(err));
+          };
+          if let Some(io) = self.io.as_mut() {
+            let take = self.lent.min(into.len());
+            if let (Some(src), Some(dst)) = (io.filled().get(..take), into.get_mut(..take)) {
+              dst.copy_from_slice(src);
+            }
+            io.consume(take);
+            self.lent = self.lent.saturating_sub(take);
+            if let BodyLength::Exact(rem) = to_come {
+              *rem = rem.saturating_sub(u64::try_from(take).unwrap_or(u64::MAX));
+            }
+            self.engine.body_paused();
+            return Some(PumpOutcome::BodyDirect(take));
+          }
+        }
+        if self.io.is_none() {
+          self.lent = 0;
+        }
+        match self.body_state {
+          BodyState::Ended => Some(PumpOutcome::BodyEnd),
+          BodyState::Failed | BodyState::Abandoned => Some(PumpOutcome::BodyErr(
+            self
+              .body_error
+              .clone()
+              .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown)),
+          )),
+          BodyState::Comes if self.closed => Some(PumpOutcome::BodyErr(
+            self
+              .body_error
+              .clone()
+              .unwrap_or_else(|| Error::new(ErrorKind::Closed, RetryClass::Unknown)),
+          )),
+          BodyState::Comes | BodyState::None | BodyState::Detached => None,
+        }
+      }
       PumpGoal::BodyDirect {
         exchange_no,
         into,
@@ -2049,24 +2183,284 @@ impl<T: agnostic_net::TcpStream, C: Clock> Core<T, C> {
     }
   }
 
+  /// Advances `h1-proto` against bytes stashed in [`Self::body_prefix`], handing
+  /// the backing `16 KiB` buffer directly to `BodyReusable` without a second copy
+  /// when all buffered bytes are consumed at once.
+  fn step_body_prefix(
+    &mut self,
+    party: Party,
+    now: Instant,
+    input_for: InputFor,
+    goal: &mut PumpGoal<'_>,
+    early_turn: bool,
+  ) -> PrefixAction {
+    enum PrefixStep {
+      Data {
+        skip: usize,
+        data_len: usize,
+        consumed: usize,
+      },
+      Trailer {
+        consumed: usize,
+        err: Option<ErrorKind>,
+      },
+      End {
+        consumed: usize,
+      },
+      None {
+        consumed: usize,
+      },
+      Fault(Error),
+    }
+
+    let max_len = match goal {
+      PumpGoal::BodyDirect { into, .. } if input_for == InputFor::Body => into.len(),
+      _ => usize::MAX,
+    };
+    let prefix_step = {
+      let full = self
+        .body_prefix
+        .as_ref()
+        .map_or(&[][..], BodyPrefix::as_slice);
+      let slice = full.get(..full.len().min(max_len)).unwrap_or(full);
+      match self.engine.handle(now, slice) {
+        Err(fault) => PrefixStep::Fault(Error::from(fault)),
+        Ok(step) => {
+          let consumed = step.consumed();
+          match step.into_event() {
+            Some(ServerEvent::Data(data)) => {
+              let data_len = data.len();
+              PrefixStep::Data {
+                skip: consumed.saturating_sub(data_len),
+                data_len,
+                consumed,
+              }
+            }
+            Some(ServerEvent::Trailer(line)) => {
+              let map = self
+                .body_trailers
+                .get_or_insert_with(|| Box::new(Fields::new()));
+              let err = match map.append(line.name(), line.value()) {
+                Ok(()) => None,
+                Err(err) => Some(match err.kind() {
+                  InvalidFieldKind::NoMemory => ErrorKind::Refused(Limit::Head),
+                  _ => ErrorKind::Protocol,
+                }),
+              };
+              PrefixStep::Trailer { consumed, err }
+            }
+            Some(ServerEvent::End) => PrefixStep::End { consumed },
+            Some(ServerEvent::Request(_)) => {
+              PrefixStep::Fault(Error::new(ErrorKind::Internal, RetryClass::Unknown))
+            }
+            None => PrefixStep::None { consumed },
+          }
+        }
+      }
+    };
+
+    match prefix_step {
+      PrefixStep::Data {
+        skip,
+        data_len,
+        consumed,
+      } => {
+        #[cfg(fulmar_loom)]
+        assert_eq!(party, Party::Reader, "Data event reached wrong party");
+        match goal {
+          PumpGoal::BodyReusable { buf, to_come, .. } => {
+            if let Some(mut prefix) = self.body_prefix.take() {
+              let remaining = prefix.remaining();
+              if skip == 0
+                && consumed == remaining
+                && data_len == remaining
+                && let Some(arc) = prefix.take_buf_aligned()
+              {
+                if let Some(old) = buf.replace(arc) {
+                  give_back_chunk_buf(old);
+                }
+                if let BodyLength::Exact(rem) = to_come {
+                  *rem = rem.saturating_sub(u64::try_from(data_len).unwrap_or(u64::MAX));
+                }
+                self.engine.body_paused();
+                self.settle_windows();
+                return PrefixAction::Return(PumpOutcome::BodyDirect(data_len));
+              }
+              let arc = buf.get_or_insert_with(lend_chunk_buf);
+              let Some(into) = Arc::get_mut(arc) else {
+                let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+                self.body_state = BodyState::Abandoned;
+                self.body_error = Some(err.clone());
+                self.engine.abandon_body(now);
+                self.rare = self.rare.wrapping_add(1);
+                self.settle_turn(now, early_turn);
+                self.settle_windows();
+                return PrefixAction::Return(PumpOutcome::BodyErr(err));
+              };
+              let copy_len = data_len.min(into.len());
+              if let (Some(src), Some(dst)) = (
+                prefix.as_slice().get(skip..skip.saturating_add(copy_len)),
+                into.get_mut(..copy_len),
+              ) {
+                dst.copy_from_slice(src);
+              }
+              if !prefix.advance(consumed) {
+                self.body_prefix = Some(prefix);
+              }
+              if let BodyLength::Exact(rem) = to_come {
+                *rem = rem.saturating_sub(u64::try_from(copy_len).unwrap_or(u64::MAX));
+              }
+              self.engine.body_paused();
+              self.settle_windows();
+              return PrefixAction::Return(PumpOutcome::BodyDirect(copy_len));
+            }
+            PrefixAction::Continue
+          }
+          PumpGoal::BodyDirect { into, to_come, .. } => {
+            let take = data_len.min(into.len());
+            if let Some(mut prefix) = self.body_prefix.take() {
+              if let (Some(src), Some(dst)) = (
+                prefix.as_slice().get(skip..skip.saturating_add(take)),
+                into.get_mut(..take),
+              ) {
+                dst.copy_from_slice(src);
+              }
+              if !prefix.advance(consumed) {
+                self.body_prefix = Some(prefix);
+              }
+            }
+            if let BodyLength::Exact(rem) = to_come {
+              *rem = rem.saturating_sub(u64::try_from(take).unwrap_or(u64::MAX));
+            }
+            self.engine.body_paused();
+            self.settle_windows();
+            PrefixAction::Return(PumpOutcome::BodyDirect(take))
+          }
+          PumpGoal::BodyBytes { to_come, .. } => {
+            let copy_res = self.body_prefix.as_ref().map_or_else(
+              || Bytes::try_copy_from_slice_in(&[], Global),
+              |prefix| {
+                let slice = prefix
+                  .as_slice()
+                  .get(skip..skip.saturating_add(data_len))
+                  .unwrap_or_default();
+                Bytes::try_copy_from_slice_in(slice, Global)
+              },
+            );
+            if let Some(mut prefix) = self.body_prefix.take()
+              && !prefix.advance(consumed)
+            {
+              self.body_prefix = Some(prefix);
+            }
+            match copy_res {
+              Ok(bytes) => {
+                if let BodyLength::Exact(rem) = to_come {
+                  *rem = rem.saturating_sub(u64::try_from(data_len).unwrap_or(u64::MAX));
+                }
+                self.engine.body_paused();
+                self.settle_windows();
+                PrefixAction::Return(PumpOutcome::BodyBytes(bytes))
+              }
+              Err(_) => {
+                self.body_prefix = None;
+                let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+                self.body_state = BodyState::Abandoned;
+                self.body_error = Some(err.clone());
+                self.engine.abandon_body(now);
+                self.rare = self.rare.wrapping_add(1);
+                self.settle_turn(now, early_turn);
+                self.settle_windows();
+                PrefixAction::Return(PumpOutcome::BodyErr(err))
+              }
+            }
+          }
+          _ => {
+            if let Some(mut prefix) = self.body_prefix.take()
+              && !prefix.advance(consumed)
+            {
+              self.body_prefix = Some(prefix);
+            }
+            PrefixAction::Continue
+          }
+        }
+      }
+      PrefixStep::Trailer { consumed, err } => {
+        #[cfg(fulmar_loom)]
+        assert_eq!(party, Party::Reader, "Trailer event reached wrong party");
+        if let Some(mut prefix) = self.body_prefix.take()
+          && !prefix.advance(consumed)
+        {
+          self.body_prefix = Some(prefix);
+        }
+        if let Some(kind) = err {
+          let error = Error::new(kind, RetryClass::Unknown);
+          self.record_conn_error(error.clone());
+          self.fail_active_body(error);
+          self.engine.abandon_body(now);
+          self.rare = self.rare.wrapping_add(1);
+        }
+        PrefixAction::Continue
+      }
+      PrefixStep::End { consumed } => {
+        #[cfg(fulmar_loom)]
+        assert_eq!(party, Party::Reader, "End event reached wrong party");
+        if let Some(mut prefix) = self.body_prefix.take()
+          && !prefix.advance(consumed)
+        {
+          self.body_prefix = Some(prefix);
+        }
+        self.body_state = BodyState::Ended;
+        self.settle_turn(now, early_turn);
+        PrefixAction::Continue
+      }
+      PrefixStep::Fault(err) => {
+        self.body_prefix = None;
+        self.record_conn_error(err.clone());
+        if input_for == InputFor::Body || party == Party::Reader {
+          self.fail_active_body(err);
+        }
+        self.rare = self.rare.wrapping_add(1);
+        self.settle_turn(now, early_turn);
+        PrefixAction::Continue
+      }
+      PrefixStep::None { consumed } => {
+        if consumed > 0 {
+          if let Some(mut prefix) = self.body_prefix.take()
+            && !prefix.advance(consumed)
+          {
+            self.body_prefix = Some(prefix);
+          }
+          PrefixAction::Moved
+        } else if self.engine.owes_output() {
+          PrefixAction::Moved
+        } else {
+          PrefixAction::Idle
+        }
+      }
+    }
+  }
+
   /// Determines whether the current direct body read can bypass the window.
   fn direct_read_limit(&mut self, input_for: InputFor, goal: &PumpGoal<'_>) -> Option<usize> {
-    if input_for != InputFor::Body {
+    if input_for != InputFor::Body || self.body_prefix.is_some() {
       return None;
     }
-    let PumpGoal::BodyDirect { into, to_come, .. } = goal else {
-      return None;
+    let (max_len, is_exact) = match goal {
+      PumpGoal::BodyDirect { into, to_come, .. } if !into.is_empty() => {
+        (into.len(), matches!(to_come, BodyLength::Exact(_)))
+      }
+      PumpGoal::BodyReusable { to_come, .. } => {
+        (CHUNK_BUF, matches!(to_come, BodyLength::Exact(_)))
+      }
+      _ => return None,
     };
-    if into.is_empty() {
-      return None;
-    }
     let io = self.io.as_mut()?;
     if !io.filled().is_empty() || !io.reads_directly() {
       return None;
     }
     let n = self.engine.readable_directly()?;
-    if n >= DIRECT_CHUNK_MIN || matches!(to_come, BodyLength::Exact(_)) {
-      Some(usize::try_from(n).unwrap_or(usize::MAX).min(into.len()))
+    if n >= DIRECT_CHUNK_MIN || is_exact {
+      Some(usize::try_from(n).unwrap_or(usize::MAX).min(max_len))
     } else {
       None
     }
