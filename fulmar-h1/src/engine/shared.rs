@@ -4,7 +4,8 @@ use fulmar_proto::{Error, ErrorKind, Fields, Limit, RetryClass, Version};
 use h1_proto::{H1Error, Headers};
 use std::{error::Error as StdError, fmt};
 
-/// Minimum non-payload byte budget for a bounded message body: 64 KiB.
+/// Non-payload byte floor for a bounded message body and excess framing ceiling
+/// for an unbounded one: 64 KiB.
 pub(crate) const NON_PAYLOAD_FLOOR: u64 = 64 * 1024;
 
 /// What one call to `handle` consumed from its input, and the event it produced.
@@ -313,10 +314,10 @@ impl fmt::Debug for TrailerLine<'_> {
 
 /// Computes the non-payload byte budget for a body bounded by `max_body`.
 ///
-/// When `max_body` is `None`, non-payload bytes are unbounded. Otherwise the
-/// ceiling is `max(64 KiB, max_body / 16)`.
+/// When `max_body` is `None`, returns `None` and the caller bounds excess
+/// framing instead. Otherwise the ceiling is `max(64 KiB, max_body / 16)`.
 #[inline]
-pub(crate) const fn non_payload_limit(max_body: Option<u64>) -> Option<u64> {
+const fn non_payload_limit(max_body: Option<u64>) -> Option<u64> {
   match max_body {
     None => None,
     Some(max) => {
@@ -326,6 +327,42 @@ pub(crate) const fn non_payload_limit(max_body: Option<u64>) -> Option<u64> {
       } else {
         Some(NON_PAYLOAD_FLOOR)
       }
+    }
+  }
+}
+
+/// Updates the per-body non-payload framing counter for one decode step and
+/// reports whether the framing budget was exceeded.
+///
+/// Bounded bodies (`max_body = Some(max)`) accumulate raw non-payload octets
+/// against `max(64 KiB, max / 16)`. Unbounded bodies (`max_body = None`) grant
+/// `16 + 2 * payload` free framing octets on steps that deliver payload and `0`
+/// on steps without payload, tracking `excess = max(0, excess + overhead - free)`
+/// against `NON_PAYLOAD_FLOOR` (64 KiB).
+#[inline]
+pub(crate) const fn track_non_payload(
+  tracked: u64,
+  max_body: Option<u64>,
+  overhead: u64,
+  payload: u64,
+) -> (u64, bool) {
+  match non_payload_limit(max_body) {
+    Some(limit) => {
+      let next = tracked.saturating_add(overhead);
+      (next, next > limit)
+    }
+    None => {
+      let free = if payload > 0 {
+        16u64.saturating_add(payload.saturating_mul(2))
+      } else {
+        0
+      };
+      let next = if overhead >= free {
+        tracked.saturating_add(overhead.saturating_sub(free))
+      } else {
+        tracked.saturating_sub(free.saturating_sub(overhead))
+      };
+      (next, next > NON_PAYLOAD_FLOOR)
     }
   }
 }

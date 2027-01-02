@@ -9,7 +9,7 @@ use crate::engine::{
   clock,
   shared::{
     Fault, FieldList, FieldListHeaders, OutError, Step, TrailerLine, format_u64, map_core_error,
-    map_h1_version, map_out_error, non_payload_limit,
+    map_h1_version, map_out_error, track_non_payload,
   },
 };
 use fulmar_proto::{
@@ -790,12 +790,16 @@ impl ClientConnection {
           _ => 0,
         };
         let overhead = step_consumed.saturating_sub(payload_len);
-        if let Ok(overhead_u64) = u64::try_from(overhead) {
-          self.non_payload_bytes = self.non_payload_bytes.saturating_add(overhead_u64);
-        }
-        if let Some(limit) = non_payload_limit(self.max_body)
-          && self.non_payload_bytes > limit
-        {
+        let overhead_u64 = u64::try_from(overhead).unwrap_or(u64::MAX);
+        let payload_u64 = u64::try_from(payload_len).unwrap_or(u64::MAX);
+        let (next, exceeded) = track_non_payload(
+          self.non_payload_bytes,
+          self.max_body,
+          overhead_u64,
+          payload_u64,
+        );
+        self.non_payload_bytes = next;
+        if exceeded {
           return Err(self.fail(ErrorKind::Refused(Limit::Body), FailureCause::Other));
         }
       }
