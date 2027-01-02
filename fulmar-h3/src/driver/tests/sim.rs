@@ -43,6 +43,8 @@ pub(super) struct EndpointSlot {
   pub(super) random_short_batch: bool,
   pub(super) random_would_block_pct: u32,
   pub(super) scripted_recv_errs: VecDeque<io::Error>,
+  pub(super) always_recv_err: Option<fn() -> io::Error>,
+  pub(super) recv_err_count: usize,
   pub(super) scripted_send_faults: VecDeque<SendFault>,
   pub(super) sent_log: Vec<(SocketAddr, Option<usize>, Vec<u8>)>,
   pub(super) record_sent: bool,
@@ -82,6 +84,8 @@ impl EndpointSlot {
       random_short_batch: false,
       random_would_block_pct: 0,
       scripted_recv_errs: VecDeque::new(),
+      always_recv_err: None,
+      recv_err_count: 0,
       scripted_send_faults: VecDeque::new(),
       sent_log: Vec::new(),
       record_sent: false,
@@ -408,7 +412,12 @@ impl UdpIo for SimSocket {
     };
 
     if let Some(err) = slot.scripted_recv_errs.pop_front() {
+      slot.recv_err_count += 1;
       return Poll::Ready(Err(err));
+    }
+    if let Some(make_err) = slot.always_recv_err {
+      slot.recv_err_count += 1;
+      return Poll::Ready(Err(make_err()));
     }
 
     if slot.hold_rx || slot.rx.is_empty() {

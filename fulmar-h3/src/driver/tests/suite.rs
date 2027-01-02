@@ -1923,6 +1923,74 @@ async fn connect_deadline_returns_without_waiting_for_drain() {
 // ============================================================================
 // 23. oversized_datagrams_do_not_starve_timer
 // ============================================================================
+
+#[::tokio::test(start_paused = true)]
+async fn oversized_datagrams_do_not_starve_timer() {
+  let certs = make_certs();
+  let connect_limit = Duration::from_millis(80);
+  let timeouts = Timeouts::client().with_connect(Some(connect_limit));
+  let c_cfg = make_client_config(&certs, Limits::client(), timeouts, None);
+
+  let start = LazyTimer::<agnostic_lite::tokio::TokioRuntime>::now();
+  let world = SimWorld::new(23001, start);
+  let server_addr = sim_addr(23, 443);
+  let client_addr = sim_addr(27, 32023);
+  let c_sock = SimSocket::bind(world.clone(), client_addr);
+  world
+    .lock()
+    .unwrap()
+    .endpoints
+    .get_mut(&client_addr)
+    .unwrap()
+    .always_recv_err = Some(msg_size_error);
+
+  let mut fut = Box::pin(Connecting::<SimUdp>::with_socket(
+    server_addr,
+    SERVER_NAME,
+    c_cfg,
+    c_sock,
+  ));
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // First poll must hit the per-poll receive budget and yield rather than spinning forever.
+  assert!(
+    fut.as_mut().poll(&mut cx).is_pending(),
+    "initial poll under continuous EMSGSIZE flood must yield"
+  );
+  let errs_first_poll = world.lock().unwrap().endpoints[&client_addr].recv_err_count;
+  assert!(
+    errs_first_poll > 0,
+    "driver must have drained oversized-datagram recv errors before yielding"
+  );
+
+  // Advance the paused clock in 10 ms ticks; the connect timer must fire right at `connect_limit`
+  // even while every receive call returns EMSGSIZE / WSAEMSGSIZE.
+  let step = Duration::from_millis(10);
+  let mut elapsed = Duration::ZERO;
+  let err = loop {
+    ::tokio::time::advance(step).await;
+    elapsed += step;
+    if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
+      break res.expect_err("connect timer must fire under continuous oversized datagram flood");
+    }
+    assert!(
+      elapsed <= connect_limit * 2,
+      "connect timer starved past {elapsed:?} under continuous EMSGSIZE flood"
+    );
+  };
+
+  assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
+  assert_eq!(
+    elapsed, connect_limit,
+    "connect timer must fire at {connect_limit:?} under paused clock, fired at {elapsed:?}"
+  );
+  assert!(
+    world.lock().unwrap().endpoints[&client_addr].recv_err_count > errs_first_poll,
+    "driver must keep draining recv errors across ticks until the connect timer fires"
+  );
+}
+
+// ============================================================================
 // 24. recv_errors_during_draining_preserve_closing_error
 // ============================================================================
 
