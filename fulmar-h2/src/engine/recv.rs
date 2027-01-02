@@ -388,7 +388,6 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         if Ro::IS_CLIENT {
           return;
         }
-        self.note_priority_signal();
         let prio = Priority::new(ev.priority().urgency(), ev.priority().incremental())
           .unwrap_or(Priority::DEFAULT);
         if let Some(key) = resolve_stream(&self.streams, ev.stream_id(), ev.attached()) {
