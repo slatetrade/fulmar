@@ -146,10 +146,6 @@ jobs:
       - name: release_plan.py selftest
         run: python3 .github/workflows/release_plan.py selftest
 
-      - name: Publish order, from the workspace's path dependencies
-        id: order
-        run: python3 .github/workflows/release_plan.py order
-
       - name: Main and scheduled workflows succeeded
         env:
           GH_TOKEN: ${{ github.token }}
@@ -162,6 +158,10 @@ jobs:
             args+=(--dry-run)
           fi
           python3 .github/workflows/release_plan.py "${args[@]}"
+
+      - name: Publish order, from the workspace's path dependencies
+        id: order
+        run: python3 .github/workflows/release_plan.py order
 
       # Before the tests, so a run that cannot publish says so in a minute
       # rather than after them. A crate name crates.io lacks fails a publishing
