@@ -1531,13 +1531,22 @@ async fn reads_go_into_the_callers_memory() {
     let buf_end = buf_start + got.capacity();
     let reads = trace.read_into();
     let with_head = reads[0].1.saturating_sub(head_len);
-    let direct = bytes_in_range(&reads, buf_start, buf_end);
-    assert_eq!(
-      direct,
-      counted_len - with_head,
-      "collect of counted body must read straight into its Vec"
+    // `collect` starts at 256 KiB and grows once to `counted_len`: every read
+    // after the initial head read bypasses the receive window, and everything
+    // past 256 KiB lands straight in the final Vec allocation.
+    let direct_final = bytes_in_range(&reads, buf_start, buf_end);
+    assert!(
+      direct_final >= counted_len - 256 * 1024,
+      "collect of counted body must read straight into its final Vec after growth, got {direct_final}"
     );
-    assert!(direct > 400 * 1024);
+    let after_head: usize = reads[1..].iter().map(|&(_, n)| n).sum();
+    assert_eq!(after_head, counted_len - with_head);
+    let win_start = reads[0].0;
+    let via_window = bytes_in_range(&reads, win_start, win_start.saturating_add(reads[0].1));
+    assert_eq!(
+      via_window, reads[0].1,
+      "no counted body read after the head read may go through the receive window"
+    );
     drop(conn);
     let _ = server_task.await;
   }
