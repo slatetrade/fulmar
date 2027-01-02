@@ -255,9 +255,13 @@ jobs:
   # input reaches the script through `env:` and a quoted variable, never through
   # the text of the command.
   perf-against:
-    name: perf-against
+    name: perf-against (${{ matrix.image }})
     if: github.event_name == 'workflow_dispatch' && inputs.base != ''
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.image }}
     continue-on-error: true
     timeout-minutes: 45
     steps:
@@ -269,8 +273,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: perf
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: perf-${{ matrix.image }}
+          save-if: false
           cache-targets: false
           cache-directories: |
             ${{ runner.temp }}/fulmar-perf/target-head
@@ -278,6 +282,7 @@ jobs:
       - name: ci/perf/run.sh --against "$PERF_BASE"
         env:
           PERF_BASE: ${{ inputs.base }}
+          PERF_ROUNDS: 6
         run: ci/perf/run.sh --against "$PERF_BASE"
 
   # ── INSTRUCTION COUNTS ──────────────────────────────────────────────────────
@@ -310,14 +315,14 @@ jobs:
         include:
           - image: ubuntu-24.04
             features: ''
-            families: ''
+            families: W11
             label: ubuntu-24.04
             suffix: ''
-          - image: ubuntu-24.04
-            features: memspan
-            families: W3,W4,W5
-            label: ubuntu-24.04 (memspan)
-            suffix: -memspan
+          - image: ubuntu-24.04-arm
+            features: ''
+            families: W11
+            label: ubuntu-24.04-arm
+            suffix: ''
     runs-on: ${{ matrix.image }}
     continue-on-error: true
     # Two builds and the count stage. Each callgrind run has its own bound in

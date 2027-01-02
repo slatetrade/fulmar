@@ -653,6 +653,20 @@ pub const WORKLOADS: &[Workload] = &[
     hi: 64,
     run: proto::field_look,
   },
+  Workload {
+    name: "proto_collect_500k_direct",
+    family: Family::Proto,
+    lo: 4,
+    hi: 8,
+    run: proto::collect_500k_direct,
+  },
+  Workload {
+    name: "proto_collect_500k_chunks",
+    family: Family::Proto,
+    lo: 4,
+    hi: 8,
+    run: proto::collect_500k_chunks,
+  },
 ];
 
 // ---------------------------------------------------------------------------------------------
