@@ -2128,6 +2128,63 @@ mod async_driver {
     }
   }
 
+  /// RFC 9110 §10.1.1: when a client sends its request body without waiting
+  /// for `100 Continue` and the server handler calls `Responder::start` before
+  /// reading the request body, the full body is still delivered intact without
+  /// emitting `100 Continue`.
+  #[tokio::test(start_paused = true)]
+  async fn server_start_before_read_delivers_whole_body_when_expect_100_client_sends_without_waiting()
+   {
+    let payload = b"eager-body-without-waiting";
+
+    for send_body_after_head in [false, true] {
+      let (client, server) = link(30_165 + u64::from(send_body_after_head), Plan::new());
+      let mut caller = Caller::new(client);
+      let mut conn = boxed_server(server, &ServerOptions::new());
+      let head_started = Signal::new();
+      let head_started_s = head_started.clone();
+
+      let srv_task = tokio::spawn(async move {
+        let ex = conn.next_request().await.unwrap().unwrap();
+        let (req, resp) = ex.into_parts();
+        let mut writer = resp
+          .start(
+            Response::new(StatusCode::OK).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .unwrap();
+        head_started_s.notify();
+
+        let body = req.into_body().collect(256).await.unwrap();
+        assert_eq!(body.as_ref(), payload);
+        writer.send(body).await.unwrap();
+        writer.finish(None).await.unwrap();
+        assert!(conn.next_request().await.unwrap().is_none());
+      });
+
+      let head = format!(
+        "POST /eager-start HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+      );
+      if send_body_after_head {
+        caller.send(head.as_bytes()).await.unwrap();
+        head_started.wait().await;
+        caller.send(payload).await.unwrap();
+      } else {
+        let mut wire = head.into_bytes();
+        wire.extend_from_slice(payload);
+        caller.send(&wire).await.unwrap();
+      }
+
+      let ans = caller.answer(false).await.unwrap();
+      assert_eq!(ans.status(), 200);
+      assert_eq!(ans.body(), payload);
+      caller.finish().await.unwrap();
+      srv_task.await.unwrap();
+    }
+  }
+
   /// RFC 9112 §9.3.2: a pipelined second request carrying `Expect: 100-continue`
   /// emits `100 Continue` strictly after the first response's queued unflushed
   /// body finishes completely.
