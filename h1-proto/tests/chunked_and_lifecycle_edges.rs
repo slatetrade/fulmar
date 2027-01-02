@@ -64,7 +64,6 @@ fn chunk_size_parser_rejects_empty_lines_missing_digits_signs_nul_and_non_hex() 
       .next()
       .expect_err("Connection must reject invalid chunk-size line");
     assert!(matches!(err, Error::Protocol(H1Error::Malformed(_))));
-    drop(items);
     assert_eq!(server.transport(), Transport::Failed);
   }
 }
@@ -124,7 +123,6 @@ fn chunked_trailers_support_colons_repeated_names_and_keep_pipelined_followup_in
     ]
   );
   assert_eq!(items.consumed(), first_end);
-  drop(items);
 
   let mut out = [0u8; 256];
   server
@@ -218,7 +216,6 @@ fn chunked_trailers_validate_syntax_and_never_dispatch_pipelined_bytes_behind_fa
       heads_seen, 1,
       "pipelined decoy behind malformed trailer must never dispatch"
     );
-    drop(items);
     assert_eq!(server.transport(), Transport::Failed);
     assert!(!server.wants_read());
   }
@@ -491,7 +488,6 @@ fn outbound_counted_and_close_delimited_bodies_write_raw_bytes_and_reject_traile
   let mut server = Connection::<Server, General>::new();
   let mut items = server.handle(b"GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n");
   while items.next().expect("request").is_some() {}
-  drop(items);
 
   server
     .send_response(200, b"OK", EMPTY_FIELDS, BodyPlan::CloseDelimited, &mut buf)
@@ -520,7 +516,6 @@ fn connection_header_prefix_sharing_token_does_not_end_persistence() {
     let mut server = Connection::<Server, General>::new();
     let mut items = server.handle(req.as_bytes());
     while items.next().expect("first request").is_some() {}
-    drop(items);
 
     let mut out = [0u8; 256];
     server
@@ -540,7 +535,6 @@ fn connection_header_prefix_sharing_token_does_not_end_persistence() {
     open_client_get(&mut client);
     let mut c_items = client.handle(resp.as_bytes());
     while c_items.next().expect("response").is_some() {}
-    drop(c_items);
     assert_eq!(client.transport(), Transport::Live);
     open_client_get(&mut client);
   }
@@ -571,7 +565,6 @@ fn whitespace_separated_connection_tokens_without_comma_fail_closed_on_both_role
         .is_none()
     );
     let consumed = items.consumed();
-    drop(items);
 
     assert_eq!(server.transport(), Transport::Ending);
     let mut out = [0u8; 256];
@@ -595,7 +588,6 @@ fn whitespace_separated_connection_tokens_without_comma_fail_closed_on_both_role
     open_client_get(&mut client);
     let mut c_items = client.handle(resp.as_bytes());
     while c_items.next().expect("response").is_some() {}
-    drop(c_items);
     assert_eq!(client.transport(), Transport::Ending);
     assert!(matches!(
       client.open_request(
@@ -636,7 +628,6 @@ fn client_connection_close_request_emits_option_and_forbids_reuse_even_without_p
   // Server answers HTTP/1.1 200 WITHOUT Connection: close.
   let mut items = client.handle(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
   while items.next().expect("response").is_some() {}
-  drop(items);
   assert_eq!(client.transport(), Transport::Ending);
   assert!(matches!(
     client.open_request(
@@ -682,7 +673,6 @@ fn client_connection_close_request_emits_option_and_forbids_reuse_even_without_p
     .expect("finish chunked body");
   let mut items2 = client2.handle(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
   while items2.next().expect("response").is_some() {}
-  drop(items2);
   assert_eq!(client2.transport(), Transport::Ending);
   assert!(matches!(
     client2.open_request(
@@ -717,7 +707,6 @@ fn client_connection_close_request_emits_option_and_forbids_reuse_even_without_p
   );
   let mut p_items = persistent.handle(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
   while p_items.next().expect("response").is_some() {}
-  drop(p_items);
   assert_eq!(persistent.transport(), Transport::Live);
   open_client_get(&mut persistent);
 }
@@ -728,7 +717,6 @@ fn server_and_client_refuse_unproposed_or_mismatched_connect_and_upgrade_switche
   let mut server = Connection::<Server, General>::new();
   let mut items = server.handle(b"GET /plain HTTP/1.1\r\nHost: example.com\r\n\r\n");
   while items.next().expect("plain request").is_some() {}
-  drop(items);
 
   let (mut server, refused) = server
     .into_tunnel()
@@ -959,7 +947,6 @@ fn switching_protocols_101_ignores_content_length_and_preserves_trailing_bytes()
     }
     other => panic!("expected Item::Switched, got {other:?}"),
   }
-  drop(items);
   assert_eq!(gen_client.transport(), Transport::HandedOver);
 
   // 3. Stateless response parser reports BodyFraming::None.
