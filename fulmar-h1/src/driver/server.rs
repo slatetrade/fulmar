@@ -241,6 +241,11 @@ impl<N: Net> Responder<N> {
 
   /// Writes the final response head now and returns a [`BodyWriter`] for
   /// streaming the body by hand.
+  ///
+  /// A handler that intends to read the body of a request carrying
+  /// `Expect: 100-continue` while writing the response must begin reading
+  /// before calling `start`, because it is the first body read that sends
+  /// `100 Continue`.
   pub async fn start(
     self,
     response: Response<()>,
