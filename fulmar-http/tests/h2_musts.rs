@@ -24,9 +24,9 @@ fn rfc9113_s8_3_1_request_rejects_userinfo_in_http_and_https_uris() {
 mod tls_musts {
   use agnostic_net::{Net, TcpListener as _, TcpStream as _};
   use fulmar_http::{
-    AcceptorOptions, ClientHandle, ClientOptions, ConnectInfo, DialOptions, ErrorKind, Request,
-    Response, ServerConnection, ServerOptions, StatusCode, TlsClient, TlsServer, TlsVersion,
-    Version,
+    AcceptorOptions, ClientHandle, ClientOptions, ConnectInfo, DialOptions, ErrorKind, Fields,
+    Request, Response, ServerConnection, ServerOptions, StatusCode, TlsClient, TlsServer,
+    TlsVersion, Version,
   };
   use fulmar_net::{NetStream, Resolve};
   use fulmar_tls::{
@@ -991,5 +991,120 @@ mod tls_musts {
     })
     .await
     .expect("TLS 1.3 post-handshake CertificateRequest test timed out");
+  }
+
+  // RFC 9110 §15.1 & §15.4: an HTTP/2 client MUST understand the class of any
+  // unrecognized status code (1xx interim skipped to final, 2xx..=5xx returned
+  // as final, and unrecognized 3xx treated like 300 rather than auto-followed).
+  #[tokio::test]
+  async fn h2_client_handles_unrecognized_status_codes_by_class_and_does_not_follow_399() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+      let (tls_client, tls_server) = build_tls_pair(&[Version::H2]);
+      let listener =
+        <TokioNet as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+          .await
+          .unwrap();
+      let addr = listener.local_addr().unwrap();
+      let server_opts =
+        ServerOptions::<TokioNet>::new(AcceptorOptions::new().with_tls(tls_server)).unwrap();
+
+      let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = ServerConnection::<TokioNet>::accept(tcp, &server_opts)
+          .await
+          .expect("H2 accept");
+        assert_eq!(conn.version(), Version::H2);
+        let mut seen = Vec::new();
+        while let Ok(Some(ex)) = conn.next_request().await {
+          let path = ex.request().head().path().to_owned();
+          seen.push(path.clone());
+          let (_req, mut resp) = ex.into_parts();
+          match path.as_str() {
+            "/199" => {
+              let mut fields = Fields::new();
+              fields.append("x-note", "hi").unwrap();
+              resp
+                .inform(StatusCode::new(199).unwrap(), &fields)
+                .await
+                .unwrap();
+              resp
+                .respond(Response::new(StatusCode::OK).with_body("ok"))
+                .await
+                .unwrap();
+            }
+            "/299" => {
+              resp
+                .respond(Response::new(StatusCode::new(299).unwrap()).with_body("299"))
+                .await
+                .unwrap();
+            }
+            "/399" => {
+              resp
+                .respond(
+                  Response::new(StatusCode::new(399).unwrap())
+                    .with_field("location", "/should-not-follow")
+                    .unwrap()
+                    .with_body("399"),
+                )
+                .await
+                .unwrap();
+            }
+            "/471" => {
+              resp
+                .respond(Response::new(StatusCode::new(471).unwrap()).with_body("471"))
+                .await
+                .unwrap();
+            }
+            "/599" => {
+              resp
+                .respond(Response::new(StatusCode::new(599).unwrap()).with_body("599"))
+                .await
+                .unwrap();
+            }
+            other => panic!("unexpected path {other}"),
+          }
+        }
+        seen
+      });
+
+      let client = ClientHandle::<TokioNet>::new(
+        ClientOptions::new()
+          .with_versions(&[Version::H2])
+          .with_redirects(5)
+          .with_dial(DialOptions::new().with_tls(tls_client)),
+      )
+      .unwrap();
+
+      for (path, expected_code, expected_body) in [
+        ("/199", 200u16, b"ok".as_slice()),
+        ("/299", 299u16, b"299".as_slice()),
+        ("/399", 399u16, b"399".as_slice()),
+        ("/471", 471u16, b"471".as_slice()),
+        ("/599", 599u16, b"599".as_slice()),
+      ] {
+        let resp = client
+          .send_request(Request::get(&format!("https://127.0.0.1:{}{path}", addr.port())).unwrap())
+          .await
+          .unwrap();
+        assert_eq!(resp.status(), StatusCode::new(expected_code).unwrap());
+        assert_eq!(resp.redirected_to(), None);
+        assert_eq!(resp.into_body().collect(64).await.unwrap(), expected_body);
+      }
+
+      drop(client);
+      let seen = srv.await.unwrap();
+      assert_eq!(
+        seen,
+        vec![
+          "/199".to_owned(),
+          "/299".to_owned(),
+          "/399".to_owned(),
+          "/471".to_owned(),
+          "/599".to_owned(),
+        ]
+      );
+    })
+    .await
+    .expect("H2 unrecognized status code test timed out");
   }
 }

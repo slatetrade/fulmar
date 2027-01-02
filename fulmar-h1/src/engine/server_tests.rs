@@ -4443,3 +4443,43 @@ fn counted_response_body_is_full_at_last_byte() {
     assert!(!conn.body_is_full());
   }
 }
+
+// RFC 9110 §6.6.1: an origin server without a clock MUST NOT generate a Date
+// header field.
+#[test]
+fn response_without_date_omits_date_header() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+
+  let mut conn = default_server(t0);
+  let step = conn
+    .handle(t0, b"GET /no-clock HTTP/1.1\r\nhost: h\r\n\r\n")
+    .unwrap();
+  assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
+  let n = conn
+    .respond(t0, ResponseStart::new(StatusCode::OK), &mut out)
+    .unwrap();
+  let head_no_date = std::str::from_utf8(&out[..n]).unwrap();
+  assert!(
+    !head_no_date.to_ascii_lowercase().contains("\r\ndate:"),
+    "response without clock must not emit Date: {head_no_date:?}"
+  );
+
+  // Control: providing a Date emits it.
+  let mut conn_with_date = default_server(t0);
+  let _ = conn_with_date
+    .handle(t0, b"GET /clock HTTP/1.1\r\nhost: h\r\n\r\n")
+    .unwrap();
+  let n2 = conn_with_date
+    .respond(
+      t0,
+      ResponseStart::new(StatusCode::OK).with_date(DATE),
+      &mut out,
+    )
+    .unwrap();
+  let head_with_date = std::str::from_utf8(&out[..n2]).unwrap();
+  assert!(
+    head_with_date.to_ascii_lowercase().contains("\r\ndate:"),
+    "response with clock must emit Date: {head_with_date:?}"
+  );
+}

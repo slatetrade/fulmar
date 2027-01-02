@@ -343,3 +343,69 @@ fn a_server_lets_in_the_clients_of_its_authority_alone() {
     assert_eq!(heard, Error::AlertReceived(alert));
   }
 }
+
+// RFC 9110 §4.3.4: HTTPS server identity verification MUST NOT fall back to the
+// X.509 subject CommonName (CN-ID) when SubjectAlternativeName is absent.
+#[test]
+fn a_certificate_with_common_name_alone_and_no_san_is_refused() {
+  let ours = Authority::new("ours");
+  let mut cn_only_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+  cn_only_params.not_after = rcgen::date_time_ymd(4_000, 1, 1);
+  cn_only_params
+    .distinguished_name
+    .push(DnType::CommonName, "fulmar.example");
+  let cn_only_key = KeyPair::generate().unwrap();
+  let cn_only_der: CertificateDer<'static> = cn_only_params
+    .signed_by(&cn_only_key, ours.issuer())
+    .unwrap()
+    .into();
+  let cn_only_pk = PrivateKeyDer::from(cn_only_key);
+
+  for (_, provider) in providers() {
+    // Control: a leaf signed by the same CA carrying a matching SAN is accepted.
+    let (good_id, good_key) = ours.issue("fulmar.example");
+    let srv_cfg = ServerConfig::builder_with_details(Arc::new(provider.clone()), Arc::new(Clock))
+      .with_no_client_auth()
+      .with_single_cert(good_id, good_key)
+      .unwrap();
+    let mut good_server = Connection::<ServerSide, Tcp>::new(Arc::new(srv_cfg)).unwrap();
+    let cli_cfg = Arc::new(
+      ClientConfig::builder_with_details(Arc::new(provider.clone()), Arc::new(Clock))
+        .with_root_certificates(ours.roots())
+        .with_no_client_auth()
+        .unwrap(),
+    );
+    let name = ServerName::try_from("fulmar.example").unwrap();
+    let mut out = Vec::new();
+    let mut rx = VecRx::new();
+    let mut io = RecordIo::client(&cli_cfg, name, None, &mut out).unwrap();
+    let mut established = 0;
+    for _ in 0..2 {
+      let (answer, _) = read(&mut good_server, &mut out).unwrap();
+      out.clear();
+      rx.extend_from_slice(&answer);
+      loop {
+        match io.process(&mut rx, &mut out).unwrap() {
+          RxEvent::Established => established += 1,
+          RxEvent::NeedInput(_) => break,
+          event => panic!("{event:?}"),
+        }
+      }
+    }
+    assert_eq!(established, 1);
+
+    // A leaf signed by the same CA with matching CommonName alone and no SAN
+    // MUST be refused.
+    let bad_server = server(&provider, cn_only_der.clone(), cn_only_pk.clone_key());
+    let error = refused(
+      cli_cfg,
+      bad_server,
+      "fulmar.example",
+      AlertDescription::BadCertificate,
+    );
+    assert!(
+      matches!(error, RecordIoError::Tls(Error::InvalidCertificate(_))),
+      "CN-only leaf without SAN must fail certificate verification, got {error:?}"
+    );
+  }
+}

@@ -1437,3 +1437,158 @@ fn no_precondition_at_all_proceeds() {
     Verdict::Proceed
   ));
 }
+
+// RFC 9110 §§13.1.1, 13.1.2: when the selected representation has no ETag, a
+// concrete tag list is false for If-Match (412) and true for If-None-Match
+// (Proceed); multi-tag lists match any member, not only index 0.
+#[test]
+fn if_match_and_if_none_match_absent_etag_and_multi_tag_lists() {
+  let no_etag = Selected::present()
+    .with_strong_last_modified(parse_http_date(b"Sun, 06 Nov 1994 08:49:37 GMT").expect("§5.6.7"))
+    .build();
+
+  let if_match_single = push_all(&[(b"If-Match", br#""xyzzy""#)]);
+  assert!(matches!(
+    if_match_single.evaluate(&no_etag, Method::Other, Recipient::OriginServer),
+    Verdict::PreconditionFailed {
+      failed: EscapablePrecondition::IfMatch,
+      ..
+    }
+  ));
+
+  let if_none_match_single = push_all(&[(b"If-None-Match", br#""xyzzy""#)]);
+  assert!(matches!(
+    if_none_match_single.evaluate(&no_etag, Method::Get, Recipient::OriginServer),
+    Verdict::Proceed
+  ));
+  assert!(matches!(
+    if_none_match_single.evaluate(&no_etag, Method::Other, Recipient::OriginServer),
+    Verdict::Proceed
+  ));
+
+  // Multi-tag list matching at index > 0.
+  let if_match_later = push_all(&[(b"If-Match", br#""first", "second", "xyzzy""#)]);
+  assert!(matches!(
+    if_match_later.evaluate(&rep(), Method::Other, Recipient::OriginServer),
+    Verdict::Proceed
+  ));
+  let if_match_none = push_all(&[(b"If-Match", br#""first", "second", "third""#)]);
+  assert!(matches!(
+    if_match_none.evaluate(&rep(), Method::Other, Recipient::OriginServer),
+    Verdict::PreconditionFailed {
+      failed: EscapablePrecondition::IfMatch,
+      ..
+    }
+  ));
+
+  let if_none_match_later = push_all(&[(b"If-None-Match", br#""first", "second", "xyzzy""#)]);
+  assert!(matches!(
+    if_none_match_later.evaluate(&rep(), Method::Get, Recipient::OriginServer),
+    Verdict::NotModified {
+      failed: NotModifiedPrecondition::IfNoneMatch,
+      ..
+    }
+  ));
+  assert!(matches!(
+    if_none_match_later.evaluate(&rep(), Method::Other, Recipient::OriginServer),
+    Verdict::PreconditionFailedFinal { .. }
+  ));
+  let if_none_match_none = push_all(&[(b"If-None-Match", br#""first", "second", "third""#)]);
+  assert!(matches!(
+    if_none_match_none.evaluate(&rep(), Method::Get, Recipient::OriginServer),
+    Verdict::Proceed
+  ));
+}
+
+// RFC 9110 §13.1.3: If-Modified-Since applies to GET and HEAD, and MUST be
+// ignored when the method is neither GET nor HEAD, or when the value is not a
+// valid single HTTP-date.
+#[test]
+fn if_modified_since_ignores_other_methods_and_unusable_values_and_applies_to_head() {
+  let stale = push_all(&[(b"If-Modified-Since", b"Sun, 06 Nov 1994 08:49:37 GMT")]);
+  assert!(matches!(
+    stale.evaluate(&rep(), Method::Head, Recipient::OriginServer),
+    Verdict::NotModified {
+      failed: NotModifiedPrecondition::IfModifiedSince,
+      ..
+    }
+  ));
+  assert!(matches!(
+    stale.evaluate(&rep(), Method::Other, Recipient::OriginServer),
+    Verdict::Proceed
+  ));
+
+  let invalid = push_all(&[(b"If-Modified-Since", b"not a date")]);
+  assert_eq!(invalid.if_modified_since(), DateField::PresentUnusable);
+  assert!(matches!(
+    invalid.evaluate(&rep(), Method::Get, Recipient::OriginServer),
+    Verdict::Proceed
+  ));
+
+  let comma_list = push_all(&[(
+    b"If-Modified-Since",
+    b"Sun, 06 Nov 1994 08:49:37 GMT, Sun, 06 Nov 1994 08:49:38 GMT",
+  )]);
+  assert_eq!(comma_list.if_modified_since(), DateField::PresentUnusable);
+  assert!(matches!(
+    comma_list.evaluate(&rep(), Method::Get, Recipient::OriginServer),
+    Verdict::Proceed
+  ));
+
+  let repeated = push_all(&[
+    (b"If-Modified-Since", b"Sun, 06 Nov 1994 08:49:37 GMT"),
+    (b"If-Modified-Since", b"Sun, 06 Nov 1994 08:49:37 GMT"),
+  ]);
+  assert_eq!(repeated.if_modified_since(), DateField::PresentUnusable);
+  assert!(matches!(
+    repeated.evaluate(&rep(), Method::Get, Recipient::OriginServer),
+    Verdict::Proceed
+  ));
+}
+
+// RFC 9110 §13.2.2: Step 2 is origin-server-only (ignored by caches), Step 4
+// requires GET/HEAD, and Step 4 (If-Modified-Since -> 304) precedes Step 5
+// (Range + If-Range -> 206).
+#[test]
+fn precedence_gates_for_cache_step_2_method_step_4_and_step_4_before_step_5() {
+  // Step 2: a cache ignores a false If-Unmodified-Since while an origin server fails 412.
+  let ius = push_all(&[(b"If-Unmodified-Since", b"Sun, 06 Nov 1994 08:49:36 GMT")]);
+  assert!(matches!(
+    ius.evaluate(&rep(), Method::Other, Recipient::Cache),
+    Verdict::Proceed
+  ));
+  assert!(matches!(
+    ius.evaluate(&rep(), Method::Other, Recipient::OriginServer),
+    Verdict::PreconditionFailed {
+      failed: EscapablePrecondition::IfUnmodifiedSince,
+      ..
+    }
+  ));
+
+  // Step 4 before Step 5: false If-Modified-Since with satisfiable Range + true
+  // If-Range MUST answer 304 rather than 206.
+  let ims_and_range = push_all(&[
+    (b"If-Modified-Since", b"Sun, 06 Nov 1994 08:49:37 GMT"),
+    (b"Range", b"bytes=0-499"),
+    (b"If-Range", br#""xyzzy""#),
+  ]);
+  assert!(matches!(
+    ims_and_range.evaluate(&rep(), Method::Get, Recipient::OriginServer),
+    Verdict::NotModified {
+      failed: NotModifiedPrecondition::IfModifiedSince,
+      ..
+    }
+  ));
+  // Control: when If-Modified-Since is true (earlier than Last-Modified), Step 5 runs.
+  let fresh_ims_and_range = push_all(&[
+    (b"If-Modified-Since", b"Sun, 06 Nov 1994 08:49:36 GMT"),
+    (b"Range", b"bytes=0-499"),
+    (b"If-Range", br#""xyzzy""#),
+  ]);
+  assert!(matches!(
+    fresh_ims_and_range.evaluate(&rep(), Method::Get, Recipient::OriginServer),
+    Verdict::RangeApplies {
+      status: Status::PartialContent
+    }
+  ));
+}

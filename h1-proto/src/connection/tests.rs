@@ -8924,6 +8924,107 @@ fn absolute_form_targets_with_percent_escapes() {
   }
 }
 
+// RFC 9110 §15.1: a client MUST understand the class of any unrecognized status
+// code (1xx interim, 2xx..=5xx final) and treat it as equivalent to the x00
+// status code of that class.
+#[test]
+fn client_handles_unrecognized_status_codes_by_class() {
+  let mut c = Connection::<Client, General>::new();
+
+  // Unrecognized 199 interim followed by a 200 final response on one exchange.
+  open_bodiless_request(&mut c, "GET");
+  {
+    let mut it = c.handle(
+      b"HTTP/1.1 199 Experimental\r\nX-Note: hi\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    );
+    let Some(Item::Head {
+      line: StartLine::Status(s),
+      interim: true,
+      view,
+      ..
+    }) = it.next().unwrap()
+    else {
+      panic!("expected 199 interim head");
+    };
+    assert_eq!(s.code, 199);
+    assert_eq!(view.header("x-note"), Some(b"hi".as_slice()));
+
+    let Some(Item::Head {
+      line: StartLine::Status(s),
+      interim: false,
+      ..
+    }) = it.next().unwrap()
+    else {
+      panic!("expected 200 final head");
+    };
+    assert_eq!(s.code, 200);
+
+    let Some(Item::BodyChunk { data, .. }) = it.next().unwrap() else {
+      panic!("expected body chunk");
+    };
+    assert_eq!(data, b"ok");
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::ExchangeComplete { .. })
+    ));
+    assert!(it.next().unwrap().is_none());
+  }
+
+  // Unrecognized 2xx, 3xx, 4xx, and 5xx codes complete as final responses and
+  // keep the connection reusable across subsequent exchanges.
+  for (wire, expected_code, expected_body, expect_location) in [
+    (
+      b"HTTP/1.1 299 Custom\r\nContent-Length: 3\r\n\r\n299".as_slice(),
+      299u16,
+      b"299".as_slice(),
+      false,
+    ),
+    (
+      b"HTTP/1.1 399 Custom\r\nLocation: /next\r\nContent-Length: 3\r\n\r\n399".as_slice(),
+      399u16,
+      b"399".as_slice(),
+      true,
+    ),
+    (
+      b"HTTP/1.1 471 Custom\r\nContent-Length: 3\r\n\r\n471".as_slice(),
+      471u16,
+      b"471".as_slice(),
+      false,
+    ),
+    (
+      b"HTTP/1.1 599 Custom\r\nContent-Length: 3\r\n\r\n599".as_slice(),
+      599u16,
+      b"599".as_slice(),
+      false,
+    ),
+  ] {
+    open_bodiless_request(&mut c, "GET");
+    let mut it = c.handle(wire);
+    let Some(Item::Head {
+      line: StartLine::Status(s),
+      interim: false,
+      view,
+      ..
+    }) = it.next().unwrap()
+    else {
+      panic!("expected final head for {expected_code}");
+    };
+    assert_eq!(s.code, expected_code);
+    if expect_location {
+      assert_eq!(view.header("location"), Some(b"/next".as_slice()));
+    }
+    let Some(Item::BodyChunk { data, .. }) = it.next().unwrap() else {
+      panic!("expected body chunk for {expected_code}");
+    };
+    assert_eq!(data, expected_body);
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::ExchangeComplete { .. })
+    ));
+    assert!(it.next().unwrap().is_none());
+  }
+}
+
 /// Tunnel-mode tests: the ONE protocol switch a `Connection<_, Tunnel>` exists
 /// to complete, and the byte stream it hands over when that switch is through.
 ///
@@ -12093,6 +12194,65 @@ mod tunnel {
       Rendered::debug(&ClientTunnelOutcome::NeedMore).as_str(),
       "NeedMore"
     );
+  }
+
+  // RFC 9110 §15.1 with §9.3.6: on CONNECT, an unrecognized 1xx (199) is
+  // interim, an unrecognized 2xx (299) switches to tunnel mode, and
+  // unrecognized 3xx/4xx/5xx codes refuse the tunnel cleanly.
+  #[test]
+  fn connect_client_handles_unrecognized_interim_2xx_and_refusals() {
+    let mut c = connected();
+    let wire = b"HTTP/1.1 199 Experimental\r\n\r\nHTTP/1.1 299 Custom Tunnel\r\n\r\nRAW-TUNNEL";
+    let ClientTunnelOutcome::Interim {
+      status, leftover, ..
+    } = c.handle_response(wire).unwrap()
+    else {
+      panic!("expected 199 interim on CONNECT");
+    };
+    assert_eq!(status.code, 199);
+
+    let ClientTunnelOutcome::Tunneled {
+      status, leftover, ..
+    } = c.handle_response(leftover).unwrap()
+    else {
+      panic!("expected 299 to establish CONNECT tunnel");
+    };
+    assert_eq!(status.code, 299);
+    assert_eq!(leftover, b"RAW-TUNNEL");
+
+    for (raw, expected_code, expect_location) in [
+      (
+        b"HTTP/1.1 399 Custom\r\nLocation: /next\r\nContent-Length: 4\r\n\r\nbody".as_slice(),
+        399u16,
+        true,
+      ),
+      (
+        b"HTTP/1.1 471 Custom\r\nContent-Length: 4\r\n\r\nbody".as_slice(),
+        471u16,
+        false,
+      ),
+      (
+        b"HTTP/1.1 599 Custom\r\nContent-Length: 4\r\n\r\nbody".as_slice(),
+        599u16,
+        false,
+      ),
+    ] {
+      let mut c = connected();
+      let ClientTunnelOutcome::Refused {
+        head,
+        status,
+        leftover,
+        ..
+      } = c.handle_response(raw).unwrap()
+      else {
+        panic!("expected {expected_code} to refuse CONNECT tunnel");
+      };
+      assert_eq!(status.code, expected_code);
+      if expect_location {
+        assert_eq!(head.header("location"), Some(b"/next".as_slice()));
+      }
+      assert_eq!(leftover, b"body");
+    }
   }
 }
 

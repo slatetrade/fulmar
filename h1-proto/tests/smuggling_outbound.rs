@@ -2091,6 +2091,19 @@ fn the_head_that_switches_frames_nothing() {
     why::SWITCH_HAS_NO_FRAMING,
     &out,
   );
+  refuses(
+    "a CONNECT 2xx carrying Transfer-Encoding",
+    connection.accept(
+      &[("Transfer-Encoding", b"chunked".as_slice())] as &[(&str, &[u8])],
+      &mut out,
+    ),
+    why::SWITCH_HAS_NO_FRAMING,
+    &out,
+  );
+  assert!(
+    connection.accept(NONE, &mut out).is_ok(),
+    "a refused CONNECT accept spent the handshake"
+  );
 }
 
 // RFC 9110 §15.2 with §7.8: an interim response is a fact about a handshake
