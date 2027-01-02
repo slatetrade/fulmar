@@ -1,0 +1,100 @@
+name: Soak
+
+# Long-running loopback soak of fulmar's HTTP/1.1, HTTP/2, and WebSocket client
+# and server together, on x86-64 and aarch64, under both tokio and smol.
+#
+# Runs nightly at 04:17 UTC over `main` for 60 minutes, by hand with `minutes`
+# and `seed`, and as a 5-minute smoke check on pull requests that touch the soak
+# harness itself.
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Duration of each soak run in minutes
+        required: false
+        default: '60'
+        type: string
+      seed:
+        description: Deterministic PRNG seed for the traffic mix
+        required: false
+        default: '1'
+        type: string
+      runtime:
+        description: Async runtime to exercise
+        required: false
+        default: both
+        type: choice
+        options:
+          - both
+          - tokio
+          - smol
+  pull_request:
+    paths:
+      - 'tests/soak/**'
+      - '.github/workflows/soak.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  soak:
+    name: soak (${{ matrix.label }}, ${{ matrix.runtime }})
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.runtime == 'both' ||
+      inputs.runtime == matrix.runtime
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: x86_64
+            runtime: tokio
+          - os: ubuntu-latest
+            label: x86_64
+            runtime: smol
+          - os: ubuntu-24.04-arm
+            label: aarch64
+            runtime: tokio
+          - os: ubuntu-24.04-arm
+            label: aarch64
+            runtime: smol
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: soak-${{ matrix.label }}
+      - name: Unit tests and release build
+        run: |
+          cargo test -p soak
+          cargo build -p soak --release
+      - name: Run soak
+        env:
+          MINUTES: ${{ github.event_name == 'pull_request' && '5' || (inputs.minutes || '60') }}
+          SEED: ${{ inputs.seed || '1' }}
+          RUNTIME: ${{ matrix.runtime }}
+        run: |
+          set -euo pipefail
+          ./target/release/soak \
+            --minutes "$MINUTES" \
+            --seed "$SEED" \
+            --runtime "$RUNTIME" \
+            --report-json "soak-${{ matrix.label }}-${RUNTIME}.json"
+      - name: Upload soak report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-report-${{ matrix.label }}-${{ matrix.runtime }}
+          path: soak-${{ matrix.label }}-${{ matrix.runtime }}.json
+          if-no-files-found: ignore
