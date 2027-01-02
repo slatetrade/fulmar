@@ -70,9 +70,16 @@ fn engine_clock_deadlines_tolerate_duration_max_without_overflow_panic() {
     srv.handle_sent(now, 0, n);
     assert_eq!(srv.deadline(), None);
 
-    // Flush response and complete unread body drain -> Idle clock with Duration::MAX.
+    // Flush response and consume remaining request body -> Idle clock with Duration::MAX.
     srv.handle_sent(now, n, 0);
-    let _ = srv.handle(now, b"body").unwrap();
+    let body_step = srv.handle(now, b"body").unwrap();
+    assert!(matches!(
+      body_step.into_event(),
+      Some(ServerEvent::Data(b"body"))
+    ));
+    srv.want_body(now);
+    let end_step = srv.handle(now, b"").unwrap();
+    assert!(matches!(end_step.into_event(), Some(ServerEvent::End)));
     assert_eq!(srv.input_for(), InputFor::Head);
     assert_eq!(srv.deadline(), None);
 
