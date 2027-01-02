@@ -629,3 +629,173 @@ async fn rfc8441_s5_connect_websocket_wire_headers_for_ws_and_wss() {
     srv_task.await.unwrap();
   }
 }
+
+#[cfg(all(feature = "tokio", feature = "websocket"))]
+#[tokio::test(start_paused = true)]
+async fn rfc8441_s5_server_rejects_non_utf8_origin_in_extended_connect() {
+  use core::{
+    future::Future,
+    pin::pin,
+    task::{Context, Waker},
+  };
+  use fulmar_h2::ServerConnection;
+  use fulmar_net::NetStream;
+  use fulmar_proto::ConnectInfo;
+  use fulmar_reactor::AcceptOptions;
+  use h2_proto::{HeaderField, Headers};
+  use http_sim::{
+    Plan,
+    h2::{H2Client, ScriptControl},
+    link,
+  };
+  use std::collections::BTreeMap;
+  use std::sync::{Arc, Mutex};
+
+  type TokioNet = agnostic_net::tokio::Net;
+  type TokioTcp = agnostic_net::tokio::TcpStream;
+  type TokioRt = agnostic_lite::tokio::TokioRuntime;
+
+  struct RawHeaders<'a>(&'a [(&'a [u8], &'a [u8])]);
+
+  impl Headers for RawHeaders<'_> {
+    fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), h2_proto::Error> {
+      for &(name, value) in self.0 {
+        f(HeaderField::new(name, value));
+      }
+      Ok(())
+    }
+  }
+
+  fn step_client(cli: &mut H2Client) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = pin!(cli.run_script(|_, _| ScriptControl::Continue));
+    let _ = fut.as_mut().poll(&mut cx);
+  }
+
+  let (c_end, s_end) = link(7103, Plan::new());
+  let s_stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+  let mut server =
+    ServerConnection::<TokioNet>::new(s_stream, &Options::server().with_extended_connect(true))
+      .unwrap();
+  let mut cli = H2Client::new(c_end);
+
+  let mut cx = Context::from_waker(Waker::noop());
+  for _ in 0..10 {
+    step_client(&mut cli);
+    let _ = server.poll_next_request(&mut cx);
+    step_client(&mut cli);
+  }
+
+  type HeaderSlice<'a> = &'a [(&'a [u8], &'a [u8])];
+
+  let cases: &[HeaderSlice<'_>] = &[
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"ws.example"),
+      (b":path", b"/non-utf8-origin"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://caf\xe9.example"),
+    ],
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"ws.example"),
+      (b":path", b"/dup-non-utf8-origin"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://good.example"),
+      (b"origin", b"https://bad\xff.example"),
+    ],
+    &[
+      (b":method", b"CONNECT"),
+      (b":protocol", b"websocket"),
+      (b":scheme", b"https"),
+      (b":authority", b"ws.example"),
+      (b":path", b"/non-utf8-unrelated"),
+      (b"sec-websocket-version", b"13"),
+      (b"origin", b"https://good.example"),
+      (b"x-custom", b"val\xe9"),
+    ],
+  ];
+
+  for &headers in cases {
+    cli
+      .conn_mut()
+      .send_request(&RawHeaders(headers), false)
+      .expect("send raw extended CONNECT");
+  }
+  step_client(&mut cli);
+
+  let outcomes = Arc::new(Mutex::new(BTreeMap::<String, Result<(), StatusCode>>::new()));
+  let outcomes_srv = Arc::clone(&outcomes);
+  let srv_task = tokio::spawn(async move {
+    let mut handlers = Vec::new();
+    while let Some(ex) = server.next_request().await.unwrap() {
+      let outcomes_h = Arc::clone(&outcomes_srv);
+      handlers.push(tokio::spawn(async move {
+        let (req, responder) = ex.into_parts();
+        let path = req.head().path_and_query().to_owned();
+        match responder
+          .into_websocket::<TokioRt>(AcceptOptions::new())
+          .await
+        {
+          Ok(ws) => {
+            outcomes_h.lock().unwrap().insert(path, Ok(()));
+            drop(ws);
+          }
+          Err(upgrade_err) => {
+            let suggested = upgrade_err.suggested_response();
+            let status = suggested.head().status();
+            assert!(
+              suggested
+                .head()
+                .fields()
+                .get("sec-websocket-version")
+                .is_none(),
+              "non-UTF-8 origin refusal must not carry sec-websocket-version"
+            );
+            let responder = upgrade_err
+              .into_responder()
+              .expect("responder must be returned on rejected offer");
+            outcomes_h.lock().unwrap().insert(path, Err(status));
+            let _ = responder.respond(suggested).await;
+          }
+        }
+      }));
+    }
+    for h in handlers {
+      h.await.unwrap();
+    }
+  });
+
+  for _ in 0..200 {
+    step_client(&mut cli);
+    tokio::task::yield_now().await;
+    if outcomes.lock().unwrap().len() == cases.len() {
+      break;
+    }
+  }
+
+  let _ = cli.close().await;
+  srv_task.await.unwrap();
+
+  let got = outcomes.lock().unwrap();
+  assert_eq!(got.len(), 3, "all three streams must be handled");
+  assert_eq!(
+    got.get("/non-utf8-origin"),
+    Some(&Err(StatusCode::BAD_REQUEST)),
+    "single non-UTF-8 origin must be rejected with 400"
+  );
+  assert_eq!(
+    got.get("/dup-non-utf8-origin"),
+    Some(&Err(StatusCode::BAD_REQUEST)),
+    "duplicate origin with non-UTF-8 second line must be rejected with 400"
+  );
+  assert_eq!(
+    got.get("/non-utf8-unrelated"),
+    Some(&Ok(())),
+    "unrelated non-UTF-8 header must still be accepted"
+  );
+}

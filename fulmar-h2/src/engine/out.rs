@@ -225,6 +225,27 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
       drop(chunk);
       return Ok(());
     }
+    let idx = self.occupy(chunk, len)?;
+    if queue.tail == NONE {
+      queue.head = idx;
+      queue.tail = idx;
+      queue.offset = 0;
+    } else {
+      if let Some(Place::Occupied { next, .. }) = usize::try_from(queue.tail)
+        .ok()
+        .and_then(|tail_pos| self.places.get_mut(tail_pos))
+      {
+        *next = idx;
+      }
+      queue.tail = idx;
+    }
+    queue.octets = queue.octets.saturating_add(len);
+    Ok(())
+  }
+
+  /// Puts `chunk` of `len` octets into the store, with one reference to it. Returns `Err(chunk)`
+  /// unchanged on [`NoMemory`].
+  fn occupy(&mut self, chunk: B, len: usize) -> Result<u32, B> {
     let idx = if self.free_head != NONE {
       let idx = self.free_head;
       let Ok(pos) = usize::try_from(idx) else {
@@ -260,22 +281,71 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
       });
       idx
     };
-
     self.live_chunks = self.live_chunks.saturating_add(1);
-    if queue.tail == NONE {
-      queue.head = idx;
-      queue.tail = idx;
-      queue.offset = 0;
-    } else {
-      if let Some(Place::Occupied { next, .. }) = usize::try_from(queue.tail)
-        .ok()
-        .and_then(|tail_pos| self.places.get_mut(tail_pos))
-      {
-        *next = idx;
-      }
-      queue.tail = idx;
+    Ok(idx)
+  }
+
+  /// Whether a whole chunk of `len` octets stays where it is, and is not copied.
+  #[inline]
+  fn stays(&self, len: usize) -> bool {
+    self.vectored && len >= SMALL_LIMIT
+  }
+
+  /// Gets the memory for one [`push_whole`](Self::push_whole) with at most `front` octets in front
+  /// of `len`. Leaves the batch unchanged on [`NoMemory`].
+  pub(crate) fn make_room_for_whole(&mut self, front: usize, len: usize) -> Result<(), NoMemory> {
+    // Stays set: the caller goes on to `push`, which fails as well.
+    #[cfg(test)]
+    if self.fail_next_push {
+      return Err(NoMemory);
     }
-    queue.octets = queue.octets.saturating_add(len);
+    let stays = self.stays(len);
+    let copied = if stays {
+      front
+    } else {
+      front.saturating_add(len)
+    };
+    let parts = usize::from(!self.ends_with_small()).saturating_add(usize::from(stays));
+    self.small.ensure_spare(copied)?;
+    self.parts.ensure_spare(parts)?;
+    if stays && self.free_head == NONE {
+      memory::reserve(&mut self.places, 1)?;
+    }
+    Ok(())
+  }
+
+  /// Appends `front` and the first `len` octets of `chunk` behind it to the back of the write
+  /// batch, without a [`Queue`]. [`make_room_for_whole`](Self::make_room_for_whole) comes first.
+  ///
+  /// The batch is what [`push`](Self::push) and [`frame`](Self::frame) of so many octets would have
+  /// made of it. An `AsRef` may give another slice each time: returns `Err(chunk)`, with the batch
+  /// unchanged, if there are fewer than `len` to copy now.
+  pub(crate) fn push_whole(&mut self, front: &[u8], chunk: B, len: usize) -> Result<(), B> {
+    let memory = self.capacities();
+    if self.stays(len) {
+      let place = self.occupy(chunk, len)?;
+      push_small_infallible(&mut self.small, &mut self.parts, &mut self.batch_len, front);
+      let ok = self.parts.push(Part::Chunk {
+        place,
+        start: 0,
+        end: len,
+      });
+      debug_assert!(ok.is_ok(), "parts buffer spare was reserved upfront");
+      self.batch_len = self.batch_len.saturating_add(len);
+    } else {
+      let Some(octets) = chunk.as_ref().get(..len) else {
+        return Err(chunk);
+      };
+      for octets in [front, octets] {
+        push_small_infallible(
+          &mut self.small,
+          &mut self.parts,
+          &mut self.batch_len,
+          octets,
+        );
+      }
+    }
+    debug_assert_eq!(self.capacities(), memory, "the room was made before");
     Ok(())
   }
 
@@ -615,6 +685,14 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
     }
   }
 
+  /// Whether a backing buffer grew beyond a table of `keep_slots` streams.
+  #[inline]
+  pub(crate) fn is_large(&self, keep_slots: usize) -> bool {
+    self.small.capacity() > keep_slots.saturating_mul(SMALL_LIMIT)
+      || self.parts.capacity() > keep_slots.saturating_mul(4)
+      || self.places.capacity() > keep_slots
+  }
+
   /// Releases empty backing buffers that grew beyond a table of `keep_slots` streams.
   pub(crate) fn shrink_if_large(&mut self, keep_slots: usize) {
     if self.batch_len == 0 && self.live_chunks == 0 {
@@ -660,7 +738,6 @@ impl<B: AsRef<[u8]>, A: Allocator> Outbound<B, A> {
     }
   }
 
-  #[cfg(test)]
   pub(crate) fn capacities(&self) -> (usize, usize, usize) {
     (
       self.places.capacity(),

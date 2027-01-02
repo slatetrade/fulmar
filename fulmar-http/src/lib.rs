@@ -126,15 +126,9 @@ impl<N: Net> ClientHandle<N> {
   /// if the `h3` options are invalid.
   pub fn new(options: ClientOptions) -> Result<Self, OptionsError> {
     let split = options.validate_and_split()?;
-    #[cfg(feature = "h2")]
-    let dial = if split.config.versions.contains(Version::H2) && split.dial.tcp_override().is_none()
-    {
-      split.dial.with_tcp(fulmar_h2::tcp_options())
-    } else {
-      split.dial
-    };
-    #[cfg(not(feature = "h2"))]
     let dial = split.dial;
+    #[cfg(feature = "h2")]
+    let apply_h2_lowat = dial.tcp_override().is_none();
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     let h3 = Http3::new::<N>(split.http3_at, &dial, split.h3)?;
     let dialer = Dialer::<N>::new(dial)?;
@@ -146,7 +140,8 @@ impl<N: Net> ClientHandle<N> {
       split.h2,
       split.config.versions,
       split.h2_prior_knowledge,
-    )?;
+    )?
+    .with_h2_lowat(apply_h2_lowat);
     #[cfg(not(feature = "h2"))]
     let protocol = Http::new(dialer, split.limits, split.timeouts);
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]

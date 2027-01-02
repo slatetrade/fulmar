@@ -1,10 +1,10 @@
 use super::{BodyWriter, Exchange, INLINE_BODY_LIMIT, Responder, ServerConnection};
-use crate::Options;
+use crate::{Options, engine::Stage};
 use fulmar_net::NetStream;
 use fulmar_proto::{
-  Body, BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Limit, Response, StatusCode,
+  Body, BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, Limit, Response, StatusCode, Wait,
 };
-use h2_proto::{H2Error, StreamId};
+use h2_proto::{H2Error, Limits, StreamId};
 use http_sim::{
   Plan,
   h2::{H2Client, ScriptControl},
@@ -21,10 +21,19 @@ type TokioTcp = agnostic_net::tokio::TcpStream;
 
 /// A connection whose handshake is done.
 fn connect(seed: u64, options: &Options) -> (ServerConnection<TokioNet>, H2Client) {
+  connect_to(seed, options, Limits::for_client())
+}
+
+/// [`connect`] to a client with these limits.
+fn connect_to(
+  seed: u64,
+  options: &Options,
+  limits: Limits,
+) -> (ServerConnection<TokioNet>, H2Client) {
   let (client_end, server_end) = link(seed, Plan::new());
   let stream = NetStream::<TokioTcp>::boxed(server_end, ConnectInfo::new(None));
   let mut server = ServerConnection::<TokioNet>::new(stream, options).unwrap();
-  let mut client = H2Client::new(client_end);
+  let mut client = H2Client::with_limits(client_end, limits);
   step_client(&mut client);
   pump(&mut server, &mut client);
   (server, client)
@@ -272,6 +281,42 @@ async fn burst_pause_burst_keeps_tables_warm_then_idle_second_shrinks() {
   assert!(server.inner.owner.engine.tables_shrunk);
   assert_eq!(server.inner.owner.ports().slots_capacity(), 0);
   assert_eq!(server.inner.owner.engine.streams.capacities(), (0, 0));
+}
+
+/// The lists of the driver go back as well where the engine's tables have stayed small: here
+/// behind many commands for one stream. Where nothing has grown no clock runs.
+#[tokio::test(start_paused = true)]
+async fn many_commands_for_one_stream_give_their_memory_back() {
+  use std::time::Duration;
+
+  let (mut server, mut client) = connect(73_024, &Options::server());
+  for commands in [1, 50] {
+    request(&mut client, "GET");
+    let mut exchange = pull(&mut server, &mut client);
+    for seconds in 0..commands {
+      exchange.set_limit_for(Wait::Body, Some(Duration::from_secs(60 + seconds)));
+    }
+    pump(&mut server, &mut client);
+    let (_, responder) = exchange.into_parts();
+    server
+      .respond(responder, Response::new(StatusCode::OK).with_body("ok"))
+      .unwrap();
+    pump(&mut server, &mut client);
+
+    let owner = &server.inner.owner;
+    assert!(owner.engine.streams.is_empty() && !owner.engine.has_grown());
+    let has_grown = owner.buffer_capacities().iter().any(|&room| room > 8);
+    assert_eq!(has_grown, commands == 50);
+    assert_eq!(owner.engine.shrink.runs(), commands == 50);
+  }
+
+  for _ in 0..3 {
+    tokio::time::advance(Duration::from_secs(1)).await;
+    pump(&mut server, &mut client);
+    let owner = &server.inner.owner;
+    assert!(owner.buffer_capacities().iter().all(|&room| room <= 8));
+    assert!(!owner.engine.shrink.runs());
+  }
 }
 
 /// Draining an omitted response body (`HEAD`, `204`, `304`) stops at 64 pieces or 32 KiB per
@@ -570,4 +615,164 @@ async fn an_empty_send_fails_behind_a_reset() {
   pump(&mut server, &mut client);
   let error = writer.send(Bytes::new()).await.unwrap_err();
   assert_eq!(error.kind(), ErrorKind::Closed);
+}
+
+/// What the client got of an answer, but for the `date`.
+fn received(client: &H2Client, sid: StreamId) -> String {
+  let mut answer = client.stream(sid).expect("an answer").clone();
+  assert!(answer.end_stream);
+  answer.headers.retain(|field| field.name != b"date");
+  format!("{answer:?}")
+}
+
+/// The engine sends an answer in one step where it can, and in its four calls otherwise. The
+/// client gets the same, whoever gives the answer.
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_the_same_in_one_step_and_in_four_calls() {
+  for (method, status, len, has_trailers) in [
+    ("GET", 200, 2, false),
+    ("GET", 200, 0, false),
+    ("GET", 200, 2, true),
+    ("GET", 404, 20_000, false),
+    ("GET", 204, 0, false),
+    ("GET", 304, 0, false),
+    ("HEAD", 200, 2, false),
+    ("POST", 413, 2, false),
+  ] {
+    let mut seen = Vec::new();
+    for (step_by_step, direct) in [(false, false), (false, true), (true, false), (true, true)] {
+      let (mut server, mut client) = connect(73_030, &Options::server());
+      server.inner.owner.engine.step_by_step = step_by_step;
+      // The body of the `POST` is not there yet.
+      let sid = client
+        .send_request_head(method, "http", "sim.test", "/", &[], method != "POST")
+        .unwrap();
+      let (_, responder) = pull(&mut server, &mut client).into_parts();
+
+      let mut body = Body::from(vec![b'x'; len]);
+      if has_trailers {
+        let mut trailers = Fields::new();
+        trailers.append("x-end", b"1").unwrap();
+        body = Body::full_with_trailers(vec![b'x'; len], trailers);
+      }
+      let response = Response::new(StatusCode::new(status).unwrap()).with_body(body);
+      if direct {
+        server.respond(responder, response).unwrap();
+      } else {
+        responder.respond(response).await.unwrap();
+      }
+      pump(&mut server, &mut client);
+      assert!(server.inner.owner.engine.streams.is_empty());
+      seen.push(received(&client, sid));
+    }
+    for other in &seen[1..] {
+      assert_eq!(*other, seen[0], "{method} {status} {len}");
+    }
+  }
+}
+
+/// The long head of the second answer fits into the queue as long as the encoder's table has what
+/// the first answer has put there. It is then no reason for a `500`.
+#[tokio::test(start_paused = true)]
+async fn a_long_head_goes_out_behind_another_one() {
+  let limits = Limits::for_client().with_max_header_list_size(1 << 20);
+  for step_by_step in [false, true] {
+    let (mut server, mut client) = connect_to(73_033, &Options::server(), limits);
+    server.inner.owner.engine.step_by_step = step_by_step;
+    let fields = [("x-a", 2_500), ("x-b", 2_500), ("x-c", 61_000)];
+    for count in [1, 3] {
+      let sid = request(&mut client, "GET");
+      let (_, responder) = pull(&mut server, &mut client).into_parts();
+      let mut response = Response::new(StatusCode::OK).with_body(vec![b'x'; 4_096]);
+      for &(name, len) in &fields[..count] {
+        response = response.with_field(name, vec![b'~'; len]).unwrap();
+      }
+      server.respond(responder, response).unwrap();
+      pump(&mut server, &mut client);
+
+      let answer = client.stream(sid).expect("an answer");
+      assert_eq!(answer.status(), Some("200"), "{step_by_step} {count}");
+      assert_eq!(answer.data.len(), 4_096, "{step_by_step} {count}");
+      assert!(answer.end_stream, "{step_by_step} {count}");
+    }
+  }
+}
+
+/// An answer that waits in the inbox goes ahead of the one of the connection's own task, and the
+/// clocks know of both before the connection is polled again.
+#[tokio::test(start_paused = true)]
+async fn answers_reach_the_engine_before_the_next_turn() {
+  for step_by_step in [false, true] {
+    let (mut server, mut client) = connect(73_031, &Options::server());
+    server.inner.owner.engine.step_by_step = step_by_step;
+    let sids = [(); 2].map(|()| request(&mut client, "GET"));
+    let [first, second] = [(); 2].map(|()| pull(&mut server, &mut client).into_parts().1);
+    let response = |body| Response::new(StatusCode::OK).with_body(body);
+    first.respond(response("first")).await.unwrap();
+    server.respond(second, response("second")).unwrap();
+
+    assert_eq!(server.inner.owner.parts_mut().ports.live, 0);
+    let engine = &server.inner.owner.engine;
+    assert_eq!(engine.streams.len(), if step_by_step { 2 } else { 0 });
+    assert!(!engine.owes_settle && engine.conn_write.runs());
+    assert_eq!(engine.idle.runs(), !step_by_step);
+
+    pump(&mut server, &mut client);
+    for (sid, body) in sids.into_iter().zip(["first", "second"]) {
+      assert_eq!(client.stream(sid).unwrap().data, body.as_bytes());
+    }
+  }
+}
+
+/// The last answer arrives while the two sides still agree on the end, behind that, and when the
+/// client has closed its side before.
+#[tokio::test(start_paused = true)]
+async fn the_last_answer_of_a_shutdown_arrives() {
+  let mut cx = Context::from_waker(Waker::noop());
+  for (is_agreed, client_ends) in [(false, false), (true, false), (true, true)] {
+    for (body, direct) in [("", false), ("", true), ("bye", false), ("bye", true)] {
+      for step_by_step in [false, true] {
+        if step_by_step && client_ends && !body.is_empty() {
+          // The four calls leave the body to the next turn, which reads the client's end first.
+          continue;
+        }
+        let about = format!("{is_agreed} {client_ends} {body:?} {direct} {step_by_step}");
+        let (mut server, mut client) = connect(73_032, &Options::server());
+        server.inner.owner.engine.step_by_step = step_by_step;
+        let sid = request(&mut client, "GET");
+        let (_, responder) = pull(&mut server, &mut client).into_parts();
+        server.shutdown();
+        assert!(server.poll_next_request(&mut cx).is_pending());
+        if is_agreed {
+          pump(&mut server, &mut client);
+        }
+        assert_eq!(client.goaways().len(), if is_agreed { 2 } else { 0 });
+        assert_eq!(server.inner.owner.engine.stage(), Stage::Draining);
+        if client_ends {
+          client.close().await.unwrap();
+        }
+
+        let response = Response::new(StatusCode::OK).with_body(body);
+        if direct {
+          server.respond(responder, response).unwrap();
+        } else {
+          responder.respond(response).await.unwrap();
+        }
+        for _ in 0..4 {
+          let turn = server.poll_next_request(&mut cx);
+          assert!(!matches!(turn, Poll::Ready(Err(_))), "{about}: {turn:?}");
+          step_client(&mut client);
+        }
+        let answer = client.stream(sid).expect("an answer");
+        assert_eq!(answer.status(), Some("200"), "{about}");
+        assert_eq!(answer.data, body.as_bytes(), "{about}");
+        assert!(answer.end_stream, "{about}");
+        assert_eq!(client.goaways().len(), 2, "{about}");
+
+        let _ = client.close().await;
+        let end = server.poll_next_request(&mut cx);
+        assert!(matches!(end, Poll::Ready(Ok(None))), "{about}: {end:?}");
+      }
+    }
+  }
 }

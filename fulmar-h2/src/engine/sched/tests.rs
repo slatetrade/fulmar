@@ -613,6 +613,40 @@ proptest! {
   }
 }
 
+/// A frame that goes out past the lists is accounted for like one of a stream alone in them.
+#[test]
+fn a_stream_past_the_lists_counts_like_a_lone_one() {
+  let [mut listed, mut past] = std::array::from_fn(|_| {
+    let mut sched = Scheduler::new(true);
+    for (at, id, urgency) in [(0, 1, 3), (1, 3, 4)] {
+      sched.open(at, sid(id), urgency, false).unwrap();
+      sched.wake(at);
+    }
+    // The less urgent stream waits while the other one sends.
+    sched.sent(0, 16_384, true);
+    sched.sent(0, 16_384, false);
+    sched.sleep(1);
+    sched
+  });
+  assert!(listed.passed > 0 && listed.is_empty());
+
+  for sched in [&mut listed, &mut past] {
+    sched.open(2, sid(5), 3, false).unwrap();
+  }
+  listed.wake(2);
+  assert_eq!(listed.next(), Some(2));
+  listed.sent(2, 1_000, false);
+  past.sent_alone(1_000);
+  for sched in [&mut listed, &mut past] {
+    sched.close(2);
+    assert!(sched.is_empty());
+  }
+
+  let counters = |sched: &Scheduler| (sched.total, sched.passed, sched.turn, sched.ring_next);
+  assert_eq!(counters(&listed), counters(&past));
+  assert_eq!(past.passed, 0);
+}
+
 #[derive(Debug, Clone)]
 enum InvariantOp {
   Open {
@@ -756,6 +790,16 @@ fn verify_scheduler_invariants(
   prop_assert_eq!(sched.open_count, expected_open.len());
   prop_assert_eq!(sched.is_empty(), expected_ready.is_empty());
   prop_assert_eq!(&seen, expected_ready);
+
+  let mut open_by_urgency = [0u32; URGENCIES];
+  for node in sched.nodes.iter().filter(|node| node.open) {
+    open_by_urgency[usize::from(node.urgency)] += 1;
+  }
+  prop_assert_eq!(sched.open_by_urgency, open_by_urgency);
+  prop_assert_eq!(
+    sched.most_urgent_open().map(usize::from),
+    open_by_urgency.iter().position(|&count| count > 0)
+  );
 
   for (idx, node) in sched.nodes.iter().enumerate() {
     let at = idx as u32;

@@ -269,6 +269,30 @@ impl<S, A: Allocator> Streams<S, A> {
     }
   }
 
+  /// [`remove`](Self::remove) that drops the slot where it lies. Returns whether `key` was live.
+  pub(crate) fn vacate(&mut self, key: StreamKey) -> bool {
+    let Some(entry) = usize::try_from(key.index())
+      .ok()
+      .and_then(|idx| self.slots.get_mut(idx))
+      .filter(|entry| entry.generation == key.generation())
+    else {
+      return false;
+    };
+    let SlotState::Occupied { id, .. } = entry.state else {
+      return false;
+    };
+    entry.state = SlotState::Vacant {
+      next_free: self.free_head,
+    };
+    entry.generation = entry.generation.wrapping_add(1);
+    self.free_head = Some(key.index());
+    self.len = self.len.saturating_sub(1);
+    if let Some(sid) = id {
+      self.remove_id_entry(sid);
+    }
+    true
+  }
+
   /// Iterates over every live `(StreamKey, &S)` pair.
   #[allow(dead_code)] // the server's engine uses it
   pub(crate) fn iter(&self) -> impl Iterator<Item = (StreamKey, &S)> {
@@ -322,12 +346,15 @@ impl<S, A: Allocator> Streams<S, A> {
     }
   }
 
+  /// Whether the table grew past `keep_slots`.
+  #[inline]
+  pub(crate) fn is_over(&self, keep_slots: usize) -> bool {
+    self.slots.capacity() > keep_slots || self.by_id.is_over(keep_slots)
+  }
+
   /// Releases backing memory when empty if the table grew past `keep_slots`.
   pub(crate) fn shrink_if_over(&mut self, keep_slots: usize) {
-    if self.is_empty()
-      && (self.slots.capacity() > keep_slots
-        || self.by_id.capacity() > keep_slots.saturating_mul(2))
-    {
+    if self.is_empty() && self.is_over(keep_slots) {
       self.shrink();
     }
   }

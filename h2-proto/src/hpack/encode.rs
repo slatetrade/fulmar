@@ -15,7 +15,7 @@ use super::{
   index::{Indexed, Key, NoPlaces, Places},
   int,
   static_table::{self, STATIC_TABLE_LEN},
-  table::{AnyTable, Memory, validate_buffers},
+  table::{AnyTable, Memory, ScanMatch, validate_buffers},
 };
 #[cfg(any(feature = "alloc", feature = "std"))]
 use super::{
@@ -32,6 +32,9 @@ use crate::{
 /// What a field takes beside the octets of its name and its value, at most, if no update
 /// of the table's size waits: an index and two lengths.
 const MOST_BESIDE_STRINGS: usize = 32;
+
+/// For how many fields of a head the encoder remembers which entries they were.
+const POSITIONS: usize = 8;
 
 /// How a field goes out for which there is no entry.
 #[derive(Copy, Clone)]
@@ -125,6 +128,15 @@ struct EncoderState {
   /// The number of the entry that the next field probably has. Heads name their fields in
   /// the same order, so it is the one behind the last that was used.
   expected: u16,
+  /// The numbers of the entries that the first fields of the last heads were, by their
+  /// position in the head. These are tried first: a new `date` gets an entry in front of all
+  /// others, and then the fields of a head do not lie behind one another any more.
+  had: [u16; POSITIONS],
+  /// The position of the next field in its head, as far as it counts.
+  position: u8,
+  /// How many fields were not where they were expected.
+  #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+  searched: usize,
 }
 
 impl fmt::Debug for Encoder<'_> {
@@ -368,6 +380,13 @@ cfg_heap! {
       self.places.take_all()
     }
 
+    /// Says that a head begins. Its first fields are probably the entries that they were in
+    /// the last one, whatever has changed in front of them.
+    #[inline]
+    pub(crate) fn begin_block(&mut self) {
+      self.state.position = 0;
+    }
+
     /// What the encoder is now, for [`undo`](Self::undo).
     #[inline]
     pub(crate) fn mark(&self) -> Mark {
@@ -442,6 +461,12 @@ cfg_heap! {
       self.table.len()
     }
 
+    /// How many fields were not where they were expected.
+    #[cfg(test)]
+    pub(crate) fn searched(&self) -> usize {
+      self.state.searched
+    }
+
     /// Goes on as if `inserted` entries had gone in already.
     #[cfg(test)]
     pub(crate) fn start_at(&mut self, inserted: usize) {
@@ -498,6 +523,13 @@ impl<'a> Encoder<'a> {
   #[inline]
   pub const fn huffman_mode(&self) -> HuffmanMode {
     self.state.huffman
+  }
+
+  /// Lets the next field stand at `position` in its head.
+  #[cfg(feature = "test-no-panic")]
+  #[inline]
+  pub(crate) fn set_position(&mut self, position: u8) {
+    self.state.position = position;
   }
 
   /// Returns the peer's advertised `SETTINGS_HEADER_TABLE_SIZE` upper bound.
@@ -638,6 +670,11 @@ impl EncoderState {
       pending_final_update: None,
       invalidated: false,
       expected: 0,
+      had: [0; POSITIONS],
+      // Nobody has said where a head begins.
+      position: POSITIONS as u8,
+      #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+      searched: 0,
     }
   }
 
@@ -741,26 +778,74 @@ impl EncoderState {
     out: &mut [u8],
     check: impl FnOnce(Tag) -> Tag,
   ) -> Result<usize, HpackError> {
-    // Most fields are where the last head had them, and then they take one octet.
-    let at = table.at(self.expected);
     if policy != IndexingPolicy::NeverIndex
       && !self.has_updates()
       && !self.invalidated
-      && let Some(entry) = table.table().with_field(at, name, value)
-      && let index @ ..127 = hpack_index(at)
       && let Some(first) = out.first_mut()
-      && !(policy == IndexingPolicy::Auto && Choice::is_secret(name))
     {
-      let seen = entry.seen();
-      check(entry.tag());
-      *first = 0x80 | index as u8;
-      if seen != Seen::USED {
-        table.remember(at, Seen::USED);
+      // Nearly every answer begins with a status that the static table has.
+      if name == b":status"
+        && let Some(index) = static_table::status(value)
+      {
+        check(static_table::tag(usize::from(index)));
+        self.take_position();
+        *first = 0x80 | index;
+        return Ok(1);
       }
-      self.expected = self.expected.wrapping_add(1);
-      return Ok(1);
+      // Most other fields are where the last head had them, and then they take one octet.
+      if let Some((at, entry)) = self.guess(table, name, value)
+        && let index @ ..127 = hpack_index(at)
+        && !(policy == IndexingPolicy::Auto && Choice::is_secret(name))
+      {
+        let seen = entry.seen();
+        check(entry.tag());
+        if seen != Seen::USED {
+          table.remember(at, Seen::USED);
+        }
+        let number = table.number_at(at);
+        let position = self.take_position();
+        self.note(position, number);
+        self.expected = number.wrapping_add(1);
+        *first = 0x80 | index as u8;
+        return Ok(1);
+      }
     }
     self.encode_another(table, name, value, policy, out, check)
+  }
+
+  /// The entry that the field is, if nothing has changed since the last head: the one in the
+  /// same position there, or the one behind the last that was used. Where it is comes with it.
+  #[inline(always)]
+  fn guess<'t, M: Memory, P: Places>(
+    &self,
+    table: &'t Indexed<'_, M, P>,
+    name: &[u8],
+    value: &[u8],
+  ) -> Option<(usize, &'t EntryMeta)> {
+    if let Some(&number) = self.had.get(usize::from(self.position))
+      && let Some(found) = table.numbered(number, name, value)
+    {
+      return Some(found);
+    }
+    table.numbered(self.expected, name, value)
+  }
+
+  /// The position of a field that goes out now. The next one is one further.
+  #[inline]
+  fn take_position(&mut self) -> usize {
+    let position = usize::from(self.position);
+    if position < POSITIONS {
+      self.position = self.position.wrapping_add(1);
+    }
+    position
+  }
+
+  /// Remembers that the field at `position` was entry `number`.
+  #[inline]
+  fn note(&mut self, position: usize, number: u16) {
+    if let Some(had) = self.had.get_mut(position) {
+      *had = number;
+    }
   }
 
   /// As [`encode_field`](Self::encode_field), for a field that is not the expected entry.
@@ -777,6 +862,11 @@ impl EncoderState {
     if self.invalidated {
       return Err(HpackError::EncoderInvalidated);
     }
+    #[cfg(all(test, any(feature = "alloc", feature = "std")))]
+    {
+      self.searched = self.searched.saturating_add(1);
+    }
+    let position = self.take_position();
     let known = static_table::find_name(name);
     let choice = match policy {
       IndexingPolicy::Auto => Choice::by_name(known.unwrap_or(0)),
@@ -816,23 +906,40 @@ impl EncoderState {
     if choice == Choice::Secret {
       literal.flags = Literal::NEVER_INDEXED;
       if known.is_none() {
-        let key = Key::new(0, name, &[]);
+        let key = if P::HAS_PLACES {
+          Key::new(0, name, &[])
+        } else {
+          Key::default()
+        };
         let last = table.find_name(key, name);
         literal.name_index = last.map_or(0, |(at, _)| hpack_index(at));
       }
     } else if choice == Choice::Never && policy == IndexingPolicy::Auto && known.is_some() {
       // Nothing with this name goes in, so nobody asks.
     } else if fits || table.table().len() > 0 {
+      if !P::HAS_PLACES {
+        return self.encode_without_places(
+          table,
+          (known, choice, fits),
+          (field, literal),
+          (has_changed, next),
+          out,
+          check,
+        );
+      }
       let key = Key::new(known.unwrap_or(0), name, value);
       if let Some((at, entry)) = table.find_field(key, name, value) {
         let seen = entry.seen();
         check(entry.tag());
+        let number = table.number_at(at);
         let next = if has_changed {
           next
         } else {
-          table.number_at(at).wrapping_add(1)
+          number.wrapping_add(1)
         };
-        return self.write_entry(table, (at, seen), next, out);
+        let written = self.write_entry(table, (at, seen), next, out)?;
+        self.note(position, number);
+        return Ok(written);
       }
       let mut last = None;
       if known.is_none() || choice == Choice::ByUse {
@@ -854,6 +961,67 @@ impl EncoderState {
       }
     }
 
+    let tag = check(Tag::NONE);
+    let written = self.write_literal(table, field, literal, (new_key, tag), out)?;
+    if let Some((at, seen)) = refused {
+      table.remember(at, seen);
+    }
+    if new_key.is_some() {
+      // Without memory nothing went in, and this is the number of another entry.
+      self.note(position, table.table().number());
+    }
+    self.expected = next;
+    Ok(written)
+  }
+
+  /// Dynamic-table lookup and emission for bare encoders without hash places.
+  #[inline]
+  fn encode_without_places<M: Memory, P: Places>(
+    &mut self,
+    table: &mut Indexed<'_, M, P>,
+    (known, choice, fits): (Option<usize>, Choice, bool),
+    (field, mut literal): (HeaderField<'_>, Literal),
+    (has_changed, next): (bool, u16),
+    out: &mut [u8],
+    check: impl FnOnce(Tag) -> Tag,
+  ) -> Result<usize, HpackError> {
+    let (name, value) = (field.name(), field.value());
+    let mut new_key = None;
+    let mut refused = None;
+    let mut last = None;
+    if table.table().len() > 0 {
+      let want_name = known.is_none() || choice == Choice::ByUse;
+      match table.scan_field_or_name(name, value, want_name) {
+        ScanMatch::Exact(at, entry) => {
+          let seen = entry.seen();
+          check(entry.tag());
+          let next = if has_changed {
+            next
+          } else {
+            table.number_at(at).wrapping_add(1)
+          };
+          return self.write_entry(table, (at, seen), next, out);
+        }
+        ScanMatch::NameOnly(at, entry) => last = Some((at, entry)),
+        ScanMatch::None => {}
+      }
+    }
+    if known.is_none()
+      && let Some((at, _)) = last
+    {
+      literal.name_index = hpack_index(at);
+    }
+    if choice == Choice::ByUse
+      && let Some((at, entry)) = last
+      && let Err(seen) = entry
+        .seen()
+        .admits(Key::new(known.unwrap_or(0), name, value).field())
+    {
+      refused = Some((at, seen));
+    } else if fits {
+      literal.flags = Literal::INDEXED;
+      new_key = Some(Key::default());
+    }
     let tag = check(Tag::NONE);
     let written = self.write_literal(table, field, literal, (new_key, tag), out)?;
     if let Some((at, seen)) = refused {
@@ -892,6 +1060,12 @@ impl EncoderState {
   fn write_index(&mut self, index: usize, out: &mut [u8]) -> Result<usize, HpackError> {
     if self.has_updates() {
       return self.write_index_after_updates(index, out);
+    }
+    if index < 127
+      && let Some(first) = out.first_mut()
+    {
+      *first = 0x80 | (index as u8);
+      return Ok(1);
     }
     int::encode(index as u64, 7, 0x80, out)
   }
@@ -961,14 +1135,26 @@ impl EncoderState {
     if self.has_updates() {
       at = self.flush_table_size_updates(out)?;
     }
-    let index = literal.name_index as u64;
-    let written = int::encode(
-      index,
-      literal.prefix_bits(),
-      literal.flags,
-      rest_of(out, at),
-    )?;
-    at = at.saturating_add(written);
+    let index = literal.name_index;
+    let max_one = if literal.flags == Literal::INDEXED {
+      63
+    } else {
+      15
+    };
+    if index < max_one
+      && let Some(slot) = out.get_mut(at)
+    {
+      *slot = literal.flags | (index as u8);
+      at = at.saturating_add(1);
+    } else {
+      let written = int::encode(
+        index as u64,
+        literal.prefix_bits(),
+        literal.flags,
+        rest_of(out, at),
+      )?;
+      at = at.saturating_add(written);
+    }
     if index == 0 {
       at = at.saturating_add(self.write_string(name, rest_of(out, at))?);
     }
@@ -1063,8 +1249,16 @@ impl EncoderState {
     {
       return Ok(written);
     }
-    let have = out.len();
     let len = string.len();
+    if len < 127
+      && let Some((first, rest)) = out.split_first_mut()
+      && let Some(room) = rest.get_mut(..len)
+    {
+      *first = len as u8;
+      room.copy_from_slice(string);
+      return Ok(len.saturating_add(1));
+    }
+    let have = out.len();
     let prefix = int::encode(len as u64, 7, 0x00, out)?;
     let too_small = || {
       let needed = prefix.saturating_add(len);
@@ -1081,17 +1275,28 @@ impl EncoderState {
   #[inline]
   fn write_huffman(&self, string: &[u8], out: &mut [u8]) -> Result<Option<usize>, HpackError> {
     let is_auto = self.huffman == HuffmanMode::Auto;
-    // The length stands in front, and is known at the end. How many octets it takes is
-    // known before if the string is short, because only one that gets shorter counts.
-    let prefix = if is_auto && string.len() < 127 {
-      1
-    } else {
-      let len = huffman::encoded_len(string);
-      if is_auto && len >= string.len() {
+    if is_auto && string.len() < 127 {
+      // A 0- or 1-octet string never shrinks under RFC 7541 Huffman coding.
+      if string.len() <= 1 {
         return Ok(None);
       }
-      int::encoded_len(len as u64, 7)?
-    };
+      let Some((first, room)) = out.split_first_mut() else {
+        return Ok(None);
+      };
+      let Ok(len) = huffman::encode(string, room) else {
+        return Ok(None);
+      };
+      if len >= string.len() {
+        return Ok(None);
+      }
+      *first = 0x80 | (len as u8);
+      return Ok(Some(len.saturating_add(1)));
+    }
+    let len = huffman::encoded_len(string);
+    if is_auto && len >= string.len() {
+      return Ok(None);
+    }
+    let prefix = int::encoded_len(len as u64, 7)?;
     let Some(room) = out.get_mut(prefix..) else {
       return Ok(None);
     };

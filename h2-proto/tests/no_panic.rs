@@ -134,16 +134,17 @@ no_panic_shim! {
 }
 
 no_panic_shim! {
-  /// Shim over bare HPACK `Encoder::from_buffers` and `encode_field`.
+  /// Shim over bare HPACK `Encoder::from_buffers` and `encode_field`, at any position of a head.
   fn shim_hpack_encode_field_bare(
     max_size: u32,
+    position: u8,
     name: &[u8],
     value: &[u8],
     table_bytes: &mut [u8],
     table_meta: &mut [EntryMeta],
     out: &mut [u8],
   ) -> usize {
-    hpack_encode_field_bare(max_size, name, value, table_bytes, table_meta, out)
+    hpack_encode_field_bare(max_size, position, name, value, table_bytes, table_meta, out)
   }
 }
 
@@ -404,19 +405,24 @@ fn hpack_bare_table_encoder_decoder_are_panic_free() {
   );
 
   let mut out = [0u8; 128];
-  let encoded_len = black_box(shim_hpack_encode_field_bare(
-    black_box(256u32),
-    black_box(b"x-custom".as_slice()),
-    black_box(b"value-123".as_slice()),
-    black_box(table_bytes.as_mut_slice()),
-    black_box(table_meta.as_mut_slice()),
-    black_box(out.as_mut_slice()),
-  ));
-  assert!(encoded_len > 0);
+  let mut encoded_len = 0;
+  for position in 0..=9 {
+    encoded_len = black_box(shim_hpack_encode_field_bare(
+      black_box(256u32),
+      black_box(position),
+      black_box(b"x-custom".as_slice()),
+      black_box(b"value-123".as_slice()),
+      black_box(table_bytes.as_mut_slice()),
+      black_box(table_meta.as_mut_slice()),
+      black_box(out.as_mut_slice()),
+    ));
+    assert!(encoded_len > 0);
+  }
   let mut tiny_out = [0u8; 2];
   assert_eq!(
     shim_hpack_encode_field_bare(
       black_box(256u32),
+      black_box(0),
       black_box(b"x-custom".as_slice()),
       black_box(b"value-123".as_slice()),
       black_box(table_bytes.as_mut_slice()),

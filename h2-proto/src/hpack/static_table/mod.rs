@@ -91,6 +91,21 @@ pub(super) fn with_value(first: usize, value: &[u8]) -> Option<usize> {
   (first..end).find(|&index| ENTRIES.get(index).is_some_and(|entry| same(entry.1, value)))
 }
 
+/// Returns the index of the entry for this `:status`, if there is one.
+#[inline]
+pub(super) const fn status(value: &[u8]) -> Option<u8> {
+  Some(match value {
+    b"200" => 8,
+    b"204" => 9,
+    b"206" => 10,
+    b"304" => 11,
+    b"400" => 12,
+    b"404" => 13,
+    b"500" => 14,
+    _ => return None,
+  })
+}
+
 /// Returns the `(name, value)` pair at 1-based static index `index` (`1..=61`),
 /// or `None` for `0` or any index above `61`.
 #[inline]

@@ -260,19 +260,34 @@ fuzz_target!(|data: &[u8]| {
           };
           let mut head = ResponseHead::new(status);
           let _ = head.fields_mut().append("x-srv", b"ok");
-          let end = u.arbitrary::<bool>().unwrap_or(false);
-          let length = if end {
-            BodyLength::Exact(0)
-          } else {
-            BodyLength::Unknown
-          };
-          if let Ok(rule) = server.respond(now, k, head, length, end)
-            && let Some(tr) = s_tracks.get_mut(&k)
-          {
-            tr.responded = true;
-            tr.resp_omit = rule == BodyRule::Omit;
-            if end || rule == BodyRule::Omit {
+          if u.arbitrary::<bool>().unwrap_or(false) {
+            // The whole answer is in hand.
+            let body = vec![b'w'; u.int_in_range(0usize..=4096).unwrap_or(16)];
+            let length = BodyLength::Exact(body.len() as u64);
+            if server
+              .respond_whole(now, k, &head, length, Bytes::from(body.clone()))
+              .is_ok()
+              && let Some(tr) = s_tracks.get_mut(&k)
+            {
+              tr.responded = true;
+              tr.resp_sent = body;
               tr.resp_finished = true;
+            }
+          } else {
+            let end = u.arbitrary::<bool>().unwrap_or(false);
+            let length = if end {
+              BodyLength::Exact(0)
+            } else {
+              BodyLength::Unknown
+            };
+            if let Ok(rule) = server.respond(now, k, head, length, end)
+              && let Some(tr) = s_tracks.get_mut(&k)
+            {
+              tr.responded = true;
+              tr.resp_omit = rule == BodyRule::Omit;
+              if end || rule == BodyRule::Omit {
+                tr.resp_finished = true;
+              }
             }
           }
         }

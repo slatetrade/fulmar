@@ -3772,6 +3772,102 @@ async fn against_hypers_client_tls() {
   common::run_server_against_hyper_client::<TokioNet, _>(TokioSpawner, true).await;
 }
 
+/// The status and the fields of answer `number`. Each of them changes, or is missing, in a
+/// rhythm of its own.
+fn changing_head(number: usize) -> (StatusCode, Vec<(&'static str, String)>) {
+  let status = match number % 9 {
+    3 => StatusCode::NOT_FOUND,
+    7 => StatusCode::CREATED,
+    _ => StatusCode::OK,
+  };
+  let mut fields = vec![(
+    "date",
+    format!("Sat, 02 Jan 2027 10:{:02}:00 GMT", number / 10),
+  )];
+  if number % 5 != 0 {
+    fields.push(("content-type", "text/plain".to_owned()));
+  }
+  if number % 4 == 0 {
+    fields.push(("x-request-id", number.to_string()));
+  }
+  fields.push(("server", "a".to_owned()));
+  if number % 7 == 0 {
+    let more = ["x-a", "x-b", "x-c", "x-d", "x-e", "x-f", "x-g", "x-h"];
+    fields.extend(more.map(|name| (name, "same".to_owned())));
+  }
+  (status, fields)
+}
+
+#[tokio::test]
+async fn hypers_client_reads_a_run_of_changing_heads() {
+  use agnostic_net::TcpListener as _;
+  use fulmar_net::{Acceptor, AcceptorOptions};
+  use http_body_util::{BodyExt as _, Empty};
+  use hyper_util::rt::{TokioExecutor, TokioIo};
+
+  const HEADS: usize = 300;
+
+  let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind("127.0.0.1:0")
+    .await
+    .expect("bind");
+  let addr = listener.local_addr().unwrap();
+  let acceptor = Acceptor::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+  let server = tokio::spawn(async move {
+    let (tcp, _) = listener.accept().await.expect("accept");
+    let stream = acceptor.accept(tcp).await.expect("acceptor");
+    let mut server = ServerConnection::<TokioNet>::new(stream, &Options::server()).unwrap();
+    while let Some(exchange) = server.next_request().await.expect("next_request") {
+      tokio::spawn(async move {
+        let number: Result<usize, _> = exchange.request().head().path()[1..].parse();
+        let (status, fields) = changing_head(number.expect("a number"));
+        let mut response = Response::new(status).with_body(Bytes::from(b"body".to_vec()));
+        for (name, value) in fields {
+          response = response.with_field(name, value).expect("a field");
+        }
+        let (_request, responder) = exchange.into_parts();
+        responder.respond(response).await.expect("respond");
+      });
+    }
+  });
+
+  let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+  let (sender, connection) =
+    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+      .await
+      .expect("handshake");
+  let client = tokio::spawn(connection);
+  let ask = |number: usize| {
+    let mut sender = sender.clone();
+    async move {
+      let request = hyper::Request::builder()
+        .uri(format!("http://{addr}/{number}"))
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+      sender.ready().await.expect("ready");
+      let response = sender.send_request(request).await.expect("an answer");
+      let (status, fields) = changing_head(number);
+      assert_eq!(response.status().as_u16(), status.code(), "{number}");
+      for (name, value) in fields {
+        assert_eq!(
+          response.headers()[name],
+          value.as_str(),
+          "{name} of {number}"
+        );
+      }
+      let body = response.into_body().collect().await.expect("a body");
+      assert_eq!(body.to_bytes(), "body");
+    }
+  };
+  for number in 0..HEADS {
+    ask(number).await;
+  }
+  futures_util::future::join_all((0..HEADS).map(ask)).await;
+
+  drop(sender);
+  client.await.unwrap().expect("the connection ends well");
+  server.await.unwrap();
+}
+
 // =========================================================================
 // Extra targeted check: Responder::inform + Responder::reset + invalid inform
 // =========================================================================

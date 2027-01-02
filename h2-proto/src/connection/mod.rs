@@ -76,7 +76,7 @@ use std::alloc::{Allocator, Global};
 use tx::{HeadRoom, Kind, TxEngine, build_data_header, framed_header_block_len};
 
 use crate::{
-  CLIENT_CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, FRAME_HEADER_LEN,
+  CLIENT_CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, FRAME_HEADER_LEN,
   block::{Block, Reserved},
   continuation::{AssembledBlock, AssemblyOutput, ContinuationAssembler, HeadersKind},
   error::{Error, ErrorScope, FrameError, H2Error, NoMemory},
@@ -1589,10 +1589,11 @@ impl<Ro: Role, A: Allocator> Connection<Ro, A> {
   /// Begins a `DATA` frame whose payload the caller sends itself, and returns
   /// its header.
   ///
-  /// It is the only way out for a body: the connection never holds an octet of a
-  /// payload. The frame takes as many of `len` octets as the peer's largest frame
-  /// and both send windows allow, and `END_STREAM` is set only if it takes all of
-  /// them. When this returns, the windows have shrunk and the stream has moved on.
+  /// This and [`Connection::send_whole_response`] are the only ways out for a
+  /// body: the connection never holds an octet of a payload. The frame takes as
+  /// many of `len` octets as the peer's largest frame and both send windows
+  /// allow, and `END_STREAM` is set only if it takes all of them. When this
+  /// returns, the windows have shrunk and the stream has moved on.
   ///
   /// **The caller owes the transport the header and [`DataStart::len`] octets of
   /// payload, and nothing may come between them.** [`Connection::poll_transmit`]
@@ -1896,6 +1897,50 @@ impl<A: Allocator> Connection<Server, A> {
     end_stream: bool,
   ) -> Result<(), Error> {
     self.core.send_response(stream_id, headers, end_stream)
+  }
+
+  /// Sends a final response whose whole body is in hand: [`Connection::send_response`] and
+  /// [`Connection::start_data`] in one step.
+  ///
+  /// `take` gets what stands in front of the payload, in one run: `HEADERS`, its
+  /// `CONTINUATION`s, and the header of one `DATA` frame of `len` octets with `END_STREAM`.
+  /// If `len` is `0` there is no `DATA`, and `HEADERS` has `END_STREAM`.
+  ///
+  /// **`take` either hands the transport that run and then the `len` octets of the payload,
+  /// behind all that [`Connection::poll_transmit`] has given before and in front of all that
+  /// it gives later, and returns `true`. Or it hands over nothing, and returns `false`.** It is
+  /// called at most once, and nothing fails once it has returned `true`.
+  ///
+  /// `max_head` is what [`max_head_len`] says of `headers`. The connection gets the memory for so
+  /// many octets before it encodes the first one. **The transport needs its room and its memory
+  /// before the call too:** for `max_head` octets, the 9 of the header of a `DATA` frame, and the
+  /// payload. When `take` is called the head is encoded, and the encoder's table does not get back
+  /// the entries that went for it. Encoded once more the same head may be longer, and too long for
+  /// [`Connection::send_response`].
+  ///
+  /// # Errors
+  ///
+  /// An error has sent nothing, so that [`Connection::send_response`] and
+  /// [`Connection::start_data`] can follow.
+  ///
+  /// - [`Error::WouldBlock`]: something waits for transmission, or `take` has returned `false`.
+  /// - [`Error::FlowControlBlocked`]: one frame of the peer's, or one of the two send windows,
+  ///   has no room for `len` octets.
+  /// - [`Error::NoMemory`]: there is none for `max_head` octets. Nothing was encoded.
+  /// - [`Error::InvalidState`]: the status is interim, the stream cannot send a response, the
+  ///   `Content-Length` is not `len`, or the head is longer than `max_head`.
+  /// - Everything else is as for [`Connection::send_response`].
+  pub fn send_whole_response<H: Headers>(
+    &mut self,
+    stream_id: StreamId,
+    headers: &H,
+    max_head: usize,
+    len: usize,
+    take: impl FnOnce(&[u8]) -> bool,
+  ) -> Result<(), Error> {
+    self
+      .core
+      .send_whole_response(stream_id, headers, max_head, len, take)
   }
 }
 
@@ -3704,6 +3749,7 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
     max_frag: usize,
   ) -> Result<(usize, ValidatedMeta), Error> {
     let (tx, encoder) = (&mut self.tx, &mut self.hpack_encoder);
+    encoder.begin_block();
     let mut room = tx.begin_header_block(max_frag);
     let most_listed = self.peer_settings.max_header_list_size();
     let most_listed = most_listed.map_or(u64::MAX, u64::from);
@@ -4098,6 +4144,95 @@ impl<A: Allocator> Core<Server, A> {
     self.retire_if_closed(stream_id, after, unread);
     Ok(())
   }
+
+  fn send_whole_response<H: Headers>(
+    &mut self,
+    stream_id: StreamId,
+    headers: &H,
+    max_head: usize,
+    len: usize,
+    take: impl FnOnce(&[u8]) -> bool,
+  ) -> Result<(), Error> {
+    self.ensure_writable()?;
+    if !self.tx.is_empty() {
+      return Err(Error::WouldBlock);
+    }
+    let Some(existing) = self.streams.get(stream_id).copied() else {
+      return Err(
+        self.missing_stream_error(stream_id, "cannot send response on unknown or idle stream"),
+      );
+    };
+    let max_frame = self.peer_settings.max_frame_size();
+    let most = max_frame
+      .min(self.conn_send_window.available())
+      .min(existing.send_window().available());
+    // A frame takes less than 2^24 octets, so nothing is cut off here.
+    let payload = u32::try_from(len).unwrap_or(u32::MAX);
+    if payload > most {
+      return Err(Error::FlowControlBlocked);
+    }
+    self
+      .tx
+      .make_room_for_whole(max_head.saturating_add(ROOM_BEHIND_A_HEAD))?;
+
+    let cfg = ValidationConfig::outbound().with_response_to_connect(existing.req_any_connect());
+    let validator = HeaderValidator::new(MessageKind::ResponseAny, cfg);
+    let max_frag = usize::try_from(max_frame).unwrap_or(16_384);
+    let has_data = len > 0;
+    let mut updated = existing;
+    let mut window = self.conn_send_window;
+    let mark = self.hpack_encoder.mark();
+    let sent = self
+      .encode_head(headers, validator, max_frag)
+      .and_then(|(block, meta)| {
+        let mut after = updated
+          .on_send_headers(false, meta, !has_data)
+          .map_err(|_| Error::InvalidState("cannot send a whole response in this phase"))?;
+        if has_data {
+          after = updated
+            .on_send_data(false, payload, payload, true)
+            .map_err(|_| {
+              Error::InvalidState("outbound DATA violates message framing or Content-Length")
+            })?;
+          window
+            .consume_data(payload, true)
+            .map_err(|_| Error::FlowControlBlocked)?;
+        }
+        let data = has_data.then_some(len);
+        let run = self
+          .tx
+          .frame_whole(stream_id, block, max_frag, max_head, data)?;
+        let head = run
+          .len()
+          .saturating_sub(if has_data { FRAME_HEADER_LEN } else { 0 });
+        if take(run) {
+          Ok((after, head))
+        } else {
+          Err(Error::WouldBlock)
+        }
+      });
+    let (after, head) = match sent {
+      Ok(sent) => sent,
+      Err(err) => {
+        self.hpack_encoder.undo(mark);
+        return Err(err);
+      }
+    };
+
+    // Nothing fails from here on.
+    self.tx.whole_has_gone(head);
+    self.conn_send_window = window;
+    if !after.is_closed()
+      && let Some(slot) = self.streams.get_mut(stream_id)
+    {
+      *slot = updated;
+    }
+    self
+      .concurrency
+      .record_transition(existing.initiated_by_peer(), existing.state(), after);
+    self.retire_if_closed(stream_id, after, updated.recv_window().unconsumed());
+    Ok(())
+  }
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -4216,9 +4351,33 @@ fn effective_window_threshold(win: &RecvWindow, configured: u32, force_all: bool
   configured.min(half_cap).max(1)
 }
 
-/// What a field takes in a header block beside its name and its value, at most: two
-/// updates of the table's size, an index, and two lengths.
-const MOST_BESIDE_A_FIELD: usize = 40;
+/// What a header block takes beside its fields, at most: two updates of the table's size, 6 octets
+/// for a `u32` each.
+const MOST_BESIDE_ITS_FIELDS: usize = 16;
+
+/// What a field takes in a header block beside its name and its value, at most: an index below 2^28
+/// in 5 octets, for no entry has less than 32, and two lengths below 2^56 in 9 each.
+const MOST_BESIDE_A_FIELD: usize = 24;
+
+/// The room behind the longest head that its last field may ask for: each asks for as much as the
+/// first one, and that may begin one more frame. Later the header of a `DATA` frame lies there.
+const ROOM_BEHIND_A_HEAD: usize = MOST_BESIDE_ITS_FIELDS + FRAME_HEADER_LEN;
+
+/// The most octets that a head can take on the wire, known before it is encoded: `HEADERS`, and
+/// the `CONTINUATION`s behind it. The names and the values of its `fields` fields have `octets`
+/// octets together, those of the pseudo-header fields included.
+///
+/// That holds on every connection, whatever its encoder has in the table and whatever the peer has
+/// asked for.
+#[inline]
+pub fn max_head_len(octets: usize, fields: usize) -> usize {
+  let block = fields
+    .saturating_mul(MOST_BESIDE_A_FIELD)
+    .saturating_add(MOST_BESIDE_ITS_FIELDS)
+    .saturating_add(octets);
+  // A peer may ask for longer frames, which are fewer, and for no shorter ones.
+  framed_header_block_len(block, DEFAULT_MAX_FRAME_SIZE as usize).unwrap_or(usize::MAX)
+}
 
 /// Checks one field and encodes it behind the first `at` octets of a header block, and
 /// returns how many octets that takes. What the table knows is not checked again.
@@ -4235,7 +4394,7 @@ fn encode_next<A: Allocator>(
   let most = name
     .len()
     .saturating_add(value.len())
-    .saturating_add(MOST_BESIDE_A_FIELD);
+    .saturating_add(MOST_BESIDE_ITS_FIELDS + MOST_BESIDE_A_FIELD);
   let out = match tx.header_block_room(room, at, most) {
     Ok(out) => out,
     Err(err) => {

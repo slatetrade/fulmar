@@ -155,6 +155,14 @@ impl<A: Allocator> Fields<A> {
     self.len() == 0
   }
 
+  /// How many bytes the names and the values of all lines have together, without a walk. The names
+  /// that were marked by hand are among them.
+  #[doc(hidden)]
+  #[inline]
+  pub fn text_len(&self) -> usize {
+    self.text.len()
+  }
+
   /// The value of the first line with this name.
   pub fn get(&self, name: &str) -> Option<&[u8]> {
     self

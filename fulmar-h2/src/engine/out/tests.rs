@@ -24,6 +24,15 @@ fn read_all_slices<B: AsRef<[u8]>>(out: &Outbound<B>) -> (Vec<usize>, Vec<u8>) {
   (lengths, bytes)
 }
 
+/// Makes the room for a whole chunk, and appends it.
+fn push_whole<B: AsRef<[u8]>>(out: &mut Outbound<B>, front: &[u8], chunk: B) -> Result<(), B> {
+  let len = chunk.as_ref().len();
+  if out.make_room_for_whole(front.len(), len).is_err() {
+    return Err(chunk);
+  }
+  out.push_whole(front, chunk, len)
+}
+
 #[derive(Default, Debug)]
 struct DropLog {
   drops: Vec<usize>,
@@ -198,12 +207,28 @@ fn a_batch_that_is_never_empty_stays_small() {
 
 #[derive(Debug, Clone)]
 enum WireOp {
-  Push { q: usize, len: usize, byte: u8 },
+  Push {
+    q: usize,
+    len: usize,
+    byte: u8,
+  },
+  PushWhole {
+    front: Vec<u8>,
+    len: usize,
+    byte: u8,
+  },
   Copy(Vec<u8>),
-  Frame { q: usize, hdr: Vec<u8>, take: usize },
+  Frame {
+    q: usize,
+    hdr: Vec<u8>,
+    take: usize,
+  },
   Clear(usize),
   SetVectored(bool),
-  Advance { step: usize, slice_cap: usize },
+  Advance {
+    step: usize,
+    slice_cap: usize,
+  },
 }
 
 fn wire_op_strategy() -> impl Strategy<Value = WireOp> {
@@ -213,6 +238,11 @@ fn wire_op_strategy() -> impl Strategy<Value = WireOp> {
       prop_oneof![Just(0usize), Just(1), Just(2_047), Just(2_048), Just(2_049), 1usize..=4_096],
       any::<u8>(),
     ).prop_map(|(q, len, byte)| WireOp::Push { q, len, byte }),
+    4 => (
+      vec(any::<u8>(), 0..=40),
+      prop_oneof![Just(0usize), Just(1), Just(2_047), Just(2_048), Just(2_049), 1usize..=4_096],
+      any::<u8>(),
+    ).prop_map(|(front, len, byte)| WireOp::PushWhole { front, len, byte }),
     4 => vec(any::<u8>(), 0..=40).prop_map(WireOp::Copy),
     6 => (0usize..4, vec(any::<u8>(), 0..=16), 0usize..=6_000)
       .prop_map(|(q, hdr, take)| WireOp::Frame { q, hdr, take }),
@@ -240,6 +270,11 @@ proptest! {
           let chunk = vec![byte; len];
           out.push(&mut queues[q], chunk.clone()).unwrap();
           model_queues[q].extend(chunk);
+        }
+        WireOp::PushWhole { front, len, byte } => {
+          push_whole(&mut out, &front, vec![byte; len]).unwrap();
+          expected_wire.extend_from_slice(&front);
+          expected_wire.extend(std::iter::repeat_n(byte, len));
         }
         WireOp::Copy(bytes) => {
           out.copy(&bytes).unwrap();
@@ -347,6 +382,7 @@ fn a_reset_keeps_what_was_promised() {
 #[derive(Debug, Clone)]
 enum DropOp {
   Push { q: usize, len: usize },
+  PushWhole(usize),
   Frame { q: usize, take: usize },
   Clear(usize),
   Advance(usize),
@@ -359,6 +395,8 @@ fn drop_op_strategy() -> impl Strategy<Value = DropOp> {
   prop_oneof![
     6 => (0usize..3, prop_oneof![Just(0usize), Just(500), Just(2_048), Just(3_500)])
       .prop_map(|(q, len)| DropOp::Push { q, len }),
+    4 => prop_oneof![Just(0usize), Just(500), Just(2_048), Just(3_500)]
+      .prop_map(DropOp::PushWhole),
     6 => (0usize..3, 0usize..=5_000).prop_map(|(q, take)| DropOp::Frame { q, take }),
     3 => (0usize..3).prop_map(DropOp::Clear),
     5 => (0usize..=5_000).prop_map(DropOp::Advance),
@@ -383,6 +421,10 @@ proptest! {
           if len == 0 {
             prop_assert_eq!(log.borrow().drops[id], 1);
           }
+        }
+        DropOp::PushWhole(len) => {
+          let (_, chunk) = TrackedChunk::new(&log, vec![0x42; len]);
+          push_whole(&mut out, &[0u8; 9], chunk).unwrap();
         }
         DropOp::Frame { q, take } => {
           let n = take.min(queues[q].octets());
@@ -537,6 +579,59 @@ fn small_and_large_pieces() {
   out.frame(&[0u8; 9], &mut q, 3_000).unwrap();
   let (lens, _) = read_all_slices(&out);
   assert_eq!(lens, [9, 3_000, 3_009]);
+}
+
+#[test]
+fn a_whole_chunk_makes_the_batch_that_its_frame_makes() {
+  for vectored in [true, false] {
+    for before in [&b""[..], b"before"] {
+      for len in [1, 2_047, 2_048, 2_049, 16_384] {
+        let [mut whole, mut framed] = std::array::from_fn(|_| {
+          let mut out = Outbound::<Vec<u8>>::new();
+          out.set_vectored(vectored);
+          out.copy(before).unwrap();
+          out
+        });
+        push_whole(&mut whole, &[0x09; 20], vec![0xAB; len]).unwrap();
+        let mut q = Queue::default();
+        framed.push(&mut q, vec![0xAB; len]).unwrap();
+        framed.frame(&[0x09; 20], &mut q, len).unwrap();
+
+        assert_eq!(read_all_slices(&whole), read_all_slices(&framed));
+        assert_eq!(whole.len(), framed.len());
+        assert_eq!(whole.end(), framed.end());
+      }
+    }
+  }
+}
+
+#[test]
+fn a_whole_chunk_without_memory_changes_nothing() {
+  let _guard = AllowOnDrop;
+  for vectored in [true, false] {
+    for len in [2_047, 2_048] {
+      let mut refused = 0;
+      loop {
+        let mut out = Outbound::<Vec<u8>>::new();
+        out.set_vectored(vectored);
+        out.copy(b"before").unwrap();
+        let before = read_all_slices(&out);
+
+        refuse_after(refused);
+        let pushed = push_whole(&mut out, &[0x09; 20], vec![0xAB; len]);
+        allow_all();
+        let Err(chunk) = pushed else {
+          assert_eq!(out.len(), 6 + 20 + len);
+          break;
+        };
+        assert_eq!(chunk, vec![0xAB; len]);
+        assert_eq!(read_all_slices(&out), before);
+        assert_eq!(out.end(), 6);
+        refused += 1;
+      }
+      assert!(refused > 0, "{len} octets need memory");
+    }
+  }
 }
 
 #[test]

@@ -956,6 +956,7 @@ struct ServerPairTrack {
   recv_ended: bool,
   body_too_long: bool,
   stop_reading: bool,
+  is_head: bool,
   responded: bool,
   omit_body: bool,
   resp_body: Vec<u8>,
@@ -1330,6 +1331,27 @@ fn run_pair_seed(seed: u64) -> u64 {
               );
             }
             let omit_expected = matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+            if !st.resp_trailers && rng.chance(50) {
+              // The whole answer is in hand.
+              let body = Bytes::from(st.resp_body.clone());
+              let length = BodyLength::Exact(st.resp_body.len() as u64);
+              if server.respond_whole(now, key, &head, length, body).is_ok() {
+                st.responded = true;
+                st.finished_sending = true;
+                st.released = true;
+                if omit_expected || st.is_head {
+                  st.omit_body = true;
+                  st.resp_body.clear();
+                }
+                for ctr in c_tracks.values_mut() {
+                  if ctr.req_id == st.req_id {
+                    ctr.expected_resp_body = Some(st.resp_body.clone());
+                  }
+                }
+                record_server_outcome(&mut s_outcomes, st);
+                continue;
+              }
+            }
             let want_end = omit_expected || (st.resp_body.is_empty() && !st.resp_trailers);
             let blen = if omit_expected || want_end {
               BodyLength::Exact(0)
@@ -1474,6 +1496,7 @@ fn run_pair_seed(seed: u64) -> u64 {
           let key = r.key();
           let is_end = r.is_end();
           let h = r.head().expect("req head");
+          let is_head = h.method() == &Method::HEAD;
           let req_id: u64 = h
             .fields()
             .get("x-req-id")
@@ -1496,6 +1519,7 @@ fn run_pair_seed(seed: u64) -> u64 {
               recv_ended: is_end,
               body_too_long: false,
               stop_reading: false,
+              is_head,
               responded: false,
               omit_body: false,
               resp_body,
@@ -1977,6 +2001,7 @@ fn run_pair_seed(seed: u64) -> u64 {
               let key = r.key();
               let is_end = r.is_end();
               let h = r.head().expect("h");
+              let is_head = h.method() == &Method::HEAD;
               let req_id: u64 = h
                 .fields()
                 .get("x-req-id")
@@ -1994,6 +2019,7 @@ fn run_pair_seed(seed: u64) -> u64 {
                   recv_ended: is_end,
                   body_too_long: false,
                   stop_reading: false,
+                  is_head,
                   responded: false,
                   omit_body: false,
                   resp_body: b"tail".to_vec(),

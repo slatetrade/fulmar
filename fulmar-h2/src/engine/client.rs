@@ -145,6 +145,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       wire: 0,
       conn_write_wire_base: 0,
       data_end: 0,
+      batch_from: None,
       record_size: None,
       max_slot_index: 0,
       streams_with_octets: 0,
@@ -164,6 +165,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,
+      owes_settle: false,
       stats: Stats::default(),
       open: Self::open_next,
       send_priority: Self::send_priority_client,
@@ -172,6 +174,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Client, B, A> {
       bite: None,
       #[cfg(test)]
       busy: None,
+      #[cfg(test)]
+      step_by_step: false,
       #[cfg(test)]
       settings_walks: 0,
       #[cfg(test)]

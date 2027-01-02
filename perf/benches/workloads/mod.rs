@@ -21,7 +21,7 @@
 //! | W7 | `ws_inflate`, `ws_deflate` | permessage-deflate over a JSON-like corpus |
 //! | W8 | `qpack_request`, `qpack_response`, `qpack_static_lookup`, `h3_stream_data_1b`, `h3_request_head`, `h3_exchange`, `h3_exchange_ring`, `h3_head_waits` | QPACK field sections, h3-proto stream reads, and a client and a server connection that exchange requests |
 //! | W9 | `uri_endpoint_parse`, `pct_encode_unreserved`, `pct_encode_to_cow`, `endpoint_join`, `request_target_write`, `uri_resolve_into`, `uri_normalize_into`, `uri_eq_normalized` | uri-proto endpoint parsing, joining, target writing, percent-encoding, resolution, and normalisation |
-//! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_hpack_literals`, `h2_exchange`, `h2_upload`, `h2_download` | h2-proto framing, HPACK decoding, and a client and a server connection that exchange requests and bodies |
+//! | W10 | `h2_frame_decode`, `h2_hpack_request`, `h2_hpack_response`, `h2_hpack_literals`, `h2_exchange`, `h2_answers_dated`, `h2_upload`, `h2_download` | h2-proto framing, HPACK decoding, and a client and a server connection that exchange requests and bodies |
 //! | W11 | `proto_head_lent`, `proto_target_look`, `proto_field_look` | fulmar-proto builds a head out of checked parts, and is asked for its target and for fields |
 //!
 //! The family is the design's own id, so a delta reads straight against its table. Each
@@ -609,6 +609,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 8,
     hi: 16,
     run: h2::exchange,
+  },
+  Workload {
+    name: "h2_answers_dated",
+    family: Family::H2,
+    lo: 32,
+    hi: 64,
+    run: h2::answers_dated,
   },
   Workload {
     name: "h2_upload",

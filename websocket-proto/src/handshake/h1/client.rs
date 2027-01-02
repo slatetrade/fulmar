@@ -47,7 +47,7 @@ use h1_proto::{
   Client, ClientTunnelOutcome, Connection, HeadView, Headers, StatusLine, Target, Tunnel,
 };
 use http_semantics::grammar::{
-  is_token, is_valid_authority, is_valid_path_and_query, token_list_contains,
+  eq_ignore_ascii, is_token, is_valid_authority, is_valid_path_and_query, list_elements,
 };
 use rand_core::Rng as RngCore;
 
@@ -1064,17 +1064,20 @@ impl PendingClientHandshake {
     // behind it cannot disagree about occurrences or presence.
     let fields = ResponseFields::new(head);
 
-    // §4.1 step 2: an `Upgrade` field "equal to 'websocket'". h1-proto
-    // proved BOTH halves of RFC 9110 §7.8 are present and that the field names
-    // some protocol; WHICH protocol was offered is known only here, so §7.8
-    // delegates the match upward. RFC 9110 §5.3: repeated field lines are one
-    // comma-joined list, so the token may arrive in ANY occurrence (proxies
-    // split lists across lines).
-    if !fields
-      .upgrade()
-      .into_iter()
-      .any(|value| token_list_contains(value, "websocket"))
-    {
+    // RFC 6455 §4.1 step 2: every Upgrade member across all field lines must
+    // be an ASCII case-insensitive match for `websocket`, and at least one
+    // member must be present (unlike Connection, where any matching token
+    // suffices).
+    let mut saw_upgrade = false;
+    for value in fields.upgrade() {
+      for member in list_elements(value) {
+        if !eq_ignore_ascii(member, "websocket") {
+          return Err(ClientHandshakeError::NotAnUpgrade);
+        }
+        saw_upgrade = true;
+      }
+    }
+    if !saw_upgrade {
       return Err(ClientHandshakeError::NotAnUpgrade);
     }
 
@@ -2468,19 +2471,48 @@ mod tests {
     ));
   }
 
-  /// RFC 9110 §5.3 again, on the field the WebSocket rule reads: the token may
-  /// arrive in any occurrence of `Upgrade`.
+  /// RFC 6455 §4.1 step 2: every member of `Upgrade` across all field lines
+  /// must be an ASCII case-insensitive match for `websocket`; repeated lines
+  /// naming only `websocket` stay conforming, while any other protocol token
+  /// fails with `NotAnUpgrade`.
   #[test]
-  fn split_upgrade_header_lines_are_conforming() {
-    let mut hs = opened();
-    let resp = String::from_utf8(response_for(&hs, "")).unwrap().replace(
-      "Upgrade: websocket\r\n",
+  fn upgrade_header_requires_every_member_to_be_websocket() {
+    for good in [
+      "Upgrade: websocket\r\nUpgrade: WebSocket\r\n",
+      "Upgrade: , WEBSOCKET, websocket , \r\n",
+    ] {
+      let mut hs = opened();
+      let resp = String::from_utf8(response_for(&hs, ""))
+        .unwrap()
+        .replace("Upgrade: websocket\r\n", good);
+      assert!(
+        matches!(
+          hs.handle(resp.as_bytes()),
+          Ok(ClientProgress::Complete { .. })
+        ),
+        "expected Complete for {good:?}"
+      );
+    }
+
+    for bad in [
       "Upgrade: h2c\r\nUpgrade: websocket\r\n",
-    );
-    assert!(matches!(
-      hs.handle(resp.as_bytes()).unwrap(),
-      ClientProgress::Complete { .. }
-    ));
+      "Upgrade: websocket\r\nUpgrade: h2c\r\n",
+      "Upgrade: websocket, h2c\r\n",
+      "Upgrade: h2c, websocket\r\n",
+      "Upgrade: websocket/13\r\n",
+    ] {
+      let mut hs = opened();
+      let resp = String::from_utf8(response_for(&hs, ""))
+        .unwrap()
+        .replace("Upgrade: websocket\r\n", bad);
+      assert!(
+        matches!(
+          hs.handle(resp.as_bytes()),
+          Err(ClientHandshakeError::NotAnUpgrade)
+        ),
+        "expected NotAnUpgrade for {bad:?}"
+      );
+    }
   }
 
   #[cfg(feature = "deflate")]
@@ -2565,6 +2597,33 @@ mod tests {
       hs.handle(&resp).unwrap_err(),
       ClientHandshakeError::Negotiation(NegotiationError::ExtensionMismatch)
     ));
+  }
+
+  /// RFC 7692 §7.1.2.2: a server response raising `client_max_window_bits`
+  /// above the client's offered cap succeeds over HTTP/1.1 and clamps the
+  /// agreed client window to the offered cap.
+  #[cfg(feature = "deflate")]
+  #[test]
+  fn deflate_larger_client_max_window_bits_clamps_to_offer() {
+    use crate::negotiation::DeflateOffer;
+
+    let options = ClientOptions::new("h", "/")
+      .with_deflate(DeflateOffer::new().with_client_max_window_bits(Some(10)));
+    let hs = ClientHandshake::new(options, &mut CountingRng(0)).unwrap();
+    let mut buf = [0u8; 1024];
+    let (_, mut hs) = hs.encode_request(&mut buf).unwrap();
+
+    let resp = response_for(
+      &hs,
+      "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits=12\r\n",
+    );
+    match hs.handle(&resp).unwrap() {
+      ClientProgress::Complete { complete: done, .. } => {
+        let d = done.negotiated().deflate().unwrap();
+        assert_eq!(d.client_max_window_bits(), 10);
+      }
+      other => panic!("complete, got {other:?}"),
+    }
   }
 
   /// The offers are ONE field line, and the cliff they used to fall off is a

@@ -285,9 +285,15 @@ impl<T: Copy, A: Allocator> Belt<T, A> {
     }
   }
 
+  /// Whether capacity grew past `2 * keep_items`.
+  #[inline]
+  pub(crate) fn is_over(&self, keep_items: usize) -> bool {
+    self.buf.capacity() > keep_items.saturating_mul(2)
+  }
+
   /// Releases backing memory when empty if capacity grew past `2 * keep_items`.
   pub(crate) fn shrink_if_over(&mut self, keep_items: usize) {
-    if self.is_empty() && self.buf.capacity() > keep_items.saturating_mul(2) {
+    if self.is_empty() && self.is_over(keep_items) {
       self.shrink();
     }
   }

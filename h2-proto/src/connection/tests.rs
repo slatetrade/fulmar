@@ -2161,6 +2161,60 @@ fn what_the_transport_takes_gives_the_budget_back() {
   assert!(server.core.tx.moved_octets() > own);
 }
 
+/// What a head takes beside its strings, with the largest numbers that there can be.
+#[test]
+fn the_bound_of_a_head_holds_for_the_largest_numbers() {
+  let octets = |number, prefix| crate::hpack::int::encoded_len(number, prefix).expect("octets");
+  let largest_table = u64::from(u32::MAX);
+  assert!(2 * octets(largest_table, 5) <= MOST_BESIDE_ITS_FIELDS);
+  let entries = largest_table / ENTRY_OVERHEAD as u64 + 61;
+  let longest = (1 << 56) - 1;
+  assert!(octets(entries, 4) + 2 * octets(longest, 7) <= MOST_BESIDE_A_FIELD);
+}
+
+/// The head pays, in one step or in two. The header of the `DATA` frame never waits here.
+#[test]
+fn a_whole_response_gives_the_budget_back_too() {
+  let fill = [b'~'; 400];
+  let head = [
+    HeaderField::new(b":status", b"200"),
+    HeaderField::never_indexed(b"x-fill", &fill),
+  ];
+  let left = [false, true].map(|is_whole| {
+    let (mut client, mut server) =
+      handshake_pair(Limits::for_client(), Limits::for_server(), 16_384);
+    let first = client.send_request(&GET_REQ, true).expect("get");
+    let second = client.send_request(&GET_REQ, true).expect("get");
+    let mut cap = Captured::default();
+    pump(&mut client, &mut server, 16_384, 16_384, &mut cap).expect("c->s");
+    server.send_response(first, &head, false).expect("head");
+    for _ in 0..8 {
+      client.send_ping(*b"AGAIN&AG").expect("ping");
+    }
+    pump(&mut client, &mut server, 16_384, 16_384, &mut cap).expect("c->s");
+    drain_tx(&mut server, usize::MAX);
+    let before = server.core.tx.moved_octets();
+
+    let mut front = 0;
+    if is_whole {
+      let sent = server.send_whole_response(second, &head, max_head_len(416, 2), 300, |run| {
+        front = run.len();
+        true
+      });
+      sent.expect("whole");
+    } else {
+      server.send_response(second, &head, false).expect("head");
+      front = drain_tx(&mut server, usize::MAX).len() + FRAME_HEADER_LEN;
+      assert_eq!(server.send_data(second, &[b'~'; 300], true), Ok(300));
+    }
+    assert!(server.stream(second).is_none());
+    let left = server.core.tx.moved_octets();
+    assert_eq!(left, before - (front - FRAME_HEADER_LEN));
+    (front, left)
+  });
+  assert_eq!(left[0], left[1]);
+}
+
 #[test]
 fn window_updates_move_what_waits_no_further_than_the_budget() {
   let (mut server, first) = server_whose_client_does_not_read();
@@ -4751,6 +4805,31 @@ fn a_head_larger_than_the_send_queue_leaves_no_trace() {
   }
   assert_eq!(cap.headers.len(), 2);
   assert_eq!(cap.headers[0].fields, cap.headers[1].fields);
+}
+
+#[test]
+fn an_answer_in_a_new_second_searches_for_its_date_alone() {
+  let (mut client, mut server) = handshake_pair(Limits::for_client(), Limits::for_server(), 4096);
+  let mut cap = Captured::default();
+  // The first head searches for three fields, and its trailers for one.
+  for (second, searched) in [(0, 4), (0, 4), (1, 5), (1, 5), (2, 6), (3, 7)] {
+    let sid = client.send_request(&GET_REQ, true).expect("get");
+    pump(&mut client, &mut server, 4096, 4096, &mut cap).expect("c->s");
+    let date = std::format!("Sat, 02 Jan 2027 10:00:0{second} GMT");
+    let answer = [
+      (":status", "200"),
+      ("date", date.as_str()),
+      ("content-type", "application/grpc"),
+      ("server", "a"),
+    ];
+    server.send_response(sid, &answer, false).expect("head");
+    let trailers = [("grpc-status", "0")];
+    server.send_trailers(sid, &trailers).expect("trailers");
+    pump(&mut server, &mut client, 4096, 4096, &mut cap).expect("s->c");
+    let arrived = &cap.headers[cap.headers.len() - 2].fields;
+    assert_eq!(arrived[1].1, date.as_bytes());
+    assert_eq!(server.core.hpack_encoder.searched(), searched, "{second}");
+  }
 }
 
 /// What the table of the client's encoder has, from the newest entry on.

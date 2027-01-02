@@ -131,7 +131,7 @@ fn compare(fields: &Fields, plain: &Plain) {
   }
 
   let entries: usize = fields.index.iter().map(Entry::len).sum();
-  assert_eq!(fields.text.len(), entries, "there is a gap");
+  assert_eq!(fields.text_len(), entries, "there is a gap");
 }
 
 proptest! {
