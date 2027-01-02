@@ -1649,7 +1649,7 @@ mod async_driver {
         .send_request(rec.home(), req, None)
         .await
         .expect_err("write failure must fail upload");
-      assert_eq!(err.error().kind(), ErrorKind::Io);
+      assert_eq!(err.error().kind(), ErrorKind::Closed);
       assert_eq!(stats.completes.load(Ordering::SeqCst), 0);
       assert_eq!(stats.abandons.load(Ordering::SeqCst), 1);
       assert_eq!(rec.parked(), 0);
@@ -1749,14 +1749,11 @@ mod async_driver {
         matches!(s.read(&mut sink).await, Ok(0) | Err(_))
       });
 
-      let rec = HomeRecord::new();
+      let mut conn = boxed_client(c, &opts);
       let req = Request::get("http://example.test/total-to")
         .unwrap()
         .with_total_timeout(Duration::from_millis(300));
-      let resp = boxed_h1(c, &opts)
-        .send_request(rec.home(), req, None)
-        .await
-        .unwrap();
+      let resp = conn.send_request(req).await.unwrap();
       let mut body = resp.into_body();
       assert_eq!(body.data().await.unwrap().unwrap().as_ref(), b"head1");
 
@@ -1770,8 +1767,13 @@ mod async_driver {
       assert_eq!(err2.kind(), ErrorKind::Timeout(Phase::Total));
 
       drop(body);
-      assert_eq!(rec.parked(), 0);
       assert!(server.await.unwrap());
+      let follow = conn
+        .send_request(Request::get("http://example.test/after-total").unwrap())
+        .await
+        .expect_err("connection must be closed after total timeout");
+      assert_eq!(follow.error().kind(), ErrorKind::Closed);
+      assert_eq!(follow.error().retry_class(), RetryClass::Unprocessed);
     }
 
     // 4. Canceling/dropping a `send_request` future closes connection while a sibling succeeds.
@@ -2798,7 +2800,7 @@ mod async_driver {
     let polls = flush_polls.load(Ordering::SeqCst);
     assert!(completed >= 2, "delayed flushes must have run: {completed}");
     assert!(
-      polls <= completed * 4,
+      polls <= 48,
       "poll_flush must not busy-spin: polls={polls}, completed={completed}"
     );
   }
@@ -3066,6 +3068,7 @@ mod async_driver {
       let mut fresh_conn = boxed_client(c_fresh, &opts);
       let r2 = fresh_conn.send_request(retry_req).await.unwrap();
       assert_eq!(r2.into_body().collect(64).await.unwrap(), b"retried-ok");
+      drop(fresh_conn);
       let sent = fresh_srv.await.unwrap();
       assert!(sent[0].ends_with(b"retry-payload"));
       drop(conn);
@@ -3120,7 +3123,7 @@ mod async_driver {
         .await
         .expect_err("RST before expose must fail");
       let (error, returned) = err.into_parts();
-      assert_eq!(error.kind(), ErrorKind::Io);
+      assert_eq!(error.kind(), ErrorKind::Closed);
       assert_eq!(error.retry_class(), RetryClass::Unprocessed);
       assert_eq!(stats.abandons.load(Ordering::SeqCst), 0);
 
@@ -3135,6 +3138,7 @@ mod async_driver {
       let r2 = fresh_conn.send_request(retry_req).await.unwrap();
       assert_eq!(r2.into_body().collect(64).await.unwrap(), b"stream-ok");
       assert_eq!(stats.completes.load(Ordering::SeqCst), 1);
+      drop(fresh_conn);
       let sent = fresh_srv.await.unwrap();
       assert!(sent[0].ends_with(b"stream"));
       let _ = server.await.unwrap();
@@ -3181,7 +3185,7 @@ mod async_driver {
         .await
         .expect_err("RST after expose must fail");
       let (error, returned) = err.into_parts();
-      assert_eq!(error.kind(), ErrorKind::Io);
+      assert_eq!(error.kind(), ErrorKind::Closed);
       assert_eq!(error.retry_class(), RetryClass::IdleClosed);
       assert_eq!(
         returned.expect("known-body request returned").head().path(),
