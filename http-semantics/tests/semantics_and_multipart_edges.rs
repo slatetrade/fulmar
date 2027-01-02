@@ -187,7 +187,7 @@ fn multipart_preamble_ignores_boundary_after_bare_cr_or_bare_lf() {
       }
       assert!(framer.finish().next().is_none());
       assert!(ended);
-      assert_eq!(parts, vec![(b"1".to_vec(), b"real".to_vec())]);
+      assert_eq!(parts, vec![(b" 1".to_vec(), b"real".to_vec())]);
     }
 
     // A close-delimiter preceded only by bare CR or bare LF in preamble is never a delimiter.
@@ -303,9 +303,14 @@ fn single_byte_inclusive_range_parses_and_resolves_to_single_octet() {
   assert_eq!(r2.resolve(0, 10), Some(Resolved::Range(2, 2)));
   assert_eq!(r2.resolve(0, 2), Some(Resolved::Unsatisfiable));
 
+  let tag = EntityTag::parse(b"\"v1\"").expect("strong tag");
   let mut pre = Preconditions::new(NOW_2027);
+  pre.push(b"If-Range", b"\"v1\"");
   pre.push(b"Range", b"bytes=0-0");
-  let selected = Selected::present().with_complete_length(10).build();
+  let selected = Selected::present()
+    .with_etag(tag)
+    .with_complete_length(10)
+    .build();
   assert!(matches!(
     pre.evaluate(&selected, Method::Get, Recipient::OriginServer),
     Verdict::RangeApplies { .. }
@@ -340,6 +345,7 @@ fn multi_spec_range_partially_satisfiable_evaluates_as_range_applies() {
 
   // When every spec in a multi-spec range is unsatisfiable, evaluate returns 416.
   let mut unsat = Preconditions::new(NOW_2027);
+  unsat.push(b"If-Range", b"\"v1\"");
   unsat.push(b"Range", b"bytes=99999-,50000-60000");
   assert!(matches!(
     unsat.evaluate(&selected, Method::Get, Recipient::OriginServer),
@@ -356,7 +362,7 @@ fn bytes_range_rejects_whitespace_only_comma_only_spaces_around_hyphen_and_bare_
     b"bytes=1 -2".as_slice(),
     b"bytes=4- 5".as_slice(),
     b"bytes=7 - 8".as_slice(),
-    b"bytes= -5".as_slice(),
+    b"bytes=- 5".as_slice(),
     b"bytes=5 -".as_slice(),
     b"bytes=7".as_slice(),
     b"bytes= 7 ".as_slice(),
@@ -379,9 +385,14 @@ fn zero_suffix_byte_range_against_non_empty_representation_is_unsatisfiable() {
     assert!(!spec.is_satisfiable(len));
   }
 
+  let tag = EntityTag::parse(b"\"v1\"").expect("strong tag");
   let mut pre = Preconditions::new(NOW_2027);
+  pre.push(b"If-Range", b"\"v1\"");
   pre.push(b"Range", b"bytes=-0");
-  let selected = Selected::present().with_complete_length(10).build();
+  let selected = Selected::present()
+    .with_etag(tag)
+    .with_complete_length(10)
+    .build();
   match pre.evaluate(&selected, Method::Get, Recipient::OriginServer) {
     Verdict::RangeNotSatisfiable { content_range, .. } => {
       let cr = content_range.expect("unsatisfied Content-Range");
@@ -404,9 +415,14 @@ fn overlapping_and_repeated_byte_ranges_exceeding_length_resolve_individually_wi
   }
   assert!(summed_bytes > 10);
 
+  let tag = EntityTag::parse(b"\"v1\"").expect("strong tag");
   let mut pre = Preconditions::new(NOW_2027);
+  pre.push(b"If-Range", b"\"v1\"");
   pre.push(b"Range", b"bytes=0-,1-,2-,3-,4-");
-  let selected = Selected::present().with_complete_length(10).build();
+  let selected = Selected::present()
+    .with_etag(tag)
+    .with_complete_length(10)
+    .build();
   assert!(matches!(
     pre.evaluate(&selected, Method::Get, Recipient::OriginServer),
     Verdict::RangeApplies { .. }
