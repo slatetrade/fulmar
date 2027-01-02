@@ -22,7 +22,7 @@ fn open_client_get(conn: &mut Connection<Client, General>) {
       &Target::Origin {
         path_and_query: "/",
       },
-      &HOST_ONLY,
+      HOST_ONLY,
       BodyPlan::None,
       &mut out,
     )
@@ -108,7 +108,7 @@ fn tchar_punctuation_header_names_are_preserved_and_not_confused_with_connection
   // `_onnection: close` must NOT end persistence.
   let mut resp_buf = [0u8; 256];
   server
-    .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut resp_buf)
+    .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut resp_buf)
     .expect("first response");
   assert_eq!(server.transport(), Transport::Live);
 
@@ -373,7 +373,7 @@ fn te_trailers_round_trips_and_is_recognized_across_comma_and_repeated_lines() {
       &Target::Origin {
         path_and_query: "/stream",
       },
-      &req_headers,
+      req_headers,
       BodyPlan::None,
       &mut wire,
     )
@@ -472,7 +472,7 @@ fn duplicate_and_comma_separated_identical_content_length_with_ows_collapse_on_b
 
     let mut out = [0u8; 256];
     server
-      .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut out)
+      .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut out)
       .expect("re-arm");
     let mut next_items = server.handle(&req_wire[first_len..]);
     assert!(matches!(
@@ -656,7 +656,7 @@ fn responses_without_te_or_cl_frame_by_close_and_never_reuse_connection() {
       &Target::Origin {
         path_and_query: "/again"
       },
-      &HOST_ONLY,
+      HOST_ONLY,
       BodyPlan::None,
       &mut out,
     ),
@@ -690,7 +690,7 @@ fn responses_without_te_or_cl_frame_by_close_and_never_reuse_connection() {
       &Target::Origin {
         path_and_query: "/again"
       },
-      &HOST_ONLY,
+      HOST_ONLY,
       BodyPlan::None,
       &mut out,
     ),
@@ -930,7 +930,7 @@ fn server_delivers_counted_and_chunked_bodies_on_get_and_head_and_preserves_keep
 
     let mut resp = [0u8; 256];
     server
-      .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut resp)
+      .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut resp)
       .expect("response re-arms");
 
     let mut items2 = server.handle(&wire[first.len()..]);

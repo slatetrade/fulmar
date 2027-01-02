@@ -19,7 +19,7 @@ fn open_client_get(conn: &mut Connection<Client, General>) {
       &Target::Origin {
         path_and_query: "/",
       },
-      &HOST_ONLY,
+      HOST_ONLY,
       BodyPlan::None,
       &mut out,
     )
@@ -162,7 +162,7 @@ fn extension_methods_and_counted_patch_or_query_bodies_parse_on_the_wire() {
 
     let mut resp = [0u8; 256];
     conn
-      .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut resp)
+      .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut resp)
       .expect("response re-arms keep-alive");
 
     let mut next_items = conn.handle(&wire[first_len..]);
@@ -315,7 +315,7 @@ fn leading_empty_crlfs_between_post_body_and_next_request_are_skipped_within_bou
 
     let mut resp = [0u8; 256];
     conn
-      .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut resp)
+      .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut resp)
       .expect("send first response");
 
     let rem = &wire[first_consumed..];
@@ -354,7 +354,7 @@ fn leading_empty_crlfs_between_post_body_and_next_request_are_skipped_within_bou
 
   let mut resp = [0u8; 256];
   conn
-    .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut resp)
+    .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut resp)
     .expect("send first response");
 
   let mut items2 = conn.handle(&too_many[first_consumed..]);
@@ -627,7 +627,7 @@ fn inbound_and_outbound_reason_phrases_reject_all_non_htab_control_octets() {
     let reason = [b'O', ctl, b'K'];
     let mut out = [0u8; 256];
     let err = server
-      .send_response(200, &reason, &CL_ZERO, BodyPlan::None, &mut out)
+      .send_response(200, &reason, CL_ZERO, BodyPlan::None, &mut out)
       .expect_err("outbound reason-phrase with CTL must be rejected");
     assert!(
       matches!(err, Error::Protocol(H1Error::Malformed(_))),
@@ -636,7 +636,7 @@ fn inbound_and_outbound_reason_phrases_reject_all_non_htab_control_octets() {
 
     // Rejection happened before committing: a clean response still succeeds.
     let written = server
-      .send_response(204, b"No Content", &EMPTY_FIELDS, BodyPlan::None, &mut out)
+      .send_response(204, b"No Content", EMPTY_FIELDS, BodyPlan::None, &mut out)
       .expect("clean response succeeds after rejected reason-phrase");
     assert!(written > 0);
   }

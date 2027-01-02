@@ -5,7 +5,7 @@ use h1_proto::{
   BodyFraming, BodyPlan, Client, ClientTunnelOutcome, Connection, Error, General, H1Error,
   HeaderSlots, Item, MAX_HEAD_BYTES, MAX_HEADERS, NO_TRAILERS, ParseOptions, Server,
   ServerTunnelRequest, StartLine, Target, TransitionRefused, Transport, Tunnel, parse_chunk,
-  parse_chunk_size, parse_chunk_trailers_into, parse_response_head_into,
+  parse_chunk_size, parse_chunk_trailers_into, parse_request_head_into, parse_response_head_into,
 };
 
 const EMPTY_FIELDS: &[(&str, &[u8])] = &[];
@@ -22,7 +22,7 @@ fn open_client_get(conn: &mut Connection<Client, General>) {
       &Target::Origin {
         path_and_query: "/",
       },
-      &HOST_ONLY,
+      HOST_ONLY,
       BodyPlan::None,
       &mut out,
     )
@@ -128,7 +128,7 @@ fn chunked_trailers_support_colons_repeated_names_and_keep_pipelined_followup_in
 
   let mut out = [0u8; 256];
   server
-    .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut out)
+    .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut out)
     .expect("re-arm");
   assert_eq!(server.transport(), Transport::Live);
 
@@ -394,7 +394,7 @@ fn outbound_chunked_encoder_uses_lowercase_hex_skips_empty_chunks_and_emits_repe
       &Target::Origin {
         path_and_query: "/upload",
       },
-      &req_headers,
+      req_headers,
       BodyPlan::Chunked,
       &mut buf,
     )
@@ -423,7 +423,7 @@ fn outbound_chunked_encoder_uses_lowercase_hex_skips_empty_chunks_and_emits_repe
   // Repeated trailer field names emitted in order behind 0\r\n.
   let repeated_trailers: &[(&str, &[u8])] = &[("X-Sig", b"first"), ("X-Sig", b"second")];
   let n = client
-    .finish_body(Some(&repeated_trailers), &mut buf)
+    .finish_body(Some(repeated_trailers), &mut buf)
     .expect("finish with repeated trailers");
   assert_eq!(&buf[..n], b"0\r\nX-Sig: first\r\nX-Sig: second\r\n\r\n");
   wire.extend_from_slice(&buf[..n]);
@@ -469,7 +469,7 @@ fn outbound_counted_and_close_delimited_bodies_write_raw_bytes_and_reject_traile
       &Target::Origin {
         path_and_query: "/raw",
       },
-      &cl_headers,
+      cl_headers,
       BodyPlan::ContentLength(5),
       &mut buf,
     )
@@ -477,7 +477,7 @@ fn outbound_counted_and_close_delimited_bodies_write_raw_bytes_and_reject_traile
   let n = client.send_body(b"hello", &mut buf).expect("send counted");
   assert_eq!(&buf[..n], b"hello");
   assert!(matches!(
-    client.finish_body(Some(&trailers), &mut buf),
+    client.finish_body(Some(trailers), &mut buf),
     Err(Error::InvalidState(_))
   ));
   assert_eq!(
@@ -494,20 +494,14 @@ fn outbound_counted_and_close_delimited_bodies_write_raw_bytes_and_reject_traile
   drop(items);
 
   server
-    .send_response(
-      200,
-      b"OK",
-      &EMPTY_FIELDS,
-      BodyPlan::CloseDelimited,
-      &mut buf,
-    )
+    .send_response(200, b"OK", EMPTY_FIELDS, BodyPlan::CloseDelimited, &mut buf)
     .expect("start close-delimited response");
   let n = server
     .send_body(b"raw-octets", &mut buf)
     .expect("send close-delimited");
   assert_eq!(&buf[..n], b"raw-octets");
   assert!(matches!(
-    server.finish_body(Some(&trailers), &mut buf),
+    server.finish_body(Some(trailers), &mut buf),
     Err(Error::InvalidState(_))
   ));
   assert_eq!(
@@ -530,7 +524,7 @@ fn connection_header_prefix_sharing_token_does_not_end_persistence() {
 
     let mut out = [0u8; 256];
     server
-      .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut out)
+      .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut out)
       .expect("first response");
     assert_eq!(server.transport(), Transport::Live);
 
@@ -582,7 +576,7 @@ fn whitespace_separated_connection_tokens_without_comma_fail_closed_on_both_role
     assert_eq!(server.transport(), Transport::Ending);
     let mut out = [0u8; 256];
     server
-      .send_response(200, b"OK", &CL_ZERO, BodyPlan::None, &mut out)
+      .send_response(200, b"OK", CL_ZERO, BodyPlan::None, &mut out)
       .expect("answer first exchange");
     assert_eq!(server.transport(), Transport::Ending);
     assert!(!server.wants_read());
@@ -609,7 +603,7 @@ fn whitespace_separated_connection_tokens_without_comma_fail_closed_on_both_role
         &Target::Origin {
           path_and_query: "/two"
         },
-        &HOST_ONLY,
+        HOST_ONLY,
         BodyPlan::None,
         &mut out,
       ),
@@ -630,7 +624,7 @@ fn client_connection_close_request_emits_option_and_forbids_reuse_even_without_p
       &Target::Origin {
         path_and_query: "/once",
       },
-      &close_headers,
+      close_headers,
       BodyPlan::None,
       &mut buf,
     )
@@ -650,7 +644,7 @@ fn client_connection_close_request_emits_option_and_forbids_reuse_even_without_p
       &Target::Origin {
         path_and_query: "/reused"
       },
-      &HOST_ONLY,
+      HOST_ONLY,
       BodyPlan::None,
       &mut buf,
     ),
@@ -670,7 +664,7 @@ fn client_connection_close_request_emits_option_and_forbids_reuse_even_without_p
       &Target::Origin {
         path_and_query: "/once",
       },
-      &chunked_close,
+      chunked_close,
       BodyPlan::Chunked,
       &mut buf,
     )
@@ -696,7 +690,7 @@ fn client_connection_close_request_emits_option_and_forbids_reuse_even_without_p
       &Target::Origin {
         path_and_query: "/reused"
       },
-      &HOST_ONLY,
+      HOST_ONLY,
       BodyPlan::None,
       &mut buf,
     ),
@@ -711,7 +705,7 @@ fn client_connection_close_request_emits_option_and_forbids_reuse_even_without_p
       &Target::Origin {
         path_and_query: "/keep",
       },
-      &HOST_ONLY,
+      HOST_ONLY,
       BodyPlan::None,
       &mut buf,
     )
@@ -747,7 +741,7 @@ fn server_and_client_refuse_unproposed_or_mismatched_connect_and_upgrade_switche
     server.send_response(
       101,
       b"Switching Protocols",
-      &upgrade_hdrs,
+      upgrade_hdrs,
       BodyPlan::None,
       &mut buf
     ),
@@ -761,7 +755,7 @@ fn server_and_client_refuse_unproposed_or_mismatched_connect_and_upgrade_switche
     .expect_err("non-switch request must fail on Tunnel server");
   assert!(matches!(err, Error::Protocol(H1Error::Framing(_))));
   assert!(matches!(
-    tunnel_server.accept(&EMPTY_FIELDS, &mut buf),
+    tunnel_server.accept(EMPTY_FIELDS, &mut buf),
     Err(Error::InvalidState(_))
   ));
 
@@ -769,7 +763,7 @@ fn server_and_client_refuse_unproposed_or_mismatched_connect_and_upgrade_switche
   let mut tunnel_client = Connection::<Client, Tunnel>::new();
   let host_hdrs: &[(&str, &[u8])] = &[("Host", b"target.example:443")];
   tunnel_client
-    .open_connect("target.example:443", &host_hdrs, &mut buf)
+    .open_connect("target.example:443", host_hdrs, &mut buf)
     .expect("open CONNECT");
   let mismatch = tunnel_client
     .handle_response(
@@ -796,7 +790,7 @@ fn peer_eof_while_switch_is_pending_preserves_buffered_acceptance_or_denial() {
       &Target::Origin {
         path_and_query: "/ws",
       },
-      &upgrade_hdrs,
+      upgrade_hdrs,
       &mut buf,
     )
     .expect("open upgrade");
@@ -821,7 +815,7 @@ fn peer_eof_while_switch_is_pending_preserves_buffered_acceptance_or_denial() {
       &Target::Origin {
         path_and_query: "/ws",
       },
-      &upgrade_hdrs,
+      upgrade_hdrs,
       &mut buf,
     )
     .expect("open upgrade");
@@ -848,7 +842,7 @@ fn peer_eof_while_switch_is_pending_preserves_buffered_acceptance_or_denial() {
       &Target::Origin {
         path_and_query: "/ws",
       },
-      &upgrade_hdrs,
+      upgrade_hdrs,
       &mut buf,
     )
     .expect("open upgrade");
@@ -886,7 +880,7 @@ fn connect_authority_form_accepts_underscore_in_reg_name_host() {
   let host_hdrs: &[(&str, &[u8])] = &[("Host", b"foo_bar:443")];
   let mut out = [0u8; 256];
   let n = client
-    .open_connect("foo_bar:443", &host_hdrs, &mut out)
+    .open_connect("foo_bar:443", host_hdrs, &mut out)
     .expect("outbound CONNECT accepts underscore reg-name");
   assert_eq!(&out[..n], wire);
 
@@ -927,7 +921,7 @@ fn switching_protocols_101_ignores_content_length_and_preserves_trailing_bytes()
       &Target::Origin {
         path_and_query: "/ws",
       },
-      &upgrade_hdrs,
+      upgrade_hdrs,
       &mut buf,
     )
     .expect("open upgrade");
@@ -952,7 +946,7 @@ fn switching_protocols_101_ignores_content_length_and_preserves_trailing_bytes()
       &Target::Origin {
         path_and_query: "/ws",
       },
-      &upgrade_hdrs,
+      upgrade_hdrs,
       BodyPlan::None,
       &mut buf,
     )
