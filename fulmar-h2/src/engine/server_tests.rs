@@ -1823,3 +1823,83 @@ fn a_table_that_stays_full_starts_one_shrink_clock() {
     assert!(!engine.shrink.runs(), "after {seconds} s");
   }
 }
+
+// RFC 9110 §6.6.1: an origin server without a clock MUST NOT generate a Date
+// header field.
+#[test]
+fn server_without_date_omits_date_header() {
+  const DATE: [u8; 29] = *b"Thu, 01 Jan 1970 00:00:00 GMT";
+
+  let t0 = Instant::now();
+  let mut engine = Engine::<Server, Bytes>::new(&Options::server(), t0).expect("srv");
+  let mut client = ClientPeer::new();
+  let mut exposed = 0u64;
+  handshake(&mut engine, &mut client, t0, &mut exposed);
+
+  // Without set_date, the response head omits `date`.
+  let sid1 = client.send_get("/no-date", &[]);
+  let wire1 = client.take_tx();
+  let mut key1 = None;
+  engine
+    .receive(t0, &wire1, |item| {
+      if let Inbound::Request(r) = item {
+        key1 = Some(r.key());
+      }
+    })
+    .expect("recv req 1");
+  let key1 = key1.expect("key 1");
+  let _ = engine
+    .respond(
+      t0,
+      key1,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .expect("respond 1");
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+  engine.release(t0, key1);
+
+  let s1 = client.streams.get(&sid1).expect("stream 1");
+  assert!(s1.headers_complete);
+  assert!(
+    !s1.headers.iter().any(|f| f.name == b"date"),
+    "server without clock must omit date header: {:?}",
+    s1.headers
+  );
+
+  // Control: calling set_date emits `date` on subsequent responses.
+  engine.set_date(DATE);
+  let sid2 = client.send_get("/with-date", &[]);
+  let wire2 = client.take_tx();
+  let mut key2 = None;
+  engine
+    .receive(t0, &wire2, |item| {
+      if let Inbound::Request(r) = item {
+        key2 = Some(r.key());
+      }
+    })
+    .expect("recv req 2");
+  let key2 = key2.expect("key 2");
+  let _ = engine
+    .respond(
+      t0,
+      key2,
+      ResponseHead::new(StatusCode::OK),
+      BodyLength::Exact(0),
+      true,
+    )
+    .expect("respond 2");
+  flush_to_client(&mut engine, &mut client, t0, &mut exposed);
+  engine.release(t0, key2);
+
+  let s2 = client.streams.get(&sid2).expect("stream 2");
+  assert!(s2.headers_complete);
+  assert!(
+    s2.headers
+      .iter()
+      .any(|f| f.name == b"date" && f.value == DATE),
+    "server with clock must emit date header: {:?}",
+    s2.headers
+  );
+}

@@ -91,7 +91,7 @@ def identity_issues(run, case):
         issues.append("CPU model is missing")
     if not isinstance(case.get("id"), str) or not case["id"]:
         issues.append("case.id is missing")
-    if case.get("row") not in ("8a", "8b", "8c", "8d", "8e", "8f"):
+    if case.get("row") not in ("8a", "8b", "8b-steady", "8c", "8d", "8e", "8f"):
         issues.append("case.row is invalid")
     if case.get("protocol") not in ("h1", "h2") or not isinstance(case.get("tls"), bool):
         issues.append("case protocol or TLS setting is invalid")
@@ -104,6 +104,11 @@ def identity_issues(run, case):
             issues.append(f"case.{field} is missing or invalid")
     if not integer(case.get("request_bytes")):
         issues.append("case.request_bytes is missing or invalid")
+    if case.get("row") == "8b-steady":
+        if (case.get("idle_connections") != _cases.STEADY_IDLE_CONNECTIONS
+                or case.get("arrival_rate") != _cases.STEADY_ARRIVAL_RATE
+                or case.get("settle_seconds") != _cases.STEADY_SETTLE_SECONDS):
+            issues.append("case steady idle parameters are invalid")
     if case.get("row") == "8c":
         try:
             _cases.mixed_duration(case)
@@ -113,7 +118,7 @@ def identity_issues(run, case):
 
 
 def inferred_family(name, case):
-    if case.get("row") in ("8a", "8b", "8c", "8d"):
+    if case.get("row") in ("8a", "8b", "8b-steady", "8c", "8d"):
         return "server"
     bare = name.removeprefix("client-")
     return "blocking" if bare == "ureq" or bare.endswith("-blocking") else "async"
@@ -319,7 +324,7 @@ def matching_diagnostics(data, name, family, result_path, root):
 def scenario_verified(case, diagnostics, sample):
     if not isinstance(case.get("row"), str):
         return False
-    kind = {"8b": "idle", "8c": "mixed"}.get(case.get("row"))
+    kind = {"8b": "idle", "8b-steady": "idle", "8c": "mixed"}.get(case.get("row"))
     if kind is None:
         return True
     candidates = [entry for entry in diagnostics[kind] if entry.get("round") == sample.get("round")
@@ -339,6 +344,28 @@ def scenario_verified(case, diagnostics, sample):
                                     (entry["pss_after_bytes"] - entry["pss_before_bytes"]) / expected,
                                     rel_tol=1e-6, abs_tol=1e-6)
                    for entry in candidates)
+    if case.get("row") == "8b-steady":
+        expected = case.get("idle_connections")
+        rate = case.get("arrival_rate")
+        settle = case.get("settle_seconds")
+        return (expected == _cases.STEADY_IDLE_CONNECTIONS
+                and rate == _cases.STEADY_ARRIVAL_RATE
+                and settle == _cases.STEADY_SETTLE_SECONDS
+                and any(
+                    entry.get("status") == "ok"
+                    and entry.get("idle_connections") == expected
+                    and entry.get("arrival_rate") == rate
+                    and entry.get("settle_seconds") == settle
+                    and entry.get("opened") == expected
+                    and entry.get("closed") == 0
+                    and numeric(entry.get("pss_before_bytes"))
+                    and numeric(entry.get("pss_after_bytes"))
+                    and numeric(entry.get("pss_bytes_per_idle_connection"))
+                    and math.isclose(entry["pss_bytes_per_idle_connection"],
+                                     (entry["pss_after_bytes"] - entry["pss_before_bytes"]) / expected,
+                                     rel_tol=1e-6, abs_tol=1e-6)
+                    for entry in candidates
+                ))
     if case.get("row") == "8c":
         try:
             interval = _cases.mixed_duration(case)
@@ -423,13 +450,15 @@ def analyze(data, path, root):
     bad_records = []
     samples = defaultdict(list)
     name_families = defaultdict(set)
+    is_steady = case.get("row") == "8b-steady"
+    expected_modes = ("steady",) if is_steady else ("saturated", "fixed")
     for index, sample in enumerate(rounds):
         if not isinstance(sample, dict):
             bad_records.append(f"round record {index}: not an object")
             continue
         name = sample.get("contender")
         mode = sample.get("mode")
-        if not isinstance(name, str) or name not in contenders or mode not in ("saturated", "fixed"):
+        if not isinstance(name, str) or name not in contenders or mode not in expected_modes:
             bad_records.append(f"round record {index}: unknown contender or mode")
             continue
         family = sample.get("family")
@@ -438,7 +467,7 @@ def analyze(data, path, root):
         if not isinstance(family, str) or family not in FAMILIES:
             bad_records.append(f"round record {index}: missing or invalid family")
             continue
-        if (case.get("row") in ("8a", "8b", "8c", "8d")) != (family == "server"):
+        if (case.get("row") in ("8a", "8b", "8b-steady", "8c", "8d")) != (family == "server"):
             bad_records.append(f"round record {index}: family does not match row")
             continue
         name_families[name].add(family)
@@ -467,7 +496,7 @@ def analyze(data, path, root):
             diagnostics = matching_diagnostics(data, name, family, path, root)
             bad = []
             chosen = {}
-            for mode in ("saturated", "fixed"):
+            for mode in expected_modes:
                 by_round = {}
                 for index, record in samples.get((family, name, mode), []):
                     if integer(record.get("elapsed_ns"), positive=True) and record["elapsed_ns"] < MIN_NS:
@@ -499,7 +528,7 @@ def analyze(data, path, root):
             issues.append("no rival is available")
         common = {}
         all_counts = defaultdict(set)
-        for mode in ("saturated", "fixed"):
+        for mode in expected_modes:
             sets = [set(accepted[name][mode]) for name in names]
             common[mode] = set.intersection(*sets) if sets else set()
             if len(common[mode]) < MIN_ROUNDS:
@@ -526,47 +555,76 @@ def analyze(data, path, root):
             if len(counts) > 1:
                 issues.append(f"requested count differs between {mode} rounds")
 
-        rates = set()
-        for name in names:
-            for number in common["fixed"]:
-                item = accepted[name]["fixed"][number]
-                rate = item.get("rate_total")
-                if rate is None:
-                    rate = item.get("rate_per_connection")
-                rates.add(("total" if item.get("rate_total") is not None else "per_connection", rate))
-        if len(rates) > 1:
-            issues.append("fixed-rate target differs between contenders or rounds")
+        if not is_steady:
+            rates = set()
+            for name in names:
+                for number in common["fixed"]:
+                    item = accepted[name]["fixed"][number]
+                    rate = item.get("rate_total")
+                    if rate is None:
+                        rate = item.get("rate_per_connection")
+                    rates.add(("total" if item.get("rate_total") is not None else "per_connection", rate))
+            if len(rates) > 1:
+                issues.append("fixed-rate target differs between contenders or rounds")
 
         for name in names:
-            for mode in ("saturated", "fixed"):
+            for mode in expected_modes:
                 # Use paired rounds whenever five are available; never pool raw times across hosts.
                 selected = common[mode] if len(common[mode]) >= MIN_ROUNDS else set(accepted[name][mode])
                 entries[name][mode + "_rounds"] = sorted(selected)
-            saturated = [accepted[name]["saturated"][n] for n in entries[name]["saturated_rounds"]]
-            fixed = [accepted[name]["fixed"][n] for n in entries[name]["fixed_rounds"]]
-            entries[name]["metrics"] = metrics(saturated, fixed, case)
-            if case.get("row") == "8b":
-                selected = {(mode, number) for mode in ("saturated", "fixed")
-                            for number in entries[name][mode + "_rounds"]}
+            if is_steady:
+                steady = [accepted[name]["steady"][n] for n in entries[name]["steady_rounds"]]
+                entries[name]["metrics"] = metrics(steady, [], case)
+                selected = {("steady", number) for number in entries[name]["steady_rounds"]}
                 idle_entries = [entry for entry in entries[name]["diagnostics"]["idle"]
                                 if (entry.get("mode"), entry.get("round")) in selected]
                 entries[name]["metrics"]["idle_pss_bytes_per_connection"] = memory_value(idle_entries)
+            else:
+                saturated = [accepted[name]["saturated"][n] for n in entries[name]["saturated_rounds"]]
+                fixed = [accepted[name]["fixed"][n] for n in entries[name]["fixed_rounds"]]
+                entries[name]["metrics"] = metrics(saturated, fixed, case)
+                if case.get("row") == "8b":
+                    selected = {(mode, number) for mode in ("saturated", "fixed")
+                                for number in entries[name][mode + "_rounds"]}
+                    idle_entries = [entry for entry in entries[name]["diagnostics"]["idle"]
+                                    if (entry.get("mode"), entry.get("round")) in selected]
+                    entries[name]["metrics"]["idle_pss_bytes_per_connection"] = memory_value(idle_entries)
         issues = list(dict.fromkeys(issues))
         ranking = []
         if not issues:
-            ordered = sorted(names, key=lambda name: (entries[name]["metrics"]["cpu_ns_per_exchange"]["median"], name))
-            for name in ordered:
-                value = entries[name]["metrics"]["cpu_ns_per_exchange"]["median"]
-                rank = 1 + sum(entries[other]["metrics"]["cpu_ns_per_exchange"]["median"] < value for other in names)
-                ranking.append({"contender": name, "rank": rank, "cpu_ns_per_exchange": value})
+            if is_steady:
+                ordered = sorted(names, key=lambda name: (entries[name]["metrics"]["idle_pss_bytes_per_connection"]["median"], name))
+                for name in ordered:
+                    value = entries[name]["metrics"]["idle_pss_bytes_per_connection"]["median"]
+                    rank = 1 + sum(entries[other]["metrics"]["idle_pss_bytes_per_connection"]["median"] < value for other in names)
+                    ranking.append({"contender": name, "rank": rank, "idle_pss_bytes_per_connection": value})
+            else:
+                ordered = sorted(names, key=lambda name: (entries[name]["metrics"]["cpu_ns_per_exchange"]["median"], name))
+                for name in ordered:
+                    value = entries[name]["metrics"]["cpu_ns_per_exchange"]["median"]
+                    rank = 1 + sum(entries[other]["metrics"]["cpu_ns_per_exchange"]["median"] < value for other in names)
+                    ranking.append({"contender": name, "rank": rank, "cpu_ns_per_exchange": value})
         ours = next((row for row in ranking if is_ours(row["contender"])), None)
         rival = next((row for row in ranking if not is_ours(row["contender"])), None)
         comparison = None
         if ours is not None and rival is not None:
-            comparison = {"fulmar": ours["contender"], "rank": ours["rank"], "ranked": len(ranking),
-                          "best_rival": rival["contender"],
-                          "factor": ours["cpu_ns_per_exchange"] / rival["cpu_ns_per_exchange"],
-                          "first_by_five_percent": ours["cpu_ns_per_exchange"] <= rival["cpu_ns_per_exchange"] * 0.95}
+            if is_steady:
+                ours_val = ours["idle_pss_bytes_per_connection"]
+                rival_val = rival["idle_pss_bytes_per_connection"]
+                comparison = {
+                    "fulmar": ours["contender"], "rank": ours["rank"], "ranked": len(ranking),
+                    "best_rival": rival["contender"],
+                    "metric": "idle_pss_bytes_per_connection",
+                    "fulmar_bytes_per_connection": ours_val,
+                    "best_rival_bytes_per_connection": rival_val,
+                    "factor": (ours_val / rival_val) if rival_val > 0 else None,
+                    "first_by_five_percent": ours_val <= rival_val * 0.95,
+                }
+            else:
+                comparison = {"fulmar": ours["contender"], "rank": ours["rank"], "ranked": len(ranking),
+                              "best_rival": rival["contender"],
+                              "factor": ours["cpu_ns_per_exchange"] / rival["cpu_ns_per_exchange"],
+                              "first_by_five_percent": ours["cpu_ns_per_exchange"] <= rival["cpu_ns_per_exchange"] * 0.95}
         observations.append({
             "source": str(path.relative_to(root)), "run": provenance(run), "case": case,
             "workload_identity": workload, "family": family, "issues": issues,
@@ -753,7 +811,12 @@ def render(observations, errors):
                     slot = result["run"].get("slot") or result["run"].get("runner") or result["source"]
                     comparison = result["comparison"]
                     if comparison:
-                        label = f'#{comparison["rank"]}/{comparison["ranked"]}, {comparison["best_rival"]} {comparison["factor"]:.2f}×'
+                        if comparison.get("metric") == "idle_pss_bytes_per_connection":
+                            kib = comparison["fulmar_bytes_per_connection"] / 1024
+                            factor = f'{comparison["factor"]:.2f}×' if numeric(comparison.get("factor")) else "—"
+                            label = f'#{comparison["rank"]}/{comparison["ranked"]}, {kib:.2f} KiB/conn ({comparison["best_rival"]} {factor})'
+                        else:
+                            label = f'#{comparison["rank"]}/{comparison["ranked"]}, {comparison["best_rival"]} {comparison["factor"]:.2f}×'
                     else:
                         label = "unranked"
                     labels.append(f'{md(slot)}: {md(label)}')

@@ -5,12 +5,30 @@ import argparse
 import asyncio
 import json
 import resource
+import ssl
 import sys
 
 
-async def open_h1(port):
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(b"GET /small HTTP/1.1\r\nHost: localhost\r\n\r\n")
+def make_ssl_context(protocol, ca_path):
+    if not ca_path:
+        raise ValueError("--ca is required when --tls is set")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(cafile=ca_path)
+    ctx.set_alpn_protocols(["h2"] if protocol == "h2" else ["http/1.1"])
+    return ctx
+
+
+async def open_h1(port, path="/small", ssl_ctx=None):
+    kwargs = {"ssl": ssl_ctx, "server_hostname": "localhost"} if ssl_ctx is not None else {}
+    reader, writer = await asyncio.open_connection("127.0.0.1", port, **kwargs)
+    if ssl_ctx is not None:
+        ssl_obj = writer.get_extra_info("ssl_object")
+        alpn = ssl_obj.selected_alpn_protocol() if ssl_obj is not None else None
+        if alpn not in ("http/1.1", None):
+            raise RuntimeError(f"unexpected idle H1 ALPN: {alpn!r}")
+    writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii"))
     await writer.drain()
     head = await reader.readuntil(b"\r\n\r\n")
     if not head.startswith(b"HTTP/1.1 200 "):
@@ -22,17 +40,24 @@ async def open_h1(port):
     return reader, writer, None
 
 
-async def open_h2(port):
+async def open_h2(port, path="/small", ssl_ctx=None):
     import h2.config
     import h2.connection
     import h2.events
 
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    kwargs = {"ssl": ssl_ctx, "server_hostname": "localhost"} if ssl_ctx is not None else {}
+    reader, writer = await asyncio.open_connection("127.0.0.1", port, **kwargs)
+    if ssl_ctx is not None:
+        ssl_obj = writer.get_extra_info("ssl_object")
+        alpn = ssl_obj.selected_alpn_protocol() if ssl_obj is not None else None
+        if alpn != "h2":
+            raise RuntimeError(f"unexpected idle H2 ALPN: {alpn!r}")
     conn = h2.connection.H2Connection(config=h2.config.H2Configuration(
         client_side=True, header_encoding="utf-8"))
     conn.initiate_connection()
-    conn.send_headers(1, [(":method", "GET"), (":scheme", "http"),
-                          (":authority", "localhost"), (":path", "/small")], end_stream=True)
+    scheme = "https" if ssl_ctx is not None else "http"
+    conn.send_headers(1, [(":method", "GET"), (":scheme", scheme),
+                          (":authority", "localhost"), (":path", path)], end_stream=True)
     writer.write(conn.data_to_send())
     await writer.drain()
     body = bytearray()
@@ -73,21 +98,56 @@ async def monitor(item, failures):
 
 async def run(args):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    wanted = args.count + 256
+    wanted = args.count + 512
     if hard != resource.RLIM_INFINITY and hard < wanted:
         raise RuntimeError(f"file limit {hard} is below {wanted}")
     if soft != resource.RLIM_INFINITY and soft < wanted:
         resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    ssl_ctx = make_ssl_context(args.protocol, args.ca) if args.tls else None
+    opener = open_h1 if args.protocol == "h1" else open_h2
     failures = []
     connections = []
     monitors = []
     try:
-        for first in range(0, args.count, 50):
-            opener = open_h1 if args.protocol == "h1" else open_h2
-            batch = await asyncio.gather(*(opener(args.port) for _ in range(min(50, args.count - first))))
-            connections.extend(batch)
-            monitors.extend(asyncio.create_task(monitor(item, failures)) for item in batch)
-        print("READY " + json.dumps({"opened": len(connections), "closed": len(failures)}), flush=True)
+        ready_payload = {}
+        if args.rate > 0:
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+
+            async def open_and_track():
+                item = await opener(args.port, args.path, ssl_ctx)
+                connections.append(item)
+                monitors.append(asyncio.create_task(monitor(item, failures)))
+
+            pending_opens = []
+            for index in range(args.count):
+                if index > 0:
+                    delay = start + (index / args.rate) - loop.time()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                pending_opens.append(asyncio.create_task(open_and_track()))
+            await asyncio.gather(*pending_opens)
+            arrival_seconds = loop.time() - start
+            if args.settle_seconds > 0:
+                await asyncio.sleep(args.settle_seconds)
+            ready_payload = {
+                "opened": len(connections),
+                "closed": len(failures),
+                "arrival_seconds": round(arrival_seconds, 3),
+                "settle_seconds": args.settle_seconds,
+            }
+        else:
+            for first in range(0, args.count, 50):
+                batch = await asyncio.gather(*(
+                    opener(args.port, args.path, ssl_ctx)
+                    for _ in range(min(50, args.count - first))
+                ))
+                connections.extend(batch)
+                monitors.extend(asyncio.create_task(monitor(item, failures)) for item in batch)
+            if args.settle_seconds > 0:
+                await asyncio.sleep(args.settle_seconds)
+            ready_payload = {"opened": len(connections), "closed": len(failures)}
+        print("READY " + json.dumps(ready_payload), flush=True)
         while line := await asyncio.to_thread(sys.stdin.readline):
             if line.strip() == "status":
                 print("STATUS " + json.dumps({"opened": len(connections), "closed": len(failures),
@@ -111,6 +171,11 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--protocol", choices=("h1", "h2"), required=True)
     parser.add_argument("--count", type=int, default=1000)
+    parser.add_argument("--tls", action="store_true")
+    parser.add_argument("--ca", default=None)
+    parser.add_argument("--path", default="/small")
+    parser.add_argument("--rate", type=float, default=0.0)
+    parser.add_argument("--settle-seconds", type=float, default=0.0)
     args = parser.parse_args()
     asyncio.run(run(args))
 

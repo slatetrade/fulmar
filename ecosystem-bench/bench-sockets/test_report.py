@@ -214,6 +214,45 @@ class ReportingTests(unittest.TestCase):
         item = self.analyze(idle)
         self.assertEqual(item["contenders"]["fulmar"]["metrics"]["idle_pss_bytes_per_connection"]["rounds"], 10)
 
+    def test_steady_idle_validation_and_ranking(self):
+        steady = result()
+        steady["case"].update(
+            id="8b-steady-h2-plain", row="8b-steady", protocol="h2", tls=False,
+            connections=1, idle_connections=4000, arrival_rate=200, settle_seconds=2,
+        )
+        for verification in steady["validation"].values():
+            verification["http_version"] = "2"
+        steady["rounds"] = []
+        for round_no in range(1, 6):
+            order = ("fulmar", "hyper") if round_no % 2 else ("hyper", "fulmar")
+            for name in order:
+                per_conn = 12_288 if name == "fulmar" else 20_480
+                evidence = {
+                    "status": "ok", "idle_connections": 4000, "arrival_rate": 200,
+                    "settle_seconds": 2, "opened": 4000, "closed": 0,
+                    "pss_before_bytes": 10_000_000,
+                    "pss_after_bytes": 10_000_000 + per_conn * 4000,
+                    "pss_bytes_per_idle_connection": per_conn,
+                }
+                steady["rounds"].append({
+                    "round": round_no, "mode": "steady", "contender": name, "family": "server",
+                    "valid": True, "requested": 4000, "completed": 4000, "errors": 0,
+                    "elapsed_ns": 22_000_000_000, "user_ns": 100_000_000, "sys_ns": 50_000_000,
+                    "response_bytes": 400, "application_protocol": "h2c",
+                    "idle_evidence": evidence,
+                })
+        item = self.analyze(steady)
+        self.assertEqual(item["issues"], [])
+        self.assertEqual(item["ranking"][0]["contender"], "fulmar")
+        self.assertEqual(item["comparison"]["metric"], "idle_pss_bytes_per_connection")
+        self.assertEqual(item["comparison"]["fulmar_bytes_per_connection"], 12_288)
+        rendered = report.render([item], [])
+        self.assertIn("12.00 KiB/conn", rendered)
+
+        bad = deepcopy(steady)
+        bad["rounds"][0]["idle_evidence"]["closed"] = 1
+        self.assertFalse(self.analyze(bad)["ranking"])
+
     def test_mixed_accepts_one_recorded_cutoff_small_request_only(self):
         data = result()
         data["case"].update(id="8c-h2", row="8c", protocol="h2", link_mbit=100,

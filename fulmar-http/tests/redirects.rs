@@ -132,6 +132,67 @@ mod tokio_redirects {
       assert!(!reqs_a[2].contains(secret), "return hop A leaked {secret}");
     }
   }
+
+  // RFC 9110 §15.1 & §15.4: a client MUST understand the class of any
+  // unrecognized status code (1xx interim skipped to final, 2xx..=5xx returned
+  // as final, and unrecognized 3xx treated like 300 rather than auto-followed).
+  #[tokio::test]
+  async fn client_handles_unrecognized_status_codes_by_class_and_does_not_follow_399() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let mut buf = Vec::new();
+      let mut seen = Vec::new();
+      while let Some(head) = read_head(&mut sock, &mut buf).await {
+        let line = head.lines().next().unwrap_or("").to_owned();
+        seen.push(line.clone());
+        let reply: &[u8] = if line.starts_with("GET /199 ") {
+          b"HTTP/1.1 199 Experimental\r\nX-Note: hi\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        } else if line.starts_with("GET /299 ") {
+          b"HTTP/1.1 299 Custom\r\nContent-Length: 3\r\n\r\n299"
+        } else if line.starts_with("GET /399 ") {
+          b"HTTP/1.1 399 Custom\r\nLocation: /should-not-follow\r\nContent-Length: 3\r\n\r\n399"
+        } else if line.starts_with("GET /471 ") {
+          b"HTTP/1.1 471 Custom\r\nContent-Length: 3\r\n\r\n471"
+        } else if line.starts_with("GET /599 ") {
+          b"HTTP/1.1 599 Custom\r\nContent-Length: 3\r\n\r\n599"
+        } else {
+          panic!("unexpected request line: {line}");
+        };
+        sock.write_all(reply).await.unwrap();
+        sock.flush().await.unwrap();
+      }
+      seen
+    });
+
+    let client = ClientHandle::new(ClientOptions::new().with_redirects(5)).unwrap();
+
+    for (path, expected_code, expected_body) in [
+      ("/199", 200u16, b"ok".as_slice()),
+      ("/299", 299u16, b"299".as_slice()),
+      ("/399", 399u16, b"399".as_slice()),
+      ("/471", 471u16, b"471".as_slice()),
+      ("/599", 599u16, b"599".as_slice()),
+    ] {
+      let resp = client
+        .send_request(Request::get(&format!("http://{addr}{path}")).unwrap())
+        .await
+        .unwrap();
+      assert_eq!(resp.status(), StatusCode::new(expected_code).unwrap());
+      assert_eq!(resp.redirected_to(), None);
+      assert_eq!(resp.into_body().collect(64).await.unwrap(), expected_body);
+    }
+
+    drop(client);
+    let seen = srv.await.unwrap();
+    assert_eq!(
+      seen.len(),
+      5,
+      "399 with Location must not trigger a redirect: {seen:?}"
+    );
+  }
 }
 
 #[cfg(all(feature = "tokio", feature = "tls-ring"))]

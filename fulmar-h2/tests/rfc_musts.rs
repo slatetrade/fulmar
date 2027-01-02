@@ -645,10 +645,10 @@ async fn rfc8441_s5_server_rejects_non_utf8_origin_in_extended_connect() {
   use h2_proto::{HeaderField, Headers};
   use http_sim::{
     Plan,
-    h2::{H2Client, ScriptControl},
+    h2::{H2Client, PeerEvent, ScriptControl},
     link,
   };
-  use std::collections::BTreeMap;
+  use std::collections::{BTreeMap, BTreeSet};
   use std::sync::{Arc, Mutex};
 
   type TokioNet = agnostic_net::tokio::Net;
@@ -720,11 +720,13 @@ async fn rfc8441_s5_server_rejects_non_utf8_origin_in_extended_connect() {
     ],
   ];
 
+  let mut sent_sids = Vec::with_capacity(cases.len());
   for &headers in cases {
-    cli
+    let sid = cli
       .conn_mut()
       .send_request(&RawHeaders(headers), false)
       .expect("send raw extended CONNECT");
+    sent_sids.push(sid);
   }
   step_client(&mut cli);
 
@@ -770,16 +772,52 @@ async fn rfc8441_s5_server_rejects_non_utf8_origin_in_extended_connect() {
     }
   });
 
-  for _ in 0..200 {
-    step_client(&mut cli);
-    tokio::task::yield_now().await;
-    if outcomes.lock().unwrap().len() == cases.len() {
-      break;
-    }
-  }
+  // Wait for the client to receive all three answers and close the accepted
+  // extended-CONNECT stream cleanly before shutting down the connection.
+  let [sid_single, sid_dup, sid_ok] = [sent_sids[0], sent_sids[1], sent_sids[2]];
+  let mut ended = BTreeSet::new();
+  let mut closed_ok_send = false;
+  cli
+    .run_script(|peer, ev| {
+      match ev {
+        PeerEvent::StreamEnded(sid) | PeerEvent::Reset { stream_id: sid, .. } => {
+          ended.insert(sid);
+          if sid == sid_ok && !closed_ok_send {
+            closed_ok_send = true;
+            peer.push_data(sid_ok, Vec::new(), true);
+          }
+        }
+        PeerEvent::Headers { stream_id, .. } if stream_id == sid_ok && !closed_ok_send => {
+          closed_ok_send = true;
+          peer.push_data(sid_ok, Vec::new(), true);
+        }
+        _ => {}
+      }
+      if ended.len() == cases.len() {
+        ScriptControl::FlushAndClose
+      } else {
+        ScriptControl::Continue
+      }
+    })
+    .await;
 
-  let _ = cli.close().await;
   srv_task.await.unwrap();
+
+  assert_eq!(
+    cli.stream(sid_single).and_then(|s| s.status()),
+    Some("400"),
+    "client must receive 400 for single non-UTF-8 origin"
+  );
+  assert_eq!(
+    cli.stream(sid_dup).and_then(|s| s.status()),
+    Some("400"),
+    "client must receive 400 for duplicate origin with non-UTF-8 second line"
+  );
+  assert_eq!(
+    cli.stream(sid_ok).and_then(|s| s.status()),
+    Some("200"),
+    "client must receive 200 for unrelated non-UTF-8 header"
+  );
 
   let got = outcomes.lock().unwrap();
   assert_eq!(got.len(), 3, "all three streams must be handled");

@@ -50,4 +50,9 @@ impl Authority {
   pub fn pem(&self) -> String {
     self.0.pem()
   }
+
+  /// Exposes the underlying CA issuer so tests can sign custom leaf parameters.
+  pub fn issuer(&self) -> &CertifiedIssuer<'static, KeyPair> {
+    &self.0
+  }
 }
