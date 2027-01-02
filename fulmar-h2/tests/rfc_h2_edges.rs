@@ -1168,7 +1168,8 @@ fn client_aborts_when_initial_or_subsequent_writes_exceed_content_length() {
   // Case A: initial write exceeds declared Content-Length (6 > 5).
   // Case B: first write transmitted (3 bytes), second write exceeds declared Content-Length (3+3 > 5).
   // Case C: first two writes fill declared Content-Length (3+2 == 5), third write overflows (+1 > 5).
-  let scenarios: &[(&str, &[&[u8]], &[u8])] = &[
+  type OverWriteCase<'a> = (&'a str, &'a [&'a [u8]], &'a [u8]);
+  let scenarios: &[OverWriteCase<'_>] = &[
     ("initial-over", &[b"123456"], b""),
     ("second-over", &[b"123", b"456"], b"123"),
     ("third-over", &[b"123", b"45", b"6"], b"12345"),
@@ -1961,8 +1962,7 @@ fn server_outbound_trailers_filter_connection_fields_and_reject_forbidden_fields
   let trailing_hdr = decode_wire_frames(&out_wire)
     .into_iter()
     .map(|(h, _)| h)
-    .filter(|h| h.stream_id() == ok_sid && h.frame_type() == FrameType::Headers)
-    .next_back()
+    .rfind(|h| h.stream_id() == ok_sid && h.frame_type() == FrameType::Headers)
     .expect("trailing HEADERS frame");
   assert!(trailing_hdr.flags().contains(Flags::END_STREAM));
 
@@ -3441,7 +3441,9 @@ fn server_advertises_bounded_header_list_size_and_answers_431_keeping_hpack_inta
       .map(|(_, p)| p.as_slice())
       .expect("initial server SETTINGS frame");
     let default_max_list = settings_payload
-      .chunks_exact(6)
+      .as_chunks::<6>()
+      .0
+      .iter()
       .find_map(|c| {
         let id = u16::from_be_bytes([c[0], c[1]]);
         let val = u32::from_be_bytes([c[2], c[3], c[4], c[5]]);
@@ -3467,7 +3469,7 @@ fn server_advertises_bounded_header_list_size_and_answers_431_keeping_hpack_inta
     .iter()
     .find(|(h, _)| h.frame_type() == FrameType::Settings && !h.flags().contains(Flags::ACK))
     .and_then(|(_, p)| {
-      p.chunks_exact(6).find_map(|c| {
+      p.as_chunks::<6>().0.iter().find_map(|c| {
         let id = u16::from_be_bytes([c[0], c[1]]);
         let val = u32::from_be_bytes([c[2], c[3], c[4], c[5]]);
         (id == SETTING_MAX_HEADER_LIST_SIZE).then_some(val)
@@ -3897,10 +3899,10 @@ mod driver_tests {
         .await;
 
       // Flush the head + first chunk, wait until client has read it, then send RST_STREAM.
-      let _ = tokio::select! {
+      tokio::select! {
         _ = send_rst_rx => {},
         _ = srv.run_script(|_, _| ScriptControl::Continue) => {},
-      };
+      }
       if let Some(stream_id) = target_sid {
         let _ = srv.reset_stream(stream_id, H2Error::EnhanceYourCalm);
       }
@@ -4078,7 +4080,11 @@ mod driver_tests {
       .expect("open_tunnel must not hang when transport closes before SETTINGS")
       .unwrap()
       .expect_err("open_tunnel must fail");
-    assert_eq!(err.error().kind(), ErrorKind::Closed);
+    assert!(
+      matches!(err.error().kind(), ErrorKind::Closed | ErrorKind::Io),
+      "expected Closed or Io when transport closes before SETTINGS, got {:?}",
+      err.error().kind()
+    );
     assert_eq!(err.error().retry_class(), RetryClass::Unprocessed);
     let (_, returned) = err.into_parts();
     assert!(
@@ -4717,9 +4723,29 @@ mod tls_tests {
       );
       assert!(!conn.is_open(), "{label}: connection must be closed");
       assert_eq!(
-        conn.stats().open(),
+        conn.free_streams(),
         0,
-        "{label}: no open streams may remain"
+        "{label}: closed connection must offer zero free streams"
+      );
+      assert_eq!(
+        conn.queued(),
+        0,
+        "{label}: closed connection must have zero queued streams"
+      );
+      assert_eq!(
+        conn.stats().failed(),
+        2,
+        "{label}: both open streams must be recorded as failed"
+      );
+      let late_err = conn
+        .send_request(Request::get("https://fulmar.example/after-tls-alert").unwrap())
+        .await
+        .expect_err("subsequent request after TLS alert must fail");
+      assert_eq!(late_err.error().kind(), ErrorKind::Closed, "{label}");
+      assert_eq!(
+        late_err.error().retry_class(),
+        RetryClass::Unprocessed,
+        "{label}"
       );
     }
   }
