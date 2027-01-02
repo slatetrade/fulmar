@@ -65,10 +65,13 @@ const EMPTY_CHUNKS: usize = 32;
 /// after that is twice as large.
 const FIRST_STEP: usize = 8 * 1024;
 
-/// The same for a length that the peer has promised. The room for it is there from the start, but it
-/// is filled with zeros step by step: a peer that promises much and sends little does not make us
-/// touch all of it.
+/// The same for a length that the peer has promised. The room for it is reserved incrementally and
+/// filled with zeros step by step: a peer that promises much and sends little does not make us
+/// reserve or touch all of it.
 const FIRST_OF_KNOWN: usize = 64 * 1024;
+
+/// Maximum room `collect` reserves upfront from an announced length before body bytes arrive.
+const MAX_INITIAL_ROOM: usize = 256 * 1024;
 
 impl Body {
   /// No body.
@@ -356,7 +359,10 @@ impl Body {
   /// Reads until the end into one vector, with no chunk in between.
   async fn read_all(&mut self, known: Option<usize>, limit: usize) -> Result<Vec<u8>, Error> {
     let mut all = Vec::new();
-    make_room(&mut all, known.unwrap_or(0))?;
+    make_room(
+      &mut all,
+      known.map_or(0, |known| known.min(MAX_INITIAL_ROOM)),
+    )?;
     let first = known.map_or(FIRST_STEP, |_| FIRST_OF_KNOWN);
     let mut filled = 0usize;
     loop {
@@ -377,7 +383,13 @@ impl Body {
           continue;
         }
         let next = filled.saturating_mul(2).max(first).min(most);
-        make_room(&mut all, next.saturating_sub(filled))?;
+        if next > all.capacity() {
+          let target = match known.filter(|&known| known > filled) {
+            Some(known) => known.min(filled.saturating_mul(4)).max(next),
+            None => next,
+          };
+          make_room(&mut all, target.saturating_sub(filled))?;
+        }
         all.resize(next, 0);
       }
       let read = self.read(all.get_mut(filled..).unwrap_or_default()).await?;
@@ -397,10 +409,19 @@ impl Body {
       if data.len() > limit.saturating_sub(all.len()) {
         return Err(too_much());
       }
-      if all.is_empty() {
-        make_room(&mut all, known.unwrap_or(0))?;
+      let need = all.len().saturating_add(data.len());
+      if need > all.capacity() {
+        if let Some(known) = known.filter(|&known| known > all.len()) {
+          let cap = if all.is_empty() {
+            known.min(MAX_INITIAL_ROOM)
+          } else {
+            known.min(need.saturating_mul(4))
+          };
+          make_room(&mut all, cap.max(need).saturating_sub(all.len()))?;
+        } else {
+          all.try_reserve(data.len()).map_err(|_| too_much())?;
+        }
       }
-      all.try_reserve(data.len()).map_err(|_| too_much())?;
       all.extend_from_slice(&data);
     }
     Ok(all)
