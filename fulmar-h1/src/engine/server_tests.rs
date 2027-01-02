@@ -4378,6 +4378,81 @@ fn small_max_head_bytes_refuses_immediately() {
       "expected 431, got {wire}"
     );
   }
+
+  // 4. Complete request arriving in one buffer whose request-line exceeds max_head_bytes -> 414.
+  {
+    let limits = Limits::server().with_max_head_bytes(64);
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let req = format!("GET /{} HTTP/1.1\r\nHost: h\r\n\r\n", "a".repeat(80));
+    let fault = conn
+      .handle(t0, req.as_bytes())
+      .expect_err("overlong request target in complete head must fail");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 414");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 414 "),
+      "complete head with overlong target must yield 414, got {wire}"
+    );
+  }
+
+  // 5. Partial request whose request-line exceeds max_head_bytes and includes a later `\r\n` -> 414.
+  {
+    let limits = Limits::server().with_max_head_bytes(64);
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let req = format!("GET /{} HTTP/1.1\r\nHost: h", "a".repeat(80));
+    let fault = conn
+      .handle(t0, req.as_bytes())
+      .expect_err("overlong request target in partial head must fail");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 414");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 414 "),
+      "partial head with overlong target and later newline must yield 414, got {wire}"
+    );
+  }
+
+  // 6. Partial overlong request target preceded by a leading empty CRLF (RFC 9112 §2.2) -> 414.
+  {
+    let limits = Limits::server().with_max_head_bytes(64);
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let req = format!("\r\nGET /{}", "a".repeat(80));
+    let fault = conn
+      .handle(t0, req.as_bytes())
+      .expect_err("overlong request target behind leading CRLF must fail");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 414");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 414 "),
+      "overlong target behind leading CRLF must yield 414, got {wire}"
+    );
+  }
+
+  // 7. Short request line and too many header fields -> 431 as before (even behind a leading CRLF).
+  {
+    let limits = Limits::server().with_max_head_bytes(64);
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let req = format!(
+      "\r\nGET / HTTP/1.1\r\nHost: h\r\nX-Big: {}\r\n\r\n",
+      "b".repeat(80)
+    );
+    let fault = conn
+      .handle(t0, req.as_bytes())
+      .expect_err("short request line with oversized fields must fail");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 431");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 431 "),
+      "short request line with oversized fields must stay 431, got {wire}"
+    );
+  }
 }
 
 #[test]
@@ -4481,5 +4556,160 @@ fn response_without_date_omits_date_header() {
   assert!(
     head_with_date.to_ascii_lowercase().contains("\r\ndate:"),
     "response with clock must emit Date: {head_with_date:?}"
+  );
+}
+
+#[test]
+fn head_limit_status_is_invariant_across_input_splits() {
+  let t0 = Instant::now();
+  let timeouts = Timeouts::server();
+
+  let drive = |limit: usize, head: &[u8], cuts: &[usize]| -> u16 {
+    let limits = Limits::server().with_max_head_bytes(limit);
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let mut fault = None;
+    for &end in cuts {
+      match conn.handle(t0, &head[..end]) {
+        Ok(step) => {
+          assert_eq!(step.consumed(), 0, "incomplete head must consume 0 bytes");
+          assert!(step.into_event().is_none());
+        }
+        Err(err) => {
+          fault = Some(err);
+          break;
+        }
+      }
+    }
+    let fault = fault.expect("head above limit must be refused");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    assert!(conn.owes_output(), "head limit refusal must owe a response");
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit refusal");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.to_ascii_lowercase().contains("connection: close\r\n"),
+      "wire: {wire}"
+    );
+    if wire.starts_with("HTTP/1.1 414 ") {
+      414
+    } else if wire.starts_with("HTTP/1.1 431 ") {
+      431
+    } else {
+      panic!("unexpected head refusal wire: {wire}");
+    }
+  };
+
+  let cases: [(&str, usize, Vec<u8>, u16); 6] = [
+    (
+      "long target",
+      64,
+      format!("GET /{} HTTP/1.1\r\nHost: h\r\n\r\n", "a".repeat(80)).into_bytes(),
+      414,
+    ),
+    (
+      "short target and long fields",
+      64,
+      format!(
+        "GET / HTTP/1.1\r\nHost: h\r\nX-Big: {}\r\n\r\n",
+        "b".repeat(80)
+      )
+      .into_bytes(),
+      431,
+    ),
+    (
+      "empty line before long target",
+      64,
+      format!("\r\nGET /{} HTTP/1.1\r\nHost: h\r\n\r\n", "a".repeat(80)).into_bytes(),
+      414,
+    ),
+    (
+      "empty line before short target and long fields",
+      64,
+      format!(
+        "\r\nGET / HTTP/1.1\r\nHost: h\r\nX-Big: {}\r\n\r\n",
+        "b".repeat(80)
+      )
+      .into_bytes(),
+      431,
+    ),
+    (
+      "empty line and short target at limit 16",
+      16,
+      b"\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n".to_vec(),
+      414,
+    ),
+    (
+      "80-octet target at limit 64 with 17 KiB fields",
+      64,
+      format!(
+        "GET /{} HTTP/1.1\r\nHost: h\r\nX-Big: {}\r\n\r\n",
+        "a".repeat(79),
+        "b".repeat(17 * 1024)
+      )
+      .into_bytes(),
+      414,
+    ),
+  ];
+
+  for (name, limit, head, expected) in &cases {
+    let whole = drive(*limit, head, &[head.len()]);
+    assert_eq!(whole, *expected, "{name}: whole");
+
+    let byte_by_byte: Vec<usize> = (1..=head.len()).collect();
+    let streamed = drive(*limit, head, &byte_by_byte);
+    assert_eq!(streamed, *expected, "{name}: octet by octet");
+
+    let max_cut = (*limit + 1).min(head.len() - 1);
+    for cut in 1..=max_cut {
+      let split = drive(*limit, head, &[cut, head.len()]);
+      assert_eq!(split, *expected, "{name}: cut at {cut}");
+    }
+  }
+
+  // Core TooManyHeaders stays 431 and RequestLineTooLong stays 414.
+  {
+    let mut many = b"GET / HTTP/1.1\r\nHost: h\r\n".to_vec();
+    for i in 0..64 {
+      many.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+    }
+    many.extend_from_slice(b"\r\n");
+    assert_eq!(
+      drive(h1_proto::MAX_HEAD_BYTES, &many, &[many.len()]),
+      431,
+      "TooManyHeaders must stay 431"
+    );
+  }
+  {
+    let mut huge_line = b"GET /".to_vec();
+    huge_line.resize(h1_proto::MAX_HEAD_BYTES + 128, b'p');
+    assert_eq!(
+      drive(h1_proto::MAX_HEAD_BYTES, &huge_line, &[huge_line.len()]),
+      414,
+      "RequestLineTooLong must stay 414"
+    );
+  }
+}
+
+// RFC 9112 §4: a server MUST send the SP separating status-code from
+// reason-phrase even when the reason-phrase is empty.
+#[test]
+fn unrecognized_status_emits_space_before_crlf() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+  let status = StatusCode::new(299).unwrap();
+  assert!(status.reason().is_empty());
+
+  let mut conn = default_server(t0);
+  let step = conn
+    .handle(t0, b"GET /custom HTTP/1.1\r\nhost: h\r\n\r\n")
+    .unwrap();
+  assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
+  let n = conn
+    .respond(t0, ResponseStart::new(status), &mut out)
+    .unwrap();
+  assert!(
+    out[..n].starts_with(b"HTTP/1.1 299 \r\n"),
+    "status line must keep SP before CRLF: {:?}",
+    String::from_utf8_lossy(&out[..n])
   );
 }

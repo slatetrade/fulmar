@@ -441,6 +441,7 @@ pub struct ClientConnection {
   body_limit_applied: bool,
   eof_forwarded: bool,
   spent_after_end: bool,
+  peer_http_10: bool,
   max_interim: u32,
   interim_count: u32,
   default_max_body: Option<u64>,
@@ -484,6 +485,7 @@ impl ClientConnection {
       body_limit_applied: false,
       eof_forwarded: false,
       spent_after_end: false,
+      peer_http_10: false,
       max_interim: limits.max_interim(),
       interim_count: 0,
       default_max_body: limits.max_body_bytes(),
@@ -817,6 +819,9 @@ impl ClientConnection {
             return Err(self.fail(ErrorKind::Protocol, FailureCause::Other));
           };
           let version = map_h1_version(status_line.version);
+          if version == Version::Http10 {
+            self.peer_http_10 = true;
+          }
 
           if interim {
             self.interim_count = self.interim_count.saturating_add(1);
@@ -1280,6 +1285,7 @@ impl ClientConnection {
     let mut reusable = matches!(self.request_body, RequestBody::NoBody | RequestBody::Done)
       && !self.output_waiting
       && !self.spent_after_end
+      && !self.peer_http_10
       && self.eof.is_none()
       && self.core.transport() == Transport::Live;
 

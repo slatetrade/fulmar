@@ -895,6 +895,12 @@ impl Connection<Client, General> {
     te_sender_rules(declared)?;
     requires_host(declared)?;
     continue_needs_content(declared, !matches!(body, BodyPlan::None))?;
+    // RFC 9112 §§6.1, 6.3: once a response on this connection advertised
+    // HTTP/1.0, the client knows the server may not understand transfer
+    // codings and MUST NOT send `Transfer-Encoding` or `chunked`.
+    if self.peer_http_10 && (declared.transfer_encoding > 0 || matches!(body, BodyPlan::Chunked)) {
+      return Err(Error::InvalidState(TE_NEEDS_HTTP_11));
+    }
     check_framing(body, declared, true)?;
 
     let written = encode_prepared_request_head(method, target, headers, &prepared, out)?;

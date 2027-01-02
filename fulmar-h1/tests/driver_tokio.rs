@@ -10,7 +10,8 @@ use fulmar_h1::{
   Limits, NetStream, Parking, Request, Response, Switch, Timeouts, Upgraded,
 };
 use fulmar_proto::{
-  Body, BodyLength, BodySource, Bytes, Fields, Limit, Method, Phase, RetryClass, StatusCode, Wait,
+  Body, BodyLength, BodySource, Bytes, Fields, Limit, Method, Phase, RetryClass, StatusCode,
+  Version, Wait,
 };
 use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use http_sim::{End, Plan, Script, Side, link};
@@ -1760,6 +1761,31 @@ async fn parked_once_or_never() {
       .send_request(
         rec.home(),
         Request::get("http://example.com/2").unwrap(),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+    assert_eq!(rec.parked(), 0);
+    assert_eq!(rec.dropped_unparked(), 1);
+    let _ = t.await;
+  }
+
+  // 2b. HTTP/1.0 response with `connection: keep-alive` -> never parked.
+  {
+    let (c, s) = link(42, Plan::new());
+    let t = tokio::spawn(
+      Script::new(s)
+        .answer(
+          b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        )
+        .run(),
+    );
+    let rec = HomeRecord::new();
+    let resp = boxed_h1(c, &opts)
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/2b").unwrap(),
         None,
       )
       .await
@@ -5031,4 +5057,316 @@ async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
       }
     }
   }
+}
+
+/// An early `HTTP/1.0 200 OK` with `Connection: keep-alive` arriving in the middle of
+/// a 1 MiB counted upload must let the upload finish completely without tripping the
+/// write timeout, deliver the answer body, and retire the connection without parking.
+#[tokio::test(start_paused = true)]
+async fn early_http_10_response_keeps_1mib_upload_and_avoids_write_timeout() {
+  const UPLOAD_LEN: usize = 1024 * 1024;
+  let payload = make_payload(188, UPLOAD_LEN);
+  let (client_end, mut server_end) = link(188, Plan::new());
+
+  let server = tokio::spawn(async move {
+    let mut received = Vec::with_capacity(UPLOAD_LEN + 256);
+    let mut tmp = [0u8; 16 * 1024];
+    let head_end;
+    loop {
+      let n = server_end.read(&mut tmp).await.unwrap();
+      assert!(n > 0, "EOF before request head finished");
+      received.extend_from_slice(&tmp[..n]);
+      if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+        head_end = pos + 4;
+        break;
+      }
+    }
+
+    // Read only a prefix of the 1 MiB upload before answering so the HTTP/1.0 head
+    // arrives mid-upload while most of the body is still queued.
+    while received.len() - head_end < 64 * 1024 {
+      let n = server_end.read(&mut tmp).await.unwrap();
+      if n == 0 {
+        return received.split_off(head_end);
+      }
+      received.extend_from_slice(&tmp[..n]);
+    }
+    server_end
+      .write_all(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\n")
+      .await
+      .unwrap();
+    server_end.flush().await.unwrap();
+
+    // Drain the remaining upload in paced chunks spanning longer than the 500 ms write
+    // timeout so active writes must keep resetting the write clock.
+    let mut since_pause = 0usize;
+    while received.len() - head_end < UPLOAD_LEN {
+      let n = server_end.read(&mut tmp).await.unwrap();
+      if n == 0 {
+        return received.split_off(head_end);
+      }
+      received.extend_from_slice(&tmp[..n]);
+      since_pause += n;
+      if since_pause >= 128 * 1024 {
+        since_pause = 0;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+      }
+    }
+
+    // Wait longer than the 500 ms write timeout after the upload finishes before
+    // sending the 1-byte response body so a stale write clock would fire here.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    server_end.write_all(b"!").await.unwrap();
+    server_end.flush().await.unwrap();
+    received.split_off(head_end)
+  });
+
+  let timeouts = Timeouts::client()
+    .with_write(Some(Duration::from_millis(500)))
+    .with_body(Some(Duration::from_secs(10)));
+  let opts = ClientOptions::new().with_timeouts(timeouts);
+  let rec = HomeRecord::new();
+  let req = Request::post("http://example.com/upload-http10")
+    .unwrap()
+    .with_body(Body::from(payload.clone()));
+  let resp = boxed_h1(client_end, &opts)
+    .send_request(rec.home(), req, None)
+    .await
+    .expect("early HTTP/1.0 200 head");
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.head().version(), Version::Http10);
+
+  let body = resp
+    .into_body()
+    .collect(64)
+    .await
+    .expect("answer body must finish without firing write timeout");
+  assert_eq!(body, b"!");
+  assert_eq!(rec.parked(), 0, "HTTP/1.0 connection must not be parked");
+  assert_eq!(rec.dropped_unparked(), 1);
+
+  let received = server.await.unwrap();
+  assert_eq!(received.len(), payload.len());
+  assert_eq!(received, payload);
+}
+
+/// An `HTTP/1.0 103` interim followed by an `HTTP/1.1 200` final response must
+/// still retire the connection without parking, whereas an ordinary `HTTP/1.1`
+/// response stays parked.
+#[tokio::test(start_paused = true)]
+async fn http_10_interim_then_http_11_final_is_not_parked() {
+  let opts = ClientOptions::new();
+
+  // 1. HTTP/1.0 103 + HTTP/1.1 200 Content-Length: 0 -> never parked.
+  {
+    let (c, s) = link(189, Plan::new());
+    let t = tokio::spawn(
+      Script::new(s)
+        .answer(
+          b"HTTP/1.0 103 Early Hints\r\nConnection: keep-alive\r\nLink: </a.css>\r\n\r\n\
+            HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+            .to_vec(),
+        )
+        .run(),
+    );
+    let rec = HomeRecord::new();
+    let resp = boxed_h1(c, &opts)
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/103-10").unwrap(),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.into_body().collect(64).await.unwrap().is_empty());
+    assert_eq!(
+      rec.parked(),
+      0,
+      "connection that saw HTTP/1.0 103 must not park"
+    );
+    assert_eq!(rec.dropped_unparked(), 1);
+    let _ = t.await;
+  }
+
+  // 2. Control: ordinary HTTP/1.1 200 stays parked.
+  {
+    let (c, s) = link(190, Plan::new());
+    let t = tokio::spawn(
+      Script::new(s)
+        .answer(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec())
+        .run(),
+    );
+    let rec = HomeRecord::new();
+    let resp = boxed_h1(c, &opts)
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/11-ok").unwrap(),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.into_body().collect(64).await.unwrap().is_empty());
+    assert_eq!(rec.parked(), 1, "ordinary HTTP/1.1 connection must park");
+    drop(rec.take());
+    let _ = t.await;
+  }
+}
+
+// RFC 9112 §9.6: client sending `Connection: close` closes instead of parking
+// even behind a keep-alive server response.
+#[tokio::test(start_paused = true)]
+async fn client_sending_connection_close_does_not_park_connection() {
+  let opts = ClientOptions::new();
+  let (c, s) = link(24_001, Plan::new());
+  let t = tokio::spawn(
+    Script::new(s)
+      .answer(response_counted(200, "", b"ok"))
+      .run(),
+  );
+  let rec = HomeRecord::new();
+  let req = Request::get("http://example.com/close")
+    .unwrap()
+    .with_field("connection", "close")
+    .unwrap();
+  let resp = boxed_h1(c, &opts)
+    .send_request(rec.home(), req, None)
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+  assert_eq!(rec.parked(), 0);
+  assert_eq!(rec.dropped_unparked(), 1);
+  let _ = t.await;
+}
+
+// RFC 9112 §§6.1, 6.3: HTTP/1.0 response with `Transfer-Encoding` (even beside
+// `Content-Length`) and invalid/conflicting `Content-Length` responses are
+// discarded without parking; identical comma-separated `Content-Length` values
+// frame the body and park cleanly.
+#[tokio::test(start_paused = true)]
+async fn client_rejects_faulty_framing_and_accepts_identical_content_length_list() {
+  let opts = ClientOptions::new();
+  for (seed, wire) in [
+    (
+      24_010u64,
+      b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+    ),
+    (
+      24_011u64,
+      b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello".as_slice(),
+    ),
+    (
+      24_012u64,
+      b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello".as_slice(),
+    ),
+    (
+      24_013u64,
+      b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello".as_slice(),
+    ),
+    (
+      24_014u64,
+      b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\nhello".as_slice(),
+    ),
+  ] {
+    let (c, s) = link(seed, Plan::new());
+    let t = tokio::spawn(Script::new(s).answer(wire.to_vec()).run());
+    let rec = HomeRecord::new();
+    let err = boxed_h1(c, &opts)
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/bad-framing").unwrap(),
+        None,
+      )
+      .await
+      .expect_err("faulty framing must fail and discard response");
+    assert_eq!(err.error().kind(), ErrorKind::Protocol);
+    assert_eq!(rec.parked(), 0);
+    assert_eq!(rec.dropped_unparked(), 1);
+    let _ = t.await;
+  }
+
+  // Identical comma-list Content-Length succeeds and reuses the connection.
+  {
+    let (c, s) = link(24_015, Plan::new());
+    let t = tokio::spawn(
+      Script::new(s)
+        .answer(b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello".to_vec())
+        .run(),
+    );
+    let rec = HomeRecord::new();
+    let resp = boxed_h1(c, &opts)
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/same-cl").unwrap(),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"hello");
+    assert_eq!(rec.parked(), 1);
+    assert_eq!(rec.dropped_unparked(), 0);
+    drop(rec.take());
+    let _ = t.await;
+  }
+}
+
+// RFC 9112 §7.1.2: chunked trailers stay isolated in `body.trailers()` and
+// never merge into or overwrite fields in the response head.
+#[tokio::test(start_paused = true)]
+async fn client_keeps_chunked_trailers_separate_from_response_head() {
+  let opts = ClientOptions::new();
+  let (c, s) = link(24_020, Plan::new());
+  let wire = response_chunked(
+    200,
+    "x-head: original\r\n",
+    b"hello",
+    5,
+    &[
+      ("content-length", b"99"),
+      ("x-head", b"shadowed"),
+      ("x-check", b"ok"),
+    ],
+  );
+  let t = tokio::spawn(Script::new(s).answer(wire).run());
+  let rec = HomeRecord::new();
+  let resp = boxed_h1(c, &opts)
+    .send_request(
+      rec.home(),
+      Request::get("http://example.com/trailers").unwrap(),
+      None,
+    )
+    .await
+    .unwrap();
+  let (head, mut body, _) = resp.into_parts();
+
+  assert!(head.fields().get("content-length").is_none());
+  assert!(head.fields().get("x-check").is_none());
+  assert_eq!(
+    head.fields().get_all("x-head").collect::<Vec<_>>(),
+    vec![b"original".as_slice()]
+  );
+
+  let mut got = Vec::new();
+  while let Some(chunk) = body.data().await {
+    got.extend_from_slice(&chunk.unwrap());
+  }
+  assert_eq!(got, b"hello");
+
+  let trailers = body.trailers().expect("chunked trailers");
+  assert_eq!(trailers.get("content-length"), Some(b"99".as_slice()));
+  assert_eq!(trailers.get("x-head"), Some(b"shadowed".as_slice()));
+  assert_eq!(trailers.get("x-check"), Some(b"ok".as_slice()));
+
+  assert!(head.fields().get("content-length").is_none());
+  assert!(head.fields().get("x-check").is_none());
+  assert_eq!(
+    head.fields().get_all("x-head").collect::<Vec<_>>(),
+    vec![b"original".as_slice()]
+  );
+  assert_eq!(rec.parked(), 1);
+  assert_eq!(rec.dropped_unparked(), 0);
+  drop(rec.take());
+  let _ = t.await;
 }

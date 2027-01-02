@@ -763,6 +763,9 @@ fn commit_head<'a, L: FirstLine<'a>>(
   // not enumerated here, because enumerating them at each site is what let them
   // drift apart twice.
   *it.peer_close |= parsed.directives.close || matches!(parsed.framing, BodyFraming::ReadToClose);
+  if it.is_client && matches!(parsed.version, Version::Http10) {
+    *it.peer_http_10 = true;
+  }
   if *it.peer_close {
     peer_close_effects(it, parsed.interim);
   }

@@ -3369,3 +3369,266 @@ fn client_handles_unrecognized_status_codes_by_class() {
     assert_eq!(events[2], RecordedEvent::End);
   }
 }
+
+#[test]
+fn http_10_keep_alive_response_marks_engine_not_reusable() {
+  let t0 = Instant::now();
+  let mut conn = default_engine();
+  let mut out = [0u8; 256];
+
+  let n = conn
+    .send_request(t0, origin_get("/one"), &mut out)
+    .expect("send first request");
+  conn.handle_sent(t0, n, 0, true);
+
+  let resp = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok";
+  let step = conn.handle(t0, resp).expect("handle 1.0 response head");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+  let rest = &resp[step.consumed()..];
+  conn.want_body(t0);
+  let step = conn.handle(t0, rest).expect("handle 1.0 response body");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Data(b"ok"))));
+  let rest = &rest[step.consumed()..];
+  let step = conn.handle(t0, rest).expect("handle 1.0 response end");
+  assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+
+  assert!(
+    !conn.is_reusable(),
+    "HTTP/1.0 response with Connection: keep-alive must not remain reusable"
+  );
+  let next = RequestStart::new(
+    "POST",
+    Target::Origin {
+      path_and_query: "/up",
+    },
+  )
+  .with_host("example.com")
+  .with_body(BodyLength::Unknown);
+  assert!(
+    conn.send_request(t0, next, &mut out).is_err(),
+    "chunked request cannot be sent on a spent HTTP/1.0 connection"
+  );
+}
+
+#[test]
+fn http_10_interim_then_http_11_final_is_not_reusable() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+
+  // 1. HTTP/1.0 103 followed by HTTP/1.1 200 with Content-Length: 0 -> not reusable.
+  {
+    let mut conn = default_engine();
+    let n = conn
+      .send_request(t0, origin_get("/interim-103"), &mut out)
+      .expect("send request");
+    conn.handle_sent(t0, n, 0, true);
+
+    let wire = b"HTTP/1.0 103 Early Hints\r\nConnection: keep-alive\r\nLink: </a.css>\r\n\r\n\
+                 HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let step = conn.handle(t0, wire).expect("handle 1.0 103");
+    match step.into_event() {
+      Some(ClientEvent::Interim(rv)) => {
+        assert_eq!(rv.status(), StatusCode::EARLY_HINTS);
+        assert_eq!(rv.version(), Version::Http10);
+      }
+      other => panic!("expected Interim 103, got {other:?}"),
+    }
+    let rest = &wire[step.consumed()..];
+    let step = conn.handle(t0, rest).expect("handle 1.1 200");
+    match step.into_event() {
+      Some(ClientEvent::Response(rv)) => {
+        assert_eq!(rv.status(), StatusCode::OK);
+        assert_eq!(rv.version(), Version::Http11);
+      }
+      other => panic!("expected Response 200, got {other:?}"),
+    }
+    let rest = &rest[step.consumed()..];
+    let step = conn.handle(t0, rest).expect("handle end");
+    assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+    assert!(
+      !conn.is_reusable(),
+      "HTTP/1.0 103 followed by HTTP/1.1 200 must retire the connection"
+    );
+    assert!(
+      conn
+        .send_request(t0, origin_get("/second"), &mut out)
+        .is_err(),
+      "retired connection must refuse a second request"
+    );
+  }
+
+  // 2. HTTP/1.0 100 Continue followed by HTTP/1.1 200 -> also not reusable.
+  {
+    let mut conn = default_engine();
+    let req = RequestStart::new(
+      "POST",
+      Target::Origin {
+        path_and_query: "/interim-100",
+      },
+    )
+    .with_host("example.com")
+    .with_body(BodyLength::Exact(2))
+    .with_expect_continue(true);
+    let n = conn.send_request(t0, req, &mut out).expect("send POST");
+    conn.handle_sent(t0, n, 0, true);
+
+    let wire = b"HTTP/1.0 100 Continue\r\nConnection: keep-alive\r\n\r\n";
+    let step = conn.handle(t0, wire).expect("handle 1.0 100");
+    assert_eq!(step.consumed(), wire.len());
+    assert!(step.into_event().is_none());
+    assert!(conn.may_send_body());
+
+    let _ = conn.frame_data(2, &mut out).expect("frame body");
+    let _ = conn
+      .finish(t0, FieldList::default(), &mut out)
+      .expect("finish body");
+    conn.handle_sent(t0, 2, 0, true);
+
+    let final_wire = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let step = conn.handle(t0, final_wire).expect("handle final 200");
+    assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+    let step = conn
+      .handle(t0, &final_wire[step.consumed()..])
+      .expect("handle end");
+    assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+    assert!(
+      !conn.is_reusable(),
+      "HTTP/1.0 100 Continue followed by HTTP/1.1 200 must retire the connection"
+    );
+  }
+
+  // 3. Control: ordinary HTTP/1.1 interim + final answer stays reusable.
+  {
+    let mut conn = default_engine();
+    let n = conn
+      .send_request(t0, origin_get("/http11-ok"), &mut out)
+      .expect("send request");
+    conn.handle_sent(t0, n, 0, true);
+
+    let wire = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n\
+                 HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let step = conn.handle(t0, wire).expect("handle 1.1 103");
+    assert!(matches!(step.into_event(), Some(ClientEvent::Interim(_))));
+    let rest = &wire[step.consumed()..];
+    let step = conn.handle(t0, rest).expect("handle 1.1 200");
+    assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+    let rest = &rest[step.consumed()..];
+    let step = conn.handle(t0, rest).expect("handle end");
+    assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+    assert!(
+      conn.is_reusable(),
+      "ordinary HTTP/1.1 response must stay reusable"
+    );
+    let n2 = conn
+      .send_request(t0, origin_get("/second-ok"), &mut out)
+      .expect("reused HTTP/1.1 connection accepts second request");
+    assert!(n2 > 0);
+  }
+}
+
+#[test]
+fn early_http_10_keep_alive_response_does_not_cancel_upload_or_fire_write_timeout() {
+  let t0 = Instant::now();
+  let timeouts = Timeouts::client()
+    .with_write(Some(Duration::from_millis(500)))
+    .with_body(Some(Duration::from_secs(10)));
+  let mut conn = ClientConnection::new(&Limits::client(), &timeouts);
+  let mut out = [0u8; 256];
+
+  const UPLOAD_LEN: u64 = 1024 * 1024;
+  let req = RequestStart::new(
+    "POST",
+    Target::Origin {
+      path_and_query: "/early-10",
+    },
+  )
+  .with_host("example.com")
+  .with_body(BodyLength::Exact(UPLOAD_LEN));
+  let n = conn.send_request(t0, req, &mut out).expect("send POST");
+  // Simulate bytes queued in output so the write clock is active when the early head arrives.
+  conn.handle_sent(t0, n, 65_536, true);
+
+  let resp_head = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\n";
+  let step = conn
+    .handle(t0, resp_head)
+    .expect("early HTTP/1.0 200 keep-alive head");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+  assert!(
+    !conn.upload_cancelled(),
+    "early HTTP/1.0 keep-alive response must not cancel an active counted upload"
+  );
+  assert!(
+    conn.may_send_body(),
+    "client must remain allowed to finish sending its counted upload"
+  );
+
+  // Finish uploading across multiple progress steps past the 500 ms write timeout.
+  let t1 = t0 + Duration::from_millis(300);
+  let _ = conn
+    .frame_data(512 * 1024, &mut out)
+    .expect("frame first half");
+  conn.handle_sent(t1, 512 * 1024, 512 * 1024, true);
+
+  let t2 = t0 + Duration::from_millis(600);
+  let _ = conn
+    .frame_data(512 * 1024, &mut out)
+    .expect("frame second half");
+  let _ = conn
+    .finish(t2, FieldList::default(), &mut out)
+    .expect("finish upload");
+  conn.handle_sent(t2, 512 * 1024, 0, true);
+
+  // Once the upload is flushed, waiting past the write timeout must not fire Phase::Write.
+  let t3 = t0 + Duration::from_secs(2);
+  conn.want_body(t2);
+  assert_eq!(
+    conn.handle_timeout(t3),
+    None,
+    "completed upload must not leave a stale write timeout running"
+  );
+
+  let step = conn.handle(t3, b"!").expect("read 1-byte answer body");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Data(b"!"))));
+  let step = conn.handle(t3, b"").expect("finish exchange");
+  assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+  assert!(
+    !conn.is_reusable(),
+    "HTTP/1.0 connection must still be retired once the exchange completes"
+  );
+}
+
+// RFC 9112 §9.6: sending `Connection: close` marks the engine non-reusable
+// after reading a keep-alive response and refuses any further request.
+#[test]
+fn client_sending_connection_close_marks_engine_not_reusable() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+  let mut conn = default_engine();
+  let close_hdr: &[(&str, &[u8])] = &[("connection", b"close")];
+  let n = conn
+    .send_request(
+      t0,
+      origin_get("/close").with_fields(FieldList::from(close_hdr)),
+      &mut out,
+    )
+    .expect("send request");
+  conn.handle_sent(t0, n, 0, true);
+
+  let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+  let step = conn.handle(t0, wire).expect("response head");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+  let rest = &wire[step.consumed()..];
+  conn.want_body(t0);
+  let step = conn.handle(t0, rest).expect("body");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Data(b"ok"))));
+  let rest = &rest[step.consumed()..];
+  let step = conn.handle(t0, rest).expect("end");
+  assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+
+  assert!(!conn.is_reusable());
+  assert!(
+    conn
+      .send_request(t0, origin_get("/second"), &mut out)
+      .is_err()
+  );
+}

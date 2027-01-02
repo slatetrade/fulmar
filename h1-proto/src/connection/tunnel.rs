@@ -2486,6 +2486,7 @@ fn take_over<Ro>(
     lifecycle: from.lifecycle,
     read_closed: from.read_closed,
     peer_close: from.peer_close,
+    peer_http_10: from.peer_http_10,
     tail_unresolved: false,
     aborted: None,
     tunnel,

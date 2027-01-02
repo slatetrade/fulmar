@@ -25,8 +25,8 @@
 use crate::{
   error::{H1Error, MalformedDetail},
   grammar::{
-    QuotedScan, eq_ignore_ascii, is_valid_authority, list_elements, scan_quoted,
-    scan_quoted_after_join, skip_ows, token_end,
+    QuotedScan, eq_ignore_ascii, is_valid_authority, scan_quoted, scan_quoted_after_join, skip_ows,
+    token_end, trim_ows,
   },
   head::{
     HeadView, RequestLine, StatusLine, Target, Version,
@@ -475,12 +475,10 @@ where
 /// wrapped length would frame the body at the wrong offset. Leading zeros are
 /// digits like any other (`007` is 7).
 ///
-/// The caller splits a comma-separated value into its elements first: this
-/// parses a single value, and item 5's identical-list rule is applied around
-/// it. A [`HeadView`] does exactly that with the public companions
-/// [`grammar::list_elements`](crate::grammar::list_elements) and
-/// [`grammar::trim_ows`](crate::grammar::trim_ows), which a caller composes
-/// the same way.
+/// To parse a comma-separated value, split at every comma, trim each element
+/// with [`grammar::trim_ows`](crate::grammar::trim_ows), and hand each one
+/// over, the empty ones too; this function refuses them, and item 5's
+/// identical-list rule is applied around it.
 ///
 /// # Errors
 ///
@@ -1288,11 +1286,14 @@ where
 /// The rule spans field lines as well as commas, because RFC 9110 §5.2 makes
 /// repeated lines one comma-joined list. A recipient that read only the first
 /// line would take a length its peer contradicted on the second, which is the
-/// smuggling case (§11.2).
+/// smuggling case (§11.2). Empty elements are refused here rather than dropped:
+/// RFC 9112 §6.3 item 5 allows a list only when every value is a valid
+/// `1*DIGIT`, and skipping an empty line or comma element would let two
+/// recipients disagree on where the message ends.
 fn fold_content_length<'a>(values: impl Iterator<Item = &'a [u8]>) -> Result<u64, H1Error> {
   let mut agreed: Option<u64> = None;
   for value in values {
-    for element in list_elements(value) {
+    for element in value.split(|&b| b == b',').map(trim_ows) {
       let length = parse_content_length(element)?;
       match agreed {
         Some(seen) if seen != length => {

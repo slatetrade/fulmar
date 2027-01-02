@@ -1235,6 +1235,13 @@ pub struct Connection<Ro, Mo> {
   ///
   /// [`read_closed`]: Self::read_closed
   peer_close: bool,
+  /// GENERAL, client only. A response received on this connection stated
+  /// `HTTP/1.0`, whatever its status.
+  ///
+  /// Sticky: once a peer has advertised only HTTP/1.0, RFC 9112 §§6.1 and 6.3
+  /// forbid sending `Transfer-Encoding` or the `chunked` coding on later
+  /// requests over this connection.
+  peer_http_10: bool,
   /// GENERAL. The exchange that ended without its final response, waiting to be
   /// reported as [`Event::ExchangeAborted`].
   ///
@@ -1408,6 +1415,7 @@ impl<Ro: Role, Mo: Mode> Connection<Ro, Mo> {
       lifecycle: Lifecycle::Open,
       read_closed: false,
       peer_close: false,
+      peer_http_10: false,
       tail_unresolved: false,
       aborted: None,
       tunnel: TunnelPhase::Idle,
@@ -1659,6 +1667,7 @@ impl<Ro: Role> Connection<Ro, General> {
       lifecycle,
       read_closed,
       peer_close,
+      peer_http_10,
       tail_unresolved,
       aborted,
       pending_cr,
@@ -1686,6 +1695,7 @@ impl<Ro: Role> Connection<Ro, General> {
         lifecycle,
         read_closed,
         peer_close,
+        peer_http_10,
         tail_unresolved,
         aborted,
         pending_cr,
@@ -2203,6 +2213,8 @@ pub(crate) struct Borrows<'c> {
   pub(crate) read_closed: &'c mut bool,
   /// Whether the PEER has stated the `close` connection option.
   pub(crate) peer_close: &'c mut bool,
+  /// Whether the PEER has answered with `HTTP/1.0` on a client connection.
+  pub(crate) peer_http_10: &'c mut bool,
   /// Whether a completed client exchange left an unread tail behind it.
   pub(crate) tail_unresolved: &'c mut bool,
   /// The exchange that ended without its final response.
@@ -2671,6 +2683,7 @@ pub(crate) struct Fingerprint<'a> {
   lifecycle: &'a Lifecycle,
   read_closed: &'a bool,
   peer_close: &'a bool,
+  peer_http_10: &'a bool,
   aborted: &'a Option<ExchangeId>,
   tail_unresolved: &'a bool,
   tunnel: &'a TunnelPhase,
@@ -2704,6 +2717,7 @@ impl<Ro, Mo> Connection<Ro, Mo> {
       lifecycle,
       read_closed,
       peer_close,
+      peer_http_10,
       aborted,
       tail_unresolved,
       tunnel,
@@ -2727,6 +2741,7 @@ impl<Ro, Mo> Connection<Ro, Mo> {
       lifecycle,
       read_closed,
       peer_close,
+      peer_http_10,
       aborted,
       tail_unresolved,
       tunnel,
