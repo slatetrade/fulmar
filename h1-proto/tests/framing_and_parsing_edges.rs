@@ -2083,9 +2083,9 @@ fn bodiless_responses_ignore_framing_fields_and_reject_smuggled_trailing_respons
     client
       .open_connect("example.com:443", connect_headers, &mut out)
       .expect("open CONNECT");
-    match client.handle_response(&wire).expect("CONNECT 200 switch") {
-      ClientTunnelOutcome::Switched { leftover, .. } => assert_eq!(leftover, b"tunnel-payload"),
-      other => panic!("expected Switched, got {other:?}"),
+    match client.handle_response(&wire).expect("CONNECT 200 tunnel") {
+      ClientTunnelOutcome::Tunneled { leftover, .. } => assert_eq!(leftover, b"tunnel-payload"),
+      other => panic!("expected Tunneled, got {other:?}"),
     }
     assert_eq!(client.transport(), Transport::HandedOver);
   }
