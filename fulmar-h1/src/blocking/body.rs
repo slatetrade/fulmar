@@ -9,6 +9,9 @@ const FIRST_STEP: usize = 8 * 1024;
 /// Initial zero-filled prefix when collecting a response body of known length.
 const FIRST_OF_KNOWN: usize = 64 * 1024;
 
+/// Maximum room reserved upfront from an announced length before body bytes arrive.
+const MAX_INITIAL_ROOM: usize = 256 * 1024;
+
 /// Internal trait implemented by an HTTP/1.1 connection box (and any streaming decoder over it)
 /// behind [`BodyReader`].
 pub trait BodyStream: Send + 'static {
@@ -198,7 +201,7 @@ impl BodyReader {
     }
 
     let mut all = Vec::new();
-    make_room(&mut all, known.unwrap_or(0))?;
+    make_room(&mut all, known.map_or(0, |k| k.min(MAX_INITIAL_ROOM)))?;
     let first = known.map_or(FIRST_STEP, |_| FIRST_OF_KNOWN);
     let mut filled = 0usize;
 
@@ -219,7 +222,13 @@ impl BodyReader {
           continue;
         }
         let next = filled.saturating_mul(2).max(first).min(most);
-        make_room(&mut all, next.saturating_sub(filled))?;
+        if next > all.capacity() {
+          let target = match known.filter(|&k| k > filled) {
+            Some(k) => k.min(filled.saturating_mul(4)).max(next),
+            None => next,
+          };
+          make_room(&mut all, target.saturating_sub(filled))?;
+        }
         all.resize(next, 0);
       }
       let read = self.read_inner(all.get_mut(filled..).unwrap_or_default())?;
