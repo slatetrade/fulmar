@@ -524,3 +524,299 @@ impl<T: agnostic_net::TcpStream, C: Clock> DirectRead for ServerBodySource<T, C>
     }
   }
 }
+
+#[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+mod tests {
+  use super::{ARC_OVERHEAD, CHUNK_BUF, MIN_PIECE};
+  use crate::driver::server::{ServerConnection, ServerOptions};
+  use fulmar_net::NetStream;
+  use fulmar_proto::{Bytes, ConnectInfo, Response, StatusCode};
+  use futures_util::{AsyncRead, AsyncWrite};
+  use std::{
+    alloc::Global,
+    io,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+  };
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  struct PacedStream {
+    input: Vec<u8>,
+    pos: usize,
+    step: usize,
+    pause_after: Option<usize>,
+    reads: usize,
+  }
+
+  impl PacedStream {
+    fn new(input: Vec<u8>, step: usize) -> Self {
+      Self {
+        input,
+        pos: 0,
+        step,
+        pause_after: None,
+        reads: 0,
+      }
+    }
+
+    fn with_pause_after(mut self, reads: usize) -> Self {
+      self.pause_after = Some(reads);
+      self
+    }
+  }
+
+  impl AsyncRead for PacedStream {
+    fn poll_read(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let this = self.get_mut();
+      if let Some(limit) = this.pause_after
+        && this.reads >= limit
+      {
+        this.pause_after = None;
+        return Poll::Pending;
+      }
+      let rem = this.input.get(this.pos..).unwrap_or_default();
+      if rem.is_empty() {
+        return Poll::Ready(Ok(0));
+      }
+      let n = rem.len().min(this.step).min(buf.len());
+      if let (Some(src), Some(dst)) = (rem.get(..n), buf.get_mut(..n)) {
+        dst.copy_from_slice(src);
+      }
+      this.pos = this.pos.saturating_add(n);
+      this.reads = this.reads.saturating_add(1);
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl AsyncWrite for PacedStream {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  fn post_wire(body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+      "POST /up HTTP/1.1\r\nHost: example.com\r\nContent-Length: {}\r\n\r\n",
+      body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+  }
+
+  fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+      .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 8)) as u8))
+      .collect()
+  }
+
+  fn assert_exact_owned_chunk(chunk: Bytes, label: &str) -> Vec<u8> {
+    let len = chunk.len();
+    let vec = chunk
+      .try_into_vec()
+      .unwrap_or_else(|_| panic!("{label}: {len}-byte piece pinned an Arc slab"));
+    let baseline = Bytes::try_copy_from_slice_in(&vec, Global)
+      .unwrap()
+      .try_into_vec()
+      .unwrap()
+      .capacity();
+    assert_eq!(
+      vec.capacity(),
+      baseline,
+      "{label}: {len}-byte piece held capacity {} instead of exact-copy baseline {baseline}",
+      vec.capacity()
+    );
+    vec
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn large_counted_body_reuses_direct_chunk_buffer() {
+    let body1 = pattern(200 * 1024 + 500, 1);
+    let body2 = pattern(150 * 1024, 7);
+    let mut wire = post_wire(&body1);
+    wire.extend_from_slice(&post_wire(&body2));
+
+    let stream = NetStream::boxed(PacedStream::new(wire, 12 * 1024), ConnectInfo::new(None));
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+
+    for expected in [&body1, &body2] {
+      let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+      let mut body = req.into_body();
+      let mut got = Vec::with_capacity(expected.len());
+      let mut ptrs = Vec::new();
+      let mut saw_small_tail = false;
+      while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        assert!(chunk.len() <= CHUNK_BUF);
+        got.extend_from_slice(&chunk);
+        if chunk.len() >= MIN_PIECE {
+          assert!(CHUNK_BUF + ARC_OVERHEAD <= chunk.len() * 2);
+          ptrs.push(chunk.as_ptr() as usize);
+        } else {
+          saw_small_tail = true;
+          let _ = assert_exact_owned_chunk(chunk, "small tail");
+        }
+      }
+      assert_eq!(got, *expected);
+      assert!(
+        ptrs.len() >= 10,
+        "expected multiple chunks, got {}",
+        ptrs.len()
+      );
+      assert!(
+        ptrs.windows(2).all(|pair| pair[0] == pair[1]),
+        "streaming chunks should reuse the same backing buffer: {ptrs:?}"
+      );
+      if expected.len() == body2.len() {
+        assert!(saw_small_tail, "expected exact-sized small tail on body2");
+      }
+      resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn small_piece_from_large_body_never_pins_oversized_block() {
+    for step in [100usize, 4 * 1024, 8 * 1024] {
+      let expected = pattern(64 * 1024, (step & 0xff) as u8);
+      let wire = post_wire(&expected);
+
+      let stream = NetStream::boxed(PacedStream::new(wire, step), ConnectInfo::new(None));
+      let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+      let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+      let mut body = req.into_body();
+
+      let mut got = Vec::with_capacity(expected.len());
+      let mut kept_small = Vec::new();
+      while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        got.extend_from_slice(&chunk);
+        if chunk.len() < MIN_PIECE {
+          // Small piece must match exact-copy storage, never a 16 KiB Arc slab.
+          let vec = assert_exact_owned_chunk(chunk, &format!("step={step}"));
+          kept_small.push(vec);
+        }
+      }
+      assert_eq!(got, expected);
+      assert!(!kept_small.is_empty());
+      resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn retained_large_chunks_stay_intact_and_fall_back() {
+    let expected = pattern(200 * 1024, 19);
+    let wire = post_wire(&expected);
+
+    let stream = NetStream::boxed(PacedStream::new(wire, 16 * 1024), ConnectInfo::new(None));
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+    let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+    let mut body = req.into_body();
+
+    let mut kept: Vec<Bytes> = Vec::new();
+    while let Some(chunk) = body.data().await {
+      kept.push(chunk.unwrap());
+    }
+    assert!(kept.len() >= 4);
+
+    let joined: Vec<u8> = kept.iter().flat_map(|c| c.iter().copied()).collect();
+    assert_eq!(joined, expected);
+
+    // Every retained chunk must point to distinct storage so no later read overwrote an earlier one.
+    for i in 0..kept.len() {
+      for j in (i + 1)..kept.len() {
+        assert_ne!(
+          kept[i].as_ptr(),
+          kept[j].as_ptr(),
+          "retained chunks {i} and {j} aliased"
+        );
+      }
+    }
+
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn pending_and_abandon_release_chunk_buffer_safely() {
+    let expected = pattern(96 * 1024, 43);
+    let wire = post_wire(&expected);
+    // Read 1 brings head + body prefix, read 2 pauses with Pending so the buffer
+    // returns to the thread cache, and read 3 delivers the next direct chunk.
+    let stream = NetStream::boxed(
+      PacedStream::new(wire, 16 * 1024).with_pause_after(1),
+      ConnectInfo::new(None),
+    );
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+    let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+    let mut body = req.into_body();
+
+    let first = body.data().await.unwrap().unwrap();
+    let first_ptr = first.as_ptr() as usize;
+    assert_eq!(first.as_ref(), &expected[..first.len()]);
+    let first_len = first.len();
+    drop(first);
+
+    // Next poll hits Pending on the direct path and gives the buffer back to the cache.
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(body.poll_data(&mut cx).is_pending());
+
+    // Subsequent read reuses the cached buffer, and retaining it across drop(body) stays intact.
+    let second = body.data().await.unwrap().unwrap();
+    assert_eq!(second.as_ptr() as usize, first_ptr);
+    let second_copy = second.to_vec();
+    assert_eq!(
+      second.as_ref(),
+      &expected[first_len..first_len + second.len()]
+    );
+
+    drop(body);
+    assert_eq!(second.as_ref(), second_copy.as_slice());
+
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn mixed_data_and_direct_read_on_large_body() {
+    let expected = pattern(100 * 1024, 91);
+    let wire = post_wire(&expected);
+
+    let stream = NetStream::boxed(PacedStream::new(wire, 16 * 1024), ConnectInfo::new(None));
+    let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+    let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+    let mut body = req.into_body();
+
+    let mut got = Vec::with_capacity(expected.len());
+    let first = body.data().await.unwrap().unwrap();
+    got.extend_from_slice(&first);
+    drop(first);
+
+    let mut scratch = [0u8; 12 * 1024];
+    let n = body.read(&mut scratch).await.unwrap();
+    assert!(n > 0);
+    got.extend_from_slice(&scratch[..n]);
+
+    while let Some(chunk) = body.data().await {
+      got.extend_from_slice(&chunk.unwrap());
+    }
+
+    assert_eq!(got, expected);
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+  }
+}
