@@ -417,7 +417,8 @@ impl Body {
           } else {
             known.min(need.saturating_mul(4))
           };
-          make_room(&mut all, cap.max(need).saturating_sub(all.len()))?;
+          let more = cap.max(need).saturating_sub(all.len());
+          make_room(&mut all, more)?;
         } else {
           all.try_reserve(data.len()).map_err(|_| too_much())?;
         }
