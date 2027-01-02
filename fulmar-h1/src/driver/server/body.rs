@@ -49,7 +49,12 @@ thread_local! {
 
 /// Borrows a uniquely-owned `CHUNK_BUF` buffer from the current thread's cache,
 /// or allocates one if the cache is empty.
-fn lend_chunk_buf() -> Arc<[u8]> {
+///
+/// Before allocating a new `Arc<[u8]>`, probes with a fallible `Vec`
+/// reservation of `CHUNK_BUF + ARC_OVERHEAD` bytes so an allocation refusal
+/// returns `None` instead of aborting; another thread can still take the last
+/// available memory between the probe and the `Arc` allocation.
+fn lend_chunk_buf() -> Option<Arc<[u8]>> {
   #[cfg(not(fulmar_loom))]
   {
     let kept = CHUNK_BUFS.try_with(|bufs| {
@@ -59,10 +64,16 @@ fn lend_chunk_buf() -> Arc<[u8]> {
       found
     });
     if let Ok(Some(buf)) = kept {
-      return buf;
+      return Some(buf);
     }
   }
-  std::iter::repeat_n(0u8, CHUNK_BUF).collect()
+  let mut probe = Vec::<u8>::new();
+  if probe.try_reserve_exact(CHUNK_BUF + ARC_OVERHEAD).is_err() {
+    return None;
+  }
+  let _ = std::hint::black_box(&probe);
+  drop(probe);
+  Some(std::iter::repeat_n(0u8, CHUNK_BUF).collect())
 }
 
 /// Returns `buf` to the current thread's cache only when no other owner holds it.
@@ -144,11 +155,15 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
     if !enough {
       return None;
     }
-    Some(lend_chunk_buf())
+    lend_chunk_buf()
   }
 
   fn release_chunk_buf(&mut self) {
-    if let Some(buf) = self.chunk_buf.take() {
+    if let Some(mut buf) = self.chunk_buf.take() {
+      if Arc::get_mut(&mut buf).is_none() {
+        self.chunk_retained = true;
+        return;
+      }
       give_back_chunk_buf(buf);
     }
   }
