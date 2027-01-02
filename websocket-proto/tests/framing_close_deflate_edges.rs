@@ -333,12 +333,13 @@ fn valid_message_ahead_of_protocol_error_is_delivered_before_failure() {
     tail
   };
 
-  let cases: &[(&str, Vec<u8>, u16, u64)] = &[
+  let cases: &[(&str, Vec<u8>, u16, u64, bool)] = &[
     (
       "reserved opcode",
       encode_wire_frame(Opcode::Reserved(0x4), true, false, Some([2, 2, 2, 2]), b""),
       1002,
       1024,
+      false,
     ),
     (
       "invalid utf8",
@@ -351,16 +352,18 @@ fn valid_message_ahead_of_protocol_error_is_delivered_before_failure() {
       ),
       1007,
       1024,
+      true,
     ),
     (
       "oversized frame",
       encode_wire_frame(Opcode::Binary, true, false, Some([4, 4, 4, 4]), &[0xAA; 64]),
       1009,
       32,
+      false,
     ),
   ];
 
-  for (label, bad_frame, expected_code, cap) in cases {
+  for (label, bad_frame, expected_code, cap, starts_bad_text) in cases {
     let mut combined = valid_first.clone();
     combined.extend_from_slice(bad_frame);
     combined.extend_from_slice(&trailing);
@@ -370,14 +373,17 @@ fn valid_message_ahead_of_protocol_error_is_delivered_before_failure() {
       ConnectionConfig::new().with_max_frame_payload(*cap),
     );
     let evs = fold(drain(&mut srv, &combined));
+    let mut expected = vec![
+      Ev::Start(MessageKind::Text, false),
+      Ev::Text("deliver-before-error".to_owned()),
+      Ev::End,
+    ];
+    if *starts_bad_text {
+      expected.push(Ev::Start(MessageKind::Text, false));
+    }
+    expected.push(Ev::Closed(*expected_code, false));
     assert_eq!(
-      evs,
-      vec![
-        Ev::Start(MessageKind::Text, false),
-        Ev::Text("deliver-before-error".to_owned()),
-        Ev::End,
-        Ev::Closed(*expected_code, false),
-      ],
+      evs, expected,
       "{label}: earlier message must arrive intact before failure"
     );
     assert!(srv.is_terminal());
