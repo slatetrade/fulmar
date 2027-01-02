@@ -2832,10 +2832,10 @@ mod tests {
         H: Fn(Exchange<TokioNet>) -> F + Clone + Send + 'static,
         F: Future<Output = ()> + Send + 'static,
       {
-        fn check_fut<Fut>(
+        fn check_fut<H2, Fut>(
           _: impl FnOnce(
             ServerConnection<TokioNet>,
-            H,
+            H2,
             &Arc<ServeState>,
             Pin<&mut WaitSignal<'_>>,
           ) -> Fut,
@@ -2854,8 +2854,8 @@ mod tests {
         H: Fn(Exchange<TokioNet>) -> F,
         F: Future<Output = ()>,
       {
-        fn check_fut<Fut>(
-          _: impl FnOnce(ServerConnection<TokioNet>, H, &ServeState, Pin<&mut WaitSignal<'_>>) -> Fut,
+        fn check_fut<H2, Fut>(
+          _: impl FnOnce(ServerConnection<TokioNet>, H2, &ServeState, Pin<&mut WaitSignal<'_>>) -> Fut,
         ) -> usize {
           size_of::<Fut>()
         }
@@ -2869,7 +2869,7 @@ mod tests {
       }
       check_fut(bench_handler)
     };
-    let conn_task_sz = size_of::<ConnectionTask<std::future::Ready<()>, ConnectionGuard>>();
+    let conn_task_sz = size_of::<ConnectionTask<std::future::Ready<()>, crate::server::signal::ConnectionGuard>>();
     eprintln!("PROBE_FULMAR_HTTP: Incoming<TokioNet> = {incoming_size}");
     eprintln!("PROBE_FULMAR_HTTP: ServerConnection<TokioNet> = {conn_size}");
     eprintln!("PROBE_FULMAR_HTTP: fulmar_h1::ServerConnection<TokioNet> = {h1_conn_size}");
