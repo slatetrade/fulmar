@@ -12,7 +12,7 @@ use fulmar_net::{LazyTimer, NetStream};
 use fulmar_proto::{
   BodyLength, Bytes, ConnectInfo, Error, ErrorKind, Fields, HeadBuilder, InputEnd,
   InvalidFieldKind, InvalidRequestKind, Limit, Limits, Phase, RequestHead, RetryClass, StatusCode,
-  Timeouts, date,
+  Timeouts, Version, date,
 };
 use h1_proto::{Headers, Target, TunnelWithRefused, grammar::token_list_contains};
 use std::{
@@ -2402,6 +2402,9 @@ fn build_request_head(view: &RequestView<'_>, is_tls: bool) -> Result<RequestHea
   let uri = h1_proto::target_uri(&target, host, scheme_str);
 
   let auth = uri.authority();
+  if view.version() == Version::Http11 && auth.is_empty() {
+    return Err(HeadBuildError::Invalid);
+  }
   let pq = uri.path_and_query();
   let path_len = match target {
     Target::Asterisk => 1,
