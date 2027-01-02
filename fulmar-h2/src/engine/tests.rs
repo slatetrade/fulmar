@@ -3303,3 +3303,29 @@ fn trailers_only_request_omits_expect_continue() {
   );
   engine.release(t0, k);
 }
+
+#[test]
+fn probe_engine_field_sizes() {
+  use crate::engine::{
+    head::HeadSizes,
+    memory::Belt,
+    slot::{QueueEntry, Slot},
+    streams::Streams,
+    walk::Walk,
+  };
+  use std::alloc::Global;
+  use std::mem::size_of;
+  eprintln!(
+    "PROBE_ENGINE: Streams<Slot> = {}",
+    size_of::<Streams<Slot<Global>, Global>>()
+  );
+  eprintln!("PROBE_ENGINE: Slot = {}", size_of::<Slot<Global>>());
+  eprintln!("PROBE_ENGINE: QueueEntry = {}", size_of::<QueueEntry>());
+  eprintln!("PROBE_ENGINE: Walk = {}", size_of::<Walk>());
+  eprintln!("PROBE_ENGINE: HeadSizes = {}", size_of::<HeadSizes>());
+  eprintln!(
+    "PROBE_ENGINE: Belt<StreamKey> = {}",
+    size_of::<Belt<StreamKey, Global>>()
+  );
+  panic!("PROBE_ENGINE_DUMP");
+}

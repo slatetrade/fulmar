@@ -6053,3 +6053,99 @@ fn failing_headers_supplier_rolls_back_hpack_and_sends_nothing() {
       .any(|(n, v)| n == b"x-undo-tr-a" && v == b"trailer-alpha-123456")
   );
 }
+
+#[test]
+fn probe_h2_proto_sizes() {
+  use std::mem::size_of;
+  eprintln!(
+    "PROBE_H2_PROTO: Connection<Server> = {}",
+    size_of::<Connection<Server>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO: Core<Server> = {}",
+    size_of::<Core<Server, std::alloc::Global>>()
+  );
+  eprintln!("PROBE_H2_PROTO:   limits = {}", size_of::<Limits>());
+  eprintln!(
+    "PROBE_H2_PROTO:   pending_local_pings = {}",
+    size_of::<PendingLocalPings<std::alloc::Global>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   active_local_settings = {}",
+    size_of::<Settings>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   pending_local_settings = {}",
+    size_of::<PendingSettingsQueue>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   peer_settings = {}",
+    size_of::<Settings>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   id_tracker = {}",
+    size_of::<StreamIdTracker>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   concurrency = {}",
+    size_of::<ConcurrencyTracker>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   prioritized_idle = {}",
+    size_of::<PrioritizedIdleSet<std::alloc::Global>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   streams (StreamStore) = {}",
+    size_of::<StreamStore<StreamEntry, std::alloc::Global>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   StreamEntry = {}",
+    size_of::<StreamEntry>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   closed_history = {}",
+    size_of::<ClosedHistory>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   conn_send_window = {}",
+    size_of::<SendWindow>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   conn_recv_window = {}",
+    size_of::<RecvWindow>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   hpack_decoder (OwnedDecoder) = {}",
+    size_of::<OwnedDecoder<std::alloc::Global>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   hpack_encoder (OwnedEncoder) = {}",
+    size_of::<OwnedEncoder<std::alloc::Global>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   tx (TxEngine) = {}",
+    size_of::<TxEngine<std::alloc::Global>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   events (EventQueue) = {}",
+    size_of::<EventQueue<std::alloc::Global>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO:   QueuedEvent = {}",
+    size_of::<QueuedEvent>()
+  );
+  eprintln!("PROBE_H2_PROTO: rx_data = {}", size_of::<Option<DataRx>>());
+  eprintln!(
+    "PROBE_H2_PROTO: rx_active_header = {}",
+    size_of::<Option<FrameHeader>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO: rx_payload = {}",
+    size_of::<Block<u8, std::alloc::Global>>()
+  );
+  eprintln!(
+    "PROBE_H2_PROTO: continuation = {}",
+    size_of::<ContinuationAssembler<Block<u8, std::alloc::Global>>>()
+  );
+  panic!("PROBE_H2_PROTO_DUMP");
+}

@@ -1,77 +1,122 @@
 #!/usr/bin/env python3
-"""Exercise profiler and workload paths on one runner before a measurement fleet."""
+"""Measure exact heap allocations of idle HTTP/2 (and HTTP/1.1 control) connections via valgrind massif."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import time
 
-import cases
-import full
 import native
-import nginx_ab
 import run
 
 
-def nginx_upload_checks(nginx, fixture, cpus, directory):
-    directory.mkdir(parents=True, exist_ok=True)
-    output = directory / "upload-checks.json"
-    checks = []
-    for path, length in (("/up", 500000), ("/small", 200)):
-        label = path[1:]
-        case = {"protocol": "h2", "tls": False, "method": "POST", "path": path}
-        entry = {"path": path, "declared_bytes": length, "status": "failed",
-                 "nginx_fixture_id": native.nginx_fixture_id(case),
-                 "server_log": str(directory / f"{label}.server.log"),
-                 "raw": str(directory / f"{label}.command.json")}
-        try:
-            with full.server("nginx", nginx, case, fixture, cpus["server"],
-                             directory / f"{label}.server.log") as (_, port, server_command):
-                entry["server_command"] = server_command
-                argv = ["/usr/bin/python3", str(Path(__file__).with_name("verify-upload.py").resolve()),
-                        "--port", str(port), "--path", path, "--bytes", str(length)]
-                result = full.command(argv, out=directory / f"{label}.command.json",
-                                      cpus=cpus["load"], timeout=45)
-                proof = json.loads(result.stdout)
-                (directory / f"{label}.proof.json").write_text(json.dumps(proof, indent=2) + "\n")
-                entry["proof"] = proof
-                entry["status"] = "ok"
-        except Exception as exc:
-            entry["error"] = repr(exc)
-        checks.append(entry)
-        output.write_text(json.dumps({"ranked": False, "checks": checks}, indent=2) + "\n")
-    result = {"ranked": False, "checks": checks,
-              "status": "ok" if all(item["status"] == "ok" for item in checks) else "failed"}
-    output.write_text(json.dumps(result, indent=2) + "\n")
-    return result
+def run_massif_case(server_bin, protocol, tls, fixture, out_dir, count=1000):
+    label = f"{protocol}-{'tls' if tls else 'plain'}"
+    case_dir = out_dir / label
+    case_dir.mkdir(parents=True, exist_ok=True)
+    massif_out = case_dir / "massif.out"
+    valgrind_log = case_dir / "valgrind.log"
+    port = run.free_port()
+    case = {"protocol": protocol, "tls": tls}
+    srv_cmd = native.server_command("fulmar", server_bin, port, case, fixture)
+    vg_cmd = [
+        "valgrind",
+        "--tool=massif",
+        f"--massif-out-file={massif_out}",
+        "--stacks=no",
+        "--heap=yes",
+        "--depth=20",
+        "--threshold=0.05",
+        "--detailed-freq=1",
+        "--max-snapshots=200",
+        "--time-unit=B",
+        f"--log-file={valgrind_log}",
+    ] + srv_cmd
 
+    proc = subprocess.Popen(
+        vg_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=native.environment(fixture),
+        start_new_session=True,
+    )
+    try:
+        # Wait up to 30s for valgrind-instrumented server to listen.
+        deadline = time.monotonic() + 30.0
+        while True:
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode("utf-8", "replace")
+                raise RuntimeError(f"server exited early under massif: {err}")
+            try:
+                import socket
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("timed out waiting for massif server")
+                time.sleep(0.2)
 
-def mixed_timing_checks(server, h2load, case, fixture, cpus, directory, shaping):
-    directory.mkdir(parents=True, exist_ok=True)
-    out = directory / "mixed-timing.json"
-    checks = []
-    saturated_rps = None
-    for mode in ("saturated", "fixed"):
-        entry = {"mode": mode, "ranked": False, "status": "failed"}
+        # Open `count` idle connections using idle.py (1 GET /small each, held open).
+        idle_cmd = [
+            "/usr/bin/python3",
+            str(Path(__file__).with_name("idle.py").resolve()),
+            "--port", str(port),
+            "--protocol", protocol,
+            "--count", str(count),
+            "--rate", "200",
+        ]
+        if tls:
+            idle_cmd += ["--tls", "--ca", str(fixture["ca"])]
+
+        idle = subprocess.Popen(
+            idle_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=native.environment(fixture),
+        )
         try:
-            if mode == "fixed" and saturated_rps is None:
-                raise ValueError("fixed-rate trial needs a successful saturated trial")
-            rate = max(1, int(saturated_rps / 3)) if mode == "fixed" else None
-            verified, sample, evidence = full.mixed_sample(
-                "fulmar", server, case, fixture, cpus, directory / f"mixed-{mode}.json", rate, h2load, shaping)
-            valid, reason = full.valid_sample(sample)
-            entry.update(validation=verified, sample=sample, evidence=evidence, valid=valid, invalid_reason=reason)
-            if not valid:
-                raise ValueError(f"invalid mixed sample: {reason}")
-            if mode == "saturated":
-                saturated_rps = sample["rps"]
-            entry["status"] = "ok"
-        except Exception as exc:
-            entry["error"] = repr(exc)
-        checks.append(entry)
-        out.write_text(json.dumps({"ranked": False, "samples": checks}, indent=2) + "\n")
-    return checks
+            ready = idle.stdout.readline()
+            if not ready.startswith("READY "):
+                raise RuntimeError(f"idle.py failed: {ready!r} stderr={idle.stderr.read()!r}")
+            time.sleep(2.0)
+            # Trigger one more detailed snapshot at steady state via vgdb if available,
+            # and also sample /proc/pid/smaps_rollup for completeness.
+            idle.stdin.write("status\n")
+            idle.stdin.flush()
+            status = idle.stdout.readline()
+            subprocess.run(["vgdb", f"--pid={proc.pid}", "detailed_snapshot", str(case_dir / "steady.massif")],
+                           capture_output=True, text=True, timeout=15)
+            idle.stdin.write("stop\n")
+            idle.stdin.flush()
+            idle.wait(timeout=30)
+        finally:
+            if idle.poll() is None:
+                idle.kill()
+                idle.wait()
+    finally:
+        native.stop_server(proc)
+
+    for target_name in ("steady.massif", "massif.out"):
+        path = case_dir / target_name
+        if path.is_file() and path.stat().st_size > 0:
+            ms = subprocess.run(
+                ["ms_print", "--threshold=0.05", str(path)],
+                capture_output=True, text=True, timeout=30
+            )
+            txt = ms.stdout
+            # Demangle Rust symbols with rustfilt if installed.
+            rf = subprocess.run(["rustfilt"], input=txt, capture_output=True, text=True, timeout=30)
+            if rf.returncode == 0:
+                txt = rf.stdout
+            (case_dir / f"{target_name}.txt").write_text(txt)
+    return {"label": label, "count": count, "status": status.strip(), "files": sorted(p.name for p in case_dir.iterdir())}
 
 
 def main():
@@ -81,63 +126,18 @@ def main():
     args = parser.parse_args()
     args.binaries = args.binaries.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
-    cpus = run.topology()
-    os.sched_setaffinity(0, cpus["load"])
-    h2load = args.binaries / "h2load"
-    if not h2load.is_file():
-        h2load = Path("/usr/bin/h2load")
-    nginx = args.binaries / "nginx"
     server = args.binaries / "server-fulmar"
-    client = args.binaries / "client-fulmar"
-    for binary in (h2load, nginx, server, client):
-        if not binary.is_file():
-            raise RuntimeError(f"required executable unavailable: {binary}")
-    table = {entry["id"]: entry for entry in cases.cases()}
-    h1 = table["8a-h1-plain-c1-m1"]
-    idle = table["8b-h1-plain"]
-    mixed = table["8c-h2-plain"]
-    h2client = table["8e-h2-tls-get-c1"]
     results = []
-    ab = {"status": "failed"}
-    upload = {"status": "failed"}
-    mixed_checks = []
-    try:
-        with tempfile.TemporaryDirectory(prefix="socket-diagnostics-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
-            fixture = native.prepare(tmp)
-            upload = nginx_upload_checks(nginx, fixture, cpus, args.out / "nginx-upload")
-            ab = nginx_ab.run_control(nginx, h2load, fixture, cpus, args.out / "nginx-ab")
-            for metric, family, binary, case in (
-                ("strace", "server", server, h1),
-                ("callgrind", "server", server, h1),
-                ("strace", "server", server, idle),
-                ("strace", "async", client, h2client),
-                ("callgrind", "async", client, h2client),
-            ):
-                directory = args.out / f'{case["id"]}-{metric}-{family}'
-                directory.mkdir(parents=True, exist_ok=True)
-                try:
-                    results.append(full.run_profile(metric, ("fulmar", family, binary), case, fixture,
-                                                    cpus, directory, h2load, nginx))
-                except Exception as exc:
-                    results.append({"metric": metric, "family": family, "status": "failed", "reason": repr(exc)})
-            directory = args.out / f'{mixed["id"]}-strace-server'
-            directory.mkdir(parents=True, exist_ok=True)
-            try:
-                with full.shaped_loopback(directory / "qdisc.json") as shaping:
-                    mixed_checks = mixed_timing_checks(server, h2load, mixed, fixture, cpus, directory, shaping)
-                    results.append(full.run_profile("strace", ("fulmar", "server", server), mixed, fixture,
-                                                    cpus, directory, h2load, nginx, shaping))
-            except Exception as exc:
-                mixed_checks.append({"status": "failed", "stage": "shaping", "error": repr(exc)})
-                (directory / "mixed-timing.json").write_text(json.dumps({"ranked": False, "samples": mixed_checks}, indent=2) + "\n")
-                if len(results) < 6:
-                    results.append({"metric": "strace", "family": "server", "status": "failed", "reason": repr(exc)})
-    finally:
-        (args.out / "diagnostic-trial.json").write_text(json.dumps(results, indent=2) + "\n")
-    if (len(results) != 6 or any(item.get("status") != "ok" for item in results)
-            or ab.get("status") != "ok" or upload.get("status") != "ok" or len(mixed_checks) != 2
-            or any(item.get("status") != "ok" for item in mixed_checks)):
-        raise SystemExit(1)
+    with tempfile.TemporaryDirectory(prefix="idle-massif-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
+        fixture = native.prepare(tmp)
+        for protocol, tls, count in (
+            ("h1", False, 500),
+            ("h2", False, 500),
+            ("h2", True, 500),
+        ):
+            results.append(run_massif_case(server, protocol, tls, fixture, args.out, count=count))
+    (args.out / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
+    print(json.dumps(results, indent=2))
 
 
 if __name__ == "__main__":

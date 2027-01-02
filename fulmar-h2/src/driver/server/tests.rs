@@ -776,3 +776,88 @@ async fn the_last_answer_of_a_shutdown_arrives() {
     }
   }
 }
+
+#[test]
+fn probe_fulmar_h2_sizes() {
+  use crate::driver::{
+    owner::{Hub, Owner, Published},
+    server::{ServerCommand, ServerConn, ServerPort, ServerPorts},
+  };
+  use crate::engine::{
+    Engine, Outbound, Server,
+    clocks::{Clock, Clocks},
+    sched::Scheduler,
+  };
+  use fulmar_net::{LazyTimer, NetStream};
+  use fulmar_proto::{HeadBuilder, mux::Threads};
+  use std::alloc::Global;
+  use std::mem::size_of;
+
+  eprintln!(
+    "PROBE_FULMAR_H2: ServerConnection<TokioNet> = {}",
+    size_of::<ServerConnection<TokioNet>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2: ServerConn<TokioNet, Threads> = {}",
+    size_of::<ServerConn<TokioNet, Threads>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2: Owner<Server, TokioNet, Threads> = {}",
+    size_of::<Owner<Server, TokioNet, Threads>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:   Engine<Server, Bytes> = {}",
+    size_of::<Engine<Server, Bytes>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:     options (Options) = {}",
+    size_of::<Options>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:     core (h2_proto::Connection<Server>) = {}",
+    size_of::<h2_proto::Connection<Server>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:     scheduler (Scheduler) = {}",
+    size_of::<Scheduler<Global>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:     out (Outbound<Bytes>) = {}",
+    size_of::<Outbound<Bytes, Global>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:     head_builder (HeadBuilder) = {}",
+    size_of::<HeadBuilder<Global>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:     clocks (Clocks) = {}",
+    size_of::<Clocks>()
+  );
+  eprintln!("PROBE_FULMAR_H2:     Clock = {}", size_of::<Clock>());
+  eprintln!(
+    "PROBE_FULMAR_H2:   io (Option<NetStream<TokioTcp>>) = {}",
+    size_of::<Option<NetStream<TokioTcp>>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:   timer (LazyTimer) = {}",
+    size_of::<LazyTimer<<TokioNet as agnostic_net::Net>::Runtime>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:   ports (ServerPorts<Threads>) = {}",
+    size_of::<ServerPorts<Threads>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:   ServerPort<Threads> = {}",
+    size_of::<ServerPort<Threads>>()
+  );
+  eprintln!(
+    "PROBE_FULMAR_H2:   ServerCommand<Threads> = {}",
+    size_of::<ServerCommand<Threads>>()
+  );
+  eprintln!("PROBE_FULMAR_H2:   Published = {}", size_of::<Published>());
+  eprintln!(
+    "PROBE_FULMAR_H2: Hub<Server, Threads> = {}",
+    size_of::<Hub<Server, Threads>>()
+  );
+  panic!("PROBE_FULMAR_H2_DUMP");
+}

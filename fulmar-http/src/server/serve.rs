@@ -2774,4 +2774,125 @@ mod tests {
       );
     }
   }
+
+  #[test]
+  fn probe_fulmar_http_sizes() {
+    use fulmar_net::{AcceptorOptions, NetStream};
+    use fulmar_proto::{Response, StatusCode};
+    use std::mem::size_of;
+    type TokioNet = agnostic_net::tokio::Net;
+
+    async fn bench_handler(exchange: Exchange<TokioNet>) {
+      let (request, responder) = exchange.into_parts();
+      let _ = request.head().path();
+      let _ = responder
+        .respond(Response::new(StatusCode::OK).with_body(&b"a"[..]))
+        .await;
+    }
+
+    let _ = AcceptorOptions::new();
+    let incoming_size = size_of::<Incoming<TokioNet>>();
+    let conn_size = size_of::<ServerConnection<TokioNet>>();
+    let h1_conn_size = size_of::<fulmar_h1::ServerConnection<TokioNet>>();
+    #[cfg(feature = "h2")]
+    let h2_conn_size = size_of::<fulmar_h2::ServerConnection<TokioNet>>();
+    #[cfg(not(feature = "h2"))]
+    let h2_conn_size = 0usize;
+    let wait_sig_size = size_of::<WaitSignal<'_>>();
+    #[cfg(feature = "h2")]
+    let conn_handlers_size = size_of::<ConnHandlers>();
+    #[cfg(not(feature = "h2"))]
+    let conn_handlers_size = 0usize;
+
+    let rc_sz = {
+      fn of_ret<N, H, F, Fut>(
+        _: fn(Incoming<N>, ServerOptions<N>, H, Arc<ServeState>) -> Fut,
+      ) -> usize
+      where
+        N: Net,
+        H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = ()>,
+      {
+        size_of::<Fut>()
+      }
+      fn measure<H, F>(_: H) -> usize
+      where
+        H: Fn(Exchange<TokioNet>) -> F + Clone + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
+      {
+        of_ret(run_connection::<TokioNet, H, F>)
+      }
+      measure(bench_handler)
+    };
+    #[cfg(feature = "h2")]
+    let rs_sz = {
+      fn measure<H, F>(_: H) -> usize
+      where
+        H: Fn(Exchange<TokioNet>) -> F + Clone + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
+      {
+        fn check_fut<Fut>(
+          _: impl FnOnce(
+            ServerConnection<TokioNet>,
+            H,
+            &Arc<ServeState>,
+            Pin<&mut WaitSignal<'_>>,
+          ) -> Fut,
+        ) -> usize {
+          size_of::<Fut>()
+        }
+        check_fut(run_shared_connection::<TokioNet, H, F>)
+      }
+      measure(bench_handler)
+    };
+    #[cfg(not(feature = "h2"))]
+    let rs_sz = 0usize;
+    let rh1_sz = {
+      fn measure<H, F>(_: H) -> usize
+      where
+        H: Fn(Exchange<TokioNet>) -> F,
+        F: Future<Output = ()>,
+      {
+        fn check_fut<Fut>(
+          _: impl FnOnce(ServerConnection<TokioNet>, H, &ServeState, Pin<&mut WaitSignal<'_>>) -> Fut,
+        ) -> usize {
+          size_of::<Fut>()
+        }
+        check_fut(run_h1_connection::<TokioNet, H, F>)
+      }
+      measure(bench_handler)
+    };
+    let handler_sz = {
+      fn check_fut<Fut>(_: impl FnOnce(Exchange<TokioNet>) -> Fut) -> usize {
+        size_of::<Fut>()
+      }
+      check_fut(bench_handler)
+    };
+    let conn_task_sz = size_of::<ConnectionTask<std::future::Ready<()>, ConnectionGuard>>();
+    eprintln!("PROBE_FULMAR_HTTP: Incoming<TokioNet> = {incoming_size}");
+    eprintln!("PROBE_FULMAR_HTTP: ServerConnection<TokioNet> = {conn_size}");
+    eprintln!("PROBE_FULMAR_HTTP: fulmar_h1::ServerConnection<TokioNet> = {h1_conn_size}");
+    eprintln!("PROBE_FULMAR_HTTP: fulmar_h2::ServerConnection<TokioNet> = {h2_conn_size}");
+    eprintln!("PROBE_FULMAR_HTTP: WaitSignal = {wait_sig_size}");
+    eprintln!("PROBE_FULMAR_HTTP: ConnHandlers = {conn_handlers_size}");
+    eprintln!("PROBE_FULMAR_HTTP: ConnectionTask shell = {conn_task_sz}");
+    eprintln!("PROBE_FULMAR_HTTP: run_connection future = {rc_sz}");
+    eprintln!("PROBE_FULMAR_HTTP: run_shared_connection future = {rs_sz}");
+    eprintln!("PROBE_FULMAR_HTTP: run_h1_connection future = {rh1_sz}");
+    eprintln!("PROBE_FULMAR_HTTP: bench_handler future = {handler_sz}");
+    eprintln!(
+      "PROBE_FULMAR_HTTP: NetStream<TcpStream> = {}",
+      size_of::<NetStream<<TokioNet as Net>::TcpStream>>()
+    );
+    eprintln!(
+      "PROBE_FULMAR_HTTP: ServerOptions<TokioNet> = {}",
+      size_of::<ServerOptions<TokioNet>>()
+    );
+    eprintln!(
+      "PROBE_FULMAR_HTTP: Exchange<TokioNet> = {}",
+      size_of::<Exchange<TokioNet>>()
+    );
+    panic!("PROBE_FULMAR_HTTP_DUMP");
+  }
 }
