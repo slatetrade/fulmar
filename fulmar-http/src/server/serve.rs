@@ -456,14 +456,11 @@ where
           let task_state = Arc::clone(&state);
           let task_guard = state.start_task();
           N::Runtime::spawn_detach(ConnectionTask::new(
-            async move {
-              if task_state.phase() == Phase::Over {
-                return;
-              }
-              let wait_sig = pin!(task_state.wait_for(Phase::Stopping));
-              run_shared_connection(ServerConnection::from(conn), handler, &task_state, wait_sig)
-                .await;
-            },
+            Box::pin(run_shared_phase(
+              ServerConnection::from(conn),
+              handler,
+              task_state,
+            )),
             place,
             task_guard,
           ));
@@ -663,27 +660,27 @@ where
 /// and any in-flight handler) drops first, then `_place`, then `_task`, even if the executor drops
 /// the task before its first poll.
 pub(crate) struct ConnectionTask<F, P> {
-  fut: Pin<Box<F>>,
+  fut: F,
   _place: P,
   _task: TaskGuard,
 }
 
-impl<F: Future<Output = ()>, P> ConnectionTask<F, P> {
+impl<F: Future<Output = ()> + Unpin, P> ConnectionTask<F, P> {
   pub(crate) fn new(fut: F, place: P, task: TaskGuard) -> Self {
     Self {
-      fut: Box::pin(fut),
+      fut,
       _place: place,
       _task: task,
     }
   }
 }
 
-impl<F: Future<Output = ()>, P: Unpin> Future for ConnectionTask<F, P> {
+impl<F: Future<Output = ()> + Unpin, P: Unpin> Future for ConnectionTask<F, P> {
   type Output = ();
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
     let this = self.get_mut();
-    match catch_unwind(AssertUnwindSafe(|| this.fut.as_mut().poll(cx))) {
+    match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut this.fut).poll(cx))) {
       Ok(poll) => poll,
       Err(_) => {
         fulmar_trace::warn!("server connection task panicked");
@@ -810,21 +807,80 @@ async fn race_signal<F: Future>(
   .await
 }
 
-pub(crate) async fn run_connection<N, H, F>(
+type BoxedPhase = Pin<Box<dyn Future<Output = ()> + Send>>;
+type BoxedAccept = Pin<Box<dyn Future<Output = Option<BoxedPhase>> + Send>>;
+
+/// Stages a connection across separate boxed phases so accepting (with [`ServerOptions`]) and
+/// unused protocol branches are dropped as soon as the connection moves on.
+enum ConnectionPhase {
+  Accepting(BoxedAccept),
+  Running(BoxedPhase),
+  Done,
+}
+
+impl Future for ConnectionPhase {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    loop {
+      match &mut *self {
+        Self::Accepting(fut) => match fut.as_mut().poll(cx) {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(Some(next)) => *self = Self::Running(next),
+          Poll::Ready(None) => {
+            *self = Self::Done;
+            return Poll::Ready(());
+          }
+        },
+        Self::Running(fut) => match fut.as_mut().poll(cx) {
+          Poll::Pending => return Poll::Pending,
+          Poll::Ready(()) => {
+            *self = Self::Done;
+            return Poll::Ready(());
+          }
+        },
+        Self::Done => return Poll::Ready(()),
+      }
+    }
+  }
+}
+
+pub(crate) fn run_connection<N, H, F>(
   incoming: Incoming<N>,
   server_options: ServerOptions<N>,
   handler: H,
   state: Arc<ServeState>,
-) where
+) -> impl Future<Output = ()> + Send + Unpin + 'static
+where
   N: Net,
   H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
   F: Future<Output = ()> + Send + 'static,
 {
   if state.phase() == Phase::Over {
-    return;
+    return ConnectionPhase::Done;
   }
+  ConnectionPhase::Accepting(Box::pin(accept_phase(
+    incoming,
+    server_options,
+    handler,
+    state,
+  )))
+}
 
-  let mut wait_sig = pin!(state.wait_for(Phase::Stopping));
+async fn accept_phase<N, H, F>(
+  incoming: Incoming<N>,
+  server_options: ServerOptions<N>,
+  handler: H,
+  state: Arc<ServeState>,
+) -> Option<BoxedPhase>
+where
+  N: Net,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
+{
+  if state.phase() == Phase::Over {
+    return None;
+  }
 
   // Accept the incoming stream (applying TCP options, any TLS handshake, and any plain HTTP/2
   // preface sniff). Always race against `Phase::Stopping`; whenever `Stopping` wins (whether
@@ -832,6 +888,7 @@ pub(crate) async fn run_connection<N, H, F>(
   // buffered plaintext connections resolve immediately and enter the first-request probe, whereas
   // a silent socket or incomplete TLS handshake closes at 0 ms.
   let connection = {
+    let mut wait_sig = pin!(state.wait_for(Phase::Stopping));
     let mut accept_fut = pin!(accept_incoming::<N>(incoming, &server_options));
     let outcome = match race_signal(accept_fut.as_mut(), wait_sig.as_mut()).await {
       Either::Left(res) => Some(res),
@@ -842,19 +899,52 @@ pub(crate) async fn run_connection<N, H, F>(
       Some(Ok(conn)) => conn,
       Some(Err(err)) => {
         fulmar_trace::debug!(error = %err, "server connection accept failed");
-        return;
+        return None;
       }
-      None => return,
+      None => return None,
     }
   };
+  drop(server_options);
+  if state.phase() == Phase::Over {
+    return None;
+  }
 
   #[cfg(feature = "h2")]
   if connection.version() == Version::H2 {
-    run_shared_connection(connection, handler, &state, wait_sig).await;
-    return;
+    return Some(Box::pin(run_shared_phase(connection, handler, state)));
   }
 
+  Some(Box::pin(run_h1_phase(connection, handler, state)))
+}
+
+async fn run_h1_phase<N, H, F>(connection: ServerConnection<N>, handler: H, state: Arc<ServeState>)
+where
+  N: Net,
+  H: Fn(Exchange<N>) -> F,
+  F: Future<Output = ()>,
+{
+  if state.phase() == Phase::Over {
+    return;
+  }
+  let wait_sig = pin!(state.wait_for(Phase::Stopping));
   run_h1_connection(connection, handler, &state, wait_sig).await;
+}
+
+#[cfg(feature = "h2")]
+async fn run_shared_phase<N, H, F>(
+  connection: ServerConnection<N>,
+  handler: H,
+  state: Arc<ServeState>,
+) where
+  N: Net,
+  H: Fn(Exchange<N>) -> F + Clone + Send + 'static,
+  F: Future<Output = ()> + Send + 'static,
+{
+  if state.phase() == Phase::Over {
+    return;
+  }
+  let wait_sig = pin!(state.wait_for(Phase::Stopping));
+  run_shared_connection(connection, handler, &state, wait_sig).await;
 }
 
 async fn run_h1_connection<N, H, F>(
@@ -1735,6 +1825,89 @@ mod tests {
       Duration::from_secs(1) + UNPOLLED_GRACE,
       "drain must cut 1s after a stop moment that lies 9s behind a 10s limit (plus unpolled grace)"
     );
+  }
+
+  #[cfg(feature = "tokio")]
+  #[test]
+  fn run_connection_unpolled_drop_preserves_guard_order_and_stays_small() {
+    use fulmar_net::AcceptorOptions;
+    use fulmar_proto::ConnectInfo;
+    use futures_util::io::{AsyncRead, AsyncWrite};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    type TokioNet = agnostic_net::tokio::Net;
+    type TokioTcp = <TokioNet as Net>::TcpStream;
+
+    struct DropOrderStream {
+      state: Arc<ServeState>,
+      saw_active_on_drop: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for DropOrderStream {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+      }
+    }
+
+    impl AsyncWrite for DropOrderStream {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    impl Drop for DropOrderStream {
+      fn drop(&mut self) {
+        self
+          .saw_active_on_drop
+          .store(self.state.active_count(), Ordering::SeqCst);
+      }
+    }
+
+    let state = ServeState::new(1, None);
+    let guard = state
+      .try_acquire(IpAddr::V4(Ipv4Addr::LOCALHOST))
+      .expect("place");
+    let task_guard = state.start_task();
+    let saw_active_on_drop = Arc::new(AtomicUsize::new(99));
+    let stream = NetStream::<TokioTcp>::boxed(
+      DropOrderStream {
+        state: Arc::clone(&state),
+        saw_active_on_drop: Arc::clone(&saw_active_on_drop),
+      },
+      ConnectInfo::new(None),
+    );
+    let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+    let fut = run_connection(
+      Incoming::Boxed(stream),
+      options,
+      |_exchange: Exchange<TokioNet>| async {},
+      Arc::clone(&state),
+    );
+    assert!(
+      std::mem::size_of_val(&fut) <= 64,
+      "ConnectionPhase shell must stay tiny (got {} B)",
+      std::mem::size_of_val(&fut)
+    );
+    let task = ConnectionTask::new(fut, guard, task_guard);
+    drop(task);
+    assert_eq!(saw_active_on_drop.load(Ordering::SeqCst), 1);
+    assert_eq!(state.active_count(), 0);
   }
 
   #[cfg(all(feature = "h2", feature = "tokio"))]
@@ -2771,6 +2944,68 @@ mod tests {
       assert!(
         woken.count() >= 1,
         "yielding run_shared_connection must wake its waker"
+      );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_phase_drops_accept_and_excludes_h1_handler_frame() {
+      let (client_end, server_end) = link(951, Plan::new());
+      let mut client = H2Client::new(client_end);
+      let sid = get(&mut client, "/ok");
+      client.flush().await.unwrap();
+
+      let state = ServeState::new(1, None);
+      let accept_token = Arc::new(());
+      let accept_token_in_fut = Arc::clone(&accept_token);
+      let mut stream_opt = Some(NetStream::<TokioTcp>::boxed(
+        server_end,
+        ConnectInfo::new(None),
+      ));
+      let prep = poll_fn(move |_cx| {
+        let _keep = &accept_token_in_fut;
+        Poll::Ready(stream_opt.take().expect("stream"))
+      });
+      let options = ServerOptions::<TokioNet>::new(AcceptorOptions::new()).unwrap();
+
+      let big_handler = |exchange: Exchange<TokioNet>| async move {
+        let pad = [0u8; 4096];
+        let (_, resp) = exchange.into_parts();
+        resp
+          .respond(Response::new(StatusCode::OK).with_body("ok"))
+          .await
+          .unwrap();
+        let _ = std::hint::black_box(&pad);
+      };
+
+      let mut conn_task = run_connection(
+        Incoming::PendingBoxed(Box::pin(prep)),
+        options,
+        big_handler,
+        Arc::clone(&state),
+      );
+      let mut cx = Context::from_waker(Waker::noop());
+      for _ in 0..16 {
+        assert!(Pin::new(&mut conn_task).poll(&mut cx).is_pending());
+        read_client(&mut client);
+        if client.stream(sid).is_some_and(|s| s.end_stream) {
+          break;
+        }
+      }
+      assert_eq!(client.stream(sid).unwrap().status(), Some("200"));
+      assert_eq!(
+        Arc::strong_count(&accept_token),
+        1,
+        "accept phase and its captures must be dropped once the shared phase begins"
+      );
+
+      let (client_end2, server_end2) = link(952, Plan::new());
+      let mut client2 = H2Client::new(client_end2);
+      let connection = accept(&mut client2, server_end2).await;
+      let shared_fut = run_shared_phase(connection, big_handler, Arc::clone(&state));
+      assert!(
+        std::mem::size_of_val(&shared_fut) < 1_500,
+        "run_shared_phase must not carry accept or large H1 handler state (got {} B)",
+        std::mem::size_of_val(&shared_fut)
       );
     }
   }
