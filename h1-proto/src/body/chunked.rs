@@ -514,21 +514,50 @@ const HEX_LUT: [u8; 256] = build_hex_lut!(
   0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
 );
 
-/// Inline fast path for plain `1..=16 HEXDIG CRLF` chunk-size lines without
-/// chunk extensions or leading-zero padding beyond 16 digits.
-///
-/// Returns `Some((size, after_crlf, consumed_including_crlf))` only when
-/// `input` begins with `1..=16` ASCII hex digits immediately followed by
-/// `b"\r\n"`. Every other input returns `None` so the full RFC 9112 §7.1 path
-/// produces exact diagnostics, offsets, and extension/partial handling.
+/// Little-endian 16-bit pattern for `b"\r\n"`.
+const CRLF_LE: u16 = u16::from_le_bytes(*b"\r\n");
+
+/// Decodes one ASCII `HEXDIG` byte to `0..=15` without table loads.
+#[inline(always)]
+const fn hex_digit_fast(byte: u8) -> Option<u64> {
+  let digit = byte.wrapping_sub(b'0');
+  if digit <= 9 {
+    return Some(digit as u64);
+  }
+  let alpha = (byte | 0x20).wrapping_sub(b'a');
+  if alpha <= 5 {
+    return Some(alpha.wrapping_add(10) as u64);
+  }
+  None
+}
+
+const _: () = {
+  let mut b = 0u8;
+  loop {
+    let expected = hex_nibble(b);
+    let got = match hex_digit_fast(b) {
+      Some(v) => v as u8,
+      None => NON_HEX,
+    };
+    assert!(got == expected);
+    if b == u8::MAX {
+      break;
+    }
+    b = b.wrapping_add(1);
+  }
+};
+
+/// Continuation loop for plain `1..=16 HEXDIG CRLF` chunk-size lines longer
+/// than 6 hex digits or arriving in a slice shorter than 8 bytes.
 #[inline]
-pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, &[u8], usize)> {
-  let (&first_byte, mut tail) = input.split_first()?;
-  let mut size = hex_value(first_byte)?;
-  let mut digits = 1usize;
+fn parse_plain_size_line_tail(
+  mut tail: &[u8],
+  mut size: u64,
+  mut digits: usize,
+) -> Option<(u64, &[u8], usize)> {
   loop {
     let (&byte, next) = tail.split_first()?;
-    if let Some(value) = hex_value(byte) {
+    if let Some(value) = hex_digit_fast(byte) {
       if digits == MAX_CHUNK_SIZE_DIGITS {
         return None;
       }
@@ -545,6 +574,63 @@ pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, &[u8], us
       return None;
     }
   }
+}
+
+/// Inline fast path for plain `1..=16 HEXDIG CRLF` chunk-size lines without
+/// chunk extensions or leading-zero padding beyond 16 digits.
+///
+/// Returns `Some((size, after_crlf, consumed_including_crlf))` only when
+/// `input` begins with `1..=16` ASCII hex digits immediately followed by
+/// `b"\r\n"`. Every other input returns `None` so the full RFC 9112 §7.1 path
+/// produces exact diagnostics, offsets, and extension/partial handling.
+#[inline]
+pub(super) fn parse_plain_size_line_fast(input: &[u8]) -> Option<(u64, &[u8], usize)> {
+  if let Some(&chunk) = input.first_chunk::<8>() {
+    let word = u64::from_le_bytes(chunk);
+    let d0 = hex_digit_fast(word as u8)?;
+    let w1 = word >> 8;
+    if (w1 as u16) == CRLF_LE {
+      return Some((d0, input.get(3..)?, 3));
+    }
+    let d1 = hex_digit_fast(w1 as u8)?;
+    let s2 = (d0 << 4) | d1;
+    let w2 = word >> 16;
+    if (w2 as u16) == CRLF_LE {
+      return Some((s2, input.get(4..)?, 4));
+    }
+    let d2 = hex_digit_fast(w2 as u8)?;
+    let s3 = (s2 << 4) | d2;
+    let w3 = word >> 24;
+    if (w3 as u16) == CRLF_LE {
+      return Some((s3, input.get(5..)?, 5));
+    }
+    let d3 = hex_digit_fast(w3 as u8)?;
+    let s4 = (s3 << 4) | d3;
+    let w4 = word >> 32;
+    if (w4 as u16) == CRLF_LE {
+      return Some((s4, input.get(6..)?, 6));
+    }
+    let d4 = hex_digit_fast(w4 as u8)?;
+    let s5 = (s4 << 4) | d4;
+    let w5 = word >> 40;
+    if (w5 as u16) == CRLF_LE {
+      return Some((s5, input.get(7..)?, 7));
+    }
+    let d5 = hex_digit_fast(w5 as u8)?;
+    let s6 = (s5 << 4) | d5;
+    let w6 = word >> 48;
+    if (w6 as u16) == CRLF_LE {
+      return Some((s6, input.get(8..)?, 8));
+    }
+    return parse_plain_size_line_tail(input.get(6..)?, s6, 6);
+  }
+  if let Some(&[b0, b'\r', b'\n']) = input.first_chunk::<3>() {
+    let d0 = hex_digit_fast(b0)?;
+    return Some((d0, input.get(3..)?, 3));
+  }
+  let (&first_byte, tail) = input.split_first()?;
+  let size = hex_digit_fast(first_byte)?;
+  parse_plain_size_line_tail(tail, size, 1)
 }
 
 /// Outlined full RFC 9112 §7.1 chunk-size line parser for partial lines,
