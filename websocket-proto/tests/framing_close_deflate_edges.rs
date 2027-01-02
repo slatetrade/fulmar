@@ -1344,7 +1344,8 @@ fn sync_flush_compressed_fragments_with_empty_first_and_last_frames() {
 
   let check_shapes = |opcode: Opcode, comp: &[u8], expected: &[Ev]| {
     let mid = comp.len() / 2;
-    let shapes: [(&str, Vec<(&[u8], bool)>); 3] = [
+    type FragmentShape<'a> = (&'a str, Vec<(&'a [u8], bool)>);
+    let shapes: [FragmentShape<'_>; 3] = [
       // Empty first fragment (RSV1=1, FIN=0, len=0), full payload in final continuation.
       ("empty first", vec![(&[][..], false), (comp, true)]),
       // Full payload in first fragment (RSV1=1, FIN=0), empty final continuation (FIN=1, len=0).
