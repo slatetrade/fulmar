@@ -1,0 +1,26 @@
+[package]
+name = "soak"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Long-running loopback soak harness for fulmar HTTP/1.1, HTTP/2, and WebSocket."
+
+[dependencies]
+agnostic-lite = { workspace = true, features = ["std", "time", "tokio", "smol"] }
+agnostic-net = { workspace = true, features = ["std", "tokio", "smol"] }
+fulmar-h1 = { workspace = true, features = ["net", "tokio", "smol"] }
+fulmar-h2 = { workspace = true, features = ["net", "tokio", "smol", "websocket"] }
+fulmar-http = { workspace = true, features = ["tokio", "smol", "h2", "tls-aws-lc-rs", "websocket"] }
+fulmar-net = { workspace = true, features = ["tokio", "smol", "tls-aws-lc-rs"] }
+fulmar-proto.workspace = true
+fulmar-reactor = { workspace = true, features = ["tokio", "smol", "tls-aws-lc-rs"] }
+fulmar-tls = { workspace = true, features = ["std", "rustls", "tls-aws-lc-rs"] }
+futures-util = { workspace = true, features = ["std", "io"] }
+rcgen.workspace = true
+smol = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+
+[lints]
+workspace = true
