@@ -1108,7 +1108,7 @@ mod deflate {
       server_no_context_takeover: p.server_no_context_takeover,
       // §7.1.1.2: OUR offer declaration is a unilateral promise (binding
       // whether or not echoed); the server's echo additionally demands it.
-      client_no_context_takeover: p.client_no_context_takeover || offer.client_no_context_takeover,
+      client_no_context_takeover: p.client_no_context_takeover,
       server_max_window_bits: server_bits,
       client_max_window_bits: client_bits,
     })

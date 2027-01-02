@@ -100,7 +100,7 @@ impl CloseCode {
   /// signalling codes (1004, 1005, 1006, 1015) and everything outside the
   /// defined ranges are not.
   pub const fn is_valid_on_wire(&self) -> bool {
-    matches!(self.as_u16(), 1000..=1003 | 1007..=1014 | 3000..=4999)
+    matches!(self.as_u16(), 1000..=1003 | 1007..=1011 | 3000..=4999)
   }
 
   /// Stable lowercase name for logs and diagnostics.
