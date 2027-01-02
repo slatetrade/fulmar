@@ -1140,8 +1140,7 @@ impl ServerConnection {
       }
     };
 
-    let keep_content_length = (self.method_head || start.status == StatusCode::NOT_MODIFIED)
-      && start.status != StatusCode::NO_CONTENT;
+    let keep_content_length = false;
 
     let (written, close) = if start.fields.len() <= 5 {
       self.encode_response_slice::<8>(start, plan, framing, keep_content_length, out)?

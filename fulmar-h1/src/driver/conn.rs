@@ -1381,9 +1381,7 @@ impl<N: Net, H: Parking<H1Connection<N, H>>> BodySource for Conn<N, H> {
               let consumed = step.consumed();
               match step.into_event() {
                 Some(ClientEvent::End) => HandleDrain::End(consumed),
-                Some(ClientEvent::Data(_)) | Some(ClientEvent::Trailer(_)) => {
-                  HandleDrain::Consume(consumed)
-                }
+                Some(ClientEvent::Data(_)) => HandleDrain::Consume(consumed),
                 Some(_) => HandleDrain::Stop,
                 None => HandleDrain::NeedMore(consumed),
               }
