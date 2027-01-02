@@ -8,9 +8,11 @@ run-name: >-
 # permission by default, and each job asks for the one it needs:
 #
 #   verify   reads. It refuses a dispatch whose ref has moved, checks that
-#            CI and Docs passed on the commit, tests every publishable crate,
-#            asks crates.io what it already holds, and runs
-#            `cargo publish --dry-run` over the rest. No secret, no OIDC.
+#            every workflow started on `main` by push or schedule has its
+#            newest non-cancelled run green (or a manual run succeeded on the
+#            commit), tests every publishable crate, asks crates.io what it
+#            already holds, and runs `cargo publish --dry-run` over the rest.
+#            No secret, no OIDC.
 #   publish  runs only when `dry_run` is false, in the `crates-io`
 #            environment, with `id-token: write`. It repeats verify's reads,
 #            exchanges this workflow's OIDC identity for a crates.io token that
@@ -83,10 +85,6 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
   RUST_BACKTRACE: 1
-  # The workflows that must have SUCCEEDED on the exact commit before a real
-  # publish: the full gate set, three operating systems and Miri among it,
-  # which verify's own test step does not repeat.
-  RELEASE_GATES: ci.yml docs.yml
 
 jobs:
   verify:
@@ -148,35 +146,22 @@ jobs:
       - name: release_plan.py selftest
         run: python3 .github/workflows/release_plan.py selftest
 
-      - name: Publish order, from the workspace's path dependencies
-        id: order
-        run: python3 .github/workflows/release_plan.py order
-
-      - name: CI and Docs succeeded on this exact commit
+      - name: Main and scheduled workflows succeeded
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ inputs.commit }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          missing=()
-          for workflow in $RELEASE_GATES; do
-            passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$RELEASE_COMMIT&status=success&per_page=1" --jq '.total_count')"
-            if [ "$passed" -gt 0 ]; then
-              echo "ok: $workflow succeeded on $RELEASE_COMMIT"
-            else
-              missing+=("$workflow")
-            fi
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            message="no successful run of ${missing[*]} on $RELEASE_COMMIT; run them on this commit first"
-            if [ "$DRY_RUN" = "true" ]; then
-              echo "::warning::$message (a publish stops here)"
-            else
-              echo "::error::$message"
-              exit 1
-            fi
+          args=(gates --commit "$RELEASE_COMMIT")
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
           fi
+          python3 .github/workflows/release_plan.py "${args[@]}"
+
+      - name: Publish order, from the workspace's path dependencies
+        id: order
+        run: python3 .github/workflows/release_plan.py order
 
       # Before the tests, so a run that cannot publish says so in a minute
       # rather than after them. A crate name crates.io lacks fails a publishing

@@ -29,6 +29,13 @@ the workspace root:
         a warning; `skip` does not ask. Writes `missing` (names), `ours` and
         `present` (name@version) to $GITHUB_OUTPUT.
 
+    release_plan.py gates --commit SHA [--workflows-dir DIR] [--dry-run]
+        Checks every workflow under DIR (default `.github/workflows`) that
+        starts on `main` by push or schedule: its newest non-cancelled run on
+        `main` must have ended with `success`, unless a manual
+        `workflow_dispatch` run on SHA itself has succeeded. With `--dry-run`,
+        failures are reported as warnings instead of stopping the run.
+
     release_plan.py wait NAME VERSION [--timeout SECONDS]
         Polls the sparse index until NAME@VERSION is in it.
 
@@ -47,6 +54,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -55,6 +63,7 @@ import urllib.request
 
 INDEX = "https://index.crates.io"
 API = "https://crates.io/api/v1"
+GITHUB_API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "slatetrade/fulmar")
 # crates.io asks every automated client to name itself.
 USER_AGENT = f"{REPOSITORY.rsplit('/', 1)[-1]}-release (+https://github.com/{REPOSITORY})"
@@ -62,6 +71,7 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 # What cargo itself reads as "this crate is not in the index".
 ABSENT = (404, 410, 451)
+WORKFLOW_SUFFIXES = (".yml", ".yaml")
 
 
 class PlanError(Exception):
@@ -303,6 +313,431 @@ def wait(http, name: str, version: str, timeout: float, clock=time) -> None:
         delay = min(delay * 1.5, 15.0)
 
 
+# ── Workflow gates ───────────────────────────────────────────────────────────
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted `# ...` comment from a YAML line."""
+    quote = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < len(line) and line[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return line[:i]
+        i += 1
+    return line
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return value
+
+
+def _split_flow_items(text: str) -> list[str]:
+    """Split a comma-separated YAML flow list or mapping body at depth 0."""
+    items: list[str] = []
+    depth = 0
+    quote = None
+    start = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in ("[", "{"):
+                depth += 1
+            elif ch in ("]", "}"):
+                depth -= 1
+            elif ch == "," and depth == 0:
+                piece = text[start:i].strip()
+                if piece:
+                    items.append(piece)
+                start = i + 1
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _find_key_colon(text: str) -> int:
+    """Index of the mapping separator `:` outside quotes and flow brackets."""
+    depth = 0
+    quote = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in ("[", "{"):
+                depth += 1
+            elif ch in ("]", "}"):
+                depth -= 1
+            elif ch == ":" and depth == 0 and (i + 1 == len(text) or text[i + 1].isspace()):
+                return i
+        i += 1
+    return -1
+
+
+def _parse_flow_value(text: str):
+    """Parse a YAML flow scalar, list, or mapping used in `on:` blocks."""
+    s = text.strip()
+    if not s or s in ("null", "~"):
+        return None
+    if s.startswith("[") and s.endswith("]"):
+        result = []
+        for item in _split_flow_items(s[1:-1]):
+            colon = _find_key_colon(item)
+            if colon != -1 and not item.startswith(("{", "[")):
+                key = _unquote_yaml_scalar(item[:colon])
+                result.append({key: _parse_flow_value(item[colon + 1 :])})
+            else:
+                result.append(_parse_flow_value(item))
+        return result
+    if s.startswith("{") and s.endswith("}"):
+        mapping = {}
+        for item in _split_flow_items(s[1:-1]):
+            colon = _find_key_colon(item)
+            if colon == -1:
+                mapping[_unquote_yaml_scalar(item)] = None
+            else:
+                key = _unquote_yaml_scalar(item[:colon])
+                mapping[key] = _parse_flow_value(item[colon + 1 :])
+        return mapping
+    return _unquote_yaml_scalar(s)
+
+
+def _parse_on_block(lines: list[tuple[int, str]], base_indent: int):
+    """Parse the indented block belonging to `on:` (sequence or mapping)."""
+    if not lines:
+        return None
+    first_indent = lines[0][0]
+    if first_indent <= base_indent:
+        return None
+    if lines[0][1].startswith("-") and (len(lines[0][1]) == 1 or lines[0][1][1].isspace()):
+        items = []
+        for indent, content in lines:
+            if indent == first_indent and content.startswith("-"):
+                items.append(_parse_flow_value(content[1:].strip()))
+        return items
+
+    mapping = {}
+    i = 0
+    while i < len(lines):
+        indent, content = lines[i]
+        if indent != first_indent:
+            i += 1
+            continue
+        colon = _find_key_colon(content)
+        if colon == -1:
+            i += 1
+            continue
+        key = _unquote_yaml_scalar(content[:colon])
+        rest = content[colon + 1 :].strip()
+        j = i + 1
+        while j < len(lines) and lines[j][0] > first_indent:
+            j += 1
+        if rest:
+            mapping[key] = _parse_flow_value(rest)
+        else:
+            mapping[key] = _parse_on_block(lines[i + 1 : j], first_indent)
+        i = j
+    return mapping
+
+
+def _extract_on_value(text: str, source: str):
+    """Extract the top-level `on:` trigger value from a workflow YAML file."""
+    cleaned: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        stripped = _strip_yaml_comment(raw).rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        cleaned.append((indent, stripped.lstrip(" ")))
+
+    for idx, (indent, content) in enumerate(cleaned):
+        if indent != 0:
+            continue
+        colon = _find_key_colon(content)
+        if colon == -1:
+            continue
+        key = _unquote_yaml_scalar(content[:colon])
+        if key != "on":
+            continue
+        rest = content[colon + 1 :].strip()
+        if rest:
+            return _parse_flow_value(rest)
+        end = idx + 1
+        while end < len(cleaned) and cleaned[end][0] > 0:
+            end += 1
+        return _parse_on_block(cleaned[idx + 1 : end], 0)
+    raise PlanError(f"{source}: no top-level 'on:' trigger found")
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a GitHub Actions branch filter glob to a fullmatch regex."""
+    parts = ["^"]
+    i = 0
+    while i < len(pattern):
+        if pattern[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pattern[i]))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _matches_filter_patterns(branch: str, patterns: list[str]) -> bool:
+    matched = False
+    for raw in patterns:
+        pat = str(raw)
+        if pat.startswith("!"):
+            if _glob_to_regex(pat[1:]).fullmatch(branch):
+                matched = False
+        else:
+            if _glob_to_regex(pat).fullmatch(branch):
+                matched = True
+    return matched
+
+
+def _as_pattern_list(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(item) for item in value if item is not None]
+    return [str(value)]
+
+
+def _push_targets_main(push_config) -> bool:
+    if push_config is None or not isinstance(push_config, dict):
+        return True
+    if "branches" in push_config:
+        return _matches_filter_patterns("main", _as_pattern_list(push_config["branches"]))
+    if "branches-ignore" in push_config:
+        return not _matches_filter_patterns("main", _as_pattern_list(push_config["branches-ignore"]))
+    if "tags" in push_config or "tags-ignore" in push_config:
+        return False
+    return True
+
+
+def workflow_main_events(text: str, source: str = "<workflow>") -> set[str]:
+    """Return the subset of `{'push', 'schedule'}` that starts the workflow on `main`."""
+    on_value = _extract_on_value(text, source)
+    events: set[str] = set()
+    if isinstance(on_value, str):
+        if on_value in ("push", "schedule"):
+            events.add(on_value)
+    elif isinstance(on_value, list):
+        for item in on_value:
+            if item in ("push", "schedule"):
+                events.add(item)
+    elif isinstance(on_value, dict):
+        if "push" in on_value and _push_targets_main(on_value["push"]):
+            events.add("push")
+        if "schedule" in on_value and on_value["schedule"]:
+            events.add("schedule")
+    return events
+
+
+def main_workflows(workflows_dir: str) -> list[tuple[str, set[str]]]:
+    """Every workflow file under `workflows_dir` started on `main` by push or clock."""
+    if not os.path.isdir(workflows_dir):
+        raise PlanError(f"workflows directory not found: {workflows_dir}")
+    selected: list[tuple[str, set[str]]] = []
+    for name in sorted(os.listdir(workflows_dir)):
+        if not name.endswith(WORKFLOW_SUFFIXES):
+            continue
+        path = os.path.join(workflows_dir, name)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as handle:
+            events = workflow_main_events(handle.read(), path)
+        if events:
+            selected.append((name, events))
+    if not selected:
+        raise PlanError(f"no workflows starting on main by push or schedule found in {workflows_dir}")
+    return selected
+
+
+class GitHubHttp:
+    """GET against the GitHub REST API with bearer auth and transient retry."""
+
+    def __init__(self, token: str | None) -> None:
+        self.token = token or ""
+
+    def get(self, url: str) -> tuple[int, bytes]:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": USER_AGENT,
+            "Cache-Control": "no-cache",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            if error.code == 429 or error.code >= 500:
+                raise Transient(f"{url}: HTTP {error.code}") from error
+            return error.code, error.read()
+        except (OSError, http.client.HTTPException) as error:
+            raise Transient(f"{url}: {error}") from error
+
+
+def _is_cancelled(run: dict) -> bool:
+    return run.get("status") == "completed" and run.get("conclusion") == "cancelled"
+
+
+def _fetch_newest_non_cancelled(
+    http,
+    base_url: str,
+    workflow: str,
+    predicate,
+    max_pages: int = 10,
+) -> dict | None:
+    """Walk GitHub workflow-run pages (newest first) until a matching non-cancelled run."""
+    sep = "&" if "?" in base_url else "?"
+    for page in range(1, max_pages + 1):
+        url = f"{base_url}{sep}per_page=100&page={page}"
+        status, body = retrying(lambda u=url: http.get(u))
+        if status == 404:
+            return None
+        if status != 200:
+            raise PlanError(f"GitHub API answered HTTP {status} for {workflow}")
+        runs = json.loads(body.decode("utf-8")).get("workflow_runs", [])
+        for run in runs:
+            if not predicate(run):
+                continue
+            if _is_cancelled(run):
+                continue
+            return run
+        if len(runs) < 100:
+            return None
+    raise PlanError(f"{workflow}: exceeded {max_pages} pages of runs without a non-cancelled match")
+
+
+def check_workflow_gates(
+    http,
+    repo: str,
+    workflows: list[tuple[str, set[str]]],
+    commit: str,
+    api_base: str = GITHUB_API,
+) -> tuple[list[tuple[str, set[str], bool, str]], list[tuple[str, str]]]:
+    """Check every main/scheduled workflow's newest non-cancelled run on `main`.
+
+    A workflow passes when its newest non-cancelled `push`/`schedule` run on
+    `main` completed with `success`, or when a manual `workflow_dispatch` run
+    on `commit` itself completed with `success`.
+    """
+    rows: list[tuple[str, set[str], bool, str]] = []
+    failures: list[tuple[str, str]] = []
+    for workflow, allowed_events in workflows:
+        encoded = urllib.parse.quote(workflow, safe="")
+        main_url = f"{api_base}/repos/{repo}/actions/workflows/{encoded}/runs?branch=main"
+        latest = _fetch_newest_non_cancelled(
+            http,
+            main_url,
+            workflow,
+            lambda run, allowed=allowed_events: run.get("event") in allowed,
+        )
+        if latest is not None and latest.get("status") == "completed" and latest.get("conclusion") == "success":
+            sha = str(latest.get("head_sha", ""))[:12]
+            detail = f"main {latest.get('event')} run {latest.get('id', '?')} on {sha} succeeded"
+            rows.append((workflow, allowed_events, True, detail))
+            continue
+
+        if latest is None:
+            reason = "no non-cancelled run on main"
+        elif latest.get("status") != "completed":
+            sha = str(latest.get("head_sha", ""))[:12]
+            reason = (
+                f"newest main {latest.get('event')} run {latest.get('id', '?')} on {sha} "
+                f"is still {latest.get('status')}"
+            )
+        else:
+            sha = str(latest.get("head_sha", ""))[:12]
+            reason = (
+                f"newest main {latest.get('event')} run {latest.get('id', '?')} on {sha} "
+                f"ended with {latest.get('conclusion') or 'unknown'}"
+            )
+
+        dispatch_url = (
+            f"{api_base}/repos/{repo}/actions/workflows/{encoded}/runs"
+            f"?head_sha={commit}&event=workflow_dispatch"
+        )
+        manual = _fetch_newest_non_cancelled(
+            http,
+            dispatch_url,
+            workflow,
+            lambda run, sha=commit: run.get("event") == "workflow_dispatch" and run.get("head_sha") == sha,
+        )
+        if manual is not None and manual.get("status") == "completed" and manual.get("conclusion") == "success":
+            detail = (
+                f"workflow_dispatch run {manual.get('id', '?')} on {commit[:12]} succeeded "
+                f"(overriding: {reason})"
+            )
+            rows.append((workflow, allowed_events, True, detail))
+        else:
+            rows.append((workflow, allowed_events, False, reason))
+            failures.append((workflow, reason))
+    return rows, failures
+
+
 # ── Output ───────────────────────────────────────────────────────────────────
 
 
@@ -366,6 +801,32 @@ def cmd_plan(args) -> None:
     )
     if problems and args.names == "require":
         raise PlanError(f"{len(problems)} crate name(s) cannot be published through OIDC yet")
+
+
+def cmd_gates(args) -> None:
+    if not COMMIT.fullmatch(args.commit):
+        raise PlanError(f"not a full commit SHA: {args.commit!r}")
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    workflows = main_workflows(args.workflows_dir)
+    rows, failures = check_workflow_gates(GitHubHttp(token), REPOSITORY, workflows, args.commit)
+    for workflow, _events, ok, detail in rows:
+        prefix = "ok" if ok else "fail"
+        print(f"{prefix}: {workflow}: {detail}")
+    write_summary(
+        ["### Release workflow gates", "", "| workflow | triggers | status | detail |", "|---|---|---|---|"]
+        + [
+            f"| `{wf}` | {', '.join(sorted(events))} | {'ok' if ok else 'fail'} | {detail} |"
+            for wf, events, ok, detail in rows
+        ]
+    )
+    if failures:
+        names = ", ".join(wf for wf, _ in failures)
+        details = "; ".join(f"{wf} ({reason})" for wf, reason in failures)
+        message = f"release gate failed for {names}: {details}"
+        if args.dry_run:
+            print(f"::warning::{message} (a publish stops here)")
+        else:
+            raise PlanError(message)
 
 
 def cmd_wait(args) -> None:
@@ -586,6 +1047,227 @@ class SelfTest(unittest.TestCase):
             wait(FakeHttp({url: (200, b"")}), "aaaa", "0.1.0", 30, clock)
         self.assertLessEqual(clock.now, 30)
 
+    def test_workflow_main_events_parsing(self):
+        self.assertEqual(workflow_main_events("on: push\n"), {"push"})
+        self.assertEqual(workflow_main_events("on: [push, pull_request]\n"), {"push"})
+        self.assertEqual(workflow_main_events("on: [schedule, workflow_dispatch]\n"), {"schedule"})
+        self.assertEqual(workflow_main_events("on:\n  pull_request:\n  workflow_dispatch:\n"), set())
+        self.assertEqual(workflow_main_events("on:\n  workflow_call:\n"), set())
+        self.assertEqual(
+            workflow_main_events("on:\n  push:\n    branches:\n      - main\n  schedule:\n    - cron: '0 4 * * *'\n"),
+            {"push", "schedule"},
+        )
+        self.assertEqual(
+            workflow_main_events("on:\n  push:\n    branches: [release/*]\n"),
+            set(),
+        )
+        self.assertEqual(
+            workflow_main_events("on:\n  push:\n    branches-ignore: [main]\n"),
+            set(),
+        )
+        self.assertEqual(
+            workflow_main_events("on:\n  push:\n    branches-ignore: [release/*]\n"),
+            {"push"},
+        )
+        self.assertEqual(
+            workflow_main_events("on:\n  push:\n    tags: ['v*']\n"),
+            set(),
+        )
+        self.assertEqual(
+            workflow_main_events("on:\n  push:\n    paths:\n      - 'src/**'\n"),
+            {"push"},
+        )
+        self.assertEqual(
+            workflow_main_events("on:\n  workflow_dispatch:\n  schedule: [cron: '0 4 * * 0'] # weekly\n"),
+            {"schedule"},
+        )
+        self.assertEqual(
+            workflow_main_events("'on':\n  push:\n    branches: ['*', '!main']\n"),
+            set(),
+        )
+        with self.assertRaisesRegex(PlanError, "no top-level 'on:' trigger"):
+            workflow_main_events("name: Broken\njobs: {}\n", "broken.yml")
+
+    def test_main_workflows_discovers_repo_workflows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {
+                "ci.yml": "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '0 1 1 * *'\n",
+                "advisories.yml": "on:\n  schedule:\n    - cron: '17 5 * * *'\n  pull_request:\n",
+                "release.yml": "on:\n  workflow_dispatch:\n",
+                "pull-request.yml": "on:\n  pull_request:\n  workflow_dispatch:\n",
+                "no-op.yml": "on:\n  workflow_call:\n",
+                "notes.txt": "ignored\n",
+            }
+            for name, body in files.items():
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as handle:
+                    handle.write(body)
+            self.assertEqual(
+                main_workflows(tmp),
+                [("advisories.yml", {"schedule"}), ("ci.yml", {"push", "schedule"})],
+            )
+
+    def test_check_workflow_gates_rules(self):
+        commit = "e" * 40
+        older = "a" * 40
+        repo = "slatetrade/fulmar"
+        api = "https://api.example"
+
+        def runs_body(runs):
+            return (200, json.dumps({"workflow_runs": runs}).encode())
+
+        class QueryFakeHttp:
+            def __init__(self, responses):
+                self.responses = responses
+                self.urls = []
+
+            def get(self, url):
+                self.urls.append(url)
+                return self.responses.get(url, (404, b""))
+
+        def main_url(wf, page=1):
+            return f"{api}/repos/{repo}/actions/workflows/{wf}/runs?branch=main&per_page=100&page={page}"
+
+        def disp_url(wf, page=1):
+            return (
+                f"{api}/repos/{repo}/actions/workflows/{wf}/runs"
+                f"?head_sha={commit}&event=workflow_dispatch&per_page=100&page={page}"
+            )
+
+        # 1. Cancelled newest run is skipped; newest non-cancelled succeeded -> ok.
+        # 2. Failed newest run with no dispatch override -> refused with workflow name.
+        # 3. Still-running newest run with no dispatch override -> refused.
+        # 4. Failed newest run overridden by succeeded workflow_dispatch on commit -> ok.
+        # 5. Missing runs (404 / empty) -> refused.
+        # 6. Manual dispatch on an OLDER commit does NOT override a red main run.
+        # 7. Push run succeeded, then newer nightly schedule run failed -> refused.
+        responses = {
+            main_url("h2spec.yml"): runs_body([
+                {"id": 11, "event": "push", "status": "completed", "conclusion": "cancelled", "head_sha": commit},
+                {"id": 10, "event": "push", "status": "completed", "conclusion": "success", "head_sha": older},
+            ]),
+            main_url("docs.yml"): runs_body([
+                {"id": 20, "event": "push", "status": "completed", "conclusion": "failure", "head_sha": commit},
+            ]),
+            disp_url("docs.yml"): runs_body([]),
+            main_url("ci.yml"): runs_body([
+                {"id": 30, "event": "push", "status": "in_progress", "conclusion": None, "head_sha": commit},
+                {"id": 29, "event": "push", "status": "completed", "conclusion": "success", "head_sha": older},
+            ]),
+            disp_url("ci.yml"): runs_body([]),
+            main_url("autobahn.yml"): runs_body([
+                {"id": 40, "event": "schedule", "status": "completed", "conclusion": "failure", "head_sha": older},
+            ]),
+            disp_url("autobahn.yml"): runs_body([
+                {"id": 42, "event": "workflow_dispatch", "status": "completed", "conclusion": "cancelled", "head_sha": commit},
+                {"id": 41, "event": "workflow_dispatch", "status": "completed", "conclusion": "success", "head_sha": commit},
+            ]),
+            main_url("h2-interop.yml"): (404, b""),
+            disp_url("h2-interop.yml"): (404, b""),
+            main_url("h3-interop.yml"): runs_body([
+                {"id": 61, "event": "schedule", "status": "completed", "conclusion": "failure", "head_sha": commit},
+                {"id": 60, "event": "push", "status": "completed", "conclusion": "success", "head_sha": commit},
+            ]),
+            disp_url("h3-interop.yml"): runs_body([
+                {"id": 59, "event": "workflow_dispatch", "status": "completed", "conclusion": "success", "head_sha": older},
+            ]),
+        }
+        workflows = [
+            ("autobahn.yml", {"schedule"}),
+            ("ci.yml", {"push", "schedule"}),
+            ("docs.yml", {"push"}),
+            ("h2-interop.yml", {"push"}),
+            ("h2spec.yml", {"push", "schedule"}),
+            ("h3-interop.yml", {"push", "schedule"}),
+        ]
+        rows, failures = check_workflow_gates(QueryFakeHttp(responses), repo, workflows, commit, api_base=api)
+        by_name = {wf: (ok, detail) for wf, _, ok, detail in rows}
+        self.assertTrue(by_name["h2spec.yml"][0])
+        self.assertTrue(by_name["autobahn.yml"][0])
+        self.assertIn("workflow_dispatch run 41", by_name["autobahn.yml"][1])
+        self.assertEqual(
+            [wf for wf, _ in failures],
+            ["ci.yml", "docs.yml", "h2-interop.yml", "h3-interop.yml"],
+        )
+        self.assertIn("still in_progress", by_name["ci.yml"][1])
+        self.assertIn("ended with failure", by_name["docs.yml"][1])
+        self.assertIn("no non-cancelled run on main", by_name["h2-interop.yml"][1])
+        self.assertIn("schedule run 61", by_name["h3-interop.yml"][1])
+
+    def test_check_workflow_gates_paginates_past_cancelled_runs(self):
+        commit = "f" * 40
+        repo = "slatetrade/fulmar"
+        api = "https://api.example"
+        page1 = [
+            {"id": 200 - i, "event": "push", "status": "completed", "conclusion": "cancelled", "head_sha": commit}
+            for i in range(100)
+        ]
+        page2 = [
+            {"id": 50, "event": "push", "status": "completed", "conclusion": "success", "head_sha": commit},
+        ]
+
+        class PagedHttp:
+            def get(self, url):
+                if url.endswith("&page=1"):
+                    return (200, json.dumps({"workflow_runs": page1}).encode())
+                if url.endswith("&page=2"):
+                    return (200, json.dumps({"workflow_runs": page2}).encode())
+                return (200, json.dumps({"workflow_runs": []}).encode())
+
+        rows, failures = check_workflow_gates(
+            PagedHttp(), repo, [("ci.yml", {"push"})], commit, api_base=api
+        )
+        self.assertEqual(failures, [])
+        self.assertTrue(rows[0][2])
+        self.assertIn("run 50", rows[0][3])
+
+    def test_failed_or_running_dispatch_does_not_override_failed_main(self):
+        commit = "d" * 40
+        repo = "slatetrade/fulmar"
+        api = "https://api.example"
+
+        def runs_body(runs):
+            return (200, json.dumps({"workflow_runs": runs}).encode())
+
+        class MapHttp:
+            def __init__(self, responses):
+                self.responses = responses
+
+            def get(self, url):
+                return self.responses.get(url, (404, b""))
+
+        def main_url(wf):
+            return f"{api}/repos/{repo}/actions/workflows/{wf}/runs?branch=main&per_page=100&page=1"
+
+        def disp_url(wf):
+            return (
+                f"{api}/repos/{repo}/actions/workflows/{wf}/runs"
+                f"?head_sha={commit}&event=workflow_dispatch&per_page=100&page=1"
+            )
+
+        responses = {
+            main_url("a.yml"): runs_body([
+                {"id": 1, "event": "push", "status": "completed", "conclusion": "failure", "head_sha": commit},
+            ]),
+            disp_url("a.yml"): runs_body([
+                {"id": 3, "event": "workflow_dispatch", "status": "completed", "conclusion": "failure", "head_sha": commit},
+                {"id": 2, "event": "workflow_dispatch", "status": "completed", "conclusion": "success", "head_sha": commit},
+            ]),
+            main_url("b.yml"): runs_body([
+                {"id": 10, "event": "schedule", "status": "completed", "conclusion": "failure", "head_sha": commit},
+            ]),
+            disp_url("b.yml"): runs_body([
+                {"id": 11, "event": "workflow_dispatch", "status": "in_progress", "conclusion": None, "head_sha": commit},
+            ]),
+        }
+        _rows, failures = check_workflow_gates(
+            MapHttp(responses),
+            repo,
+            [("a.yml", {"push"}), ("b.yml", {"schedule"})],
+            commit,
+            api_base=api,
+        )
+        self.assertEqual([wf for wf, _ in failures], ["a.yml", "b.yml"])
+
 
 def cmd_selftest(_args) -> None:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SelfTest)
@@ -610,6 +1292,11 @@ def main(argv: list[str]) -> int:
     plan_cmd.add_argument("--commit", required=True)
     plan_cmd.add_argument("--names", choices=("require", "report", "skip"), required=True)
     plan_cmd.set_defaults(run=cmd_plan)
+    gates_cmd = commands.add_parser("gates")
+    gates_cmd.add_argument("--commit", required=True)
+    gates_cmd.add_argument("--workflows-dir", default=".github/workflows")
+    gates_cmd.add_argument("--dry-run", action="store_true")
+    gates_cmd.set_defaults(run=cmd_gates)
     wait_cmd = commands.add_parser("wait")
     wait_cmd.add_argument("name")
     wait_cmd.add_argument("version")
