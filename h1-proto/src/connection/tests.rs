@@ -9113,6 +9113,178 @@ fn client_handles_unrecognized_status_codes_by_class() {
   }
 }
 
+// RFC 9112 §5.2: this core deliberately refuses obs-fold in responses as well
+// as requests (zero-copy HeadView + line-folding ambiguity defense).
+#[test]
+fn client_refuses_obs_fold_in_response() {
+  for wire in [
+    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-A: one\r\n two\r\n\r\n".as_slice(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-A: one\r\n\ttwo\r\n\r\n".as_slice(),
+  ] {
+    let mut c = Connection::<Client, General>::new();
+    open_bodiless_request(&mut c, "GET");
+    let err = c.handle(wire).next().unwrap_err();
+    assert!(
+      matches!(
+        err,
+        Error::Protocol(H1Error::Malformed(detail)) if detail.what() == "obsolete line folding"
+      ),
+      "unexpected error: {err:?}"
+    );
+    assert_eq!(c.transport(), Transport::Failed);
+    assert!(!c.wants_read());
+    assert!(!c.is_awaiting_send());
+  }
+}
+
+// RFC 9112 §9.6: a client that sends `Connection: close` MUST NOT send further
+// requests on that connection and MUST close after reading the final response,
+// even when the server answers with a keep-alive response.
+#[test]
+fn client_sending_connection_close_drains_after_keep_alive_response() {
+  let mut c = Connection::<Client, General>::new();
+  let mut out = [0u8; 128];
+  let close_fields: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"close")];
+  let n = c
+    .open_request("GET", &ORIGIN, close_fields, BodyPlan::None, &mut out)
+    .unwrap();
+  assert!(n > 0);
+
+  let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+  {
+    let mut it = c.handle(wire);
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::Head { interim: false, .. })
+    ));
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::BodyChunk { data: b"ok", .. })
+    ));
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::ExchangeComplete { .. })
+    ));
+    assert!(it.next().unwrap().is_none());
+    assert_eq!(it.consumed(), wire.len());
+  }
+
+  assert_eq!(c.transport(), Transport::Ending);
+  assert!(!c.wants_read());
+  assert!(!c.is_awaiting_send());
+
+  let mut out2 = [0u8; 128];
+  assert_eq!(
+    c.open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out2),
+    Err(Error::InvalidState(DRAINED))
+  );
+  assert_eq!(out2, [0u8; 128]);
+}
+
+// RFC 9112 §6.1: an HTTP/1.0 message containing `Transfer-Encoding` MUST be
+// treated as faulty framing even when `Content-Length` is also present, and
+// the connection MUST close.
+#[test]
+fn http_10_with_transfer_encoding_and_content_length_is_faulty_framing() {
+  // Server receiving HTTP/1.0 request with both Transfer-Encoding and Content-Length.
+  {
+    let mut s = Connection::<Server, General>::new();
+    let req =
+      b"POST / HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello";
+    let err = s.handle(req).next().unwrap_err();
+    assert!(
+      matches!(err, Error::Protocol(H1Error::Framing(_))),
+      "{err:?}"
+    );
+    assert_eq!(err.suggested_status(), Some(SuggestedStatus::BadRequest));
+    assert_eq!(s.transport(), Transport::Failed);
+    assert!(!s.wants_read());
+    assert!(s.is_awaiting_send());
+
+    let mut out = [0u8; 128];
+    let n = s
+      .send_error_response(400, b"Bad Request", NO_FIELDS, &mut out)
+      .unwrap();
+    assert_eq!(
+      &out[..n],
+      b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(s.transport(), Transport::Ending);
+    assert!(!s.is_awaiting_send());
+    assert!(
+      s.send_error_response(400, b"Bad Request", NO_FIELDS, &mut out)
+        .is_err()
+    );
+  }
+
+  // Client receiving HTTP/1.0 200 (TE alone, TE+CL) and HTTP/1.0 204 (TE+CL).
+  for wire in [
+    b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+    b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+    b"HTTP/1.0 204 No Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"
+      .as_slice(),
+  ] {
+    let mut c = Connection::<Client, General>::new();
+    open_bodiless_request(&mut c, "GET");
+    let err = c.handle(wire).next().unwrap_err();
+    assert!(
+      matches!(err, Error::Protocol(H1Error::Framing(_))),
+      "{err:?}"
+    );
+    assert_eq!(c.transport(), Transport::Failed);
+    assert!(!c.wants_read());
+    assert!(!c.is_awaiting_send());
+  }
+}
+
+// RFC 9112 §6.3: invalid or conflicting `Content-Length` on a response fails
+// the client connection; an identical comma-separated list frames the body.
+#[test]
+fn client_invalid_content_length_fails_and_identical_list_frames() {
+  for wire in [
+    b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello".as_slice(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello".as_slice(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello".as_slice(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\nhello".as_slice(),
+  ] {
+    let mut c = Connection::<Client, General>::new();
+    open_bodiless_request(&mut c, "GET");
+    let err = c.handle(wire).next().unwrap_err();
+    assert!(
+      matches!(err, Error::Protocol(H1Error::Framing(_))),
+      "{err:?}"
+    );
+    assert_eq!(c.transport(), Transport::Failed);
+    assert!(!c.wants_read());
+    assert!(!c.is_awaiting_send());
+  }
+
+  // Identical comma-separated Content-Length values collapse to a single length.
+  let mut c = Connection::<Client, General>::new();
+  open_bodiless_request(&mut c, "GET");
+  let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello";
+  {
+    let mut it = c.handle(wire);
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::Head { interim: false, .. })
+    ));
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::BodyChunk { data: b"hello", .. })
+    ));
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::ExchangeComplete { .. })
+    ));
+    assert!(it.next().unwrap().is_none());
+    assert_eq!(it.consumed(), wire.len());
+  }
+  assert_eq!(c.transport(), Transport::Live);
+  assert!(!c.wants_read());
+  open_bodiless_request(&mut c, "GET");
+}
+
 /// Tunnel-mode tests: the ONE protocol switch a `Connection<_, Tunnel>` exists
 /// to complete, and the byte stream it hands over when that switch is through.
 ///
