@@ -1475,7 +1475,7 @@ fn step_5(
   // collapses them — §14.1.2 makes `EmptyRepresentation` satisfiable, and it
   // reaches a 200 rather than a 206.
   let mut empty = false;
-  for index in 0..range.len() {
+  for index in 0..range.len().min(1) {
     match range.resolve(index, complete_length) {
       Some(Resolved::Range(_, _)) => {
         return Verdict::RangeApplies {
