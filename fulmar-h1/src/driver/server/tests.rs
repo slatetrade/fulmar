@@ -1050,4 +1050,428 @@ mod idle {
     assert_eq!(body_fut.await.unwrap_err().kind(), ErrorKind::Closed);
     closed_fut.await;
   }
+
+  mod deferred_drops {
+    use super::{
+      ConnectInfo, Link, NetClock, NetStream, Response, ServerConnection, ServerOptions,
+      StatusCode, TokioNet,
+    };
+    use fulmar_proto::{Body, BodyLength, Bytes, ErrorKind, Request};
+    use futures_util::{AsyncRead, AsyncWrite};
+    use std::{
+      collections::VecDeque,
+      io,
+      pin::Pin,
+      sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+      },
+      task::{Context, Poll, Wake, Waker},
+    };
+
+    struct ProbeOwner {
+      data: Vec<u8>,
+      link: Arc<Link<agnostic_net::tokio::TcpStream, NetClock<TokioNet>>>,
+      lock_was_free: Arc<AtomicBool>,
+      dropped: Arc<AtomicUsize>,
+      reenter_req: Option<Request>,
+    }
+
+    impl AsRef<[u8]> for ProbeOwner {
+      fn as_ref(&self) -> &[u8] {
+        &self.data
+      }
+    }
+
+    impl Drop for ProbeOwner {
+      fn drop(&mut self) {
+        if self.link.core.try_lock().is_ok() {
+          self.lock_was_free.store(true, Ordering::SeqCst);
+          // Re-enter the same connection by dropping its unread request body.
+          drop(self.reenter_req.take());
+        } else if let Some(req) = self.reenter_req.take() {
+          // Hand off to a detached thread so a regression assertion fails instead of deadlocking.
+          let _ = std::thread::spawn(move || drop(req));
+        }
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    fn make_probe(
+      len: usize,
+      link: &Arc<Link<agnostic_net::tokio::TcpStream, NetClock<TokioNet>>>,
+      reenter_req: Option<Request>,
+    ) -> (Bytes, Arc<AtomicBool>, Arc<AtomicUsize>) {
+      let lock_was_free = Arc::new(AtomicBool::new(false));
+      let dropped = Arc::new(AtomicUsize::new(0));
+      let owner = ProbeOwner {
+        data: vec![b'a'; len],
+        link: Arc::clone(link),
+        lock_was_free: Arc::clone(&lock_was_free),
+        dropped: Arc::clone(&dropped),
+        reenter_req,
+      };
+      let bytes = Bytes::try_from_owner(owner).ok().expect("from_owner");
+      (bytes, lock_was_free, dropped)
+    }
+
+    struct ControlledState {
+      rx: VecDeque<u8>,
+      write_blocked: bool,
+      write_fail: bool,
+      dropped: bool,
+    }
+
+    impl ControlledState {
+      fn new(rx: &[u8]) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+          rx: rx.iter().copied().collect(),
+          write_blocked: false,
+          write_fail: false,
+          dropped: false,
+        }))
+      }
+    }
+
+    struct ControlledDuplex(Arc<Mutex<ControlledState>>);
+
+    impl AsyncRead for ControlledDuplex {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        let mut st = self.0.lock().unwrap();
+        if st.rx.is_empty() {
+          return Poll::Pending;
+        }
+        let n = st.rx.len().min(buf.len());
+        for slot in &mut buf[..n] {
+          *slot = st.rx.pop_front().unwrap();
+        }
+        Poll::Ready(Ok(n))
+      }
+    }
+
+    impl AsyncWrite for ControlledDuplex {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        let st = self.0.lock().unwrap();
+        if st.write_fail {
+          return Poll::Ready(Err(io::Error::other("injected write error")));
+        }
+        if st.write_blocked {
+          return Poll::Pending;
+        }
+        Poll::Ready(Ok(buf.len()))
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let st = self.0.lock().unwrap();
+        if st.write_fail {
+          return Poll::Ready(Err(io::Error::other("injected flush error")));
+        }
+        if st.write_blocked {
+          return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
+      }
+
+      fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+      }
+    }
+
+    impl Drop for ControlledDuplex {
+      fn drop(&mut self) {
+        self.0.lock().unwrap().dropped = true;
+      }
+    }
+
+    #[tokio::test]
+    async fn coalesced_bytes_drop_outside_core_lock() {
+      let state =
+        ControlledState::new(b"POST /coalesce HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n");
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(ControlledDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      let ex = conn.next_request().await.unwrap().expect("request");
+      let (req, resp) = ex.into_parts();
+      let (bytes, free, dropped) = make_probe(400, &conn.inner.link, Some(req));
+      resp
+        .respond(Response::new(StatusCode::OK).with_body(Body::full(bytes)))
+        .await
+        .unwrap();
+      assert_eq!(dropped.load(Ordering::SeqCst), 1);
+      assert!(
+        free.load(Ordering::SeqCst),
+        "coalesced Bytes dropped while Link::core was locked"
+      );
+    }
+
+    #[tokio::test]
+    async fn advanced_bytes_drop_outside_core_lock() {
+      // Single un-coalesced (> 16 KiB) chunk retired in `Output::advance`.
+      {
+        let state =
+          ControlledState::new(b"POST /advance HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n");
+        let mut conn = ServerConnection::<TokioNet>::new(
+          NetStream::boxed(ControlledDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+          &ServerOptions::new(),
+        );
+        let ex = conn.next_request().await.unwrap().expect("request");
+        let (req, resp) = ex.into_parts();
+        let (bytes, free, dropped) = make_probe(20 * 1024, &conn.inner.link, Some(req));
+        resp
+          .respond(Response::new(StatusCode::OK).with_body(Body::full(bytes)))
+          .await
+          .unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(
+          free.load(Ordering::SeqCst),
+          "Output::advance dropped Bytes while Link::core was locked"
+        );
+      }
+
+      // Three 20 KiB chunks retired in one poll (`Retired::Many`).
+      {
+        let state = ControlledState::new(b"GET /multi HTTP/1.1\r\nHost: h\r\n\r\n");
+        let mut conn = ServerConnection::<TokioNet>::new(
+          NetStream::boxed(ControlledDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+          &ServerOptions::new(),
+        );
+        let ex = conn.next_request().await.unwrap().expect("request");
+        let (_req, resp) = ex.into_parts();
+        let mut writer = resp
+          .start(
+            Response::new(StatusCode::OK).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .unwrap();
+
+        state.lock().unwrap().write_blocked = true;
+        let (b1, f1, d1) = make_probe(20 * 1024, &conn.inner.link, None);
+        let (b2, f2, d2) = make_probe(20 * 1024, &conn.inner.link, None);
+        let (b3, f3, d3) = make_probe(20 * 1024, &conn.inner.link, None);
+        writer.send(b1).await.unwrap();
+        writer.send(b2).await.unwrap();
+        writer.send(b3).await.unwrap();
+        assert_eq!(d1.load(Ordering::SeqCst), 0);
+        assert_eq!(d2.load(Ordering::SeqCst), 0);
+        assert_eq!(d3.load(Ordering::SeqCst), 0);
+
+        state.lock().unwrap().write_blocked = false;
+        writer.finish(None).await.unwrap();
+        for (i, (free, dropped)) in [(f1, d1), (f2, d2), (f3, d3)].into_iter().enumerate() {
+          assert_eq!(dropped.load(Ordering::SeqCst), 1, "chunk {i} not dropped");
+          assert!(
+            free.load(Ordering::SeqCst),
+            "chunk {i} dropped under Link::core lock"
+          );
+        }
+      }
+    }
+
+    #[tokio::test]
+    async fn head_response_bytes_drop_outside_core_lock() {
+      let state = ControlledState::new(b"HEAD /head HTTP/1.1\r\nHost: h\r\n\r\n");
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(ControlledDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      let ex = conn.next_request().await.unwrap().expect("request");
+      let (_req, resp) = ex.into_parts();
+      let (bytes, free, dropped) = make_probe(20 * 1024, &conn.inner.link, None);
+      resp
+        .respond(Response::new(StatusCode::OK).with_body(Body::full(bytes)))
+        .await
+        .unwrap();
+      assert_eq!(dropped.load(Ordering::SeqCst), 1);
+      assert!(
+        free.load(Ordering::SeqCst),
+        "HEAD body Bytes dropped under Link::core lock"
+      );
+    }
+
+    #[tokio::test]
+    async fn close_and_fail_drop_queued_bytes_outside_core_lock() {
+      // 1. `conn.abort()` (`take_io`) while `Bytes` waits in `Output`.
+      {
+        let state =
+          ControlledState::new(b"POST /abort HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n");
+        let mut conn = ServerConnection::<TokioNet>::new(
+          NetStream::boxed(ControlledDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+          &ServerOptions::new(),
+        );
+        let ex = conn.next_request().await.unwrap().expect("request");
+        let (req, resp) = ex.into_parts();
+        let mut writer = resp
+          .start(
+            Response::new(StatusCode::OK).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .unwrap();
+        state.lock().unwrap().write_blocked = true;
+        let (bytes, free, dropped) = make_probe(20 * 1024, &conn.inner.link, Some(req));
+        writer.send(bytes).await.unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        conn.abort();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(
+          free.load(Ordering::SeqCst),
+          "conn.abort() dropped queued Bytes while Link::core was locked"
+        );
+        drop(writer);
+      }
+
+      // 2. Mid-body writer drop (`CutSending` -> `take_and_abort`) while `Bytes` waits.
+      {
+        let state =
+          ControlledState::new(b"POST /cut HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n");
+        let mut conn = ServerConnection::<TokioNet>::new(
+          NetStream::boxed(ControlledDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+          &ServerOptions::new(),
+        );
+        let ex = conn.next_request().await.unwrap().expect("request");
+        let (req, resp) = ex.into_parts();
+        let mut writer = resp
+          .start(
+            Response::new(StatusCode::OK).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .unwrap();
+        state.lock().unwrap().write_blocked = true;
+        let (bytes, free, dropped) = make_probe(20 * 1024, &conn.inner.link, Some(req));
+        writer.send(bytes).await.unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        drop(writer);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(
+          free.load(Ordering::SeqCst),
+          "BodyWriter::drop dropped queued Bytes while Link::core was locked"
+        );
+      }
+
+      // 3. `Core::fail` (`Output::clear`) on write error while `Bytes` waits.
+      {
+        let state = ControlledState::new(
+          b"POST /fail-clear HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n",
+        );
+        let mut conn = ServerConnection::<TokioNet>::new(
+          NetStream::boxed(ControlledDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+          &ServerOptions::new(),
+        );
+        let ex = conn.next_request().await.unwrap().expect("request");
+        let (req, resp) = ex.into_parts();
+        let mut writer = resp
+          .start(
+            Response::new(StatusCode::OK).map_body(|_| ()),
+            BodyLength::Unknown,
+          )
+          .await
+          .unwrap();
+        state.lock().unwrap().write_fail = true;
+        let (bytes, free, dropped) = make_probe(20 * 1024, &conn.inner.link, Some(req));
+        let err = writer.send(bytes).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(
+          free.load(Ordering::SeqCst),
+          "Core::fail Output::clear dropped Bytes while Link::core was locked"
+        );
+        drop(writer);
+      }
+    }
+
+    #[tokio::test]
+    async fn panicking_bytes_drop_does_not_poison_or_skip_wakes() {
+      struct CountWaker(AtomicUsize);
+      impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+          self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+          self.0.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+
+      struct PanicBytesOwner(Vec<u8>);
+      impl AsRef<[u8]> for PanicBytesOwner {
+        fn as_ref(&self) -> &[u8] {
+          &self.0
+        }
+      }
+      impl Drop for PanicBytesOwner {
+        fn drop(&mut self) {
+          panic!("injected application Bytes Drop panic");
+        }
+      }
+
+      let state =
+        ControlledState::new(b"POST /panic-bytes HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n");
+      let mut conn = ServerConnection::<TokioNet>::new(
+        NetStream::boxed(ControlledDuplex(Arc::clone(&state)), ConnectInfo::new(None)),
+        &ServerOptions::new(),
+      );
+      let ex = conn.next_request().await.unwrap().expect("request");
+      let (req, resp) = ex.into_parts();
+      let mut writer = resp
+        .start(
+          Response::new(StatusCode::OK).map_body(|_| ()),
+          BodyLength::Unknown,
+        )
+        .await
+        .unwrap();
+      state.lock().unwrap().write_blocked = true;
+      let bytes = Bytes::try_from_owner(PanicBytesOwner(vec![b'p'; 20 * 1024]))
+        .ok()
+        .expect("from_owner");
+      writer.send(bytes).await.unwrap();
+
+      let reader_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+      let rw = Waker::from(Arc::clone(&reader_wakes));
+      let mut rcx = Context::from_waker(&rw);
+      let mut body_fut = Box::pin(req.into_body().collect(64));
+      assert!(body_fut.as_mut().poll(&mut rcx).is_pending());
+
+      let writer_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+      let ww = Waker::from(Arc::clone(&writer_wakes));
+      let mut wcx = Context::from_waker(&ww);
+      let mut closed_fut = Box::pin(writer.closed());
+      assert!(closed_fut.as_mut().poll(&mut wcx).is_pending());
+
+      let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        conn.abort();
+      }));
+      assert!(panicked.is_err(), "application Bytes Drop must panic");
+      assert!(
+        !conn.inner.link.core.is_poisoned(),
+        "Link::core must not be poisoned when application Bytes Drop panics"
+      );
+      assert!(
+        state.lock().unwrap().dropped,
+        "transport must already be closed when application Bytes Drop panics"
+      );
+      assert!(
+        reader_wakes.0.load(Ordering::SeqCst) >= 1,
+        "parked body reader must still be woken when application Bytes Drop panics"
+      );
+      assert!(
+        writer_wakes.0.load(Ordering::SeqCst) >= 1,
+        "parked writer must still be woken when application Bytes Drop panics"
+      );
+
+      assert_eq!(body_fut.await.unwrap_err().kind(), ErrorKind::Closed);
+      closed_fut.await;
+    }
+  }
 }

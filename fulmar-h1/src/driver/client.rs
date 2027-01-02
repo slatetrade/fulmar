@@ -319,3 +319,238 @@ impl<N: Net> fmt::Debug for ClientConnection<N> {
       .finish()
   }
 }
+
+#[cfg(all(test, feature = "tokio", not(fulmar_loom)))]
+mod tests {
+  use super::*;
+  use fulmar_proto::{Body, Bytes, StatusCode};
+  use futures_util::{AsyncRead, AsyncWrite};
+  use std::{
+    future::Future,
+    pin::pin,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    task::Wake,
+  };
+
+  type TokioNet = agnostic_net::tokio::Net;
+
+  struct ProbeWaker {
+    slot: Arc<Mutex<SingleSlot<TokioNet>>>,
+    lock_was_free: Arc<AtomicBool>,
+    dropped: Arc<AtomicUsize>,
+  }
+
+  impl Wake for ProbeWaker {
+    fn wake(self: Arc<Self>) {}
+    fn wake_by_ref(self: &Arc<Self>) {}
+  }
+
+  impl Drop for ProbeWaker {
+    fn drop(&mut self) {
+      if self.slot.try_lock().is_ok() {
+        self.lock_was_free.store(true, Ordering::SeqCst);
+      }
+      self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  struct HoldBodyDuplex {
+    response: Vec<u8>,
+    pos: usize,
+    fail_writes: bool,
+  }
+
+  impl AsyncRead for HoldBodyDuplex {
+    fn poll_read(
+      mut self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      let rem = &self.response[self.pos..];
+      if rem.is_empty() {
+        return Poll::Pending;
+      }
+      let n = rem.len().min(buf.len());
+      buf[..n].copy_from_slice(&rem[..n]);
+      self.pos += n;
+      Poll::Ready(Ok(n))
+    }
+  }
+
+  impl AsyncWrite for HoldBodyDuplex {
+    fn poll_write(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+      buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+      if self.fail_writes {
+        return Poll::Ready(Err(io::Error::other("injected client write error")));
+      }
+      Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      if self.fail_writes {
+        return Poll::Ready(Err(io::Error::other("injected client flush error")));
+      }
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn acquire_never_drops_waker_under_slot_lock() {
+    let duplex = HoldBodyDuplex {
+      response: b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".to_vec(),
+      pos: 0,
+      fail_writes: false,
+    };
+    let mut conn = ClientConnection::<TokioNet>::new(
+      NetStream::boxed(duplex, ConnectInfo::new(None)),
+      &ClientOptions::new(),
+    );
+
+    // Keep the first response body alive so the connection stays checked out.
+    let req1 = Request::get("http://example.com/1").unwrap();
+    let _resp1 = conn.send_request(req1).await.unwrap();
+
+    let slot = Arc::clone(&conn.slot);
+    let mut req2 = Request::get("http://example.com/2").unwrap();
+    req2
+      .options_mut()
+      .set_total_timeout(Some(Duration::from_secs(5)));
+
+    let free1 = Arc::new(AtomicBool::new(false));
+    let drop1 = Arc::new(AtomicUsize::new(0));
+    let w1 = Waker::from(Arc::new(ProbeWaker {
+      slot: Arc::clone(&slot),
+      lock_was_free: Arc::clone(&free1),
+      dropped: Arc::clone(&drop1),
+    }));
+
+    let free2 = Arc::new(AtomicBool::new(false));
+    let drop2 = Arc::new(AtomicUsize::new(0));
+    let w2 = Waker::from(Arc::new(ProbeWaker {
+      slot: Arc::clone(&slot),
+      lock_was_free: Arc::clone(&free2),
+      dropped: Arc::clone(&drop2),
+    }));
+
+    let mut fut = pin!(conn.send_request(req2));
+    {
+      let mut cx1 = Context::from_waker(&w1);
+      assert!(fut.as_mut().poll(&mut cx1).is_pending());
+    }
+    drop(w1);
+
+    // Polling with a different waker replaces `guard.waiter`, dropping `w1`.
+    {
+      let mut cx2 = Context::from_waker(&w2);
+      assert!(fut.as_mut().poll(&mut cx2).is_pending());
+    }
+    assert_eq!(drop1.load(Ordering::SeqCst), 1);
+    assert!(
+      free1.load(Ordering::SeqCst),
+      "replaced acquire waker must not drop under SingleSlot lock"
+    );
+    drop(w2);
+
+    // Expiring the total timeout clears `guard.waiter`, dropping `w2`.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let noop = Waker::noop();
+    let mut cx3 = Context::from_waker(noop);
+    match fut.as_mut().poll(&mut cx3) {
+      Poll::Ready(Err(err)) => assert_eq!(err.error().kind(), ErrorKind::Timeout(Phase::Total)),
+      other => panic!("expected Total timeout, got {other:?}"),
+    }
+    assert_eq!(drop2.load(Ordering::SeqCst), 1);
+    assert!(
+      free2.load(Ordering::SeqCst),
+      "timed-out acquire waker must not drop under SingleSlot lock"
+    );
+  }
+
+  #[tokio::test]
+  async fn client_drops_request_body_owner_after_send_and_on_write_error() {
+    struct DropCounter {
+      data: Vec<u8>,
+      dropped: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for DropCounter {
+      fn as_ref(&self) -> &[u8] {
+        &self.data
+      }
+    }
+
+    impl Drop for DropCounter {
+      fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+
+    // 1. Both coalesced (400 B) and un-coalesced (20 KiB) request bodies drop by response head.
+    for size in [400usize, 20 * 1024] {
+      let duplex = HoldBodyDuplex {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        pos: 0,
+        fail_writes: false,
+      };
+      let mut conn = ClientConnection::<TokioNet>::new(
+        NetStream::boxed(duplex, ConnectInfo::new(None)),
+        &ClientOptions::new(),
+      );
+      let dropped = Arc::new(AtomicUsize::new(0));
+      let bytes = Bytes::try_from_owner(DropCounter {
+        data: vec![b'c'; size],
+        dropped: Arc::clone(&dropped),
+      })
+      .ok()
+      .expect("from_owner");
+      let req = Request::post("http://example.com/up")
+        .unwrap()
+        .with_body(Body::full(bytes));
+      let resp = conn.send_request(req).await.unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "client must drop retired request Bytes promptly (size={size})"
+      );
+    }
+
+    // 2. Write failure clears queued Bytes and drops the owner promptly once SendError drops.
+    {
+      let duplex = HoldBodyDuplex {
+        response: Vec::new(),
+        pos: 0,
+        fail_writes: true,
+      };
+      let mut conn = ClientConnection::<TokioNet>::new(
+        NetStream::boxed(duplex, ConnectInfo::new(None)),
+        &ClientOptions::new(),
+      );
+      let dropped = Arc::new(AtomicUsize::new(0));
+      let bytes = Bytes::try_from_owner(DropCounter {
+        data: vec![b'e'; 20 * 1024],
+        dropped: Arc::clone(&dropped),
+      })
+      .ok()
+      .expect("from_owner");
+      let req = Request::post("http://example.com/fail")
+        .unwrap()
+        .with_body(Body::full(bytes));
+      let err = conn.send_request(req).await.unwrap_err();
+      assert_eq!(err.error().kind(), ErrorKind::Io);
+      drop(err);
+      assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "client must drop queued request Bytes after write failure"
+      );
+    }
+  }
+}
