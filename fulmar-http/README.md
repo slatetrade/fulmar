@@ -456,6 +456,137 @@ visible to applications:
 | A request's `Body::channel`, while nobody reads the answer | Stands still | Moves by itself |
 | A response whose `content-length` exceeds `max_body_bytes` | `send_request` returns `Ok(Response)` and reading the body fails | `send_request` returns `Err` carrying `Error::head()` |
 
+## What is left to the handler
+
+`fulmar-http` enforces wire framing, message syntax, transport limits, and protocol state machines,
+while leaving resource and application semantics to your handler. In the order a request moves
+through a service, each item below lists what your handler is responsible for, its RFC 9110
+section, and what the library already does by itself.
+
+### Connection and TLS identity
+
+- **Do not treat requests on the same connection as one user agent** unless the connection is
+  secured and bound to that specific client (for example via client TLS authentication on an
+  unshared link) (RFC 9110 §3.3). *Library:* serves multiple requests over persistent HTTP/1.1 and
+  multiplexed HTTP/2 connections and exposes peer and TLS details on `ConnectInfo`, without
+  attributing identity across exchanges.
+- **Check the target authority against your TLS certificate and configured virtual hosts**, and
+  decide whether to reject `https` requests that arrived over a plaintext socket when not behind a
+  trusted TLS-terminating gateway (RFC 9110 §§4.3.4, 7.4). *Library:* completes the TLS handshake
+  using your `ServerConfig`, validates `Host` / `:authority` syntax, and passes the parsed scheme
+  and `authority()` to the handler.
+
+### Routing, methods, and request handling
+
+- **Support `GET` and `HEAD` on general-purpose services**, and return `405 Method Not Allowed`
+  with an `Allow` header listing the target resource's supported methods whenever a method is
+  refused (RFC 9110 §§9.1, 10.2.1, 15.5.6). *Library:* accepts any valid method token (up to 23
+  bytes) in `RequestHead::method()` and omits response body octets automatically for `HEAD`.
+- **Keep safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) free of unsafe side effects** (RFC 9110
+  §9.2.1). *Library:* delivers every request to the handler without interpreting application state.
+- **Choose the right status and validators for `PUT`**: answer `201 Created` when creating a new
+  representation, `200 OK` or `204 No Content` when updating an existing one, an appropriate `3xx`
+  when directing the client to apply the `PUT` to another URI, and include `ETag` or
+  `Last-Modified` on success only if the representation was stored untransformed and the validator
+  reflects what was stored (RFC 9110 §9.3.4). *Library:* frames and streams the request body and
+  writes the status and headers your handler returns.
+- **Treat request `Content-Location` as transitory context only**: do not store it as
+  representation metadata and do not let it alter request semantics (RFC 9110 §8.7). *Library:*
+  passes `content-location` through `RequestHead::fields()` verbatim.
+- **Ignore request `Content-Range` on methods that define no semantics for it** (RFC 9110 §14.4).
+  *Library:* passes `content-range` untouched; `http-semantics::range::ContentRange::parse` parses
+  values when called by the handler.
+- **Interpret any application or extension headers you inspect per their definitions**, and keep
+  your configured `Limits` at least as generous as protocol element lengths your service generates
+  (RFC 9110 §§2.3, 2.4). *Library:* validates core HTTP framing, targets, and `Limits::server()`
+  bounds, and exposes remaining fields raw in `Fields`.
+
+### Authentication and content negotiation
+
+- **Include a `WWW-Authenticate` header with at least one applicable challenge on every `401
+  Unauthorized` response**, and write a challenge's `realm`, if it has one, as a quoted string
+  (`realm="..."`) (RFC 9110 §§11.5, 11.6.1, 15.5.2). *Library:* writes the headers you attach to
+  `401` responses without synthesizing challenges.
+- **Omit `Accept-Encoding` on `415 Unsupported Media Type` responses** when the rejection is
+  unrelated to content codings (RFC 9110 §12.5.3). *Library:* leaves `415` headers to the handler
+  (`http-semantics::negotiation` provides `Accept-Encoding` matching when invoked).
+
+### Preconditions and range requests
+
+- **Evaluate conditional request headers (`If-Match`, `If-Unmodified-Since`, `If-None-Match`,
+  `If-Modified-Since`, `If-Range`) after normal request checks** (routing, auth, input validation)
+  and just before performing the action or generating response content — and ignore all
+  preconditions if the unconditional response would not have been `2xx` or `412` (RFC 9110
+  §13.2.1). *Library:* delivers conditional fields untouched;
+  `http-semantics::conditional::Preconditions` implements the full RFC 9110 §13.2.2 precedence
+  algorithm once your handler supplies the selected representation's validators.
+- **Ignore `Range` on methods without defined range semantics or with range units you do not
+  understand**, and **ignore `If-Range` on resources that do not support range requests** (RFC 9110
+  §§13.1.5, 14.2). *Library:* passes `range` and `if-range` untouched;
+  `http-semantics::conditional::Preconditions` and `http-semantics::range::RangesSpecifier`
+  evaluate byte ranges for `GET` when your handler invokes them.
+
+### Response validators, encodings, and status-specific metadata
+
+- **Mark entity tags weak with the exact case-sensitive `W/` prefix** whenever the tag does not
+  meet strong comparison guarantees (RFC 9110 §8.8.3). *Library:* sends whatever `etag` value you
+  attach (`http-semantics::validator::EntityTag` parses and compares strong and weak tags).
+- **Never generate a `Last-Modified` timestamp later than the response `Date`** (clamp future
+  derived timestamps to `Date`), and **do not generate `Last-Modified` on a host without a clock**
+  unless another clocked system assigned it (RFC 9110 §8.8.2.1). *Library:* stamps `Date`
+  automatically from the system clock when absent (or omits it at the engine layer when no clock is
+  configured) and leaves `last-modified` to the handler.
+- **Send `Content-Encoding` listing every content coding your handler applied, in the order
+  applied** (RFC 9110 §8.4). *Library:* streams server response bodies verbatim without
+  compressing them or synthesizing `content-encoding`.
+- **Only send `Content-Length` on a `HEAD` or `304 Not Modified` response when it equals the exact
+  decimal octet length of the corresponding `GET` / `200` representation** (RFC 9110 §8.6).
+  *Library:* suppresses response body octets on `HEAD` and `304` while writing `content-length`
+  from the length or header your handler supplies.
+- **On `304 Not Modified`, include `Content-Location`, `Date`, `ETag`, `Vary`, `Cache-Control`,
+  and `Expires`** whenever they would have been sent in a `200 OK` response for the same request
+  (RFC 9110 §15.4.5). *Library:* adds `Date` automatically if absent and omits any body, leaving
+  the other five metadata fields to the handler.
+- **On `206 Partial Content`, include `Date`, `Cache-Control`, `ETag`, `Expires`,
+  `Content-Location`, and `Vary`** whenever a `200 OK` response would send them, and when the `206`
+  is not answering a conditional `If-Range` request (or representation metadata may be unknown to
+  the recipient), include all representation metadata headers that `200 OK` would send (RFC 9110
+  §15.3.7). *Library:* adds `Date` automatically if absent and leaves the remaining metadata to the
+  handler.
+- **Frame single-range vs multi-range `206 Partial Content` responses accurately**: for a single
+  range, send a `Content-Range` header describing the enclosed range and never use
+  `multipart/byteranges`; for multiple ranges, send `Content-Type: multipart/byteranges;
+  boundary=...` with matching multipart boundaries and do not put `Content-Range` in the outer HTTP
+  header section (RFC 9110 §§15.3.7.1, 15.3.7.2). *Library:* frames the bytes you provide;
+  `http-semantics::range::ContentRange` formats single-part headers and
+  `http-semantics::range::multipart` formats per-part headers and final boundaries while leaving
+  the outer `Content-Type` header to the handler.
+
+### Protocol upgrades
+
+- **Only switch protocols to a protocol the client offered** in `Upgrade` (HTTP/1.1) or `:protocol`
+  (HTTP/2 Extended CONNECT), and **only when the new protocol can honor the received request's
+  semantics** (RFC 9110 §7.8). *Library:* verifies on HTTP/1.1 that an upgrade offer was present
+  and, for `Responder::into_websocket`, verifies `GET`, the `websocket` protocol token, and the
+  WebSocket handshake headers; for generic `Responder::upgrade`, checking `RequestHead::protocol()`
+  and method semantics is up to the handler.
+- **Include an `Upgrade` header listing acceptable protocols in descending preference order on
+  every `426 Upgrade Required` response** (RFC 9110 §§7.8, 15.5.22). *Library:* populates
+  `Upgrade: websocket` in `UpgradeError::suggested_response()` for refused WebSocket handshakes and
+  leaves `Upgrade` on hand-built `426` responses to the handler.
+
+### Outbound header hygiene and connection options
+
+- **Do not emit duplicate header lines with the same name** (other than `Set-Cookie`) unless that
+  header's definition permits comma-separated list recombination (RFC 9110 §5.3). *Library:*
+  prevents duplicate `Host` and `Content-Length` on the wire and provides `Fields::set` (replace)
+  beside `Fields::append` (add), without enforcing per-header singleton rules for arbitrary names.
+- **Over HTTP/1.1, list every custom hop-by-hop control header name in `Connection`**, and **never
+  list end-to-end content or representation headers as `Connection` options** (RFC 9110 §7.6.1).
+  *Library:* manages `Connection: close`, `keep-alive`, and `upgrade` on HTTP/1.1 and strips
+  connection-specific headers on HTTP/2, without maintaining a registry of custom hop-by-hop versus
+  end-to-end header names.
+
 ## License
 
 `fulmar-http` is under the terms of both the MIT license and the Apache
