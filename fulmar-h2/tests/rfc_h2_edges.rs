@@ -4109,7 +4109,8 @@ mod tls_tests {
   use fulmar_h2::{ClientConnection, Options, ServerConnection};
   use fulmar_net::{ConnectInfo, NetStream, TlsClient, TlsServer};
   use fulmar_proto::{
-    Body, Bytes, ErrorKind, Request, Response, StatusCode, TlsVersion, Version, pool::Shared as _,
+    Body, Bytes, ErrorKind, Request, Response, RetryClass, StatusCode, TlsVersion, Version,
+    pool::Shared as _,
   };
   use fulmar_tls::{
     RecordIoError, SystemClock,
