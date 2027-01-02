@@ -3870,3 +3870,45 @@ async fn server_driver_enforces_max_fields_with_431() {
     assert_eq!(caller.answer(false).await.unwrap().status(), 200);
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn http_11_empty_host_is_refused_with_400() {
+  let cases: [(&str, &[u8]); 4] = [
+    ("empty host", b"GET / HTTP/1.1\r\nHost:\r\n\r\n"),
+    ("blank host", b"GET / HTTP/1.1\r\nHost:   \t \r\n\r\n"),
+    (
+      "double-slash path with empty host",
+      b"GET //a/p HTTP/1.1\r\nHost:\r\n\r\n",
+    ),
+    (
+      "options asterisk with empty host",
+      b"OPTIONS * HTTP/1.1\r\nHost:\r\n\r\n",
+    ),
+  ];
+
+  for (idx, (label, wire)) in cases.into_iter().enumerate() {
+    let (client, server) = link(23_300 + idx as u64, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller.send(wire).await.unwrap();
+
+    let client_task = tokio::spawn(async move {
+      let ans = caller.answer(false).await.expect("400 refusal");
+      assert_eq!(ans.status(), 400, "{label}");
+      assert!(
+        String::from_utf8_lossy(ans.head())
+          .to_ascii_lowercase()
+          .contains("connection: close"),
+        "{label}: expected connection: close"
+      );
+      let _ = caller.finish().await;
+      assert_eq!(caller.end().await, Ending::Fin, "{label}");
+    });
+
+    let err = conn.next_request().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Protocol, "{label}");
+    assert!(conn.next_request().await.unwrap().is_none(), "{label}");
+    client_task.await.unwrap();
+  }
+}
