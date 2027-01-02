@@ -245,11 +245,7 @@ mod tls_identity_and_deadlines {
       .expect("iPAddress SAN must be accepted");
 
       // Non-DNS/IP identity forms must be rejected.
-      let rejected: [(
-        &str,
-        &str,
-        &(Arc<Identity<'static>>, PrivateKeyDer<'static>),
-      ); 5] = [
+      let rejected = [
         ("cn-only-dns", "fulmar.example", &cn_only_dns),
         ("uri-only-dns", "fulmar.example", &uri_only_dns),
         ("uri-and-cn-dns", "fulmar.example", &uri_and_cn_dns),

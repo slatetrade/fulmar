@@ -2018,7 +2018,7 @@ mod driver_tests {
       }
       if !self.tail_sent {
         self.tail_sent = true;
-        return Poll::Ready(Some(Ok(Bytes::from_static(b"source-tail"))));
+        return Poll::Ready(Some(Ok(Bytes::copy_from_slice(b"source-tail"))));
       }
       Poll::Ready(None)
     }
@@ -2083,7 +2083,7 @@ mod driver_tests {
               ch_cnt.fetch_add(1, Ordering::SeqCst);
             }
             writer
-              .send(Bytes::from_static(b"channel-tail"))
+              .send(Bytes::copy_from_slice(b"channel-tail"))
               .await
               .expect("send tail");
             writer.finish(None).await.expect("finish writer");

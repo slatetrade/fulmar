@@ -379,7 +379,8 @@ async fn single_byte_transport_chunks_yield_at_read_budget_and_decode_linearly()
     let start = Instant::now();
     for i in 0..count {
       let msg = ws.next().await.expect("text").expect("ok");
-      assert_eq!(msg, Message::text(format!("chunk-{i:04}")));
+      let expected = format!("chunk-{i:04}");
+      assert_eq!(msg, Message::text(expected.as_str()));
     }
     let last = ws.next().await.expect("binary").expect("ok");
     assert_eq!(last, Message::Binary(big.into()));
