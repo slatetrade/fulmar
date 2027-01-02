@@ -6,7 +6,9 @@ use crate::{
   engine::{
     Engine, HeadStep, KeepAliveState, Server,
     clocks::{Clock, Clocks},
-    flow::{GoAwayStep, SHRINK_IDLE_DELAY},
+    flow::{
+      GoAwayStep, MAX_DATA_FRAME_PAYLOAD, MIN_FRAME_BURST_LEFT, SHRINK_IDLE_DELAY, record_bound,
+    },
     head::{AutoResponseHeaders, Continue100Headers, HeadSizes, InterimHeaders, ResponseHeaders},
     key::StreamKey,
     memory::{Belt, NoMemory},
@@ -25,7 +27,7 @@ use crate::{
 use fulmar_proto::{
   BodyLength, ErrorKind, HeadBuilder, OptionsError, ResponseHead, Scheme, StatusCode, Version,
 };
-use h2_proto::{Connection, Limits as CoreLimits, StreamId};
+use h2_proto::{Connection, FRAME_HEADER_LEN, Limits as CoreLimits, StreamId};
 use http_semantics::{
   forwarding::{MessageSide, is_connection_specific},
   priority::{Priority, PriorityOverride},
@@ -49,6 +51,27 @@ const INITIAL_SERVER_TARGET_BYTES: usize = 64;
 /// a body that they had begun to read.
 pub(super) const fn slots_at_most(options: &Options) -> usize {
   (options.max_concurrent_streams() as usize).saturating_mul(2)
+}
+
+/// What becomes of the body of an answer to any request but a `CONNECT`.
+fn body_rule(status: StatusCode, is_req_head: bool) -> BodyRule {
+  if is_req_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+    BodyRule::Omit
+  } else {
+    BodyRule::Send
+  }
+}
+
+/// An answer that may go out in one step.
+struct WholeAnswer {
+  id: StreamId,
+  rule: BodyRule,
+  /// The most octets that its head can take.
+  max_head: usize,
+  /// The octets of its `DATA` frame. With 0 there is none.
+  len: usize,
+  is_req_head: bool,
+  is_counted: bool,
 }
 
 impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
@@ -152,6 +175,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       wire: 0,
       conn_write_wire_base: 0,
       data_end: 0,
+      batch_from: None,
       record_size: None,
       max_slot_index: 0,
       streams_with_octets: 0,
@@ -171,6 +195,7 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       refuse_reason: None,
       fatal_fault: None,
       fatal_fault_due: false,
+      owes_settle: false,
       stats: Stats::default(),
       open: Self::open_server_noop,
       send_priority: Self::send_priority_server_noop,
@@ -179,6 +204,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       bite: None,
       #[cfg(test)]
       busy: None,
+      #[cfg(test)]
+      step_by_step: false,
       #[cfg(test)]
       settings_walks: 0,
       #[cfg(test)]
@@ -250,11 +277,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
     let is_connect_success = is_any_connect && status.is_success();
     let rule = if is_connect_success {
       BodyRule::Send
-    } else if is_req_head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED
-    {
-      BodyRule::Omit
     } else {
-      BodyRule::Send
+      body_rule(status, is_req_head)
     };
 
     if end
@@ -422,6 +446,176 @@ impl<B: AsRef<[u8]>, A: Allocator + Clone> Engine<Server, B, A> {
       }
       Err(_) => Err(SendRefused::Invalid),
     }
+  }
+
+  /// [`respond`](Self::respond), [`send`](Self::send), [`finish`](Self::finish) and
+  /// [`release`](Self::release) in one step: the whole answer joins
+  /// [`outbound`](Self::outbound) at once, and `stream` is gone.
+  ///
+  /// `Err(body)`: this answer needs the four calls, and nothing has changed. That is so when
+  /// anything else waits to go out, when a more urgent stream is open, when the stream owes or is
+  /// owed anything but this answer, and when the answer does not fit into the batch, the windows,
+  /// one frame or the memory, with the longest head that it could have. Only a head that no call can
+  /// send, and a body that has become shorter since it was measured, show once the head is encoded,
+  /// and may cost the encoder's table entries.
+  ///
+  /// Behind `Ok` comes [`written`](Self::written), [`fill`](Self::fill) or
+  /// [`settle_now`](Self::settle_now) before anybody waits: the clocks do not know of the answer
+  /// yet.
+  #[doc(hidden)]
+  pub fn respond_whole(
+    &mut self,
+    now: Instant,
+    stream: StreamKey,
+    head: &ResponseHead<A>,
+    length: BodyLength,
+    body: B,
+  ) -> Result<(), B> {
+    self.last_now = now;
+    let Some(answer) = self.whole_answer(stream, head, length, body.as_ref().len()) else {
+      return Err(body);
+    };
+
+    let (max_head, len) = (answer.max_head, answer.len);
+    let max_front = max_head.saturating_add(FRAME_HEADER_LEN);
+    if self.out.make_room_for_whole(max_front, len).is_err() {
+      return Err(body);
+    }
+    let burst = self.options.write_burst();
+    let record = self.record_size;
+    let headers = ResponseHeaders::new(head, self.date, length, answer.rule, answer.is_req_head);
+    let out = &mut self.out;
+    let mut body = Some(body);
+    let sent = self
+      .core
+      .send_whole_response(answer.id, &headers, max_head, len, |front| {
+        // `whole_answer` has seen to both for the longest head, and so for this one.
+        let front_end = out.len().saturating_add(front.len());
+        debug_assert!(front_end.saturating_add(len) <= burst);
+        debug_assert!(
+          len <= MIN_FRAME_BURST_LEFT
+            || record.is_none_or(|record| {
+              len <= record_bound(front_end.saturating_sub(FRAME_HEADER_LEN), record.get())
+            })
+        );
+        match body.take().map(|chunk| out.push_whole(front, chunk, len)) {
+          Some(Ok(())) => true,
+          Some(Err(chunk)) => {
+            body = Some(chunk);
+            false
+          }
+          None => false,
+        }
+      });
+    if sent.is_err()
+      && let Some(body) = body
+    {
+      return Err(body);
+    }
+    debug_assert!(
+      self.core.stream(answer.id).is_none(),
+      "both halves of the stream have ended"
+    );
+
+    if len > 0 {
+      self.data_end = self.out.end();
+      self.batch_from = Some(self.out.taken());
+      self
+        .scheduler
+        .sent_alone(u32::try_from(len).unwrap_or(u32::MAX));
+    }
+    self.scheduler.close(stream.index());
+    self.carried = true;
+    if answer.is_counted {
+      self.counted_streams = self.counted_streams.saturating_sub(1);
+    }
+    self.streams.vacate(stream);
+    self.on_slot_removed();
+    if self.stage == Stage::Draining {
+      // Behind the last answer the stage moves on at once, so that nothing is read any more.
+      self.settle_all(now);
+    } else {
+      self.owes_settle = true;
+    }
+    Ok(())
+  }
+
+  /// The answer of `stream` with a body of `body_len` octets, if it may go out in one step.
+  fn whole_answer(
+    &self,
+    stream: StreamKey,
+    head: &ResponseHead<A>,
+    length: BodyLength,
+    body_len: usize,
+  ) -> Option<WholeAnswer> {
+    #[cfg(test)]
+    if self.step_by_step || self.busy.is_some() {
+      return None;
+    }
+    if matches!(self.stage, Stage::Closing | Stage::Closed)
+      || self.owes_goaway.is_some()
+      || self.owes_ping.is_some()
+      || !self.owing.is_empty()
+      || !self.ended.is_empty()
+      || !self.scheduler.is_empty()
+    {
+      return None;
+    }
+
+    let slot = self.streams.get(stream)?;
+    if !slot.lacks_answer_only() || self.scheduler.most_urgent_open() != Some(slot.urgency) {
+      return None;
+    }
+
+    let status = head.status();
+    let is_req_head = slot.flag(FLAG_REQ_METHOD_HEAD);
+    let rule = body_rule(status, is_req_head);
+    let len = match rule {
+      BodyRule::Omit => 0,
+      BodyRule::Send => body_len,
+    };
+    // A `priority` line may put the stream behind another one.
+    if status.is_informational()
+      || (rule == BodyRule::Send && length != BodyLength::Exact(len as u64))
+      || head.fields().contains("priority")
+    {
+      return None;
+    }
+
+    if len > 0 && (len > MAX_DATA_FRAME_PAYLOAD || !self.may_frame_data()) {
+      return None;
+    }
+
+    // Once the head is encoded nothing may stop the answer, since the encoder's table does not get
+    // back the entries that went for it. So there has to be room now, for the longest head.
+    let data = if len > 0 {
+      FRAME_HEADER_LEN.saturating_add(len)
+    } else {
+      0
+    };
+    let max_head = ResponseHeaders::max_len(head);
+    let most = max_head.saturating_add(data);
+    let from = self.out.len();
+    if from.saturating_add(most) > self.options.write_burst() {
+      return None;
+    }
+    // `fill` would cut a frame where a TLS record ends. A longer head never brings that end
+    // forward, so the one for no head at all holds for each.
+    if len > MIN_FRAME_BURST_LEFT
+      && let Some(record) = self.record_size
+      && most > record_bound(from, record.get()).saturating_add(FRAME_HEADER_LEN)
+    {
+      return None;
+    }
+
+    Some(WholeAnswer {
+      id: self.streams.id(stream)?,
+      rule,
+      max_head,
+      len,
+      is_req_head,
+      is_counted: slot.flag(FLAG_COUNTED_CONCURRENCY),
+    })
   }
 
   /// Sends an informational (`1xx`, excluding `101`) response head, up to `max_interim` per

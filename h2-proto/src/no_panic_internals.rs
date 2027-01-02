@@ -177,10 +177,12 @@ pub fn hpack_dynamic_table_bare(
   got.wrapping_add(table.len()).wrapping_add(table.size())
 }
 
-/// Forwards to bare [`Encoder::from_buffers`] and [`Encoder::encode_field`].
+/// Forwards to bare [`Encoder::from_buffers`] and [`Encoder::encode_field`], for a field at
+/// `position` of its head.
 #[inline(always)]
 pub fn hpack_encode_field_bare(
   max_size: u32,
+  position: u8,
   name: &[u8],
   value: &[u8],
   table_bytes: &mut [u8],
@@ -190,6 +192,7 @@ pub fn hpack_encode_field_bare(
   let Ok(mut enc) = Encoder::from_buffers(max_size, table_bytes, table_meta) else {
     return 0;
   };
+  enc.set_position(position);
   enc
     .encode_field(name, value, IndexingPolicy::Auto, out)
     .unwrap_or(0)

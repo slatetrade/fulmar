@@ -338,11 +338,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
       }
     }
 
-    self.settle(Some(now));
-    self.update_conn_write_clock(now);
-    self.update_conn_window_clock(now);
-    self.update_idle_clock(now);
-    self.update_request_head_clock(now);
+    self.settle_all(now);
     self.clocks.note(self.keepalive_deadline());
     self.check_server_slot_bound();
 

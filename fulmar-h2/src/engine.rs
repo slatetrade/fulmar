@@ -21,6 +21,8 @@ mod walk;
 mod server_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod whole_tests;
 
 pub use h2_proto::{Client, Role, Server};
 pub use key::StreamKey;
@@ -189,6 +191,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) wire: u64,
   pub(crate) conn_write_wire_base: u64,
   pub(crate) data_end: u64,
+  /// Where a batch begins whose `DATA` is all that of whole answers.
+  pub(crate) batch_from: Option<u64>,
   pub(crate) record_size: Option<NonZeroUsize>,
   pub(crate) max_slot_index: u32,
   pub(crate) streams_with_octets: usize,
@@ -209,6 +213,8 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) refuse_reason: Option<Fault>,
   pub(crate) fatal_fault: Option<Fault>,
   pub(crate) fatal_fault_due: bool,
+  /// Whether an answer went out in one step and [`settle_all`](Self::settle_all) has not run since.
+  pub(crate) owes_settle: bool,
   pub(crate) stats: Stats,
   pub(crate) open: fn(&mut Engine<Ro, B, A>, Instant) -> bool,
   pub(crate) send_priority: SendPriorityFn<Ro, B, A>,
@@ -217,6 +223,9 @@ pub struct Engine<Ro: Role, B = Bytes, A: Allocator = Global> {
   pub(crate) bite: Option<usize>,
   #[cfg(test)]
   pub(crate) busy: Option<(usize, h2_proto::Error)>,
+  /// No answer goes out in one step.
+  #[cfg(test)]
+  pub(crate) step_by_step: bool,
   #[cfg(test)]
   pub(crate) settings_walks: usize,
   #[cfg(test)]
@@ -401,6 +410,16 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
   /// [`Inbound::Response`].
   pub fn stop_reading(&mut self, now: Instant, stream: StreamKey) {
     self.stop_reading_impl(now, stream);
+  }
+
+  /// Lets the clocks know of the answers that went out in one step since the last call of
+  /// [`written`](Self::written) or [`fill`](Self::fill). Does nothing if there is none.
+  #[doc(hidden)]
+  pub fn settle_now(&mut self, now: Instant) {
+    if self.owes_settle {
+      self.last_now = now;
+      self.settle_all(now);
+    }
   }
 
   /// Restarts the [`Wait::Body`] clock of `stream` from `from` in answer to [`Inbound::BodyLate`].

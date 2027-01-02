@@ -212,6 +212,26 @@ impl<T: agnostic_net::TcpStream> NetStream<T> {
     &self.info
   }
 
+  /// Sets `TCP_NOTSENT_LOWAT` on the underlying TCP socket (Linux and Android only).
+  ///
+  /// Does nothing on boxed streams or other operating systems. Any refusal from the operating
+  /// system is logged as a warning in the trace and ignored.
+  #[doc(hidden)]
+  pub fn __set_tcp_notsent_lowat(&self, bytes: u32) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Transport::Tcp(tcp) = &self.transport
+      && let Err(err) = socket2::SockRef::from(tcp).set_tcp_notsent_lowat(bytes)
+    {
+      fulmar_trace::warn!(
+        option = "tcp_notsent_lowat",
+        error = %err,
+        "could not set TCP option"
+      );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = bytes;
+  }
+
   /// Adds plaintext to [`filled`](Self::filled) and says how much.
   ///
   /// Returns `Ok(0)` at the end of the stream (see [`input_end`](Self::input_end)), and always

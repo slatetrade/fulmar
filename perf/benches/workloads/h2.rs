@@ -13,13 +13,16 @@
 //!   not hold travels with all of its octets.
 //! - `h2_exchange` runs `n` requests, one after the other, over a client and a
 //!   server whose handshake is done: a GET, a 200, and a body of 64 octets.
+//! - `h2_answers_dated` runs `n` requests in the same way, and the answers have
+//!   no body, but the fields of a server whose clock goes on: every sixteenth
+//!   answer has a new `date`.
 //! - `h2_upload` and `h2_download` send one body of `n` frames of 16 KiB, a
 //!   megabyte at the larger size, up in a POST or down in the answer to a GET.
 //!   The receiver gets the octets in pieces of 16,384, as records of TLS bring
 //!   them, so nearly every frame is split. It releases what it has read after
 //!   each piece, and the sender gets the credit back.
 //!
-//! In the last three both ends are in the region, and what the connections hand
+//! In the last four both ends are in the region, and what the connections hand
 //! over is what they made. Bodies go out through `start_data`: the sender's
 //! connection makes the header of each frame and never sees the payload. The one exception is the body of a transfer, so that
 //! the row does not count a copy of its own: the sender's octets are looked at
@@ -320,6 +323,49 @@ fn exchanges(pair: &mut Pair, body: &[u8; SMALL_BODY], n: usize) -> usize {
     read += got;
   }
   read
+}
+
+/// How many answers have the same `date` in `h2_answers_dated`.
+const ANSWERS_PER_DATE: usize = 16;
+
+pub(super) fn answers_dated(n: usize, region: &mut Region<'_>) {
+  let mut pair = Pair::new();
+  let mut second = 0;
+  // The table has old dates in front of the fields that come back.
+  dated(&mut pair, &mut second, 4 * ANSWERS_PER_DATE);
+  region(&mut || dated(&mut pair, &mut second, black_box(n)));
+}
+
+fn dated(pair: &mut Pair, second: &mut u32, n: usize) {
+  let mut date = date_at(*second);
+  for at in 0..n {
+    if at % ANSWERS_PER_DATE == 0 {
+      *second += 1;
+      date = date_at(*second);
+    }
+    let sid = pair.client.send_request(&GET, true).expect("request");
+    pair.feed_server();
+    let head: [(&[u8], &[u8]); 4] = [
+      (b":status", b"200"),
+      (b"date", &date),
+      (b"content-length", b"0"),
+      (b"content-type", b"text/plain"),
+    ];
+    let sent = pair.server.send_response(sid, &head, true);
+    sent.expect("response");
+    pair.feed_client();
+  }
+}
+
+/// The `date` of a second of one day.
+fn date_at(second: u32) -> [u8; 29] {
+  let mut date = *b"Sat, 02 Jan 2027 00:00:00 GMT";
+  let parts = [second / 3_600 % 24, second / 60 % 60, second % 60];
+  for (part, at) in parts.into_iter().zip([17, 20, 23]) {
+    date[at] = b'0' + (part / 10) as u8;
+    date[at + 1] = b'0' + (part % 10) as u8;
+  }
+  date
 }
 
 /// One body, as its sender holds it and as its frames look on the wire.

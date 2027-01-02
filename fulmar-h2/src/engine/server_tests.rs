@@ -3,13 +3,15 @@
 
 use super::tests::peer::{
   ClientPeer, hpack_literal_new, minimal_get_block, minimal_post_block, raw_headers_frame,
-  raw_padded_data_frame, raw_ping, raw_rst_stream, raw_settings, raw_settings_empty,
-  raw_window_update_zero,
+  raw_padded_data_frame, raw_ping, raw_priority_update, raw_rst_stream, raw_settings,
+  raw_settings_empty, raw_window_update, raw_window_update_zero,
 };
 use crate::{
   Options, Reason,
   engine::{
-    BodyRule, Engine, Inbound, SendRefused, Server, Stage, StreamKey, memory,
+    BodyRule, Engine, Inbound, SendRefused, Server, Stage, StreamKey,
+    flow::{RETAIN_SLOTS, SHRINK_IDLE_DELAY},
+    memory,
     server::slots_at_most,
     slot::{FLAG_INTERNAL_SLOT, FLAG_RELEASED, SendState},
   },
@@ -1674,4 +1676,150 @@ fn server_send_enqueue_failure_arms_request_head_clock_on_partial_frame() {
     .expect_err("armed request_head deadline must fire at t0+5s");
   assert_eq!(err.kind(), ErrorKind::Timeout(Phase::RequestHead));
   engine.release(t0 + Duration::from_secs(5), key);
+}
+
+/// Opens `count` streams from `first` on in one read, answers each with the chunks of `body`, and
+/// lets the transport take everything.
+fn serve(
+  engine: &mut Engine<Server, Bytes>,
+  now: Instant,
+  exposed: &mut u64,
+  first: u32,
+  count: u32,
+  body: &[Bytes],
+) {
+  let mut wire = Vec::new();
+  for n in 0..count {
+    let sid = StreamId::new(first + 2 * n).expect("sid");
+    wire.extend_from_slice(&raw_headers_frame(sid, &minimal_get_block(), true, true));
+  }
+  let mut keys = Vec::new();
+  engine
+    .receive(now, &wire, |item| {
+      if let Inbound::Request(request) = item {
+        keys.push(request.key());
+      }
+    })
+    .expect("requests");
+  assert_eq!(keys.len(), count as usize);
+
+  let length = body.iter().map(|chunk| chunk.len() as u64).sum();
+  for key in keys {
+    let head = ResponseHead::new(StatusCode::OK);
+    engine
+      .respond(now, key, head, BodyLength::Exact(length), false)
+      .expect("respond");
+    for chunk in body {
+      engine.send(now, key, chunk.clone()).expect("send");
+    }
+    engine.finish(now, key, None).expect("finish");
+    engine.release(now, key);
+  }
+  loop {
+    engine.fill(now);
+    if take_and_write(engine, now, exposed).is_empty() {
+      break;
+    }
+  }
+  assert!(engine.streams.is_empty());
+}
+
+fn open_server(options: &Options, now: Instant, exposed: &mut u64) -> Engine<Server, Bytes> {
+  let mut engine = Engine::<Server, Bytes>::new(options, now).expect("server");
+  raw_handshake(&mut engine, now, exposed);
+  engine
+}
+
+#[test]
+fn small_answers_one_after_another_start_no_shrink_clock() {
+  let t0 = Instant::now();
+  let mut exposed = 0;
+  let mut engine = open_server(&Options::server(), t0, &mut exposed);
+  let body = [Bytes::copy_from_slice(b"ok")];
+  for n in 0..1_000 {
+    let now = t0 + Duration::from_millis(u64::from(n));
+    serve(&mut engine, now, &mut exposed, 2 * n + 1, 1, &body);
+    assert!(!engine.shrink.runs(), "request {n}");
+  }
+}
+
+#[test]
+fn a_burst_gives_its_memory_back_also_behind_one_more_request() {
+  let t0 = Instant::now();
+  let mut exposed = 0;
+  let mut engine = open_server(&Options::server(), t0, &mut exposed);
+  let body = [Bytes::copy_from_slice(b"ok")];
+  serve(&mut engine, t0, &mut exposed, 1, 100, &body);
+  assert!(engine.has_grown() && engine.shrink.runs());
+
+  // This one alone would need no memory that stays.
+  let t1 = t0 + SHRINK_IDLE_DELAY / 2;
+  serve(&mut engine, t1, &mut exposed, 201, 1, &body);
+  engine
+    .handle_deadline(t0 + SHRINK_IDLE_DELAY, |_| {})
+    .expect("less than a second of quiet");
+  assert!(engine.has_grown() && engine.shrink.runs());
+
+  let t2 = t1 + SHRINK_IDLE_DELAY;
+  assert!(engine.deadline().is_some_and(|deadline| deadline <= t2));
+  engine
+    .handle_deadline(t2, |_| {})
+    .expect("a second of quiet");
+  assert!(!engine.has_grown());
+  assert!(!engine.shrink.runs());
+}
+
+/// Nothing gives the batch of the outbound octets back while answers that fill it follow one
+/// another, or each of them would allocate it anew.
+#[test]
+fn large_answers_one_after_another_keep_the_batch() {
+  let t0 = Instant::now();
+  let mut exposed = 0;
+  let mut engine = open_server(&Options::server(), t0, &mut exposed);
+  let mut windows = raw_settings(&[Setting::new(SETTING_INITIAL_WINDOW_SIZE, 1 << 20)]);
+  windows.extend_from_slice(&raw_window_update(StreamId::ZERO, 1 << 24));
+  engine.receive(t0, &windows, |_| {}).expect("windows");
+
+  let body = vec![Bytes::from(vec![b'x'; 2_048]); 40];
+  for n in 0..20 {
+    serve(&mut engine, t0, &mut exposed, 2 * n + 1, 1, &body);
+    assert!(engine.out.is_large(RETAIN_SLOTS), "answer {n}");
+  }
+
+  engine
+    .handle_deadline(t0 + SHRINK_IDLE_DELAY, |_| {})
+    .expect("a second of quiet");
+  assert!(!engine.has_grown());
+}
+
+/// What cannot be given back does not start the clock again.
+#[test]
+fn a_table_that_stays_full_starts_one_shrink_clock() {
+  let t0 = Instant::now();
+  let mut exposed = 0;
+  let mut engine = open_server(&Options::server(), t0, &mut exposed);
+  let mut updates = Vec::new();
+  for n in 0..40 {
+    let sid = StreamId::new(1_001 + 2 * n).expect("sid");
+    updates.extend_from_slice(&raw_priority_update(sid, b"u=1"));
+  }
+  engine.receive(t0, &updates, |_| {}).expect("updates");
+  serve(
+    &mut engine,
+    t0,
+    &mut exposed,
+    1,
+    1,
+    &[Bytes::copy_from_slice(b"ok")],
+  );
+  assert!(engine.shrink.runs());
+
+  for seconds in 1..4 {
+    engine
+      .handle_deadline(t0 + seconds * SHRINK_IDLE_DELAY, |_| {})
+      .expect("quiet");
+    assert_eq!(engine.early_priorities.len(), 40);
+    assert!(engine.early_priorities.is_over(RETAIN_SLOTS));
+    assert!(!engine.shrink.runs(), "after {seconds} s");
+  }
 }

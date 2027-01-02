@@ -1,5 +1,27 @@
 # UNRELEASED
 
+## `h2-proto` and `fulmar-h2` — small answers cost an HTTP/2 server less
+
+### Added
+
+- **`Connection::<Server>::send_whole_response`** of `h2-proto` sends a final response whose whole body is in hand:
+  `HEADERS`, and one `DATA` frame behind it that ends the stream. Nothing of it is queued in the connection: a closure of
+  the caller takes the octets. An error has sent nothing, so `send_response` can follow.
+- **`max_head_len`** of `h2-proto` is the most octets that a head can take, known before it is encoded.
+  `send_whole_response` gets its memory by that number before it encodes anything, and the caller sees by it whether the
+  transport has room: a head that is encoded and then stays behind costs the encoder's table entries.
+
+### Changed
+
+- **A server sends an answer that is in hand in one step.** Its `DATA` goes out directly behind its `HEADERS`, and not
+  behind the `HEADERS` of all answers of that turn. That is so if nothing else waits to go out, no request of a more
+  urgent priority is open, and the answer fits into the batch, the windows and one frame, however long its head becomes.
+  Every other answer goes out as before. A batch of which the transport has taken a part gets no more `DATA`, as before.
+- **The HPACK encoder looks first for the field that stood in the same place of the block before.** Heads that differ in
+  one value, such as the `date` of answers, are encoded with fewer comparisons.
+- **The clock of one second behind the last stream,** after which a connection gives memory back, runs only if it has
+  grown beyond what an idle connection keeps.
+
 ## `fulmar-h3` — HTTP datagrams, and UDP through a proxy
 
 ### Added
@@ -32,6 +54,12 @@
   if that has no limit, and its connection is for the next one.
 - **One attempt over HTTP/3 at a time for each origin.** An origin where HTTP/3 has failed is left alone from then on, and
   so is one whose server says `H3_VERSION_FALLBACK`. A closed UDP port is asked again by each dial.
+
+## `fulmar-http` — `TCP_NOTSENT_LOWAT` on HTTP/2 connections alone
+
+### Changed
+
+- **Late `TCP_NOTSENT_LOWAT` application:** when the `h2` feature is enabled and no explicit `tcp_override` is configured, the default `TCP_NOTSENT_LOWAT` from `fulmar_h2::tcp_options()` is now applied on Linux and Android only once a connection becomes HTTP/2 (ALPN `h2`, sniffed preface, or client adoption). HTTP/1.1 connections no longer carry `TCP_NOTSENT_LOWAT`, avoiding partial `writev` splits on large HTTP/1.1 responses.
 
 ## `fulmar-h3` — the driver on smol
 
@@ -131,6 +159,17 @@
 
 - **The encoder finds a field by its hash,** and no longer looks at every entry. For a table of 4,096 octets this takes
   512 octets more, which `Limits::max_memory` counts. `Encoder::from_buffers` still looks at every entry.
+
+## `websocket-proto`, `fulmar-h2` and `fulmar-h3` — three answers in the opening of a WebSocket
+
+### Fixed
+
+- **A server may answer with a larger window than the client has offered** (RFC 7692 §7.1.2.2). The client takes the
+  answer and keeps to the window that it has offered itself.
+- **Each member of `Upgrade` in a 101 has to be `websocket`** (RFC 6455 §4.1). An answer that names another protocol
+  beside it is refused with `ClientHandshakeError::NotAnUpgrade`.
+- **An extended CONNECT whose `Origin` is not UTF-8 is refused,** and the response that the error suggests is a 400. The
+  application never sees such a request as one without an origin.
 
 ## `h2-proto` — each field is looked at once
 

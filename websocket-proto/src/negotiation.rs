@@ -793,7 +793,9 @@ mod deflate {
     }
 
     /// Cap this client's own window (8..=15) — implies offering the
-    /// parameter.
+    /// parameter. The client never uses a larger window than this, and
+    /// the server may answer with a larger one (RFC 7692 §7.1.2.2), in
+    /// which case the agreed window is clamped to this cap.
     #[must_use]
     pub const fn with_client_max_window_bits(mut self, bits: Option<u8>) -> Self {
       self.client_max_window_bits = bits;
@@ -1078,21 +1080,17 @@ mod deflate {
       (None, _) => 15,
     };
 
-    // client_max_window_bits: only allowed if our offer included the param;
-    // must not exceed the cap we declared (if any).
+    // client_max_window_bits: only allowed if our offer included the param.
+    // RFC 7692 §7.1.2.2 lets the server ignore the offered value and answer
+    // with a larger one, in which case the client still keeps its offered cap.
     let client_bits = match p.client_max_window_bits {
       None => offer.client_max_window_bits.unwrap_or(15),
       Some(got) => {
         if !offer.offer_client_max_window_bits {
           return Err(NegotiationError::ExtensionMismatch);
         }
-        if offer
-          .client_max_window_bits
-          .is_some_and(|declared| got > declared)
-        {
-          return Err(NegotiationError::ExtensionMismatch);
-        }
-        got
+        let offered = offer.client_max_window_bits.unwrap_or(15);
+        got.min(offered)
       }
     };
 
@@ -1844,6 +1842,89 @@ mod deflate_tests {
       )
       .is_err()
     );
+  }
+
+  /// RFC 7692 §7.1.2.2: a client's `client_max_window_bits` value is a hint the
+  /// server may ignore or raise; a larger value in the response is accepted and
+  /// clamped to the client's offered cap so the client never exceeds the window
+  /// it promised.
+  #[test]
+  fn client_max_window_bits_response_clamps_to_offered_cap() {
+    let capped = DeflateOffer::new().with_client_max_window_bits(Some(10));
+
+    // Server answers with a larger value (12, 15) -> accepted, clamped to 10.
+    let p = parse_deflate_response(
+      [b"permessage-deflate; client_max_window_bits=12".as_slice()],
+      &capped,
+    )
+    .expect("larger client_max_window_bits response must be accepted");
+    assert_eq!(p.client_max_window_bits(), 10);
+
+    let p = parse_deflate_response(
+      [b"permessage-deflate; client_max_window_bits=15".as_slice()],
+      &capped,
+    )
+    .expect("client_max_window_bits=15 response must be accepted");
+    assert_eq!(p.client_max_window_bits(), 10);
+
+    // Server answers with a smaller value -> honored directly.
+    let p = parse_deflate_response(
+      [b"permessage-deflate; client_max_window_bits=9".as_slice()],
+      &capped,
+    )
+    .expect("smaller client_max_window_bits response must be accepted");
+    assert_eq!(p.client_max_window_bits(), 9);
+
+    // Server omits the parameter -> client keeps its offered cap (10).
+    let p = parse_deflate_response([b"permessage-deflate".as_slice()], &capped)
+      .expect("omitted client_max_window_bits keeps offered cap");
+    assert_eq!(p.client_max_window_bits(), 10);
+
+    // Bare offer (no value -> offered cap is 15): response value applies directly.
+    let bare = DeflateOffer::new();
+    let p = parse_deflate_response(
+      [b"permessage-deflate; client_max_window_bits=12".as_slice()],
+      &bare,
+    )
+    .expect("bare offer accepts 12");
+    assert_eq!(p.client_max_window_bits(), 12);
+    let p = parse_deflate_response(
+      [b"permessage-deflate; client_max_window_bits=15".as_slice()],
+      &bare,
+    )
+    .expect("bare offer accepts 15");
+    assert_eq!(p.client_max_window_bits(), 15);
+
+    // Parameter not offered at all -> still ExtensionMismatch.
+    let not_offered = DeflateOffer::new().without_client_max_window_bits();
+    assert!(matches!(
+      parse_deflate_response(
+        [b"permessage-deflate; client_max_window_bits=12".as_slice()],
+        &not_offered,
+      ),
+      Err(NegotiationError::ExtensionMismatch)
+    ));
+
+    // Server window cap larger than asked for -> still ExtensionMismatch.
+    let srv_capped = DeflateOffer::new().with_server_max_window_bits(Some(10));
+    assert!(matches!(
+      parse_deflate_response(
+        [b"permessage-deflate; server_max_window_bits=12".as_slice()],
+        &srv_capped,
+      ),
+      Err(NegotiationError::ExtensionMismatch)
+    ));
+
+    // Server-side response_matches_offer remains consistent for our own grants.
+    let config = ServerDeflateConfig::new();
+    let offer_line = b"permessage-deflate; client_max_window_bits=10";
+    let (params, response) = accept_deflate_offer([offer_line.as_slice()], &config).unwrap();
+    assert_eq!(params.client_max_window_bits(), 10);
+    assert!(response_matches_offer([offer_line.as_slice()], &response));
+    assert!(!response_matches_offer(
+      [b"permessage-deflate".as_slice()],
+      &response
+    ));
   }
 
   #[test]

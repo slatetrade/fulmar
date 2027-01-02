@@ -41,11 +41,11 @@ pub(crate) const RETAIN_SLOTS: usize = 8;
 pub(crate) const SHRINK_IDLE_DELAY: Duration = Duration::from_secs(1);
 
 /// Maximum `DATA` payload octets emitted in one HTTP/2 frame.
-const MAX_DATA_FRAME_PAYLOAD: usize = 16_384;
+pub(super) const MAX_DATA_FRAME_PAYLOAD: usize = 16_384;
 
 /// Minimum remaining burst size (and minimum record-aligned payload size) before starting a new
 /// `DATA` frame, unless the frame carries the entire remainder of the stream's queue.
-const MIN_FRAME_BURST_LEFT: usize = 1_024;
+pub(super) const MIN_FRAME_BURST_LEFT: usize = 1_024;
 
 /// Stream and connection send-window floor below which the respective `write` clock runs.
 pub(crate) const MIN_WINDOW_OPEN: usize = 1_024;
@@ -255,6 +255,16 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
 
     self.maybe_transition_draining_to_closing();
+  }
+
+  /// [`settle`](Self::settle), and behind it every clock that depends on what it has done.
+  pub(crate) fn settle_all(&mut self, now: Instant) {
+    self.settle(Some(now));
+    self.update_conn_write_clock(now);
+    self.update_conn_window_clock(now);
+    self.update_idle_clock(now);
+    self.update_request_head_clock(now);
+    self.owes_settle = false;
   }
 
   fn settle_one_owing(&mut self, key: StreamKey, now: Option<Instant>) -> OwingStep {
@@ -496,6 +506,13 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     OwingStep::Progress
   }
 
+  /// Whether `DATA` may join the batch: the transport sits on nothing that it took, and none of an
+  /// earlier batch waits here. That of whole answers does not count while nothing of it was taken.
+  pub(crate) fn may_frame_data(&self) -> bool {
+    let taken = self.out.taken();
+    self.exposed >= taken && (self.data_end <= taken || self.batch_from == Some(taken))
+  }
+
   /// Adds `DATA` frames (and body-end trailers / empty `END_STREAM` frames) to `out`.
   pub(crate) fn fill_impl(&mut self, now: Instant) {
     self.last_now = now;
@@ -503,11 +520,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
       return;
     }
     self.flush_pending_write_clock(now);
-    self.settle(Some(now));
-    self.update_conn_write_clock(now);
-    self.update_conn_window_clock(now);
-    self.update_idle_clock(now);
-    self.update_request_head_clock(now);
+    self.settle_all(now);
     if matches!(self.stage, Stage::Closed | Stage::Closing) {
       return;
     }
@@ -516,7 +529,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     {
       return;
     }
-    if self.data_end > self.out.taken() || self.exposed < self.out.taken() {
+    if !self.may_frame_data() {
       return;
     }
 
@@ -604,6 +617,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
               self.ended.drop_front(1);
             }
             self.data_end = self.out.end();
+            self.batch_from = None;
             self.on_send_half_ended(now, key);
           }
           Err(h2_proto::Error::WouldBlock) => break,
@@ -730,6 +744,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
             }
           }
           self.data_end = self.out.end();
+          self.batch_from = None;
 
           if became_hungry {
             self.push_hungry(key);
@@ -796,11 +811,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
 
     // Flush any resets queued by deferred stream failures discovered in `fill`.
-    self.settle(Some(now));
-    self.update_conn_write_clock(now);
-    self.update_conn_window_clock(now);
-    self.update_idle_clock(now);
-    self.update_request_head_clock(now);
+    self.settle_all(now);
   }
 
   fn send_stream_trailers(&mut self, now: Instant, key: StreamKey, id: StreamId) -> TrailerOutcome {
@@ -965,11 +976,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         None,
         Some(Self::own_fault_reset()),
       );
-      self.settle(Some(now));
-      self.update_conn_write_clock(now);
-      self.update_conn_window_clock(now);
-      self.update_idle_clock(now);
-      self.update_request_head_clock(now);
+      self.settle_all(now);
       return Err(SendRefused::Gone);
     }
     let hungry = slot.queue.octets() < HUNGRY_LIMIT;
@@ -1088,11 +1095,7 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
 
     self.scheduler.close(stream.index());
-    self.settle(Some(now));
-    self.update_conn_write_clock(now);
-    self.update_conn_window_clock(now);
-    self.update_idle_clock(now);
-    self.update_request_head_clock(now);
+    self.settle_all(now);
   }
 
   pub(crate) fn consumed_impl(
@@ -1679,16 +1682,54 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
         self.out.clear(&mut slot.queue);
       }
       self.scheduler.close(key.index());
-      if self.streams.is_empty() {
-        self.max_slot_index = 0;
-        if !self.tables_shrunk
-          && matches!(self.stage, Stage::Handshake | Stage::Open | Stage::Draining)
-        {
-          self.shrink.start(self.last_now);
-          self.clocks.note(self.shrink.end());
+      self.on_slot_removed();
+    }
+  }
+
+  /// Looks at the tables behind the removal of a slot, which may have been the last one.
+  pub(crate) fn on_slot_removed(&mut self) {
+    if self.streams.is_empty() {
+      self.max_slot_index = 0;
+      if !self.tables_shrunk {
+        if self.has_grown() {
+          self.shrink_later(self.last_now);
+        } else {
+          self.tables_shrunk = true;
         }
       }
-      self.check_server_slot_bound();
+    }
+    self.check_server_slot_bound();
+  }
+
+  /// Whether a table of [`maybe_shrink`](Self::maybe_shrink) holds more than an idle connection
+  /// keeps.
+  ///
+  /// Asks for the memory alone and not whether the table is empty: when the last stream retires,
+  /// its octets are still in `out`, and a list of the round may be in the middle of its walk.
+  pub(crate) fn has_grown(&self) -> bool {
+    self.streams.is_over(RETAIN_SLOTS)
+      || self.scheduler.is_over(RETAIN_SLOTS)
+      || self.out.is_large(RETAIN_SLOTS)
+      || self.queue.is_over(RETAIN_SLOTS)
+      || self.owing.is_over(RETAIN_SLOTS)
+      || self.hungry.is_over(RETAIN_SLOTS)
+      || self.ended.is_over(RETAIN_SLOTS)
+      || self.round_discards.is_over(RETAIN_SLOTS)
+      || self.round_looks.is_over(RETAIN_SLOTS)
+      || self.round_attaches.is_over(RETAIN_SLOTS)
+      || self.pending_failures.is_over(RETAIN_SLOTS)
+      || self.early_priorities.is_over(RETAIN_SLOTS)
+  }
+
+  /// Starts the clock behind which [`maybe_shrink`](Self::maybe_shrink) runs, unless a stream is
+  /// open, the clock runs already, or the connection is about to end.
+  pub(crate) fn shrink_later(&mut self, now: Instant) {
+    if self.streams.is_empty()
+      && !self.shrink.runs()
+      && matches!(self.stage, Stage::Handshake | Stage::Open | Stage::Draining)
+    {
+      self.shrink.start(now);
+      self.clocks.note(self.shrink.end());
     }
   }
 

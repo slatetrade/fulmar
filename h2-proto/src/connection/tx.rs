@@ -5,7 +5,8 @@
 //! `RST_STREAM`, `WINDOW_UPDATE`, `PRIORITY_UPDATE`, and indivisible `HEADERS` +
 //! `CONTINUATION*` blocks) lie one behind the other, so that the transport takes all
 //! of them with one call. A header block is encoded where it lies. `DATA` never
-//! stands in the queue: the driver sends that itself, while the queue is empty.
+//! stands in the queue: the driver sends that itself, while the queue is empty. Nor
+//! does a response that goes out in one step with its body (`frame_whole`).
 //!
 //! - `SETTINGS ACK` stays strictly FIFO so it never overtakes frames encoded
 //!   under earlier peer limits (RFC 9113 §6.5.3 / RFC 7541 §4.2);
@@ -517,6 +518,74 @@ impl<A: Allocator> TxEngine<A> {
     let _ = self.entries.push_back(entry);
     self.count(entry);
     Ok(())
+  }
+
+  /// Gets the memory for a run of `octets` that [`TxEngine::frame_whole`] will return. The fields
+  /// that go into it ask for none then.
+  #[inline]
+  pub(crate) fn make_room_for_whole(&mut self, octets: usize) -> Result<(), Error> {
+    // A longer head does not go out, whatever its bound is.
+    let most = self.max_own_octets.saturating_add(FRAME_HEADER_LEN);
+    let need = octets.min(most);
+    if self.octets.len().saturating_sub(self.end) < need && !self.make_room(0, need) {
+      return Err(Error::NoMemory);
+    }
+    Ok(())
+  }
+
+  /// Frames the header block of `len` octets that lies where
+  /// [`TxEngine::header_block_room`] has said, and behind it begins a `DATA` frame of `data`
+  /// octets that ends the stream. Without `data` the block ends it. Returns all of it in one
+  /// run. The frames of the block take `max_head` octets at most, and
+  /// [`TxEngine::make_room_for_whole`] has made the room for it all.
+  ///
+  /// It is for a block that does not wait: it is not in the queue, which has to be empty, and
+  /// what is queued later overwrites it. [`TxEngine::whole_has_gone`] follows if it goes out.
+  pub(crate) fn frame_whole(
+    &mut self,
+    stream_id: StreamId,
+    len: usize,
+    max_frag: usize,
+    max_head: usize,
+    data: Option<usize>,
+  ) -> Result<&[u8], Error> {
+    let framed = framed_header_block_len(len, max_frag)?;
+    if framed > max_head {
+      return Err(Error::InvalidState("the head is longer than `max_head`"));
+    }
+    let header = match data {
+      Some(octets) => Some(build_data_header(stream_id, octets, true)?),
+      None => None,
+    };
+    let whole = framed.saturating_add(header.map_or(0, |header| header.len()));
+    let run = self.end..self.end.saturating_add(whole);
+    debug_assert!(run.end <= self.octets.len(), "the room was made before");
+    let (head, behind) = self
+      .octets
+      .as_mut()
+      .get_mut(run.clone())
+      .and_then(|run| run.split_at_mut_checked(framed))
+      .ok_or(Error::InvalidState("header block out of bounds"))?;
+    frame_header_block(head, stream_id, len, max_frag, data.is_none())?;
+    if let Some(header) = header
+      && let Some(behind) = behind.first_chunk_mut()
+    {
+      *behind = header;
+    }
+    self
+      .octets
+      .as_slice()
+      .get(run)
+      .ok_or(Error::InvalidState("header block out of bounds"))
+  }
+
+  /// Says that the transport has what [`TxEngine::frame_whole`] has returned. `head` is the
+  /// length of the head's frames, which pays for what frames in front have moved, as if it had
+  /// waited here.
+  #[inline]
+  pub(crate) fn whole_has_gone(&mut self, head: usize) {
+    self.moved_octets = self.moved_octets.saturating_sub(head);
+    self.octets.idle();
   }
 
   /// Returns all that waits, in one run. Until `consume_transmit` says how much of

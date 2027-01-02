@@ -1474,6 +1474,160 @@ fn dynamic_table_compaction_bounds_arena_growth_under_name_ref_cascade() {
 }
 
 #[test]
+fn set_capacity_shrinks_arena_when_evicting_all_entries_to_nonzero_capacity() {
+  let max_cap = if cfg!(miri) { 4_096 } else { 65_536 };
+  let val_len = if cfg!(miri) { 500 } else { 3_000 };
+  let mut table = DynamicTable::new(max_cap);
+  table.set_capacity(max_cap).unwrap();
+  let val = std::vec![b'a'; val_len];
+  let count = (max_cap / (val_len + 38)) * 2 + 2;
+  for _ in 0..count {
+    table.insert(b"x-fill", &val).unwrap();
+  }
+  let cap_before = table.buf_capacity();
+  assert!(cap_before >= max_cap, "expected arena growth before shrink");
+
+  table.set_capacity(64).unwrap();
+  assert_eq!(table.len(), 0);
+  assert_eq!(table.buf_len(), 0);
+  let most = table.compact_threshold_bytes().saturating_add(64);
+  assert!(
+    table.buf_capacity() <= most.saturating_mul(2),
+    "emptied arena kept excess capacity {} (bound ~{most}, before {cap_before})",
+    table.buf_capacity()
+  );
+  assert!(table.buf_capacity() < cap_before);
+
+  table.set_capacity(0).unwrap();
+  assert_eq!(table.buf_capacity(), 0);
+}
+
+#[test]
+fn encoder_compacts_table_at_section_commit() {
+  let cap = 4_096;
+  let mut enc = QpackEncoder::new(cap);
+  let mut dec = QpackDecoder::new(cap, 16);
+  enc.configure_peer(cap as u64, 16);
+
+  let mut wire = std::vec![0u8; 16_384];
+  let mut stream_id = 0u64;
+  let mut round = 0usize;
+
+  // Fill the encoder arena close to `compact_threshold` (8,192 B) with acknowledged entries.
+  while enc.table().buf_len() < 7_200 {
+    let val = std::format!("{round:0>280}");
+    let pairs = std::vec![hf(&std::format!("x-w{round:02}"), &val)];
+    let n = enc
+      .encode_pairs(Some(StreamId::new(stream_id)), &pairs, &mut wire)
+      .unwrap();
+    if let Some(eb) = enc.poll_encoder_stream() {
+      let eb = eb.to_vec();
+      enc.ack_encoder_stream();
+      dec.feed_encoder_stream(&eb, |_| {}).unwrap();
+    }
+    let mut decoded = Vec::new();
+    dec
+      .decode_section(StreamId::new(stream_id), &wire[..n], &mut decoded)
+      .unwrap();
+    assert_eq!(decoded, pairs);
+    if let Some(db) = dec.poll_decoder_stream() {
+      let db = db.to_vec();
+      dec.ack_decoder_stream();
+      enc.feed_decoder_stream(&db).unwrap();
+    }
+    stream_id += 4;
+    round += 1;
+  }
+  assert!(enc.table().buf_len() < enc.table().compact_threshold_bytes());
+
+  // One section inserting 12 distinct 285 B entries pushes the arena well past 2 * C (~11 KiB)
+  // while the journal is active; commit must compact immediately back under the threshold.
+  let burst: Vec<OwnedHeaderField> = (0..12)
+    .map(|i| hf(&std::format!("x-c{i:02}"), &std::format!("{i:0>280}")))
+    .collect();
+  let n = enc
+    .encode_pairs(Some(StreamId::new(stream_id)), &burst, &mut wire)
+    .unwrap();
+  assert!(
+    enc.table().buf_len() <= enc.table().compact_threshold_bytes(),
+    "encoder table rested at {} bytes > threshold {} after commit",
+    enc.table().buf_len(),
+    enc.table().compact_threshold_bytes()
+  );
+
+  // Confirm the committed section decodes identically.
+  if let Some(eb) = enc.poll_encoder_stream() {
+    let eb = eb.to_vec();
+    enc.ack_encoder_stream();
+    dec.feed_encoder_stream(&eb, |_| {}).unwrap();
+  }
+  let mut decoded = Vec::new();
+  dec
+    .decode_section(StreamId::new(stream_id), &wire[..n], &mut decoded)
+    .unwrap();
+  assert_eq!(decoded, burst);
+}
+
+#[test]
+fn encoder_allocates_hash_index_lazily_on_first_insertion() {
+  let mut enc = QpackEncoder::new(4_096);
+  enc.configure_peer(4_096, 4);
+  assert_eq!(enc.table().capacity(), 4_096);
+  assert_eq!(
+    enc.table().index_buckets(),
+    0,
+    "configure_peer must not allocate encoder hash buckets before first insertion"
+  );
+
+  // Static-only headers leave the index unallocated.
+  let static_only = std::vec![
+    hf(":method", "GET"),
+    hf(":scheme", "https"),
+    hf(":path", "/")
+  ];
+  let mut wire = [0u8; 256];
+  let _ = enc
+    .encode_pairs(Some(StreamId::new(0)), &static_only, &mut wire)
+    .unwrap();
+  assert_eq!(enc.table().insert_count(), 0);
+  assert_eq!(enc.table().index_buckets(), 0);
+
+  // First dynamic insertion allocates the index and populates lookups.
+  let dynamic_req = std::vec![hf("x-lazy-index", "hello")];
+  let _ = enc
+    .encode_pairs(Some(StreamId::new(4)), &dynamic_req, &mut wire)
+    .unwrap();
+  assert!(enc.table().insert_count() >= 1);
+  assert!(enc.table().index_buckets() >= 256);
+  assert!(
+    enc
+      .table()
+      .find_name_value(b"x-lazy-index", b"hello", u64::MAX)
+      .is_some()
+  );
+
+  // Growing capacity after an earlier insertion resizes before staged eviction so rollback stays exact.
+  let mut tbl = DynamicTable::new_encoder(4_096);
+  tbl.set_capacity(256).unwrap();
+  assert_eq!(tbl.index_buckets(), 0);
+  let a0 = tbl.insert(b"x-k", b"v0").unwrap();
+  tbl.note_acknowledged_ric(1);
+  let buckets_small = tbl.index_buckets();
+  assert!(buckets_small >= 16);
+
+  tbl.set_capacity(4_096).unwrap();
+  assert_eq!(tbl.index_buckets(), buckets_small);
+  let mut journal = super::dynamic_table::InsertJournal::new();
+  let big = std::vec![b'b'; 4_050];
+  let _ = tbl.insert_staged(b"x-big", &big, &mut journal).unwrap();
+  assert!(tbl.index_buckets() >= 256);
+  tbl.rollback_staged(journal);
+  assert_eq!(tbl.find_name_value(b"x-k", b"v0", u64::MAX), Some(a0));
+  assert_eq!(tbl.find_name(b"x-k", u64::MAX), Some(a0));
+  assert_eq!(tbl.find_name(b"x-big", u64::MAX), None);
+}
+
+#[test]
 fn set_capacity_refuses_evicting_pinned_or_unacked_entries() {
   let mut table = DynamicTable::new_encoder(256);
   table.set_capacity(200).unwrap();
@@ -1569,7 +1723,6 @@ fn stream_codecs_accept_62_bit_integers_and_reject_u64_overflow() {
     ))
   );
 }
-
 mod properties {
   use super::*;
   use proptest::prelude::*;

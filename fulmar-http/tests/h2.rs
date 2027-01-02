@@ -2027,7 +2027,7 @@ async fn a_channel_moves_by_itself() {
 }
 
 /// Validates HTTP/2 options on `ClientOptions`, `ClientHandle::new`, and `ServerOptions::with_h2`,
-/// plus default `fulmar_http::h2::tcp_options()` application.
+/// plus caller `tcp_override()` preservation alongside late `fulmar_http::h2::tcp_options()` defaults.
 #[cfg(feature = "tokio")]
 #[test]
 fn the_options_are_checked() {
@@ -2082,16 +2082,21 @@ fn the_options_are_checked() {
   assert_eq!(err.option(), "connection_window");
 
   // Re-exported `h2::{KeepAlive, Scheduling, tcp_options}` construct cleanly, and caller-provided
-  // TCP options are preserved (while default client/server accept default `h2::tcp_options()`).
+  // TCP options are preserved (when unset, default client/server apply `h2::tcp_options()`'s
+  // `TCP_NOTSENT_LOWAT` only once a connection negotiates HTTP/2).
   let _ka = h2::KeepAlive::new(std::time::Duration::from_secs(30));
   let _sched = h2::Scheduling::Share;
   let custom_tcp = TcpOptions::new().with_nodelay(false);
   let custom_dial = DialOptions::new().with_tcp(custom_tcp);
+  let custom_accept = AcceptorOptions::new().with_tcp(custom_tcp);
   assert_eq!(custom_dial.tcp_override(), Some(&custom_tcp));
   assert!(DialOptions::new().tcp_override().is_none());
+  assert_eq!(custom_accept.tcp_override(), Some(&custom_tcp));
+  assert!(AcceptorOptions::new().tcp_override().is_none());
   assert!(ClientHandle::new(ClientOptions::new().with_dial(custom_dial)).is_ok());
-  assert!(ServerOptions::new(AcceptorOptions::new().with_tcp(custom_tcp)).is_ok());
+  assert!(ServerOptions::new(custom_accept).is_ok());
   assert!(h2::tcp_options().nodelay());
+  assert_eq!(h2::tcp_options().notsent_lowat(), Some(131_072));
 }
 
 /// Verifies `examples/signed_api.rs` runs unchanged against a `serve` endpoint speaking HTTP/1.1

@@ -357,12 +357,18 @@ impl<S: Sharing> Port<S> {
 }
 
 /// Maximum port-table capacity kept warm across idle gaps; larger tables shrink at zero live.
-pub(crate) const RETAIN_PORTS: usize = 8;
+const RETAIN_PORTS: usize = 8;
+
+/// Whether a list with room for `capacity` items is larger than an idle connection keeps it.
+#[inline]
+pub(crate) const fn is_over(capacity: usize) -> bool {
+  capacity > RETAIN_PORTS
+}
 
 /// Empties one list of a port table, and gives its memory back beyond [`RETAIN_PORTS`].
 pub(crate) fn empty<T>(list: &mut Vec<T>) {
   list.clear();
-  if list.capacity() > RETAIN_PORTS {
+  if is_over(list.capacity()) {
     list.shrink_to_fit();
   }
 }
@@ -2041,5 +2047,16 @@ impl<S: Sharing> Ports<S> {
     empty(&mut self.late_keys);
     empty(&mut self.reset_keys);
     empty(&mut self.flushing_retires);
+  }
+
+  /// Whether [`maybe_shrink`](Self::maybe_shrink) would give memory back.
+  pub(crate) fn has_grown(&self) -> bool {
+    self.live == 0
+      && (is_over(self.slots.capacity())
+        || is_over(self.news_keys.capacity())
+        || is_over(self.consumed_keys.capacity())
+        || is_over(self.late_keys.capacity())
+        || is_over(self.reset_keys.capacity())
+        || is_over(self.flushing_retires.capacity()))
   }
 }
