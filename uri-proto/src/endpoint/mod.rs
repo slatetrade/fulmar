@@ -155,7 +155,7 @@ impl<'a> Endpoint<'a> {
     if auth.userinfo().is_some() {
       return Err(EndpointError::new(EndpointErrorKind::Userinfo, auth_start));
     }
-    if auth.host_str().is_empty() {
+    if scheme != Scheme::Http && auth.host_str().is_empty() {
       return Err(EndpointError::new(EndpointErrorKind::EmptyHost, auth_start));
     }
     match auth.host() {
