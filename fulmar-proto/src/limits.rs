@@ -56,7 +56,8 @@ impl Limits {
     max_fields, with_max_fields: usize;
 
     /// The bytes of a body, as they are received. `None`: no limit. That is the default of a
-    /// client, and 1 MiB is that of a server.
+    /// client, and 1 MiB is that of a server. Over HTTP/1.1, a chunked body without a limit is
+    /// still refused once its framing costs 64 KiB more than its data accounts for.
     max_body_bytes, with_max_body_bytes: Option<u64>;
 
     /// The bytes of a body after decoding, on a client. `None`: no limit, and the default.
