@@ -837,3 +837,300 @@ async fn rfc8441_s5_server_rejects_non_utf8_origin_in_extended_connect() {
     "unrelated non-UTF-8 header must still be accepted"
   );
 }
+
+#[cfg(all(feature = "tokio", feature = "websocket"))]
+#[tokio::test(start_paused = true)]
+async fn rfc8441_s5_extended_connect_websocket_header_rejections_and_fragment_guard() {
+  use core::{
+    future::Future,
+    pin::pin,
+    task::{Context, Waker},
+  };
+  use fulmar_h2::{ClientConnection, ServerConnection};
+  use fulmar_net::NetStream;
+  use fulmar_proto::{ConnectInfo, RetryClass};
+  use fulmar_reactor::{AcceptOptions, ClientOptions};
+  use h2_proto::{HeaderField, Headers, Limits as CoreLimits};
+  use http_sim::{
+    Plan,
+    h2::{H2Client, H2Server, PeerEvent, ScriptControl},
+    link,
+  };
+  use std::collections::BTreeMap;
+  use std::sync::{Arc, Mutex};
+
+  type TokioNet = agnostic_net::tokio::Net;
+  type TokioTcp = agnostic_net::tokio::TcpStream;
+  type TokioRt = agnostic_lite::tokio::TokioRuntime;
+  type HeaderSlice<'a> = &'a [(&'a [u8], &'a [u8])];
+
+  struct RawHeaders<'a>(HeaderSlice<'a>);
+
+  impl Headers for RawHeaders<'_> {
+    fn for_each(&self, f: &mut dyn FnMut(HeaderField<'_>)) -> Result<(), h2_proto::Error> {
+      for &(name, value) in self.0 {
+        f(HeaderField::new(name, value));
+      }
+      Ok(())
+    }
+  }
+
+  fn step_client(cli: &mut H2Client) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = pin!(cli.run_script(|_, _| ScriptControl::Continue));
+    let _ = fut.as_mut().poll(&mut cx);
+  }
+
+  // Part 1: Server `Responder::into_websocket` rejects invalid RFC 8441 request headers.
+  {
+    let (c_end, s_end) = link(7104, Plan::new());
+    let s_stream = NetStream::<TokioTcp>::boxed(s_end, ConnectInfo::new(None));
+    let mut server =
+      ServerConnection::<TokioNet>::new(s_stream, &Options::server().with_extended_connect(true))
+        .unwrap();
+    let mut cli = H2Client::new(c_end);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..10 {
+      step_client(&mut cli);
+      let _ = server.poll_next_request(&mut cx);
+      step_client(&mut cli);
+    }
+
+    let cases: &[HeaderSlice<'_>] = &[
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"ws.example"),
+        (b":path", b"/has-key"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+      ],
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"ws.example"),
+        (b":path", b"/has-accept"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+      ],
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"ws.example"),
+        (b":path", b"/dup-version"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-version", b"13"),
+      ],
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"ws.example"),
+        (b":path", b"/missing-version"),
+      ],
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"ws.example"),
+        (b":path", b"/malformed-ext"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-extensions", b"permessage-deflate;;x"),
+      ],
+    ];
+
+    for &headers in cases {
+      cli
+        .conn_mut()
+        .send_request(&RawHeaders(headers), false)
+        .expect("send extended CONNECT");
+    }
+    step_client(&mut cli);
+
+    let outcomes = Arc::new(Mutex::new(BTreeMap::<String, (StatusCode, bool)>::new()));
+    let outcomes_srv = Arc::clone(&outcomes);
+    let srv_task = tokio::spawn(async move {
+      let mut handlers = Vec::new();
+      while let Some(ex) = server.next_request().await.unwrap() {
+        let outcomes_h = Arc::clone(&outcomes_srv);
+        handlers.push(tokio::spawn(async move {
+          let (req, responder) = ex.into_parts();
+          let path = req.head().path_and_query().to_owned();
+          let err = responder
+            .into_websocket::<TokioRt>(AcceptOptions::new())
+            .await
+            .expect_err("invalid extended CONNECT offer must fail");
+          let suggested = err.suggested_response();
+          let status = suggested.head().status();
+          let has_ver_13 =
+            suggested.head().fields().get("sec-websocket-version") == Some(b"13".as_slice());
+          let responder = err.into_responder().expect("responder returned");
+          outcomes_h
+            .lock()
+            .unwrap()
+            .insert(path, (status, has_ver_13));
+          let _ = responder.respond(suggested).await;
+        }));
+      }
+      for h in handlers {
+        h.await.unwrap();
+      }
+    });
+
+    for _ in 0..200 {
+      step_client(&mut cli);
+      tokio::task::yield_now().await;
+      if outcomes.lock().unwrap().len() == cases.len() {
+        break;
+      }
+    }
+
+    let _ = cli.close().await;
+    srv_task.await.unwrap();
+
+    let got = outcomes.lock().unwrap();
+    assert_eq!(got.len(), 5);
+    assert_eq!(got.get("/has-key"), Some(&(StatusCode::BAD_REQUEST, false)));
+    assert_eq!(
+      got.get("/has-accept"),
+      Some(&(StatusCode::BAD_REQUEST, false))
+    );
+    assert_eq!(
+      got.get("/dup-version"),
+      Some(&(StatusCode::BAD_REQUEST, false))
+    );
+    assert_eq!(
+      got.get("/missing-version"),
+      Some(&(StatusCode::BAD_REQUEST, true))
+    );
+    assert_eq!(
+      got.get("/malformed-ext"),
+      Some(&(StatusCode::BAD_REQUEST, false))
+    );
+  }
+
+  // Part 2: Client rejects `#fragment` URIs before opening any stream, and
+  // rejects invalid `200` WebSocket response headers with RST_STREAM(CANCEL).
+  {
+    let bad_responses: &[(&str, &[(&str, &str)])] = &[
+      (
+        "/resp-accept",
+        &[("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")],
+      ),
+      (
+        "/resp-key",
+        &[("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")],
+      ),
+      (
+        "/resp-unoffered-ext",
+        &[("sec-websocket-extensions", "permessage-deflate")],
+      ),
+      (
+        "/resp-malformed-ext",
+        &[("sec-websocket-extensions", "permessage-deflate;;x")],
+      ),
+    ];
+
+    let (c_end, s_end) = link(7105, Plan::new());
+    let stream = NetStream::<TokioTcp>::boxed(c_end, ConnectInfo::new(None));
+    let (conn, driver) = ClientConnection::new::<TokioNet>(stream, &Options::client()).unwrap();
+    let drv = tokio::spawn(driver);
+
+    let resets = Arc::new(Mutex::new(Vec::<(String, H2Error)>::new()));
+    let resets_srv = Arc::clone(&resets);
+    let mut srv = H2Server::with_limits(
+      s_end,
+      CoreLimits::for_server().with_enable_connect_protocol(true),
+    );
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_paths_srv = Arc::clone(&seen_paths);
+    let srv_task = tokio::spawn(async move {
+      let mut sid_to_path = BTreeMap::<StreamId, String>::new();
+      srv
+        .run_script(|peer, ev| {
+          match ev {
+            PeerEvent::Headers {
+              stream_id,
+              is_trailers: false,
+              ..
+            } => {
+              let path = peer
+                .stream(stream_id)
+                .and_then(|s| s.path().map(str::to_owned))
+                .unwrap_or_default();
+              seen_paths_srv.lock().unwrap().push(path.clone());
+              sid_to_path.insert(stream_id, path.clone());
+              let extra = bad_responses
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, h)| *h)
+                .unwrap_or(&[]);
+              peer
+                .send_response_head(stream_id, 200, extra, false)
+                .expect("send 200");
+            }
+            PeerEvent::Reset { stream_id, code } => {
+              if let Some(path) = sid_to_path.get(&stream_id) {
+                resets_srv.lock().unwrap().push((path.clone(), code));
+              }
+            }
+            _ => {}
+          }
+          ScriptControl::Continue
+        })
+        .await;
+    });
+
+    // Reject `#fragment` before opening any stream on the wire.
+    for uri in ["ws://ws.example/chat#frag", "wss://ws.example/chat#frag"] {
+      let err = conn
+        .connect_websocket::<TokioRt>(uri, ClientOptions::new())
+        .await
+        .expect_err("URI with #fragment must fail");
+      assert_eq!(err.error().kind(), ErrorKind::InvalidMessage, "{uri}");
+      assert_eq!(err.error().retry_class(), RetryClass::Unprocessed, "{uri}");
+    }
+    tokio::task::yield_now().await;
+    assert!(
+      seen_paths.lock().unwrap().is_empty(),
+      "rejected #fragment URIs must not send HEADERS"
+    );
+
+    for &(path, _) in bad_responses {
+      let uri = format!("wss://ws.example{path}");
+      let err = conn
+        .connect_websocket::<TokioRt>(&uri, ClientOptions::new())
+        .await
+        .expect_err("invalid 200 WebSocket response must fail");
+      assert_eq!(err.error().kind(), ErrorKind::Protocol, "{path}");
+      assert_eq!(
+        err.error().head().expect("response head").status(),
+        StatusCode::OK,
+        "{path}"
+      );
+    }
+
+    conn.shutdown();
+    drop(conn);
+    drv.await.unwrap().unwrap();
+    srv_task.await.unwrap();
+
+    let got_resets = resets.lock().unwrap();
+    assert_eq!(
+      got_resets.len(),
+      bad_responses.len(),
+      "every bad 200 must emit RST_STREAM"
+    );
+    for (path, code) in got_resets.iter() {
+      assert_eq!(
+        *code,
+        H2Error::Cancel,
+        "bad 200 on {path} must reset with CANCEL"
+      );
+    }
+  }
+}
