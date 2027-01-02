@@ -1620,7 +1620,9 @@ fn shrink_to_fit_preserves_pending_tx_and_events() {
   );
   inside(|| client.conn.shrink_to_fit());
   inside(|| server.conn.shrink_to_fit());
-  assert_eq!(heaps.0.out(), (0, 0));
+  // `client` retains only `PendingPings::sent` (`(16, 1)`); `server` never sent a PING.
+  let ping_buf = heaps.0.out();
+  assert_eq!(ping_buf, (16, 1));
   assert_eq!(heaps.1.out(), (0, 0));
 
   // Queue a request in `tx` and shrink before transmitting: header block stays intact.
@@ -1642,7 +1644,7 @@ fn shrink_to_fit_preserves_pending_tx_and_events() {
   inside(|| server.conn.shrink_to_fit());
   let mut c2s = RefTable::new(4_096);
   c2s.observe(b"cookie", b"pending=tx", true);
-  assert_eq!(heaps.0.out(), c2s.need());
+  assert_eq!(heaps.0.out(), add_out(ping_buf, c2s.need()));
   assert_eq!(heaps.1.out(), c2s.need());
 }
 
