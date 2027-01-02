@@ -3075,8 +3075,10 @@ mod async_driver {
       let _ = server.await.unwrap();
     }
 
-    // Case B: `H1Connection` direct send onto a parked idle connection hitting RST before
-    // exposing bytes returns even an unused streamed `BodySource` request intact.
+    // Case B: `H1Connection` direct send onto a parked idle boxed connection hitting RST
+    // on write classifies as `RetryClass::IdleClosed` (a boxed stream conservatively marks
+    // offered bytes exposed on write failure) while still returning an untouched streamed
+    // `BodySource` request intact without abandoning it.
     {
       let (c, s) = link(30_292, Plan::new());
       let arm_all = Arc::new(AtomicBool::new(false));
@@ -3124,7 +3126,7 @@ mod async_driver {
         .expect_err("RST before expose must fail");
       let (error, returned) = err.into_parts();
       assert_eq!(error.kind(), ErrorKind::Closed);
-      assert_eq!(error.retry_class(), RetryClass::Unprocessed);
+      assert_eq!(error.retry_class(), RetryClass::IdleClosed);
       assert_eq!(stats.abandons.load(Ordering::SeqCst), 0);
 
       let retry_req = *returned.expect("unused streamed request returned intact");
