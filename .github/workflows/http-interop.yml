@@ -8,10 +8,18 @@ on:
       - 'fulmar-h2/**'
       - 'fulmar-net/**'
       - 'fulmar-proto/**'
+      - 'fulmar-tls/**'
+      - 'fulmar-reactor/**'
       - 'h1-proto/**'
       - 'h2-proto/**'
+      - 'http-semantics/**'
+      - 'uri-proto/**'
+      - 'websocket-proto/**'
       - '.github/workflows/http-interop.yml'
-      - 'ci/h1_server.mjs'
+      - 'ci/h1_*'
+      - 'ci/H1ClientJava.java'
+      - 'ci/ws_*'
+      - 'ci/ws-*/**'
   workflow_dispatch:
 
 concurrency:
@@ -27,7 +35,43 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      h1: ${{ steps.filter.outputs.h1 }}
+      ws: ${{ steps.filter.outputs.ws }}
+    steps:
+      - uses: actions/checkout@v7
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "h1=true" >> "$GITHUB_OUTPUT"
+            echo "ws=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="${{ github.event.pull_request.base.sha }}"
+          files="$(git diff --name-only "$base...HEAD")"
+          h1=false
+          ws=false
+          if printf '%s\n' "$files" | grep -Eq '^(fulmar-http/|fulmar-h1/|fulmar-h2/|fulmar-net/|fulmar-proto/|fulmar-tls/|h1-proto/|h2-proto/|http-semantics/|uri-proto/|ci/h1_|ci/H1ClientJava\.java|\.github/workflows/http-interop\.yml)'; then
+            h1=true
+          fi
+          if printf '%s\n' "$files" | grep -Eq '^(fulmar-reactor/|websocket-proto/|fulmar-http/|fulmar-h1/|fulmar-net/|fulmar-proto/|h1-proto/|uri-proto/|ci/ws_|ci/ws-|\.github/workflows/http-interop\.yml)'; then
+            ws=true
+          fi
+          echo "h1=$h1" >> "$GITHUB_OUTPUT"
+          echo "ws=$ws" >> "$GITHUB_OUTPUT"
+
   h1-client:
+    needs: changes
+    if: ${{ needs.changes.outputs.h1 == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -59,6 +103,8 @@ jobs:
           FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs,decompress,blocking,h2 --test interop -- --ignored --nocapture --test-threads=1
 
   h1-proxy:
+    needs: changes
+    if: ${{ needs.changes.outputs.h1 == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -93,3 +139,125 @@ jobs:
           cd ..
           for port in 8080 8443 8888 3129; do timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"; done
           FULMAR_INTEROP_CA="$PWD/interop/ca.pem" cargo test -p fulmar-http --features tls-ring,tls-aws-lc-rs,blocking --test interop_proxy -- --ignored --nocapture --test-threads=1
+
+  h1-server:
+    needs: changes
+    if: ${{ needs.changes.outputs.h1 == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Install pinned Python client dependency
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv-h1
+          .venv-h1/bin/pip install --no-cache-dir -r ci/h1_py_requirements.txt
+      - name: Build h1-interop-server
+        run: cargo build -p fulmar-http --features tokio,tls-ring --example h1-interop-server
+      - name: Run HTTP/1.1 server interoperability tests against real clients
+        run: |
+          set -euo pipefail
+          mkdir -p interop-h1 && cd interop-h1
+          new() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "$@" 2>/dev/null; }
+          new -x509 -days 2 -subj /CN=interop-ca -keyout ca.key -out ca.pem
+          new -subj /CN=localhost -keyout key.pem -out leaf.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n' > leaf.ext
+          openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out cert.pem 2>/dev/null
+          cd ..
+          server=./target/debug/examples/h1-interop-server
+          "$server" 18080 >/tmp/h1-plain.log 2>&1 &
+          pid_plain=$!
+          "$server" 18081 --idle-ms 400 >/tmp/h1-plain-idle.log 2>&1 &
+          pid_plain_idle=$!
+          "$server" 18443 --tls interop-h1/cert.pem interop-h1/key.pem >/tmp/h1-tls.log 2>&1 &
+          pid_tls=$!
+          "$server" 18444 --tls interop-h1/cert.pem interop-h1/key.pem --idle-ms 400 >/tmp/h1-tls-idle.log 2>&1 &
+          pid_tls_idle=$!
+          cleanup() {
+            rc=$?
+            kill "$pid_plain" "$pid_plain_idle" "$pid_tls" "$pid_tls_idle" 2>/dev/null || true
+            if [ "$rc" -ne 0 ]; then
+              for log in /tmp/h1-plain.log /tmp/h1-plain-idle.log /tmp/h1-tls.log /tmp/h1-tls-idle.log; do
+                echo "=== $log ==="
+                cat "$log" 2>/dev/null || true
+              done
+            fi
+          }
+          trap cleanup EXIT
+          for port in 18080 18081 18443 18444; do
+            timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"
+          done
+          bash ci/h1_real_clients.sh 18080 18081 18443 18444 "$PWD/interop-h1/ca.pem" "$PWD/.venv-h1/bin"
+
+  websocket:
+    needs: changes
+    if: ${{ needs.changes.outputs.ws == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Install pinned WebSocket peer packages
+        run: |
+          set -euo pipefail
+          (cd ci/ws-node && npm install --no-audit --no-fund --omit=dev)
+          (cd ci/ws-go && go mod tidy && go build -o /tmp/ws-go-server ./cmd/server && go build -o /tmp/ws-go-client ./cmd/client)
+          python3 -m venv .venv-ws
+          .venv-ws/bin/pip install --no-cache-dir -r ci/ws_py_requirements.txt
+      - name: Build ws-interop-server
+        run: cargo build -p fulmar-http --features tokio,websocket --example ws-interop-server
+      - name: Run bidirectional WebSocket interoperability tests
+        run: |
+          set -euo pipefail
+          ./target/debug/examples/ws-interop-server 19000 >/tmp/ws-fulmar-server.log 2>&1 &
+          pid_fulmar=$!
+          node ci/ws-node/server.mjs 19101 >/tmp/ws-node-server.log 2>&1 &
+          pid_node=$!
+          /tmp/ws-go-server 19102 >/tmp/ws-go-server.log 2>&1 &
+          pid_go=$!
+          .venv-ws/bin/python ci/ws_py_server.py 19103 19113 19123 >/tmp/ws-py-server.log 2>&1 &
+          pid_py=$!
+          cleanup() {
+            rc=$?
+            kill "$pid_fulmar" "$pid_node" "$pid_go" "$pid_py" 2>/dev/null || true
+            if [ "$rc" -ne 0 ]; then
+              for log in /tmp/ws-fulmar-server.log /tmp/ws-node-server.log /tmp/ws-go-server.log /tmp/ws-py-server.log; do
+                echo "=== $log ==="
+                cat "$log" 2>/dev/null || true
+              done
+            fi
+          }
+          trap cleanup EXIT
+          for port in 19000 19101 19102 19103 19113 19123; do
+            timeout 60 bash -c "until (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 0.25; done"
+          done
+          rc1=0
+          WS_GO_CLIENT=/tmp/ws-go-client bash ci/ws_real_clients.sh 19000 "$PWD/.venv-ws/bin" || rc1=$?
+          rc2=0
+          FULMAR_WS_NODE_URL="ws://127.0.0.1:19101" \
+          FULMAR_WS_GO_URL="ws://127.0.0.1:19102" \
+          FULMAR_WS_PY_ECHO_URL="ws://127.0.0.1:19103" \
+          FULMAR_WS_PY_NODEFLATE_URL="ws://127.0.0.1:19113" \
+          FULMAR_WS_PY_LIMIT_URL="ws://127.0.0.1:19123" \
+          cargo test -p fulmar-reactor --features tokio,deflate --test interop_ws --no-fail-fast -- --ignored --nocapture --test-threads=1 || rc2=$?
+          if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+            echo "websocket interop failed: our-server-vs-clients=$rc1 our-client-vs-servers=$rc2"
+            exit 1
+          fi
