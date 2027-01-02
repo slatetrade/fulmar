@@ -110,11 +110,13 @@ def process_pss(pid):
 def server(name, binary, case, fixture, cpus, log_path, counting=False):
     port = run.free_port()
     argv = native.server_command(name, binary, port, case, fixture)
+    idle_count = case.get("idle_connections", 0)
+    min_nofile = max(8192, idle_count + 1024) if idle_count else None
     with log_path.open("w") as log:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE if counting else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE if counting else log, stderr=log,
                                 text=counting, env=native.environment(fixture), start_new_session=True,
-                                preexec_fn=run.affinity(cpus))
+                                preexec_fn=run.affinity(cpus, min_nofile=min_nofile))
         try:
             run.await_server(proc, port)
             yield proc, port, argv
@@ -280,6 +282,110 @@ def idle_connections(proc, port, case, cpus, out):
                 except subprocess.TimeoutExpired:
                     holder.kill()
                     holder.wait()
+
+
+def steady_idle_sample(name, binary, case, fixture, cpus, out, h2load, counting=False):
+    expected = case["idle_connections"]
+    rate = case["arrival_rate"]
+    settle = case["settle_seconds"]
+    with server(name, binary, case, fixture, cpus["server"], out.with_suffix(".server.log"), counting) as (proc, port, _):
+        startup_total = read_count(proc) if counting else None
+        verified = validate(name, case, port, fixture, out.with_suffix(".validation.json"), cpus["load"])
+        warm = h2load_args(h2load, name, case, port, fixture, 200)
+        warm_result = command(warm, out=out.with_suffix(".warmup.json"), env=native.environment(fixture), cpus=cpus["load"])
+        verify_protocol(warm_result.stdout, case)
+        warm_total = read_count(proc) if counting else None
+        before_pss = process_pss(proc.pid)
+        before_cpu = cpu_snapshot(proc.pid)
+        start_total = read_count(proc) if counting else None
+        start = time.monotonic_ns()
+        script = Path(__file__).with_name("idle.py")
+        argv = ["/usr/bin/python3", str(script), "--port", str(port),
+                "--protocol", case["protocol"], "--path", native.path_for(name, case["path"]),
+                "--count", str(expected), "--rate", str(rate), "--settle-seconds", str(settle)]
+        if case["tls"]:
+            argv += ["--tls", "--ca", str(fixture["ca"])]
+        ready_timeout = max(90, int(expected / rate + settle + 60))
+        with out.with_suffix(".idle.log").open("w") as log:
+            holder = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                text=True, env=native.environment(fixture),
+                preexec_fn=run.affinity(cpus["load"], min_nofile=max(8192, expected + 1024)),
+            )
+            try:
+                ready = read_control(holder, ready_timeout)
+                if not ready.startswith("READY "):
+                    raise ValueError(f"unexpected idle response: {ready}")
+                state = json.loads(ready.removeprefix("READY "))
+                if state.get("opened") != expected or state.get("closed") != 0:
+                    raise ValueError(f"steady idle setup failed: {state}")
+                after_pss = process_pss(proc.pid)
+                after_cpu = cpu_snapshot(proc.pid)
+                end_total = read_count(proc) if counting else None
+                elapsed = time.monotonic_ns() - start
+                if before_pss["processes"].keys() != after_pss["processes"].keys():
+                    raise RuntimeError("server process tree changed during idle measurement")
+                evidence = {
+                    "status": "ok",
+                    "idle_connections": expected,
+                    "arrival_rate": rate,
+                    "settle_seconds": settle,
+                    "arrival_seconds": state.get("arrival_seconds"),
+                    "opened": state["opened"],
+                    "closed": state["closed"],
+                    "pss_before_bytes": before_pss["total_bytes"],
+                    "pss_after_bytes": after_pss["total_bytes"],
+                    "pss_bytes_per_idle_connection": (after_pss["total_bytes"] - before_pss["total_bytes"]) / state["opened"],
+                    "pss_before": before_pss,
+                    "pss_after": after_pss,
+                    "raw": str(out.with_suffix(".idle.log")),
+                }
+                holder.stdin.write("status\n")
+                holder.stdin.flush()
+                status_line = read_control(holder)
+                if not status_line.startswith("STATUS "):
+                    raise ValueError(f"unexpected idle status: {status_line}")
+                status = json.loads(status_line.removeprefix("STATUS "))
+                evidence["closed"] = status["closed"]
+                if status["opened"] != expected or status["closed"]:
+                    raise ValueError(f"idle connections did not remain open: {status}")
+                holder.stdin.write("stop\n")
+                holder.stdin.flush()
+                final_line = read_control(holder, 15)
+                if not final_line.startswith("FINAL "):
+                    raise ValueError(f"unexpected final idle status: {final_line}")
+                final = json.loads(final_line.removeprefix("FINAL "))
+                if final["opened"] != expected or final["closed"] or holder.wait(timeout=15):
+                    raise ValueError(f"idle holder failed: {final}")
+            finally:
+                if holder.poll() is None:
+                    holder.terminate()
+                    try:
+                        holder.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        holder.kill()
+                        holder.wait()
+        user_ns, sys_ns = cpu_delta(before_cpu, after_cpu)
+        sample = {
+            "requested": expected, "completed": expected, "errors": 0, "elapsed_ns": elapsed,
+            "user_ns": user_ns, "sys_ns": sys_ns, "rps": expected * 1e9 / elapsed,
+            "cpu_ns_per_exchange": (user_ns + sys_ns) / expected,
+            "response_bytes": case["response_bytes"],
+            "application_protocol": expected_protocol(case),
+            "p50_us": None, "p99_us": None, "raw": str(out.with_suffix(".idle.log")),
+            "cpu_before": before_cpu, "cpu_after": after_cpu,
+            "idle_evidence": evidence,
+        }
+        if counting:
+            sample["allocation_evidence"] = {
+                "contender": name, "family": "server", "status": "ok", "completed": expected,
+                "allocations": end_total - start_total,
+                "allocations_per_exchange": (end_total - start_total) / expected,
+                "startup_total": startup_total, "warm_total": warm_total,
+                "start_total": start_total, "end_total": end_total,
+                "idle_evidence": evidence, "raw": str(out.with_suffix(".idle.log")),
+            }
+        return verified, sample, evidence
 
 
 def server_sample(name, binary, case, fixture, cpus, out, requests, rate, h2load):
@@ -561,7 +667,7 @@ def diagnose(record, active, case, args, fixture, cpus, raw, h2load, nginx, shap
 
 def contenders_for(case, binaries):
     row = case["row"]
-    if row in ("8a", "8d"):
+    if row in ("8a", "8b-steady", "8d"):
         universe = SERVER_NAMES
     elif row == "8b":
         universe = ("fulmar", "hyper", "actix", "ntex", "nginx")
@@ -573,7 +679,7 @@ def contenders_for(case, binaries):
         universe = ("fulmar", "hyper", "reqwest")
     result, omissions = [], []
     for name in universe:
-        family = "server" if row in ("8a", "8b", "8c", "8d") else (
+        family = "server" if row in ("8a", "8b", "8b-steady", "8c", "8d") else (
             "blocking" if name in BLOCKING_CLIENTS else "async")
         reason = None
         if name == "monoio" and case["protocol"] == "h2":
@@ -658,6 +764,57 @@ def case_run(case, args, fixture, cpus, machine, h2load, shaping):
               "failures": [], "omissions": omissions}
     save(result_path, record)
     nginx = args.binaries / "nginx"
+
+    if case["row"] == "8b-steady":
+        for round_no in range(1, args.rounds + 1):
+            for contender in rotated_order(available, round_no):
+                name, family, binary = contender
+                try:
+                    verified, measured, evidence = steady_idle_sample(
+                        name, binary, case, fixture, cpus,
+                        raw / f"steady-{round_no}-{name}.json", h2load,
+                    )
+                    record["validation"][name] = verified
+                    valid, reason = valid_sample(measured)
+                    record["rounds"].append({
+                        "round": round_no, "mode": "steady", "contender": name,
+                        "family": family, "valid": valid, "invalid_reason": reason, **measured,
+                    })
+                    record["idle"].append({
+                        "contender": name, "family": family, "round": round_no,
+                        "mode": "steady", **evidence,
+                    })
+                except Exception as exc:
+                    record["failures"].append({
+                        "round": round_no, "mode": "steady", "contender": name,
+                        "family": family, "stage": "measure", "error": repr(exc),
+                    })
+                save(result_path, record)
+        for name, family, binary in available:
+            counted = binary.with_name(binary.name + "-count")
+            if name in ("nginx", "nghttpd"):
+                record["allocations"].append({
+                    "contender": name, "family": family, "status": "unavailable",
+                    "reason": "native server allocations are not counted",
+                })
+            elif not counted.is_file():
+                record["allocations"].append({
+                    "contender": name, "family": family, "status": "unavailable",
+                    "reason": "counting build unavailable",
+                })
+            else:
+                try:
+                    _, sample_count, _ = steady_idle_sample(
+                        name, counted, case, fixture, cpus,
+                        raw / f"alloc-{name}.json", h2load, counting=True,
+                    )
+                    record["allocations"].append(sample_count["allocation_evidence"])
+                except Exception as exc:
+                    record["allocations"].append({
+                        "contender": name, "family": family, "status": "failed", "reason": repr(exc),
+                    })
+            save(result_path, record)
+        return record
 
     def sample(contender, requests, rate, file):
         name, family, binary = contender
