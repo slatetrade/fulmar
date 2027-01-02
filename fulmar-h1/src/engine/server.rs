@@ -665,7 +665,10 @@ impl ServerConnection {
             ));
           };
           if total_consumed > usize::from(self.max_head_bytes) {
-            let status = head_limit_status(input.get(..total_consumed).unwrap_or(input));
+            let status = head_limit_status(
+              input.get(..total_consumed).unwrap_or(input),
+              usize::from(self.max_head_bytes),
+            );
             return Err(self.fault_head_limit(now, status));
           }
           let request = self.commit_request_head(view, req_line);
@@ -713,7 +716,7 @@ impl ServerConnection {
             && input.len().saturating_sub(total_consumed) >= usize::from(self.max_head_bytes)
           {
             let pending = input.get(total_consumed..).unwrap_or_default();
-            let status = head_limit_status(pending);
+            let status = head_limit_status(pending, usize::from(self.max_head_bytes));
             return Err(self.fault_head_limit(now, status));
           }
           if step_consumed == 0
@@ -2212,10 +2215,15 @@ impl ServerConnection {
   }
 }
 
-/// Selects `414 URI Too Long` when the first request line has not ended yet,
-/// or `431 Request Header Fields Too Large` once header lines are being read.
-fn head_limit_status(head_bytes: &[u8]) -> StatusCode {
-  if head_bytes.contains(&b'\n') {
+/// Selects `414 URI Too Long` when the first `limit` octets after any leading
+/// empty CRLF lines contain no newline, or `431 Request Header Fields Too Large`
+/// once header lines are being read.
+fn head_limit_status(mut head_bytes: &[u8], limit: usize) -> StatusCode {
+  while let Some(rest) = head_bytes.strip_prefix(b"\r\n") {
+    head_bytes = rest;
+  }
+  let prefix = head_bytes.get(..limit).unwrap_or(head_bytes);
+  if prefix.contains(&b'\n') {
     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
   } else {
     StatusCode::URI_TOO_LONG
