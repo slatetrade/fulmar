@@ -224,7 +224,7 @@ fn continuation_near_i64_max_cannot_wrap_cumulative_message_size() {
       HandleError::Terminal
     );
 
-    let sent = drain_transmitted_frames(&mut conn, Tick(0));
+    let sent = drain_transmitted_frames(&mut conn, Tick(1));
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0.opcode(), Opcode::Close);
     let close = decode_close_payload(&sent[0].1).expect("valid close payload");
@@ -803,7 +803,7 @@ fn non_zero_rsv2_rsv3_and_control_or_continuation_rsv1_fail_with_1002() {
     );
     assert!(conn.is_terminal(), "{label}: must be terminal");
 
-    let sent = drain_transmitted_frames(&mut conn, Tick(0));
+    let sent = drain_transmitted_frames(&mut conn, Tick(1));
     assert_eq!(sent.len(), 1, "{label}: one 1002 close frame");
     assert_eq!(sent[0].0.opcode(), Opcode::Close);
     let close = decode_close_payload(&sent[0].1).expect("valid close payload");
@@ -877,7 +877,7 @@ fn payload_lengths_above_u32_max_are_compared_in_u64_without_truncation() {
         );
         assert!(conn.is_terminal());
 
-        let sent = drain_transmitted_frames(&mut conn, Tick(0));
+        let sent = drain_transmitted_frames(&mut conn, Tick(1));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0.opcode(), Opcode::Close);
         let close = decode_close_payload(&sent[0].1).expect("valid close");
@@ -1248,7 +1248,7 @@ mod deflate_edges {
         "64 MiB bomb must abort on first 32 KiB pass, took {elapsed:?}"
       );
 
-      let sent = drain_transmitted_frames(&mut conn, Tick(0));
+      let sent = drain_transmitted_frames(&mut conn, Tick(1));
       assert_eq!(sent.len(), 1);
       assert_eq!(sent[0].0.opcode(), Opcode::Close);
       let close = decode_close_payload(&sent[0].1).expect("close payload");
