@@ -1944,7 +1944,7 @@ async fn oversized_datagrams_do_not_starve_timer() {
     .unwrap()
     .always_recv_err = Some(msg_size_error);
 
-  let mut fut = Box::pin(Connecting::<SimUdp>::with_socket(
+  let mut fut = std::pin::pin!(Connecting::<SimUdp>::with_socket(
     server_addr,
     SERVER_NAME,
     c_cfg,
@@ -1967,12 +1967,14 @@ async fn oversized_datagrams_do_not_starve_timer() {
   // even while every receive call returns EMSGSIZE / WSAEMSGSIZE.
   let step = Duration::from_millis(10);
   let mut elapsed = Duration::ZERO;
+  let mut errs_seen = errs_first_poll;
   let err = loop {
     ::tokio::time::advance(step).await;
     elapsed += step;
     if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
       break res.expect_err("connect timer must fire under continuous oversized datagram flood");
     }
+    errs_seen = world.lock().unwrap().endpoints[&client_addr].recv_err_count;
     assert!(
       elapsed <= connect_limit * 2,
       "connect timer starved past {elapsed:?} under continuous EMSGSIZE flood"
@@ -1985,7 +1987,7 @@ async fn oversized_datagrams_do_not_starve_timer() {
     "connect timer must fire at {connect_limit:?} under paused clock, fired at {elapsed:?}"
   );
   assert!(
-    world.lock().unwrap().endpoints[&client_addr].recv_err_count > errs_first_poll,
+    errs_seen > errs_first_poll,
     "driver must keep draining recv errors across ticks until the connect timer fires"
   );
 }
