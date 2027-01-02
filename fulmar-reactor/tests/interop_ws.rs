@@ -35,10 +35,12 @@ async fn run_suite(label: &str, echo_url: &str, no_deflate_url: &str, limit_url:
 
   // 1. Compression ON: text, binary, 1 MiB echo, 1 MiB fragmented binary & text from server,
   //    client ping/pong, server ping/pong, client-initiated close with code 4000.
+  //    Omit `client_max_window_bits` so servers keep the 15-bit outbound window that
+  //    `send_text_compressed` / `send_binary_compressed` require.
   {
     let opts = ClientOptions::new()
       .with_max_message_size(MAX_MSG)
-      .with_deflate(DeflateOffer::new());
+      .with_deflate(DeflateOffer::new().without_client_max_window_bits());
     let (mut ws, resp) = tokio::time::timeout(IO_TIMEOUT, connect(echo_url, opts))
       .await
       .expect("connect echo timeout")
@@ -287,6 +289,10 @@ async fn run_suite(label: &str, echo_url: &str, no_deflate_url: &str, limit_url:
           "{label}: expected 1009 from server limit, got {closed:?}"
         );
       }
+      // Some servers close TCP immediately after rejecting an oversize frame header without
+      // draining the remaining unread payload bytes, which can trigger TCP RST on loopback.
+      Some(Err(Error::Io(ref err)))
+        if label == "go-coder-websocket" && err.kind() == std::io::ErrorKind::ConnectionReset => {}
       Some(Err(err)) => {
         panic!("{label}: expected clean 1009 close from server limit, got error {err:?}");
       }
@@ -345,6 +351,31 @@ async fn vs_go_coder_websocket() {
     &format!("{base}/limit"),
   )
   .await;
+
+  // Also verify clean 1009 close code from coder/websocket when the oversize frame fits within
+  // the server's initial read buffer (2 KiB limit, 3 KiB message).
+  let (mut ws, _resp) = tokio::time::timeout(
+    IO_TIMEOUT,
+    connect(
+      &format!("{base}/limit-small"),
+      ClientOptions::new().with_max_message_size(MAX_MSG),
+    ),
+  )
+  .await
+  .expect("connect limit-small timeout")
+  .expect("connect limit-small");
+  let _ = tokio::time::timeout(IO_TIMEOUT, ws.send_binary(&pattern_bytes(3072))).await;
+  let outcome = tokio::time::timeout(IO_TIMEOUT, ws.next())
+    .await
+    .expect("recv limit-small timeout");
+  assert!(
+    outcome.is_none(),
+    "go-coder-websocket /limit-small expected clean close, got {outcome:?}"
+  );
+  assert_eq!(
+    ws.closed().expect("closed").code(),
+    CloseCode::MessageTooBig
+  );
 }
 
 #[tokio::test]
@@ -354,4 +385,54 @@ async fn vs_python_websockets() {
   let no_deflate = std::env::var("FULMAR_WS_PY_NODEFLATE_URL").expect("FULMAR_WS_PY_NODEFLATE_URL");
   let limit = std::env::var("FULMAR_WS_PY_LIMIT_URL").expect("FULMAR_WS_PY_LIMIT_URL");
   run_suite("python-websockets", &echo, &no_deflate, &limit).await;
+
+  // Also verify default DeflateOffer::new() against Python websockets (which picks
+  // client_max_window_bits=12): inbound compressed messages inflate cleanly while outbound
+  // compressed sends report CompressionUnavailable and plain sends succeed.
+  let (mut ws, resp) = tokio::time::timeout(
+    IO_TIMEOUT,
+    connect(
+      &echo,
+      ClientOptions::new()
+        .with_max_message_size(MAX_MSG)
+        .with_deflate(DeflateOffer::new()),
+    ),
+  )
+  .await
+  .expect("connect py default-deflate timeout")
+  .expect("connect py default-deflate");
+  let params = resp.deflate().expect("deflate negotiated");
+  assert!(
+    params.client_max_window_bits() < 15,
+    "expected Python websockets default sub-15 client window, got {}",
+    params.client_max_window_bits()
+  );
+  let err = tokio::time::timeout(IO_TIMEOUT, ws.send_text_compressed("test"))
+    .await
+    .expect("send_text_compressed timeout")
+    .expect_err("sub-15 outbound window returns CompressionUnavailable");
+  assert!(
+    matches!(
+      err,
+      Error::Encode(fulmar_reactor::proto::connection::EncodeError::CompressionUnavailable)
+    ),
+    "unexpected error: {err:?}"
+  );
+  tokio::time::timeout(IO_TIMEOUT, ws.send_text("cmd:send-frag-1m-bin"))
+    .await
+    .expect("send plain cmd timeout")
+    .expect("send plain cmd");
+  match tokio::time::timeout(IO_TIMEOUT, ws.next())
+    .await
+    .expect("recv compressed 1M frag timeout")
+  {
+    Some(Ok(Message::Binary(got))) => assert_eq!(&got[..], &pattern_bytes(ONE_MIB)[..]),
+    other => panic!("expected 1M compressed frag bin, got {other:?}"),
+  }
+  let closed = tokio::time::timeout(IO_TIMEOUT, ws.close(CloseCode::Normal, "done"))
+    .await
+    .expect("close timeout")
+    .expect("close");
+  assert_eq!(closed.code(), CloseCode::Normal);
+  assert!(closed.clean());
 }

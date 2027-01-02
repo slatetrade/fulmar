@@ -97,7 +97,7 @@ mod app {
       return;
     }
 
-    if path == "/head" && method == Method::Head {
+    if path == "/head" && method == Method::HEAD {
       let answer = Response::new(StatusCode::OK)
         .with_field("content-length", "13")
         .expect("static content-length")

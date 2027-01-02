@@ -110,13 +110,23 @@ func main() {
 		typ, got, err = c.Read(ctx)
 		check(err == nil && typ == websocket.MessageText && bytes.Equal(got, bin1m), "read 1m frag text: err=%v len=%d", err, len(got))
 
-		// Client-initiated Ping -> Pong (must read concurrently in coder/websocket)
-		pingDone := make(chan error, 1)
-		go func() { pingDone <- c.Ping(ctx) }()
+		// Client-initiated Ping -> Pong (coder/websocket requires a concurrent Read while Ping waits)
+		readDone := make(chan error, 1)
+		go func() {
+			typ, got, err := c.Read(ctx)
+			if err != nil {
+				readDone <- err
+				return
+			}
+			if typ != websocket.MessageText || string(got) != "ping-sync" {
+				readDone <- fmt.Errorf("unexpected %v %q", typ, string(got))
+				return
+			}
+			readDone <- nil
+		}()
+		check(c.Ping(ctx) == nil, "client Ping failed")
 		check(c.Write(ctx, websocket.MessageText, []byte("ping-sync")) == nil, "write ping-sync")
-		typ, got, err = c.Read(ctx)
-		check(err == nil && typ == websocket.MessageText && string(got) == "ping-sync", "read ping-sync: %v", err)
-		check(<-pingDone == nil, "client Ping failed")
+		check(<-readDone == nil, "read ping-sync failed")
 
 		// Server-initiated Ping -> automatic Pong -> check-pong
 		check(c.Write(ctx, websocket.MessageText, []byte("cmd:server-ping")) == nil, "write server-ping")

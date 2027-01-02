@@ -145,6 +145,12 @@ func main() {
 			CompressionMode:    websocket.CompressionDisabled,
 		}, 64*1024)
 	})
+	mux.HandleFunc("/limit-small", func(w http.ResponseWriter, r *http.Request) {
+		serveConn(w, r, &websocket.AcceptOptions{
+			InsecureSkipVerify: true,
+			CompressionMode:    websocket.CompressionDisabled,
+		}, 2048)
+	})
 	fmt.Fprintf(os.Stderr, "go-coder-websocket server (%s github.com/coder/websocket %s) listening on %s\n",
 		runtime.Version(), moduleVersion(), addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {

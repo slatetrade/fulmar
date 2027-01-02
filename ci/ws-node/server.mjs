@@ -32,6 +32,7 @@ function sendFragmented(ws, buf, isBinary, chunkSize = 16 * 1024) {
 
 function attachHandler(wss) {
   wss.on("connection", (ws) => {
+    ws.on("error", () => {});
     ws.on("message", (data, isBinary) => {
       if (!isBinary) {
         const text = data.toString("utf8");
