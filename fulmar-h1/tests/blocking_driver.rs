@@ -602,3 +602,171 @@ fn blocking_http_10_interim_then_http_11_final_is_not_reused() {
     srv.join().unwrap();
   }
 }
+
+#[test]
+fn blocking_client_connection_close_invalid_framing_and_trailer_isolation() {
+  // 1. RFC 9112 §9.6: sending `Connection: close` closes the socket instead of
+  //    parking even when the server responds with keep-alive.
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      read_request_head(&mut sock);
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .unwrap();
+      sock.flush().unwrap();
+      let mut sink = [0u8; 16];
+      assert_eq!(
+        sock.read(&mut sink).unwrap(),
+        0,
+        "client must close connection after sending Connection: close"
+      );
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let info = ConnectInfo::new(Some(addr)).with_local(tcp.local_addr().ok());
+    let conn = H1Connection::new(NetStream::plain(tcp, info), &ClientOptions::new());
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req = Request::get(&format!("http://{addr}/close"))
+      .unwrap()
+      .with_field("connection", "close")
+      .unwrap()
+      .map_body(SendBody::Known);
+
+    let resp = conn.send_request(home, req, None).unwrap();
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"ok");
+    assert!(parked.lock().unwrap().is_none());
+    srv.join().unwrap();
+  }
+
+  // 2. RFC 9112 §§6.1, 6.3: HTTP/1.0 response with `Transfer-Encoding` (beside
+  //    `Content-Length`) and invalid/conflicting `Content-Length` fail with
+  //    `Protocol`, discard the response, and never park.
+  for wire in [
+    b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello".as_slice(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello".as_slice(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello".as_slice(),
+    b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\nhello".as_slice(),
+  ] {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let wire_owned = wire.to_vec();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      read_request_head(&mut sock);
+      sock.write_all(&wire_owned).unwrap();
+      sock.flush().unwrap();
+      let mut sink = [0u8; 16];
+      let _ = sock.read(&mut sink);
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let info = ConnectInfo::new(Some(addr)).with_local(tcp.local_addr().ok());
+    let conn = H1Connection::new(NetStream::plain(tcp, info), &ClientOptions::new());
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req = Request::get(&format!("http://{addr}/bad-framing"))
+      .unwrap()
+      .map_body(SendBody::Known);
+
+    let (err, _) = conn
+      .send_request(home, req, None)
+      .expect_err("faulty framing must fail");
+    assert_eq!(err.kind(), ErrorKind::Protocol);
+    assert!(parked.lock().unwrap().is_none());
+    srv.join().unwrap();
+  }
+
+  // 3. RFC 9112 §6.3: identical comma-list `Content-Length: 5, 5` frames 5 bytes
+  //    and parks cleanly.
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      read_request_head(&mut sock);
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello")
+        .unwrap();
+      sock.flush().unwrap();
+      let mut sink = [0u8; 16];
+      let _ = sock.read(&mut sink);
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let info = ConnectInfo::new(Some(addr)).with_local(tcp.local_addr().ok());
+    let conn = H1Connection::new(NetStream::plain(tcp, info), &ClientOptions::new());
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req = Request::get(&format!("http://{addr}/same-cl"))
+      .unwrap()
+      .map_body(SendBody::Known);
+
+    let resp = conn.send_request(home, req, None).unwrap();
+    assert_eq!(resp.into_body().collect(64).unwrap(), b"hello");
+    assert!(parked.lock().unwrap().is_some());
+    *parked.lock().unwrap() = None;
+    srv.join().unwrap();
+  }
+
+  // 4. RFC 9112 §7.1.2: chunked trailers remain isolated from response head fields.
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      read_request_head(&mut sock);
+      sock
+        .write_all(
+          b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Head: original\r\n\r\n\
+            5\r\nhello\r\n0\r\nContent-Length: 99\r\nX-Head: shadowed\r\nX-Check: ok\r\n\r\n",
+        )
+        .unwrap();
+      sock.flush().unwrap();
+      let mut sink = [0u8; 16];
+      let _ = sock.read(&mut sink);
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let info = ConnectInfo::new(Some(addr)).with_local(tcp.local_addr().ok());
+    let conn = H1Connection::new(NetStream::plain(tcp, info), &ClientOptions::new());
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req = Request::get(&format!("http://{addr}/trailers"))
+      .unwrap()
+      .map_body(SendBody::Known);
+
+    let resp = conn.send_request(home, req, None).unwrap();
+    let (head, mut reader, _) = resp.into_parts();
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"hello");
+
+    let trailers = reader.trailers().expect("chunked trailers");
+    assert_eq!(trailers.get("content-length"), Some(b"99".as_slice()));
+    assert_eq!(trailers.get("x-head"), Some(b"shadowed".as_slice()));
+    assert_eq!(trailers.get("x-check"), Some(b"ok".as_slice()));
+
+    assert!(head.fields().get("content-length").is_none());
+    assert!(head.fields().get("x-check").is_none());
+    assert_eq!(
+      head.fields().get_all("x-head").collect::<Vec<_>>(),
+      vec![b"original".as_slice()]
+    );
+    assert!(parked.lock().unwrap().is_some());
+    *parked.lock().unwrap() = None;
+    srv.join().unwrap();
+  }
+}

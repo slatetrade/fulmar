@@ -4689,3 +4689,27 @@ fn head_limit_status_is_invariant_across_input_splits() {
     );
   }
 }
+
+// RFC 9112 §4: a server MUST send the SP separating status-code from
+// reason-phrase even when the reason-phrase is empty.
+#[test]
+fn unrecognized_status_emits_space_before_crlf() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+  let status = StatusCode::new(299).unwrap();
+  assert!(status.reason().is_empty());
+
+  let mut conn = default_server(t0);
+  let step = conn
+    .handle(t0, b"GET /custom HTTP/1.1\r\nhost: h\r\n\r\n")
+    .unwrap();
+  assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
+  let n = conn
+    .respond(t0, ResponseStart::new(status), &mut out)
+    .unwrap();
+  assert!(
+    out[..n].starts_with(b"HTTP/1.1 299 \r\n"),
+    "status line must keep SP before CRLF: {:?}",
+    String::from_utf8_lossy(&out[..n])
+  );
+}

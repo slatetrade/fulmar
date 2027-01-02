@@ -3596,3 +3596,39 @@ fn early_http_10_keep_alive_response_does_not_cancel_upload_or_fire_write_timeou
     "HTTP/1.0 connection must still be retired once the exchange completes"
   );
 }
+
+// RFC 9112 §9.6: sending `Connection: close` marks the engine non-reusable
+// after reading a keep-alive response and refuses any further request.
+#[test]
+fn client_sending_connection_close_marks_engine_not_reusable() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+  let mut conn = default_engine();
+  let close_hdr: &[(&str, &[u8])] = &[("connection", b"close")];
+  let n = conn
+    .send_request(
+      t0,
+      origin_get("/close").with_fields(FieldList::from(close_hdr)),
+      &mut out,
+    )
+    .expect("send request");
+  conn.handle_sent(t0, n, 0, true);
+
+  let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+  let step = conn.handle(t0, wire).expect("response head");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+  let rest = &wire[step.consumed()..];
+  conn.want_body(t0);
+  let step = conn.handle(t0, rest).expect("body");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Data(b"ok"))));
+  let rest = &rest[step.consumed()..];
+  let step = conn.handle(t0, rest).expect("end");
+  assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+
+  assert!(!conn.is_reusable());
+  assert!(
+    conn
+      .send_request(t0, origin_get("/second"), &mut out)
+      .is_err()
+  );
+}
