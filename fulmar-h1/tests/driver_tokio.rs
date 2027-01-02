@@ -5032,3 +5032,160 @@ async fn async_known_and_streamed_retry_class_after_last_byte_before_flush() {
     }
   }
 }
+
+// RFC 9112 §9.6: client sending `Connection: close` closes instead of parking
+// even behind a keep-alive server response.
+#[tokio::test(start_paused = true)]
+async fn client_sending_connection_close_does_not_park_connection() {
+  let opts = ClientOptions::new();
+  let (c, s) = link(24_001, Plan::new());
+  let t = tokio::spawn(
+    Script::new(s)
+      .answer(response_counted(200, "", b"ok"))
+      .run(),
+  );
+  let rec = HomeRecord::new();
+  let req = Request::get("http://example.com/close")
+    .unwrap()
+    .with_field("connection", "close")
+    .unwrap();
+  let resp = boxed_h1(c, &opts)
+    .send_request(rec.home(), req, None)
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+  assert_eq!(rec.parked(), 0);
+  assert_eq!(rec.dropped_unparked(), 1);
+  let _ = t.await;
+}
+
+// RFC 9112 §§6.1, 6.3: HTTP/1.0 response with `Transfer-Encoding` (even beside
+// `Content-Length`) and invalid/conflicting `Content-Length` responses are
+// discarded without parking; identical comma-separated `Content-Length` values
+// frame the body and park cleanly.
+#[tokio::test(start_paused = true)]
+async fn client_rejects_faulty_framing_and_accepts_identical_content_length_list() {
+  let opts = ClientOptions::new();
+  for (seed, wire) in [
+    (
+      24_010u64,
+      b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+    ),
+    (
+      24_011u64,
+      b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello".as_slice(),
+    ),
+    (
+      24_012u64,
+      b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello".as_slice(),
+    ),
+    (
+      24_013u64,
+      b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello".as_slice(),
+    ),
+    (
+      24_014u64,
+      b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\nhello".as_slice(),
+    ),
+  ] {
+    let (c, s) = link(seed, Plan::new());
+    let t = tokio::spawn(Script::new(s).answer(wire.to_vec()).run());
+    let rec = HomeRecord::new();
+    let err = boxed_h1(c, &opts)
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/bad-framing").unwrap(),
+        None,
+      )
+      .await
+      .expect_err("faulty framing must fail and discard response");
+    assert_eq!(err.error().kind(), ErrorKind::Protocol);
+    assert_eq!(rec.parked(), 0);
+    assert_eq!(rec.dropped_unparked(), 1);
+    let _ = t.await;
+  }
+
+  // Identical comma-list Content-Length succeeds and reuses the connection.
+  {
+    let (c, s) = link(24_015, Plan::new());
+    let t = tokio::spawn(
+      Script::new(s)
+        .answer(b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello".to_vec())
+        .run(),
+    );
+    let rec = HomeRecord::new();
+    let resp = boxed_h1(c, &opts)
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/same-cl").unwrap(),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"hello");
+    assert_eq!(rec.parked(), 1);
+    assert_eq!(rec.dropped_unparked(), 0);
+    drop(rec.take());
+    let _ = t.await;
+  }
+}
+
+// RFC 9112 §7.1.2: chunked trailers stay isolated in `body.trailers()` and
+// never merge into or overwrite fields in the response head.
+#[tokio::test(start_paused = true)]
+async fn client_keeps_chunked_trailers_separate_from_response_head() {
+  let opts = ClientOptions::new();
+  let (c, s) = link(24_020, Plan::new());
+  let wire = response_chunked(
+    200,
+    "x-head: original\r\n",
+    b"hello",
+    5,
+    &[
+      ("content-length", b"99"),
+      ("x-head", b"shadowed"),
+      ("x-check", b"ok"),
+    ],
+  );
+  let t = tokio::spawn(Script::new(s).answer(wire).run());
+  let rec = HomeRecord::new();
+  let resp = boxed_h1(c, &opts)
+    .send_request(
+      rec.home(),
+      Request::get("http://example.com/trailers").unwrap(),
+      None,
+    )
+    .await
+    .unwrap();
+  let (head, mut body, _) = resp.into_parts();
+
+  assert!(head.fields().get("content-length").is_none());
+  assert!(head.fields().get("x-check").is_none());
+  assert_eq!(
+    head.fields().get_all("x-head").collect::<Vec<_>>(),
+    vec![b"original".as_slice()]
+  );
+
+  let mut got = Vec::new();
+  while let Some(chunk) = body.data().await {
+    got.extend_from_slice(&chunk.unwrap());
+  }
+  assert_eq!(got, b"hello");
+
+  let trailers = body.trailers().expect("chunked trailers");
+  assert_eq!(trailers.get("content-length"), Some(b"99".as_slice()));
+  assert_eq!(trailers.get("x-head"), Some(b"shadowed".as_slice()));
+  assert_eq!(trailers.get("x-check"), Some(b"ok".as_slice()));
+
+  assert!(head.fields().get("content-length").is_none());
+  assert!(head.fields().get("x-check").is_none());
+  assert_eq!(
+    head.fields().get_all("x-head").collect::<Vec<_>>(),
+    vec![b"original".as_slice()]
+  );
+  assert_eq!(rec.parked(), 1);
+  assert_eq!(rec.dropped_unparked(), 0);
+  drop(rec.take());
+  let _ = t.await;
+}
