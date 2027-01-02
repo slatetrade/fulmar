@@ -211,6 +211,51 @@ fn content_length_anomalies() {
   );
 }
 
+// RFC 9110 §8.6 & RFC 9112 §6.3 item 5: every element of a `Content-Length`
+// list must be a valid `1*DIGIT` — empty lines and empty comma elements are
+// framing errors in both directions even beside a valid length.
+#[test]
+fn empty_content_length_elements_are_refused() {
+  let bad_requests: &[&[u8]] = &[
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length:\r\nContent-Length: 3\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length: 3\r\nContent-Length:\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length: , 3\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length: 3,\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length: 3,,3\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length:   \t \r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length:   \t \r\nContent-Length: 3\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length: 3\r\nContent-Length:   \t \r\n\r\n",
+  ];
+  for head in bad_requests {
+    let err = vreq(head).unwrap_err();
+    assert!(matches!(err, H1Error::Framing(_)), "{err:?}");
+    assert_eq!(err.suggested_status(), SuggestedStatus::BadRequest);
+  }
+  assert_eq!(
+    freq(b"POST / HTTP/1.1\r\nHost: h.example\r\nContent-Length: 3, 3\r\n\r\n"),
+    BodyFraming::ContentLength(3)
+  );
+
+  let bad_responses: &[&[u8]] = &[
+    b"HTTP/1.1 200 OK\r\nContent-Length:\r\nContent-Length: 3\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length:\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: , 3\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 3,\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 3,,3\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length:   \t \r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length:   \t \r\nContent-Length: 3\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length:   \t \r\n\r\n",
+  ];
+  for head in bad_responses {
+    let err = vresp_ctx(head, false, false).unwrap_err();
+    assert!(matches!(err, H1Error::Framing(_)), "{err:?}");
+  }
+  assert_eq!(
+    vresp(b"HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\n\r\n"),
+    BodyFraming::ContentLength(3)
+  );
+}
+
 // RFC 9112 §6.3 item 3 (both fields → handled as an error, §6.1: the server
 // MUST close the connection after responding), item 4's request half (chunked
 // not the final coding → 400), §6.1 (a coding the server does not understand,
