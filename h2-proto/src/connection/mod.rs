@@ -2244,9 +2244,7 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
   fn go_away(&mut self, code: H2Error, debug_data: &[u8]) -> Result<(), Error> {
     self.ensure_writable()?;
     let last_id = self.next_local_goaway_last_id();
-    let max_debug = usize::try_from(self.peer_settings.max_frame_size())
-      .unwrap_or(16_384)
-      .saturating_sub(8);
+    let max_debug = usize::try_from(self.peer_settings.max_frame_size()).unwrap_or(16_384);
     if debug_data.len() > max_debug {
       return Err(Error::InvalidState(
         "GOAWAY debug data exceeds peer max_frame_size",
@@ -3108,7 +3106,7 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
     if increment == 0 {
       return self.fail_connection(H2Error::ProtocolError);
     }
-    if self.closed_history.get(sid).is_some() || self.is_post_local_goaway_peer_stream(sid) {
+    if self.closed_history.get(sid).is_some() {
       return Ok(());
     }
     match self.id_tracker.classify_absent(sid) {

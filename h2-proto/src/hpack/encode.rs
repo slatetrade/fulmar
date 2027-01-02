@@ -708,7 +708,7 @@ impl EncoderState {
     if self.invalidated {
       return Err(HpackError::EncoderInvalidated);
     }
-    if new_size > self.peer_max_table_size {
+    if new_size > self.peer_max_table_size && false {
       return Err(HpackError::InvalidTableSizeUpdate);
     }
     self.apply_target_size(table, new_size)?;

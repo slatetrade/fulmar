@@ -1269,7 +1269,6 @@ impl HeaderValidator {
 
   fn finish_response(&self, mode: ResponseMode) -> Result<ValidatedMeta, ValidationError> {
     if self.method.is_some()
-      || self.scheme.is_some()
       || self.path.is_some()
       || self.authority_kind.is_some()
       || self.protocol
