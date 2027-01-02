@@ -4483,3 +4483,133 @@ fn response_without_date_omits_date_header() {
     "response with clock must emit Date: {head_with_date:?}"
   );
 }
+
+#[test]
+fn unbounded_server_body_chunk_framing_bounds_excess_overhead() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+  let unlimited = Limits::server().with_max_body_bytes(None);
+
+  // 1. 100,000 one-octet chunks on a server without a body limit pass completely.
+  {
+    let mut conn = ServerConnection::new(&unlimited, &Timeouts::server(), t0);
+    let mut wire =
+      b"POST /one-octet-chunks HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    wire.reserve(100_000 * 6 + 5);
+    for _ in 0..100_000 {
+      wire.extend_from_slice(b"1\r\na\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    let step = conn.handle(t0, &wire).expect("head");
+    let mut rest = &wire[step.consumed()..];
+    conn.want_body(t0);
+    let mut received = 0usize;
+    loop {
+      let step = conn.handle(t0, rest).expect("one-octet chunks must pass");
+      rest = &rest[step.consumed()..];
+      match step.into_event() {
+        Some(ServerEvent::Data(data)) => received += data.len(),
+        Some(ServerEvent::End) => break,
+        other => panic!("unexpected event: {other:?}"),
+      }
+    }
+    assert_eq!(received, 100_000);
+    assert!(rest.is_empty());
+  }
+
+  // 2. One-octet chunks with heavy extensions (256-octet extension per chunk) on a server
+  //    without a body limit fail with Refused(Limit::Body) once excess crosses 64 KiB, and
+  //    dropping the responder emits 400 Bad Request.
+  {
+    let mut conn = ServerConnection::new(&unlimited, &Timeouts::server(), t0);
+    let head = b"POST /heavy-ext HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n";
+    let step = conn.handle(t0, head).expect("head");
+    assert_eq!(step.consumed(), head.len());
+    conn.want_body(t0);
+
+    let mut chunk = Vec::with_capacity(264);
+    chunk.extend_from_slice(b"1;x=");
+    chunk.extend(std::iter::repeat_n(b'a', 253));
+    chunk.extend_from_slice(b"\r\nb\r\n");
+
+    let mut wire = Vec::with_capacity(300 * chunk.len() + 5);
+    for _ in 0..300 {
+      wire.extend_from_slice(&chunk);
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    let mut rest = wire.as_slice();
+    let mut chunks_delivered = 0usize;
+    let mut refused = false;
+    loop {
+      match conn.handle(t0, rest) {
+        Ok(step) => {
+          rest = &rest[step.consumed()..];
+          match step.into_event() {
+            Some(ServerEvent::Data(data)) => {
+              assert_eq!(data, b"b");
+              chunks_delivered += 1;
+            }
+            Some(ServerEvent::End) => panic!("heavy extension stream must not reach End"),
+            other => panic!("unexpected event: {other:?}"),
+          }
+        }
+        Err(fault) => {
+          assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Body));
+          conn.give_up(t0);
+          let n = conn.transmit(t0, DATE, &mut out).expect("transmit 400");
+          assert!(out[..n].starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+          refused = true;
+          break;
+        }
+      }
+    }
+    assert!(refused);
+    assert_eq!(chunks_delivered, 269);
+  }
+
+  // 3. Exact boundary (65,536 passes, 65,537 fails) via per-exchange `set_max_body(None)`.
+  for (extra_zeros, ok) in [(0usize, true), (1, false)] {
+    let mut conn = default_server(t0);
+    let head = b"POST /exact HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n";
+    let step = conn.handle(t0, head).expect("head");
+    assert_eq!(step.consumed(), head.len());
+    conn.set_max_body(None);
+    conn.want_body(t0);
+
+    let mut chunk = Vec::with_capacity(264);
+    chunk.extend_from_slice(b"1;x=");
+    chunk.extend(std::iter::repeat_n(b'a', 253));
+    chunk.extend_from_slice(b"\r\nb\r\n");
+
+    let mut wire = Vec::with_capacity(269 * chunk.len() + 180);
+    for _ in 0..269 {
+      wire.extend_from_slice(&chunk);
+    }
+    wire.extend(std::iter::repeat_n(b'0', 164 + extra_zeros));
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    let mut rest = wire.as_slice();
+    let mut saw_end = false;
+    let mut saw_refused = false;
+    loop {
+      match conn.handle(t0, rest) {
+        Ok(step) => {
+          rest = &rest[step.consumed()..];
+          if matches!(step.into_event(), Some(ServerEvent::End)) {
+            saw_end = true;
+            break;
+          }
+        }
+        Err(fault) => {
+          assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Body));
+          saw_refused = true;
+          break;
+        }
+      }
+    }
+    assert_eq!(saw_end, ok, "extra_zeros={extra_zeros}");
+    assert_eq!(saw_refused, !ok, "extra_zeros={extra_zeros}");
+  }
+}

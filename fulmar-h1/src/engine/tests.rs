@@ -2364,25 +2364,63 @@ fn limits_are_exact() {
     assert_eq!(saw_refused, !ok, "scaled non_payload={non_payload}");
   }
 
-  // 5. Unlimited body (max_body = None) permits > 64 KiB non-payload framing.
+  // 5. Unlimited body (max_body = None) allows honest framing (e.g. 100,000 one-octet chunks)
+  //    but refuses excess framing past the 64 KiB floor when overhead outpaces `16 + 2 * data`.
   {
     let mut conn = default_engine();
     let n = conn
-      .send_request(t0, origin_get("/np-none"), &mut out)
+      .send_request(t0, origin_get("/np-none-ok"), &mut out)
       .expect("send");
     conn.handle_sent(t0, n, 0, true);
     let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-    wire.extend_from_slice(&build_chunked_with_non_payload(70_000));
+    for _ in 0..100_000 {
+      wire.extend_from_slice(b"1\r\na\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
     let step = conn.handle(t0, &wire).expect("head");
     let mut rest = &wire[step.consumed()..];
     conn.want_body(t0);
+    let mut received = 0usize;
     loop {
-      let step = conn.handle(t0, rest).expect("unbounded non-payload");
+      let step = conn.handle(t0, rest).expect("honest one-octet chunks");
       rest = &rest[step.consumed()..];
-      if matches!(step.into_event(), Some(ClientEvent::End)) {
-        break;
+      match step.into_event() {
+        Some(ClientEvent::Data(data)) => received += data.len(),
+        Some(ClientEvent::End) => break,
+        other => panic!("unexpected event: {other:?}"),
       }
     }
+    assert_eq!(received, 100_000);
+    assert!(rest.is_empty());
+
+    // Excess framing past 64 KiB fails with Refused(Limit::Body).
+    let n = conn
+      .send_request(t0, origin_get("/np-none-over"), &mut out)
+      .expect("send");
+    conn.handle_sent(t0, n, 0, true);
+    let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    wire.extend_from_slice(&build_chunked_with_non_payload(90_000));
+    let step = conn.handle(t0, &wire).expect("head");
+    let mut rest = &wire[step.consumed()..];
+    conn.want_body(t0);
+    let mut saw_refused = false;
+    loop {
+      match conn.handle(t0, rest) {
+        Ok(step) => {
+          rest = &rest[step.consumed()..];
+          assert!(
+            !matches!(step.into_event(), Some(ClientEvent::End)),
+            "excess framing on unbounded body must fail before End"
+          );
+        }
+        Err(fault) => {
+          assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Body));
+          saw_refused = true;
+          break;
+        }
+      }
+    }
+    assert!(saw_refused);
   }
 
   // 6. max_interim at n - 1, n, n + 1 (n = 3, mixing 100 and 103).
@@ -3367,5 +3405,202 @@ fn client_handles_unrecognized_status_codes_by_class() {
     }
     assert_eq!(events[1], RecordedEvent::Data(expected_body.to_vec()));
     assert_eq!(events[2], RecordedEvent::End);
+  }
+}
+
+#[test]
+fn unbounded_body_chunk_framing_bounds_excess_overhead() {
+  let t0 = Instant::now();
+  let mut out = [0u8; 256];
+
+  // 1. 100,000 one-octet chunks on a client without a body limit pass completely.
+  {
+    let mut conn = default_engine();
+    let n = conn
+      .send_request(t0, origin_get("/one-octet-chunks"), &mut out)
+      .expect("send");
+    conn.handle_sent(t0, n, 0, true);
+    let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    wire.reserve(100_000 * 6 + 5);
+    for _ in 0..100_000 {
+      wire.extend_from_slice(b"1\r\na\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    let step = conn.handle(t0, &wire).expect("head");
+    let mut rest = &wire[step.consumed()..];
+    conn.want_body(t0);
+    let mut received = 0usize;
+    loop {
+      let step = conn.handle(t0, rest).expect("one-octet chunks must pass");
+      rest = &rest[step.consumed()..];
+      match step.into_event() {
+        Some(ClientEvent::Data(data)) => received += data.len(),
+        Some(ClientEvent::End) => break,
+        other => panic!("unexpected event: {other:?}"),
+      }
+    }
+    assert_eq!(received, 100_000);
+    assert!(rest.is_empty());
+  }
+
+  // 2. One-octet chunks with max-length extensions (256 octets per chunk, the longest single
+  //    chunk extension accepted by `h1-proto`) fail once cumulative excess crosses 64 KiB, and
+  //    excess recovery with large data steps resets excess back toward 0.
+  {
+    let mut conn = default_engine();
+    let n = conn
+      .send_request(t0, origin_get("/heavy-ext"), &mut out)
+      .expect("send");
+    conn.handle_sent(t0, n, 0, true);
+    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let step = conn.handle(t0, head).expect("head");
+    assert_eq!(step.consumed(), head.len());
+    conn.want_body(t0);
+
+    // Each chunk has 1 octet of data and a 256-octet extension (`;x=<253 'a's>`):
+    // chunk 1 has overhead 1 + 256 + 2 = 259 (net excess +241); each subsequent chunk starts with
+    // the previous chunk's `\r\n`, so overhead = 2 + 1 + 256 + 2 = 261 (net excess +243).
+    // 65,536 / 243 ≈ 270 chunks -> fails at chunk 271.
+    let mut chunk = Vec::with_capacity(264);
+    chunk.extend_from_slice(b"1;x=");
+    chunk.extend(std::iter::repeat_n(b'a', 253));
+    chunk.extend_from_slice(b"\r\nb\r\n");
+
+    let mut wire = Vec::with_capacity(300 * chunk.len() + 5);
+    for _ in 0..300 {
+      wire.extend_from_slice(&chunk);
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    let mut rest = wire.as_slice();
+    let mut chunks_delivered = 0usize;
+    let mut refused = false;
+    loop {
+      match conn.handle(t0, rest) {
+        Ok(step) => {
+          rest = &rest[step.consumed()..];
+          match step.into_event() {
+            Some(ClientEvent::Data(data)) => {
+              assert_eq!(data, b"b");
+              chunks_delivered += 1;
+            }
+            Some(ClientEvent::End) => panic!("heavy extension stream must not reach End"),
+            other => panic!("unexpected event: {other:?}"),
+          }
+        }
+        Err(fault) => {
+          assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Body));
+          refused = true;
+          break;
+        }
+      }
+    }
+    assert!(refused);
+    assert_eq!(chunks_delivered, 269);
+  }
+
+  // 3. Exact boundary on unbounded body: zero-data framing steps (split size lines) get 0 free
+  //    allowance, while a data step gets `16 + 2 * data` free; excess at 65,536 passes and
+  //    65,537 fails.
+  for (extra_zeros, ok) in [(0usize, true), (1, false)] {
+    let mut conn = default_engine();
+    let n = conn
+      .send_request(t0, origin_get("/np-none-exact"), &mut out)
+      .expect("send");
+    conn.handle_sent(t0, n, 0, true);
+    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let step = conn.handle(t0, head).expect("head");
+    assert_eq!(step.consumed(), head.len());
+    conn.want_body(t0);
+
+    // 269 chunks of `1;x=<253 'a's>\r\nb\r\n`:
+    // chunk 1: overhead 259, free 18 -> excess = 241
+    // chunks 2..=269 (268 chunks): overhead 261, free 18 -> +243 each -> 241 + 268 * 243 = 65,365.
+    // Remaining budget to 65,536 is 171 octets.
+    // Final chunk starts with previous chunk's `\r\n` (2) + leading zeros + `0\r\n\r\n` (5):
+    // overhead = 7 + leading_zeros (0 free on End). With 164 leading zeros, overhead = 171 ->
+    // excess = 65,536 (passes); with 165 leading zeros -> excess = 65,537 (fails).
+    let mut chunk = Vec::with_capacity(264);
+    chunk.extend_from_slice(b"1;x=");
+    chunk.extend(std::iter::repeat_n(b'a', 253));
+    chunk.extend_from_slice(b"\r\nb\r\n");
+
+    let mut wire = Vec::with_capacity(269 * chunk.len() + 180);
+    for _ in 0..269 {
+      wire.extend_from_slice(&chunk);
+    }
+    wire.extend(std::iter::repeat_n(b'0', 164 + extra_zeros));
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    let mut rest = wire.as_slice();
+    let mut saw_end = false;
+    let mut saw_refused = false;
+    loop {
+      match conn.handle(t0, rest) {
+        Ok(step) => {
+          rest = &rest[step.consumed()..];
+          if matches!(step.into_event(), Some(ClientEvent::End)) {
+            saw_end = true;
+            break;
+          }
+        }
+        Err(fault) => {
+          assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Body));
+          saw_refused = true;
+          break;
+        }
+      }
+    }
+    assert_eq!(saw_end, ok, "extra_zeros={extra_zeros}");
+    assert_eq!(saw_refused, !ok, "extra_zeros={extra_zeros}");
+  }
+
+  // 4. Excess recovers back to 0 when subsequent chunks carry enough payload (`16 + 2 * data`),
+  //    so a legitimate stream with occasional extensions never accumulates stale debt.
+  {
+    let mut conn = default_engine();
+    let n = conn
+      .send_request(t0, origin_get("/np-none-recover"), &mut out)
+      .expect("send");
+    conn.handle_sent(t0, n, 0, true);
+    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let step = conn.handle(t0, head).expect("head");
+    assert_eq!(step.consumed(), head.len());
+    conn.want_body(t0);
+
+    // Repeat 400 rounds of (1-octet chunk with 256-octet ext [+243 excess], then 130-octet chunk
+    // [overhead 7, free 16 + 260 = 276 -> -269 excess, clamped to 0]): total raw overhead > 100 KiB,
+    // yet excess stays well below 64 KiB and the whole body completes.
+    let mut ext_chunk = Vec::with_capacity(264);
+    ext_chunk.extend_from_slice(b"1;x=");
+    ext_chunk.extend(std::iter::repeat_n(b'a', 253));
+    ext_chunk.extend_from_slice(b"\r\nb\r\n");
+
+    let mut data_chunk = Vec::with_capacity(140);
+    data_chunk.extend_from_slice(b"82\r\n");
+    data_chunk.extend(std::iter::repeat_n(b'c', 130));
+    data_chunk.extend_from_slice(b"\r\n");
+
+    let mut wire = Vec::with_capacity(400 * (ext_chunk.len() + data_chunk.len()) + 5);
+    for _ in 0..400 {
+      wire.extend_from_slice(&ext_chunk);
+      wire.extend_from_slice(&data_chunk);
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+
+    let mut rest = wire.as_slice();
+    let mut received = 0usize;
+    loop {
+      let step = conn.handle(t0, rest).expect("recovered framing must pass");
+      rest = &rest[step.consumed()..];
+      match step.into_event() {
+        Some(ClientEvent::Data(data)) => received += data.len(),
+        Some(ClientEvent::End) => break,
+        other => panic!("unexpected event: {other:?}"),
+      }
+    }
+    assert_eq!(received, 400 * 131);
+    assert!(rest.is_empty());
   }
 }
