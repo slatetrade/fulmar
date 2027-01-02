@@ -283,8 +283,8 @@ async fn burst_pause_burst_keeps_tables_warm_then_idle_second_shrinks() {
   assert_eq!(server.inner.owner.engine.streams.capacities(), (0, 0));
 }
 
-/// The lists of the driver go back as well where the engine's tables have stayed small: here
-/// behind many commands for one stream. Where nothing has grown no clock runs.
+/// Driver, inbox, port, and engine lists all release their memory after a 1-second idle pause,
+/// whether one command or many ran on a stream, and stop the shrink clock once empty.
 #[tokio::test(start_paused = true)]
 async fn many_commands_for_one_stream_give_their_memory_back() {
   use std::time::Duration;
@@ -304,18 +304,21 @@ async fn many_commands_for_one_stream_give_their_memory_back() {
     pump(&mut server, &mut client);
 
     let owner = &server.inner.owner;
-    assert!(owner.engine.streams.is_empty() && !owner.engine.has_grown());
-    let has_grown = owner.buffer_capacities().iter().any(|&room| room > 8);
-    assert_eq!(has_grown, commands == 50);
-    assert_eq!(owner.engine.shrink.runs(), commands == 50);
-  }
+    assert!(owner.engine.streams.is_empty());
+    assert!(owner.engine.shrink.runs());
 
-  for _ in 0..3 {
-    tokio::time::advance(Duration::from_secs(1)).await;
-    pump(&mut server, &mut client);
-    let owner = &server.inner.owner;
-    assert!(owner.buffer_capacities().iter().all(|&room| room <= 8));
-    assert!(!owner.engine.shrink.runs());
+    for _ in 0..3 {
+      tokio::time::advance(Duration::from_secs(1)).await;
+      pump(&mut server, &mut client);
+      let owner = &server.inner.owner;
+      assert_eq!(owner.buffer_capacities(), [0; 4]);
+      assert!(!owner.hub().inbox.has_spare_capacity());
+      assert!(!owner.hub().pulls.has_spare_capacity());
+      assert_eq!(owner.ports().slots_capacity(), 0);
+      assert_eq!(owner.engine.streams.capacities(), (0, 0));
+      assert!(!owner.engine.has_grown());
+      assert!(!owner.engine.shrink.runs());
+    }
   }
 }
 

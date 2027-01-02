@@ -356,16 +356,13 @@ impl<S: Sharing> Port<S> {
   }
 }
 
-/// Maximum port-table capacity kept warm across idle gaps; larger tables shrink at zero live.
-const RETAIN_PORTS: usize = 8;
-
-/// Whether a list with room for `capacity` items is larger than an idle connection keeps it.
+/// Whether a list with room for `capacity` items holds allocated memory to release when idle.
 #[inline]
 pub(crate) const fn is_over(capacity: usize) -> bool {
-  capacity > RETAIN_PORTS
+  capacity > 0
 }
 
-/// Empties one list of a port table, and gives its memory back beyond [`RETAIN_PORTS`].
+/// Empties one list of a port table and releases its backing memory when idle.
 pub(crate) fn empty<T>(list: &mut Vec<T>) {
   list.clear();
   if is_over(list.capacity()) {

@@ -239,6 +239,9 @@ pub struct Inbox<T: 'static, S: Sharing = Threads> {
   /// comes behind that critical section and sees the flag. If the push does not see it, the taker
   /// is awake, and finds the item when it parks.
   has_parked: S::Flag,
+  /// Whether the queue's backing buffer holds allocated capacity. Set under the lock, checked
+  /// without one to avoid taking the lock on already-shrunk inboxes.
+  has_capacity: S::Flag,
   queue: S::Lock<Queue<T>>,
 }
 
@@ -258,6 +261,7 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
     Self {
       has_items: Flag::new(false),
       has_parked: Flag::new(false),
+      has_capacity: Flag::new(false),
       queue: Lock::new(Queue {
         items: Vec::new(),
         limited: 0,
@@ -289,6 +293,9 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
         queue.limited = queue.limited.saturating_add(1);
       }
       queue.items.push(item);
+      if !self.has_capacity.get() {
+        self.has_capacity.set(true);
+      }
       self.has_items.set(true);
       let sleeps = self.has_parked.get();
       Ok(sleeps.then(|| queue.taker.take()).flatten())
@@ -318,7 +325,29 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
         into.append(&mut queue.items);
       }
       queue.limited = 0;
+      self.has_capacity.set(queue.items.capacity() > 0);
       self.has_items.set(false);
+    });
+  }
+
+  /// Whether the backing buffer holds allocated memory while no items wait.
+  ///
+  /// This is a lock-free hint meant for deciding whether to schedule a later
+  /// [`shrink_to_fit`](Self::shrink_to_fit).
+  pub fn has_spare_capacity(&self) -> bool {
+    self.has_capacity.get() && !self.has_items.get()
+  }
+
+  /// Releases the queue's backing buffer when no items wait.
+  pub fn shrink_to_fit(&self) {
+    if !self.has_capacity.get() || self.has_items.get() {
+      return;
+    }
+    self.queue.with(|queue| {
+      if queue.items.is_empty() {
+        queue.items.shrink_to_fit();
+        self.has_capacity.set(false);
+      }
     });
   }
 
@@ -343,6 +372,7 @@ impl<T: 'static, S: Sharing> Inbox<T, S> {
     let (rest, taker) = self.queue.with(|queue| {
       queue.is_closed = true;
       queue.limited = 0;
+      self.has_capacity.set(false);
       self.has_items.set(false);
       (mem::take(&mut queue.items), queue.taker.take())
     });

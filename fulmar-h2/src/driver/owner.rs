@@ -570,8 +570,11 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     self.orderly_end != OrderlyEnd::Active
   }
 
-  /// Releases oversized owner scratch buffers once empty after an idle pause.
+  /// Releases empty owner scratch and inbox buffers after an idle pause with no live ports.
   fn shrink_owner_buffers(&mut self) {
+    if !Ro::is_ports_empty(&self.ports) {
+      return;
+    }
     if self.commands.is_empty() && is_over(self.commands.capacity()) {
       self.commands.shrink_to_fit();
     }
@@ -584,19 +587,26 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
     if self.wake.is_empty() && is_over(self.wake.capacity()) {
       self.wake.shrink_to_fit();
     }
+    self.hub.inbox.shrink_to_fit();
+    self.hub.pulls.shrink_to_fit();
   }
 
-  /// Whether the ports or the scratch buffers have memory that the idle pause gives back.
+  /// Whether the ports, scratch buffers, or inboxes hold memory that an idle pause gives back.
   ///
   /// True only for what [`DriverRole::maybe_shrink`] and
   /// [`shrink_owner_buffers`](Self::shrink_owner_buffers) do give back. Anything else would start
   /// the clock anew behind each pause.
   fn has_grown(&self) -> bool {
+    if !Ro::is_ports_empty(&self.ports) {
+      return false;
+    }
     Ro::has_grown(&self.ports)
       || (self.commands.is_empty() && is_over(self.commands.capacity()))
       || (self.taken.is_empty() && is_over(self.taken.capacity()))
       || (self.pulled.is_empty() && is_over(self.pulled.capacity()))
       || (self.wake.is_empty() && is_over(self.wake.capacity()))
+      || self.hub.inbox.has_spare_capacity()
+      || self.hub.pulls.has_spare_capacity()
   }
 
   /// The capacities of `commands`, `taken`, `pulled` and `wake`.
@@ -987,7 +997,7 @@ impl<Ro: DriverRole<S>, N: Net, S: Sharing> Owner<Ro, N, S> {
       if !did_work {
         // The engine has looked at its own tables when the last stream retired. The lists here can
         // grow without them, by many commands for one stream.
-        if self.engine.streams.is_empty() && self.has_grown() {
+        if self.engine.streams.is_empty() && !self.engine.shrink.runs() && self.has_grown() {
           self.engine.shrink_later(now);
         }
         self.hub.stats.store(self.engine.stats());

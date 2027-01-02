@@ -2135,12 +2135,23 @@ fn tables_up_to_eight_slots_stay_warm_and_larger_tables_shrink() {
   let (slots_cap, by_id_cap) = engine.streams.capacities();
   assert!(
     slots_cap > 0 && slots_cap <= 8,
-    "table of <= 8 slots must stay warm (got slots_cap={slots_cap})"
+    "table of <= 8 slots must stay warm immediately after retiring (got slots_cap={slots_cap})"
   );
   assert!(
     by_id_cap > 0 && by_id_cap <= 16,
-    "by_id for <= 8 slots must stay warm (got by_id_cap={by_id_cap})"
+    "by_id for <= 8 slots must stay warm immediately after retiring (got by_id_cap={by_id_cap})"
   );
+  // After 1 full second without open streams, even a small table gives its memory back.
+  let t0_idle = t0 + Duration::from_secs(1);
+  engine
+    .handle_deadline(t0_idle, |_| {})
+    .expect("small idle shrink");
+  assert_eq!(
+    engine.streams.capacities(),
+    (0, 0),
+    "small table must release memory after 1 second without open streams"
+  );
+  let t0 = t0_idle;
 
   // A burst of 16 concurrent slots exceeds 8: it stays warm across a short pause and a second
   // burst, then shrinks back once the connection has been without a stream for a full second.

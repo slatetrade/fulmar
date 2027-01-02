@@ -455,3 +455,36 @@ fn nothing_is_dropped_under_the_lock() {
   assert_eq!(was_free.try_iter().collect::<Vec<_>>(), [true; 3]);
   assert_eq!(take(&cell, 1).0.concat(), b"smallsmallsmall");
 }
+
+#[test]
+fn inbox_shrink_to_fit_releases_empty_buffer_and_keeps_queued_items() {
+  let inbox: Inbox<u32> = Inbox::new();
+  assert!(!inbox.has_spare_capacity());
+
+  // Pushing and taking twice populates capacity in both `into` and the inbox's own queue.
+  let mut into = Vec::new();
+  inbox.push(1, None).unwrap();
+  inbox.take(&mut into);
+  assert_eq!(into, [1]);
+  into.clear();
+  assert!(!inbox.has_spare_capacity());
+
+  inbox.push(2, None).unwrap();
+  inbox.take(&mut into);
+  assert_eq!(into, [2]);
+  into.clear();
+  assert!(inbox.has_spare_capacity());
+
+  inbox.shrink_to_fit();
+  assert!(!inbox.has_spare_capacity());
+  inbox
+    .queue
+    .with(|queue| assert_eq!(queue.items.capacity(), 0));
+
+  // Queued items are left intact when `shrink_to_fit` runs while non-empty.
+  inbox.push(3, None).unwrap();
+  assert!(!inbox.has_spare_capacity());
+  inbox.shrink_to_fit();
+  inbox.take(&mut into);
+  assert_eq!(into, [3]);
+}

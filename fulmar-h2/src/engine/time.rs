@@ -4,7 +4,7 @@ use crate::{
   Reason,
   engine::{
     Engine, KeepAliveState, OwedGoAway,
-    flow::{MIN_WINDOW_OPEN, RETAIN_SLOTS},
+    flow::MIN_WINDOW_OPEN,
     key::StreamKey,
     slot::{End, FLAG_COUNTS_WAITING, FLAG_HELD_FOR_CONTINUE, FailSpec, RecvState, SendState},
     types::{Fault, Inbound, Stage},
@@ -48,7 +48,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
     self.update_conn_write_on_written(now);
     self.settle_all(now);
     if self.streams.is_empty() && self.out.is_empty() && self.tables_shrunk {
-      self.out.shrink_if_large(RETAIN_SLOTS);
+      self.out.shrink_if_large(0);
     }
     self.maybe_transition_closing_to_closed();
   }

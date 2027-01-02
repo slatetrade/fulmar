@@ -4320,6 +4320,11 @@ fn written_settling_last_reset_arms_idle_and_request_head_clocks() {
     engine.written(t12, exposed, exposed);
     assert!(engine.outbound().is_empty());
 
+    // Let the 1-second idle table shrink fire first so the longer protocol clock is next.
+    let t13 = t12 + Duration::from_secs(1);
+    assert_eq!(engine.deadline(), Some(t13));
+    engine.handle_deadline(t13, |_| {}).expect("idle shrink");
+
     if with_partial_frame {
       let t17 = t12 + Duration::from_secs(5);
       assert_eq!(

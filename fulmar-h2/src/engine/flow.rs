@@ -34,10 +34,7 @@ pub(crate) const TUNNEL_END_TIMEOUT: Duration = Duration::from_secs(5);
 /// Below this queued payload size a stream is considered hungry for more chunks.
 const HUNGRY_LIMIT: usize = 32 * 1024;
 
-/// Maximum per-stream table capacity kept warm when empty tables shrink after an idle pause.
-pub(crate) const RETAIN_SLOTS: usize = 8;
-
-/// Time without an open stream before empty tables shrink back to their resting size.
+/// Time without an open stream before empty tables release their backing memory.
 pub(crate) const SHRINK_IDLE_DELAY: Duration = Duration::from_secs(1);
 
 /// Maximum `DATA` payload octets emitted in one HTTP/2 frame.
@@ -1701,24 +1698,25 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     self.check_server_slot_bound();
   }
 
-  /// Whether a table of [`maybe_shrink`](Self::maybe_shrink) holds more than an idle connection
-  /// keeps.
+  /// Whether any table of [`maybe_shrink`](Self::maybe_shrink) holds memory that an idle pause
+  /// gives back.
   ///
-  /// Asks for the memory alone and not whether the table is empty: when the last stream retires,
-  /// its octets are still in `out`, and a list of the round may be in the middle of its walk.
+  /// Asks for the memory alone on per-stream lists and not whether each table is empty: when the
+  /// last stream retires, its octets are still in `out`, and a list of the round may be in the
+  /// middle of its walk.
   pub(crate) fn has_grown(&self) -> bool {
-    self.streams.is_over(RETAIN_SLOTS)
-      || self.scheduler.is_over(RETAIN_SLOTS)
-      || self.out.is_large(RETAIN_SLOTS)
-      || self.queue.is_over(RETAIN_SLOTS)
-      || self.owing.is_over(RETAIN_SLOTS)
-      || self.hungry.is_over(RETAIN_SLOTS)
-      || self.ended.is_over(RETAIN_SLOTS)
-      || self.round_discards.is_over(RETAIN_SLOTS)
-      || self.round_looks.is_over(RETAIN_SLOTS)
-      || self.round_attaches.is_over(RETAIN_SLOTS)
-      || self.pending_failures.is_over(RETAIN_SLOTS)
-      || self.early_priorities.is_over(RETAIN_SLOTS)
+    self.streams.is_over(0)
+      || self.scheduler.is_over(0)
+      || self.out.is_large(0)
+      || self.queue.is_over(0)
+      || self.owing.is_over(0)
+      || self.hungry.is_over(0)
+      || self.ended.is_over(0)
+      || self.round_discards.is_over(0)
+      || self.round_looks.is_over(0)
+      || self.round_attaches.is_over(0)
+      || self.pending_failures.is_over(0)
+      || (self.early_priorities.is_empty() && self.early_priorities.is_over(0))
   }
 
   /// Starts the clock behind which [`maybe_shrink`](Self::maybe_shrink) runs, unless a stream is
@@ -1733,23 +1731,23 @@ impl<Ro: h2_proto::Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> 
     }
   }
 
-  /// Releases backing memory of empty tables that grew beyond [`RETAIN_SLOTS`].
+  /// Releases backing memory of all empty tables when no stream is open.
   pub(crate) fn maybe_shrink(&mut self) {
     if self.streams.is_empty() {
       self.max_slot_index = 0;
-      self.streams.shrink_if_over(RETAIN_SLOTS);
-      self.scheduler.shrink_if_over(RETAIN_SLOTS);
-      self.out.shrink_if_large(RETAIN_SLOTS);
-      self.queue.shrink_if_over(RETAIN_SLOTS);
-      self.owing.shrink_if_over(RETAIN_SLOTS);
-      self.hungry.shrink_if_over(RETAIN_SLOTS);
-      self.ended.shrink_if_over(RETAIN_SLOTS);
-      self.round_discards.shrink_if_over(RETAIN_SLOTS);
-      self.round_looks.shrink_if_over(RETAIN_SLOTS);
-      self.round_attaches.shrink_if_over(RETAIN_SLOTS);
-      self.pending_failures.shrink_if_over(RETAIN_SLOTS);
+      self.streams.shrink_if_over(0);
+      self.scheduler.shrink_if_over(0);
+      self.out.shrink_if_large(0);
+      self.queue.shrink_if_over(0);
+      self.owing.shrink_if_over(0);
+      self.hungry.shrink_if_over(0);
+      self.ended.shrink_if_over(0);
+      self.round_discards.shrink_if_over(0);
+      self.round_looks.shrink_if_over(0);
+      self.round_attaches.shrink_if_over(0);
+      self.pending_failures.shrink_if_over(0);
       if self.early_priorities.is_empty() {
-        self.early_priorities.shrink_if_over(RETAIN_SLOTS);
+        self.early_priorities.shrink_if_over(0);
       }
     }
   }

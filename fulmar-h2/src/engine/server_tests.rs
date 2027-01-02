@@ -10,7 +10,7 @@ use crate::{
   Options, Reason,
   engine::{
     BodyRule, Engine, Inbound, SendRefused, Server, Stage, StreamKey,
-    flow::{RETAIN_SLOTS, SHRINK_IDLE_DELAY},
+    flow::SHRINK_IDLE_DELAY,
     memory,
     server::slots_at_most,
     slot::{FLAG_INTERNAL_SLOT, FLAG_RELEASED, SendState},
@@ -1731,16 +1731,28 @@ fn open_server(options: &Options, now: Instant, exposed: &mut u64) -> Engine<Ser
 }
 
 #[test]
-fn small_answers_one_after_another_start_no_shrink_clock() {
+fn small_answers_one_after_another_stay_warm_then_idle_second_shrinks() {
   let t0 = Instant::now();
   let mut exposed = 0;
   let mut engine = open_server(&Options::server(), t0, &mut exposed);
   let body = [Bytes::copy_from_slice(b"ok")];
+  let mut last = t0;
   for n in 0..1_000 {
-    let now = t0 + Duration::from_millis(u64::from(n));
-    serve(&mut engine, now, &mut exposed, 2 * n + 1, 1, &body);
-    assert!(!engine.shrink.runs(), "request {n}");
+    last = t0 + Duration::from_millis(u64::from(n));
+    serve(&mut engine, last, &mut exposed, 2 * n + 1, 1, &body);
+    assert!(
+      engine.streams.capacities().0 > 0,
+      "request {n} must keep stream table warm during active traffic"
+    );
+    assert!(!engine.tables_shrunk, "request {n}");
   }
+
+  engine
+    .handle_deadline(last + SHRINK_IDLE_DELAY, |_| {})
+    .expect("idle shrink");
+  assert_eq!(engine.streams.capacities(), (0, 0));
+  assert!(!engine.has_grown());
+  assert!(!engine.shrink.runs());
 }
 
 #[test]
@@ -1783,7 +1795,7 @@ fn large_answers_one_after_another_keep_the_batch() {
   let body = vec![Bytes::from(vec![b'x'; 2_048]); 40];
   for n in 0..20 {
     serve(&mut engine, t0, &mut exposed, 2 * n + 1, 1, &body);
-    assert!(engine.out.is_large(RETAIN_SLOTS), "answer {n}");
+    assert!(engine.out.is_large(0), "answer {n}");
   }
 
   engine
@@ -1819,7 +1831,7 @@ fn a_table_that_stays_full_starts_one_shrink_clock() {
       .handle_deadline(t0 + seconds * SHRINK_IDLE_DELAY, |_| {})
       .expect("quiet");
     assert_eq!(engine.early_priorities.len(), 40);
-    assert!(engine.early_priorities.is_over(RETAIN_SLOTS));
+    assert!(engine.early_priorities.is_over(0));
     assert!(!engine.shrink.runs(), "after {seconds} s");
   }
 }
