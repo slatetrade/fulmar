@@ -127,6 +127,7 @@ async fn main() -> Result<()> {
   let server = HttpServer::new(|| App::new().default_service(web::route().to(handle)))
     .workers(2)
     .tcp_nodelay(true)
+    .keep_alive(std::time::Duration::from_secs(75))
     .auto_h2c(protocol == Protocol::H2)
     .disable_signals();
   let server = match tls_files {

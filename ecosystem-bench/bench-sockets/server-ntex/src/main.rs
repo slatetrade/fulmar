@@ -3,10 +3,11 @@
 use ntex::{
   SharedCfg,
   http::{
-    Method, StatusCode,
+    HttpServiceConfig, KeepAlive, Method, StatusCode,
     body::{Body, BodySize, MessageBody},
     header::CONTENT_TYPE,
   },
+  time::Seconds,
   util::{Bytes, stream_recv},
   web::{self, HttpRequest, HttpResponse},
 };
@@ -119,19 +120,21 @@ async fn main() -> Result<()> {
     protocol,
     tls: tls_files,
   } = socket_server_common::arguments()?;
+  let cfg = SharedCfg::new("http")
+    .add(HttpServiceConfig::new().set_keepalive(KeepAlive::Timeout(Seconds(75))))
+    .build();
   if protocol == Protocol::H2 && tls_files.is_none() {
-    let server = ntex::server::build().workers(2).disable_signals().bind(
-      "h2",
-      addr,
-      SharedCfg::default(),
-      async |_| {
-        ntex::http::HttpService::h2(
-          web::App::<()>::new()
-            .default_service(web::to(handle))
-            .build(),
-        )
-      },
-    )?;
+    let server =
+      ntex::server::build()
+        .workers(2)
+        .disable_signals()
+        .bind("h2", addr, cfg, async |_| {
+          ntex::http::HttpService::h2(
+            web::App::<()>::new()
+              .default_service(web::to(handle))
+              .build(),
+          )
+        })?;
     socket_server_common::start_counter();
     server.run().await?;
     return Ok(());
@@ -141,10 +144,8 @@ async fn main() -> Result<()> {
       .workers(2)
       .disable_signals();
   let server = match tls_files {
-    Some((cert, key)) => {
-      server.bind_rustls(addr, &tls(&cert, &key, protocol)?, SharedCfg::default())?
-    }
-    None => server.bind(addr, SharedCfg::default())?,
+    Some((cert, key)) => server.bind_rustls(addr, &tls(&cert, &key, protocol)?, cfg)?,
+    None => server.bind(addr, cfg)?,
   };
   socket_server_common::start_counter();
   server.run().await?;
