@@ -168,7 +168,7 @@ jobs:
           set -euo pipefail
           mkdir -p interop-h1 && cd interop-h1
           new() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "$@" 2>/dev/null; }
-          new -x509 -days 2 -subj /CN=interop-ca -keyout ca.key -out ca.pem
+          new -x509 -days 2 -subj /CN=interop-ca -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout ca.key -out ca.pem
           new -subj /CN=localhost -keyout key.pem -out leaf.csr
           printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n' > leaf.ext
           openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out cert.pem 2>/dev/null

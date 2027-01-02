@@ -125,14 +125,14 @@ run_curl_suite() {
   # 12. Upload refused in its middle
   local mid_code rc=0
   mid_code="$(python3 - "$TMP_DIR/pat16k" <<'PY' | curl -sS --http1.1 "${tls_args[@]}" -X POST -H 'Expect:' -T - -o "$TMP_DIR/out" -w '%{http_code}' "$main_url/refuse-mid" || rc=$?
-import sys, time
+import os, sys, time
 data = open(sys.argv[1], "rb").read()
 for _ in range(32):
     try:
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
     except BrokenPipeError:
-        break
+        os._exit(0)
     time.sleep(0.01)
 PY
 )"

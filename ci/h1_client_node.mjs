@@ -397,13 +397,22 @@ async function runNodeFetch() {
     const rr = await fetch(`${mainBase}/reset/${tag}`, { method: "POST" });
     assert.equal(rr.status, 200);
     await rr.text();
+    const transitions = [];
+    let lastPort = null;
     for (let i = 1; i <= 100; i++) {
+      await new Promise((r) => setImmediate(r));
       const r = await fetch(`${mainBase}/count/${tag}?i=${i}`);
       assert.equal(r.status, 200);
+      const port = r.headers.get("x-peer-port");
+      if (port !== lastPort) {
+        transitions.push(`${i}:${port}`);
+        lastPort = port;
+      }
       assert.equal((await r.text()).trim(), String(i));
     }
     const rs = await fetch(`${mainBase}/stats/${tag}`);
-    assert.equal((await rs.text()).trim(), "1 100");
+    const stats = (await rs.text()).trim();
+    assert.equal(stats, "1 100", `expected '1 100', got '${stats}' (port transitions: ${transitions.join(", ")})`);
   }
 
   // 11. 60 and 70 header lines
