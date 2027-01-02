@@ -281,4 +281,6 @@ mod dynamic_tests;
 #[cfg(all(test, feature = "std"))]
 mod interop_tests;
 #[cfg(test)]
+mod rfc_cases;
+#[cfg(test)]
 mod tests;
