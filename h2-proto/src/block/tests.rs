@@ -85,3 +85,34 @@ fn a_block_takes_what_there_is_when_twice_is_too_much() {
   assert_eq!(block.grow(usize::MAX, usize::MAX), Err(NoMemory));
   assert_eq!(block.len(), 0);
 }
+
+#[test]
+fn a_block_shrinks_to_live_items_and_keeps_reserved() {
+  let mut block = Block::<u8>::new(128);
+  block.ensure(64).expect("64");
+  for (i, slot) in block.as_mut().iter_mut().take(10).enumerate() {
+    *slot = i as u8 + 1;
+  }
+  block.shrink_to(10);
+  assert_eq!(block.len(), 10);
+  assert_eq!(block.as_slice(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  // Shrinking again to the same or a larger length leaves it untouched.
+  block.shrink_to(10);
+  block.shrink_to(20);
+  assert_eq!(block.len(), 10);
+  assert_eq!(block.as_slice(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  // Shrinking to zero releases the block and lets it grow again.
+  block.shrink_to(0);
+  assert_eq!(block.len(), 0);
+  block.ensure(4).expect("4");
+  assert_eq!(block.as_slice(), [0; 4]);
+
+  // A kept block ignores `shrink_to`.
+  let mut kept = Block::<u8>::new(32);
+  kept.take_all().expect("all");
+  kept.as_mut()[0] = 9;
+  kept.shrink_to(1);
+  kept.shrink_to(0);
+  assert_eq!(kept.len(), 32);
+  assert_eq!(kept.as_slice()[0], 9);
+}

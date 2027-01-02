@@ -277,6 +277,19 @@ impl<'t, M: Memory, P: Places> Indexed<'t, M, P> {
     None
   }
 
+  /// Brings the places back all at once when the table has entries and no places.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  #[cold]
+  pub(super) fn restore_places(&mut self) {
+    if !P::HAS_PLACES || self.table.len() == 0 {
+      return;
+    }
+    let want = places_for(self.table.max_size());
+    if self.places.all().len() < want && self.places.grow(want) {
+      self.lead_to_all();
+    }
+  }
+
   /// Where the entry with this number is, if it is alive.
   #[inline]
   pub(super) const fn at(&self, number: u16) -> usize {

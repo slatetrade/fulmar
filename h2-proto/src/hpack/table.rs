@@ -1005,6 +1005,38 @@ cfg_heap! {
       self.memory.octets.take_all()?;
       self.memory.entries.take_all()
     }
+
+    /// Compacts the live octets, unrolls the ring, and gives back everything the
+    /// live entries do not need. In fixed memory it does nothing.
+    pub(super) fn shrink_to_fit(&mut self)
+    where
+      A: Clone,
+    {
+      if self.memory.octets.is_kept() || self.memory.entries.is_kept() {
+        return;
+      }
+      if self.state.count == 0 {
+        self.state.clear();
+        self.memory.release();
+        return;
+      }
+      self
+        .state
+        .compact(self.memory.octets.as_mut(), self.memory.entries.as_mut());
+      self.state.unroll(self.memory.entries.as_mut());
+      self.memory.octets.shrink_to(self.state.write_pos);
+      self.memory.entries.shrink_to(self.state.count);
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize) {
+      (self.memory.octets.len(), self.memory.entries.len())
+    }
+
+    #[cfg(test)]
+    pub(super) const fn live_octets(&self) -> usize {
+      self.state.write_pos.saturating_sub(self.state.read_pos)
+    }
   }
 }
 

@@ -275,12 +275,19 @@ async fn burst_pause_burst_keeps_tables_warm_then_idle_second_shrinks() {
   assert!(!server.inner.owner.engine.tables_shrunk);
   assert!(server.inner.owner.ports().slots_capacity() >= 20);
 
-  // Reaching 1 second without open streams shrinks both engine and port tables.
+  // Reaching 1 second without open streams shrinks engine, port, and HPACK tables.
   tokio::time::advance(Duration::from_millis(200)).await;
   pump(&mut server, &mut client);
   assert!(server.inner.owner.engine.tables_shrunk);
   assert_eq!(server.inner.owner.ports().slots_capacity(), 0);
   assert_eq!(server.inner.owner.engine.streams.capacities(), (0, 0));
+
+  // Waking up after the HPACK tables shrank still serves a full burst cleanly.
+  run_burst(&mut server, &mut client);
+  assert!(!server.inner.owner.engine.tables_shrunk);
+  tokio::time::advance(Duration::from_secs(1)).await;
+  pump(&mut server, &mut client);
+  assert!(server.inner.owner.engine.tables_shrunk);
 }
 
 /// Driver, inbox, port, and engine lists all release their memory after a 1-second idle pause,

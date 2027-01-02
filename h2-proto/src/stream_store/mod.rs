@@ -364,6 +364,18 @@ impl<S: Copy, A: Allocator> StreamStore<S, A> {
     self.cursor.live == 0
   }
 
+  /// Gives back the backing memory of an empty store. One that has taken all
+  /// its memory keeps it.
+  #[cold]
+  pub(crate) fn shrink_to_fit(&mut self) {
+    if !self.is_empty() || self.slots.is_kept() || self.list.is_kept() {
+      return;
+    }
+    self.slots.release();
+    self.list.release();
+    self.cursor = Cursor::new();
+  }
+
   /// Removes every stream that satisfies `predicate`, in the order of the
   /// identifiers, and passes each to `on_removed`.
   pub(crate) fn drain_where<P, F>(&mut self, mut predicate: P, mut on_removed: F)

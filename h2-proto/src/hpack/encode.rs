@@ -387,6 +387,35 @@ cfg_heap! {
       self.state.position = 0;
     }
 
+    /// Gives back the memory that the dynamic table and its lookup index hold
+    /// beyond live entries. In fixed memory it does nothing.
+    pub(crate) fn shrink_to_fit(&mut self)
+    where
+      A: Clone,
+    {
+      self.table.shrink_to_fit();
+      self.places.release();
+    }
+
+    /// Rebuilds the lookup index all at once when the table holds live entries
+    /// whose places were released by [`shrink_to_fit`](Self::shrink_to_fit).
+    #[inline]
+    pub(crate) fn ensure_places(&mut self) {
+      if self.places.len() == 0 && self.table.len() > 0 {
+        self.restore_places();
+      }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_places(&mut self) {
+      #[cfg(test)]
+      let mut table = Indexed::with_faults(&mut self.table, &mut self.places, self.faults);
+      #[cfg(not(test))]
+      let mut table = Indexed::new(&mut self.table, &mut self.places);
+      table.restore_places();
+    }
+
     /// What the encoder is now, for [`undo`](Self::undo).
     #[inline]
     pub(crate) fn mark(&self) -> Mark {
@@ -465,6 +494,22 @@ cfg_heap! {
     #[cfg(test)]
     pub(crate) fn searched(&self) -> usize {
       self.state.searched
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_octets(&self) -> usize {
+      self.table.live_octets()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacities(&self) -> (usize, usize, usize) {
+      let (octets, entries) = self.table.capacities();
+      (octets, entries, self.places.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_huffman_mode(&mut self, mode: HuffmanMode) {
+      self.state.huffman = mode;
     }
 
     /// Goes on as if `inserted` entries had gone in already.

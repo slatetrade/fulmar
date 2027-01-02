@@ -387,6 +387,12 @@ impl<A: Allocator> EventQueue<A> {
     });
   }
 
+  /// Gives back the backing memory when no events wait.
+  #[cold]
+  fn shrink_to_fit(&mut self) {
+    self.queued.release();
+  }
+
   fn push_with_reset_release(&mut self, event: Event, release: PendingResetRelease) {
     let _ = self.queued.push_back(QueuedEvent {
       event,
@@ -1121,6 +1127,26 @@ impl<Ro: Role, A: Allocator + Clone> Connection<Ro, A> {
     this.rx_payload.take_all()?;
     this.continuation.take_all()?;
     Ok(this)
+  }
+
+  /// Gives back the memory that the HPACK dynamic tables hold beyond their live
+  /// entries, together with the encoder's lookup index, the decoder's scratch
+  /// buffer, and any empty stream-store, transmit-queue, and event-queue buffers.
+  ///
+  /// Live octets are compacted and both HPACK tables keep every entry they held,
+  /// leaving peer compression state unchanged. The encoder's lookup index is
+  /// rebuilt once on demand when a later head needs it. Non-empty stream,
+  /// transmit, or event buffers keep their storage intact.
+  ///
+  /// On a connection built with [`Connection::with_reserved`], this does
+  /// nothing. If the allocator refuses a smaller allocation, existing backing
+  /// storage stays intact.
+  pub fn shrink_to_fit(&mut self) {
+    self.core.hpack_decoder.shrink_to_fit();
+    self.core.hpack_encoder.shrink_to_fit();
+    self.core.streams.shrink_to_fit();
+    self.core.tx.shrink_to_fit();
+    self.core.events.shrink_to_fit();
   }
 }
 
@@ -3750,6 +3776,7 @@ impl<Ro: Role, A: Allocator> Core<Ro, A> {
   ) -> Result<(usize, ValidatedMeta), Error> {
     let (tx, encoder) = (&mut self.tx, &mut self.hpack_encoder);
     encoder.begin_block();
+    encoder.ensure_places();
     let mut room = tx.begin_header_block(max_frag);
     let most_listed = self.peer_settings.max_header_list_size();
     let most_listed = most_listed.map_or(u64::MAX, u64::from);

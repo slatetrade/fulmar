@@ -287,6 +287,18 @@ impl<A: Allocator> TxEngine<A> {
     self.entries.is_empty()
   }
 
+  /// Gives back the backing memory of an empty transmit queue. One that has
+  /// taken all its memory keeps it.
+  #[cold]
+  pub(crate) fn shrink_to_fit(&mut self) {
+    if self.is_empty() && self.start == self.end {
+      self.start = 0;
+      self.end = 0;
+      self.octets.release();
+      self.entries.release();
+    }
+  }
+
   /// Returns whether one more `WINDOW_UPDATE` frame may wait. The queue stops
   /// at `MAX_QUEUED_WINDOW_UPDATES`. When it says no, the credit stays pending
   /// until the transport takes one.

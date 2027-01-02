@@ -149,6 +149,16 @@ impl<T: Copy + Default, A: Allocator> Ring<T, A> {
     self.head = if self.len == 0 { 0 } else { self.place(1) };
     Some(first)
   }
+
+  /// Gives the backing memory back when no items wait. One that has taken all
+  /// its memory keeps it.
+  #[cold]
+  pub(crate) fn release(&mut self) {
+    if self.is_empty() {
+      self.head = 0;
+      self.items.release();
+    }
+  }
 }
 
 #[cfg(test)]
