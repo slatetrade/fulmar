@@ -275,7 +275,9 @@ pub(crate) fn read<'e>(
         if filename_extended {
           return Err(FormDataError::FilenameMismatch);
         }
-        disposition.filename = Some(parsed);
+        if attribute == FILENAME {
+          disposition.filename = Some(parsed);
+        }
       }
       Parameter::FilenameExtended => {
         // `pair_open` still speaks of the parameter straight before this one,
