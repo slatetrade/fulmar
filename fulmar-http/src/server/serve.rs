@@ -2832,12 +2832,12 @@ mod tests {
         H: Fn(Exchange<TokioNet>) -> F + Clone + Send + 'static,
         F: Future<Output = ()> + Send + 'static,
       {
-        fn check_fut<H2, Fut>(
+        fn check_fut<'a, H2, Fut>(
           _: impl FnOnce(
             ServerConnection<TokioNet>,
             H2,
-            &Arc<ServeState>,
-            Pin<&mut WaitSignal<'_>>,
+            &'a Arc<ServeState>,
+            Pin<&'a mut WaitSignal<'a>>,
           ) -> Fut,
         ) -> usize {
           size_of::<Fut>()
@@ -2854,8 +2854,13 @@ mod tests {
         H: Fn(Exchange<TokioNet>) -> F,
         F: Future<Output = ()>,
       {
-        fn check_fut<H2, Fut>(
-          _: impl FnOnce(ServerConnection<TokioNet>, H2, &ServeState, Pin<&mut WaitSignal<'_>>) -> Fut,
+        fn check_fut<'a, H2, Fut>(
+          _: impl FnOnce(
+            ServerConnection<TokioNet>,
+            H2,
+            &'a ServeState,
+            Pin<&'a mut WaitSignal<'a>>,
+          ) -> Fut,
         ) -> usize {
           size_of::<Fut>()
         }
