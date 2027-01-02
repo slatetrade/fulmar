@@ -655,7 +655,16 @@ impl ServerConnection {
       }
 
       match next_res {
-        Err(err) => return self.handle_core_err(now, mode, &err, false, total_consumed),
+        Err(err) => {
+          return self.handle_core_err(
+            now,
+            mode,
+            &err,
+            false,
+            total_consumed,
+            input.get(total_consumed..).unwrap_or_default(),
+          );
+        }
         Ok(Some(Item::Head { view, line, .. })) => {
           let StartLine::Request(req_line) = line else {
             return Err(self.fault_bad_head(
@@ -667,7 +676,7 @@ impl ServerConnection {
           if total_consumed > usize::from(self.max_head_bytes) {
             let status = head_limit_status(
               input.get(..total_consumed).unwrap_or(input),
-              usize::from(self.max_head_bytes),
+              self.max_head_bytes,
             );
             return Err(self.fault_head_limit(now, status));
           }
@@ -716,7 +725,7 @@ impl ServerConnection {
             && input.len().saturating_sub(total_consumed) >= usize::from(self.max_head_bytes)
           {
             let pending = input.get(total_consumed..).unwrap_or_default();
-            let status = head_limit_status(pending, usize::from(self.max_head_bytes));
+            let status = head_limit_status(pending, self.max_head_bytes);
             return Err(self.fault_head_limit(now, status));
           }
           if step_consumed == 0
@@ -1695,6 +1704,7 @@ impl ServerConnection {
     err: &h1_proto::Error,
     after_eof: bool,
     total_consumed: usize,
+    unconsumed: &[u8],
   ) -> Result<Step<ServerEvent<'static>>, Fault> {
     if matches!(mode, InputFor::Head) {
       if after_eof {
@@ -1704,10 +1714,15 @@ impl ServerConnection {
         return Err(Fault::new(ErrorKind::Closed, RetryClass::Unknown));
       }
       let kind = map_core_error(err, false);
-      let status = err
-        .suggested_status()
-        .and_then(|suggested| StatusCode::new(suggested.code()))
-        .unwrap_or(StatusCode::BAD_REQUEST);
+      let status = match err {
+        h1_proto::Error::Protocol(h1_proto::H1Error::HeadTooLarge(_)) => {
+          head_limit_status(unconsumed, self.max_head_bytes)
+        }
+        _ => err
+          .suggested_status()
+          .and_then(|suggested| StatusCode::new(suggested.code()))
+          .unwrap_or(StatusCode::BAD_REQUEST),
+      };
       return Err(self.fault_bad_head(now, kind, status));
     }
 
@@ -1762,7 +1777,14 @@ impl ServerConnection {
   ) -> Result<Step<ServerEvent<'b>>, Fault> {
     self.eof_forwarded = true;
     if let Err(err) = self.core.handle_eof() {
-      return self.handle_core_err(now, mode, &err, true, total_consumed);
+      return self.handle_core_err(
+        now,
+        mode,
+        &err,
+        true,
+        total_consumed,
+        input.get(total_consumed..).unwrap_or_default(),
+      );
     }
 
     let rest = input.get(total_consumed..).unwrap_or_default();
@@ -1775,7 +1797,14 @@ impl ServerConnection {
     total_consumed = total_consumed.saturating_add(eof_consumed);
 
     match eof_res {
-      Err(err) => self.handle_core_err(now, mode, &err, true, total_consumed),
+      Err(err) => self.handle_core_err(
+        now,
+        mode,
+        &err,
+        true,
+        total_consumed,
+        input.get(total_consumed..).unwrap_or_default(),
+      ),
       Ok(Some(Item::ExchangeComplete { .. })) => {
         Ok(self.handle_body_complete(now, mode, total_consumed))
       }
@@ -2215,14 +2244,16 @@ impl ServerConnection {
   }
 }
 
-/// Selects `414 URI Too Long` when the first `limit` octets after any leading
-/// empty CRLF lines contain no newline, or `431 Request Header Fields Too Large`
-/// once header lines are being read.
-fn head_limit_status(mut head_bytes: &[u8], limit: usize) -> StatusCode {
-  while let Some(rest) = head_bytes.strip_prefix(b"\r\n") {
-    head_bytes = rest;
+/// Selects `414 URI Too Long` when the first `min(max_head_bytes, MAX_HEAD_BYTES)`
+/// octets of the unconsumed head, after stripping any leading empty CRLF lines
+/// from that prefix, contain no newline, or `431 Request Header Fields Too Large`
+/// once a newline has appeared within it.
+fn head_limit_status(head_bytes: &[u8], max_head_bytes: u16) -> StatusCode {
+  let limit = usize::from(max_head_bytes).min(h1_proto::MAX_HEAD_BYTES);
+  let mut prefix = head_bytes.get(..limit).unwrap_or(head_bytes);
+  while let Some(rest) = prefix.strip_prefix(b"\r\n") {
+    prefix = rest;
   }
-  let prefix = head_bytes.get(..limit).unwrap_or(head_bytes);
   if prefix.contains(&b'\n') {
     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
   } else {
