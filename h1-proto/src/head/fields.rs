@@ -754,29 +754,34 @@ fn is_host_plain<S: Scanner>(scan: S, input: &[u8], key: &KeyFields) -> bool {
 /// is not in `C`.
 #[inline(always)]
 fn run<S: Scanner, C: ClassSpec>(scan: S, input: &[u8], at: usize, len: usize) -> usize {
-  // Half a block is enough for most paths and hosts, and saves half of the work
-  // where a vector has 16 bytes.
-  let half = matches!(scan.kind(), TierKind::Neon | TierKind::Simd128);
+  // Most paths and hosts fit in 32 bytes. On tiers whose vectors are 16 or 32
+  // bytes wide, one 32-byte classification covers the whole run without a loop
+  // and halves vector work relative to 64 bytes, while longer runs stay on
+  // 64-byte blocks so 33..=64-byte targets pay one mask extraction rather than
+  // two.
+  if matches!(
+    scan.kind(),
+    TierKind::Avx2 | TierKind::Neon | TierKind::Simd128
+  ) && len <= 32
+  {
+    let Some((block, shift)) = window::<32>(input, at) else {
+      return 0;
+    };
+    let members = scan.class_mask_32::<C>(block).wrapping_shr(shift);
+    return (members.trailing_ones() as usize).min(len);
+  }
   let mut done = 0usize;
   while done < len {
     let from = at.wrapping_add(done);
-    let (members, width) = if half {
-      let Some((block, shift)) = window::<32>(input, from) else {
-        return done;
-      };
-      let members = scan.class_mask_32::<C>(block);
-      (u64::from(members.wrapping_shr(shift)), 32)
-    } else {
-      let Some((block, shift)) = window::<64>(input, from) else {
-        return done;
-      };
-      (scan.class_mask::<C>(block).wrapping_shr(shift), 64)
+    let Some((block, shift)) = window::<64>(input, from) else {
+      return done;
     };
+    let members = scan.class_mask::<C>(block).wrapping_shr(shift);
     let here = members.trailing_ones() as usize;
-    if here < width {
+    if here < 64 {
       return done.wrapping_add(here).min(len);
     }
-    done = done.wrapping_add(width);
+    done = done.wrapping_add(64);
   }
   len
 }
