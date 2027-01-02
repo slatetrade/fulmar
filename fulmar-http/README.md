@@ -493,6 +493,8 @@ section, and what the library already does by itself.
 - **Treat request `Content-Location` as transitory context only**: do not store it as
   representation metadata and do not let it alter request semantics (RFC 9110 §8.7). *Library:*
   passes `content-location` through `RequestHead::fields()` verbatim.
+- **Ask for request `Content-Type` via `Fields::get_single("content-type")` when reading a body by
+  its type**, and answer `400 Bad Request` if it is repeated (RFC 9110 §§5.3, 8.3.1).
 - **Ignore request `Content-Range` on methods that define no semantics for it** (RFC 9110 §14.4).
   *Library:* passes `content-range` untouched; `http-semantics::range::ContentRange::parse` parses
   values when called by the handler.
