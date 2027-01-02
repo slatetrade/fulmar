@@ -350,3 +350,41 @@ fn blocking_body_reader_downcast_length_trailers_collect_and_drop_drain() {
     srv.join().unwrap();
   }
 }
+
+#[test]
+fn blocking_http_10_keep_alive_response_is_not_reused() {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    read_request_head(&mut sock);
+    sock
+      .write_all(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok")
+      .unwrap();
+    sock.flush().unwrap();
+    let mut sink = [0u8; 16];
+    let _ = sock.read(&mut sink);
+  });
+
+  let tcp = TcpStream::connect(addr).unwrap();
+  let info = ConnectInfo::new(Some(addr)).with_local(tcp.local_addr().ok());
+  let conn = H1Connection::new(NetStream::plain(tcp, info), &ClientOptions::new());
+  let parked = Arc::new(Mutex::new(None));
+  let home = RecordingHome {
+    parked: Arc::clone(&parked),
+  };
+  let req = Request::get(&format!("http://{addr}/http10"))
+    .unwrap()
+    .map_body(SendBody::Known);
+
+  let resp = conn.send_request(home, req, None).unwrap();
+  let mut got = Vec::new();
+  resp.into_body().read_to_end(&mut got).unwrap();
+  assert_eq!(got, b"ok");
+  assert!(
+    parked.lock().unwrap().is_none(),
+    "HTTP/1.0 keep-alive connection must not be parked for reuse"
+  );
+
+  srv.join().unwrap();
+}

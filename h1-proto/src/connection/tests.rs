@@ -7278,6 +7278,94 @@ fn a_chunked_response_is_refused_to_an_http_10_peer() {
   );
 }
 
+// RFC 9112 §§6.1, 6.3: once a client has received an HTTP/1.0 response on a
+// connection, it knows the server only advertised HTTP/1.0 and MUST NOT send
+// `Transfer-Encoding` or `BodyPlan::Chunked` on subsequent requests, while
+// counted and bodiless requests continue to work.
+#[test]
+fn a_chunked_request_is_refused_after_an_http_10_response() {
+  const KEEP_ALIVE_10: &[u8] =
+    b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok";
+  const HOST_AND_TE: &[(&str, &[u8])] = &[("Host", b"h"), ("Transfer-Encoding", b"chunked")];
+  const HOST_AND_CL: &[(&str, &[u8])] = &[("Host", b"h"), ("Content-Length", b"5")];
+  let mut out = [0u8; 256];
+
+  let mut c = Connection::<Client, General>::new();
+  open_bodiless_request(&mut c, "GET");
+  {
+    let mut it = c.handle(KEEP_ALIVE_10);
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::Head { interim: false, .. })
+    ));
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::BodyChunk { data: b"ok", .. })
+    ));
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::ExchangeComplete { .. })
+    ));
+    assert!(it.next().unwrap().is_none());
+  }
+  assert_eq!(c.transport(), Transport::Live);
+
+  // Both a `Transfer-Encoding` header and `BodyPlan::Chunked` are refused
+  // with `TE_NEEDS_HTTP_11`, leaving `out` untouched and the connection live.
+  assert_eq!(
+    c.open_request("POST", &ORIGIN, HOST_AND_TE, BodyPlan::Chunked, &mut out,),
+    Err(Error::InvalidState(TE_NEEDS_HTTP_11))
+  );
+  assert_eq!(
+    c.open_request("POST", &ORIGIN, HOST_AND_TE, BodyPlan::None, &mut out),
+    Err(Error::InvalidState(TE_NEEDS_HTTP_11))
+  );
+  assert_eq!(
+    c.open_request("POST", &ORIGIN, HOST, BodyPlan::Chunked, &mut out),
+    Err(Error::InvalidState(TE_NEEDS_HTTP_11))
+  );
+  assert_eq!(out, [0u8; 256]);
+  assert_eq!(c.transport(), Transport::Live);
+
+  // A counted body still goes out cleanly over the same connection.
+  let n = c
+    .open_request(
+      "POST",
+      &ORIGIN,
+      HOST_AND_CL,
+      BodyPlan::ContentLength(5),
+      &mut out,
+    )
+    .expect("counted body behind HTTP/1.0 keep-alive must succeed");
+  assert_eq!(
+    &out[..n],
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n"
+  );
+  let sent = c.send_body(b"hello", &mut out).expect("send counted body");
+  assert_eq!(&out[..sent], b"hello");
+  assert_eq!(c.finish_body(NO_TRAILERS, &mut out).unwrap(), 0);
+
+  // Even a non-200 status (e.g. 204 No Content) in HTTP/1.0 sets the latch.
+  let mut c2 = Connection::<Client, General>::new();
+  open_bodiless_request(&mut c2, "GET");
+  {
+    let mut it = c2.handle(b"HTTP/1.0 204 No Content\r\nConnection: keep-alive\r\n\r\n");
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::Head { interim: false, .. })
+    ));
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::ExchangeComplete { .. })
+    ));
+    assert!(it.next().unwrap().is_none());
+  }
+  assert_eq!(
+    c2.open_request("POST", &ORIGIN, HOST_AND_TE, BodyPlan::Chunked, &mut out,),
+    Err(Error::InvalidState(TE_NEEDS_HTTP_11))
+  );
+}
+
 // RFC 9112 §6.3 item 8: a response with no declared length has a body of "the
 // number of octets received prior to the server closing the connection", so the
 // octets keep coming until EOF and the EOF is what completes the exchange. §9.3

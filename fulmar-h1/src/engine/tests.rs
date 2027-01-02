@@ -3369,3 +3369,43 @@ fn client_handles_unrecognized_status_codes_by_class() {
     assert_eq!(events[2], RecordedEvent::End);
   }
 }
+
+#[test]
+fn http_10_keep_alive_response_marks_engine_not_reusable() {
+  let t0 = Instant::now();
+  let mut conn = default_engine();
+  let mut out = [0u8; 256];
+
+  let n = conn
+    .send_request(t0, origin_get("/one"), &mut out)
+    .expect("send first request");
+  conn.handle_sent(t0, n, 0, true);
+
+  let resp = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok";
+  let step = conn.handle(t0, resp).expect("handle 1.0 response head");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Response(_))));
+  let rest = &resp[step.consumed()..];
+  conn.want_body(t0);
+  let step = conn.handle(t0, rest).expect("handle 1.0 response body");
+  assert!(matches!(step.into_event(), Some(ClientEvent::Data(b"ok"))));
+  let rest = &rest[step.consumed()..];
+  let step = conn.handle(t0, rest).expect("handle 1.0 response end");
+  assert!(matches!(step.into_event(), Some(ClientEvent::End)));
+
+  assert!(
+    !conn.is_reusable(),
+    "HTTP/1.0 response with Connection: keep-alive must not remain reusable"
+  );
+  let next = RequestStart::new(
+    "POST",
+    Target::Origin {
+      path_and_query: "/up",
+    },
+  )
+  .with_host("example.com")
+  .with_body(BodyLength::Unknown);
+  assert!(
+    conn.send_request(t0, next, &mut out).is_err(),
+    "chunked request cannot be sent on a spent HTTP/1.0 connection"
+  );
+}

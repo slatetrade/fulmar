@@ -1770,6 +1770,31 @@ async fn parked_once_or_never() {
     let _ = t.await;
   }
 
+  // 2b. HTTP/1.0 response with `connection: keep-alive` -> never parked.
+  {
+    let (c, s) = link(42, Plan::new());
+    let t = tokio::spawn(
+      Script::new(s)
+        .answer(
+          b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        )
+        .run(),
+    );
+    let rec = HomeRecord::new();
+    let resp = boxed_h1(c, &opts)
+      .send_request(
+        rec.home(),
+        Request::get("http://example.com/2b").unwrap(),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+    assert_eq!(rec.parked(), 0);
+    assert_eq!(rec.dropped_unparked(), 1);
+    let _ = t.await;
+  }
+
   // 3. Failed write (even if server sends keep-alive 200) -> never parked.
   {
     struct WriteFailAfterHead {
