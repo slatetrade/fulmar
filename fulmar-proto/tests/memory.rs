@@ -8,8 +8,8 @@ mod random;
 
 use common::allocations;
 use fulmar_proto::{
-  Body, BodyLength, BodySource, Bytes, Error, ErrorKind, Fields, HeadBuilder, Limit, Method,
-  Request, Version, buf::Window, date,
+  Body, BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, HeadBuilder, Limit,
+  Method, Request, Version, buf::Window, date,
 };
 use keeper::Keeper;
 use std::{
@@ -309,5 +309,191 @@ fn reserved_queues_never_grow() {
     assert_eq!(calls(true), 0);
     // The same calls find a machine that has to ask for its memory.
     assert!(calls(false) > 0);
+  }
+}
+
+static CHUNK_64K: [u8; 64 * 1024] = [b'x'; 64 * 1024];
+
+/// Zero-allocation source announcing `announced` bytes and delivering
+/// `remaining` bytes in slices of at most `piece` bytes (up to 64 KiB).
+struct StaticPieces {
+  announced: u64,
+  remaining: usize,
+  piece: usize,
+  direct: bool,
+}
+
+impl StaticPieces {
+  fn into_body(self) -> Body {
+    Body::from_source(Box::new(self))
+  }
+}
+
+impl BodySource for StaticPieces {
+  fn poll_data(&mut self, _: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+    if self.remaining == 0 {
+      return Poll::Ready(None);
+    }
+    let len = self.remaining.min(self.piece).min(CHUNK_64K.len());
+    self.remaining -= len;
+    let slice = CHUNK_64K.get(..len).unwrap();
+    let chunk = Bytes::try_from_static(slice).unwrap();
+    Poll::Ready(Some(Ok(chunk)))
+  }
+
+  fn direct(&mut self) -> Option<&mut dyn DirectRead> {
+    self.direct.then_some(self)
+  }
+
+  fn length(&self) -> BodyLength {
+    BodyLength::Exact(self.announced)
+  }
+}
+
+impl DirectRead for StaticPieces {
+  fn poll_read(&mut self, _: &mut Context<'_>, into: &mut [u8]) -> Poll<Result<usize, Error>> {
+    if self.remaining == 0 {
+      return Poll::Ready(Ok(0));
+    }
+    let len = self
+      .remaining
+      .min(self.piece)
+      .min(into.len())
+      .min(CHUNK_64K.len());
+    into[..len].copy_from_slice(&CHUNK_64K[..len]);
+    self.remaining -= len;
+    Poll::Ready(Ok(len))
+  }
+}
+
+fn poll_ready<F: Future>(future: F) -> F::Output {
+  let mut future = pin!(future);
+  let mut cx = Context::from_waker(Waker::noop());
+  match future.as_mut().poll(&mut cx) {
+    Poll::Ready(output) => output,
+    Poll::Pending => panic!("synchronous source unexpectedly yielded Pending"),
+  }
+}
+
+#[test]
+fn collect_caps_initial_reservation_on_announced_length() {
+  const INITIAL_ROOM: usize = 256 * 1024;
+  const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+
+  for direct in [true, false] {
+    // Announced 16 MiB, only 1 byte arrives: reserves 256 KiB, not 16 MiB.
+    let body = StaticPieces {
+      announced: SIXTEEN_MIB as u64,
+      remaining: 1,
+      piece: 64 * 1024,
+      direct,
+    }
+    .into_body();
+    let (blocks, result) = allocations(|| poll_ready(body.collect(SIXTEEN_MIB)));
+    let vec = result.unwrap();
+    assert_eq!(vec.len(), 1, "direct={direct}");
+    assert_eq!(blocks, 1, "direct={direct}");
+    assert_eq!(vec.capacity(), INITIAL_ROOM, "direct={direct}");
+
+    // Announced 16 MiB, 256 KiB arrives: stays within initial 256 KiB reservation.
+    let body = StaticPieces {
+      announced: SIXTEEN_MIB as u64,
+      remaining: INITIAL_ROOM,
+      piece: 64 * 1024,
+      direct,
+    }
+    .into_body();
+    let (blocks, result) = allocations(|| poll_ready(body.collect(SIXTEEN_MIB)));
+    let vec = result.unwrap();
+    assert_eq!(vec.len(), INITIAL_ROOM, "direct={direct}");
+    assert_eq!(blocks, 1, "direct={direct}");
+    assert_eq!(vec.capacity(), INITIAL_ROOM, "direct={direct}");
+  }
+
+  // Direct read with 0 bytes arriving caps upfront reservation at 256 KiB.
+  let body = StaticPieces {
+    announced: SIXTEEN_MIB as u64,
+    remaining: 0,
+    piece: 64 * 1024,
+    direct: true,
+  }
+  .into_body();
+  let (blocks, result) = allocations(|| poll_ready(body.collect(SIXTEEN_MIB)));
+  let vec = result.unwrap();
+  assert_eq!(vec.len(), 0);
+  assert_eq!(blocks, 1);
+  assert_eq!(vec.capacity(), INITIAL_ROOM);
+
+  // Direct read crossing 256 KiB grows to min(known, 4 * arrived) = 1 MiB.
+  let body = StaticPieces {
+    announced: SIXTEEN_MIB as u64,
+    remaining: INITIAL_ROOM + 1,
+    piece: 64 * 1024,
+    direct: true,
+  }
+  .into_body();
+  let (blocks, result) = allocations(|| poll_ready(body.collect(SIXTEEN_MIB)));
+  let vec = result.unwrap();
+  assert_eq!(vec.len(), INITIAL_ROOM + 1);
+  assert_eq!(blocks, 2);
+  assert_eq!(vec.capacity(), 1024 * 1024);
+
+  // Non-direct crossing 256 KiB by 1 byte grows to min(known, 4 * arrived).
+  let body = StaticPieces {
+    announced: SIXTEEN_MIB as u64,
+    remaining: INITIAL_ROOM + 1,
+    piece: 64 * 1024,
+    direct: false,
+  }
+  .into_body();
+  let (blocks, result) = allocations(|| poll_ready(body.collect(SIXTEEN_MIB)));
+  let vec = result.unwrap();
+  assert_eq!(vec.len(), INITIAL_ROOM + 1);
+  assert_eq!(blocks, 2);
+  assert_eq!(vec.capacity(), 4 * (INITIAL_ROOM + 1));
+}
+
+#[test]
+fn collect_grows_known_length_by_four_times_arrived() {
+  const INITIAL_ROOM: usize = 256 * 1024;
+  const ONE_MIB: usize = 1024 * 1024;
+  const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+
+  for direct in [true, false] {
+    for (size, expected_blocks) in [
+      (400usize, 1usize),
+      (INITIAL_ROOM, 1),
+      (500_000, 2),
+      (ONE_MIB, 2),
+      (SIXTEEN_MIB, 4),
+    ] {
+      let body = StaticPieces {
+        announced: size as u64,
+        remaining: size,
+        piece: 64 * 1024,
+        direct,
+      }
+      .into_body();
+      let (blocks, result) = allocations(|| poll_ready(body.collect(size)));
+      let vec = result.unwrap();
+      assert_eq!(vec.len(), size, "direct={direct} size={size}");
+      assert_eq!(vec.capacity(), size, "direct={direct} size={size}");
+      assert_eq!(blocks, expected_blocks, "direct={direct} size={size}");
+    }
+  }
+
+  for (size, expected_blocks) in [(500_000usize, 2usize), (ONE_MIB, 2), (SIXTEEN_MIB, 4)] {
+    let body = StaticPieces {
+      announced: size as u64,
+      remaining: size,
+      piece: 50_000,
+      direct: false,
+    }
+    .into_body();
+    let (blocks, result) = allocations(|| poll_ready(body.collect(size)));
+    let vec = result.unwrap();
+    assert_eq!(vec.len(), size, "odd-piece size={size}");
+    assert_eq!(vec.capacity(), size, "odd-piece size={size}");
+    assert_eq!(blocks, expected_blocks, "odd-piece size={size}");
   }
 }
