@@ -416,7 +416,9 @@ fn parse_proxy_uri(uri: &str, option: &'static str) -> Result<ProxyEndpoint, Opt
 /// password per RFC 7617 §2.
 fn encode_basic_userinfo(userinfo: &str, option: &'static str) -> Result<Bytes, OptionsError> {
   let fail = || OptionsError::new(option);
-  let (raw_user, raw_pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+  let Some((raw_user, raw_pass)) = userinfo.split_once(':') else {
+    return Err(fail());
+  };
   let user = pct::decode_to_vec(raw_user.as_bytes()).map_err(|_| fail())?;
   if user.contains(&b':') || user.iter().any(u8::is_ascii_control) {
     return Err(fail());
