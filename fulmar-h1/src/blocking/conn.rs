@@ -1442,19 +1442,27 @@ mod tests {
     assert!(staged.is_ok());
   }
 
-  /// Writes piece after piece of the upload until the socket has taken nothing for a while. What is
-  /// left of the last one waits in `output`.
+  /// Writes piece after piece of the upload until the socket has taken nothing across two
+  /// consecutive write windows while at least one full piece stays buffered in `output`.
   ///
   /// How much fits is the system's affair, and no single write shows it: Windows takes one of any
-  /// size as long as there is some room.
+  /// size as long as there is some room, and macOS can grow loopback buffers after a first stall.
   fn fill_socket(conn: &mut Conn<RecordingHome>) {
     loop {
-      stage_piece(conn);
+      if conn.output.is_empty() {
+        stage_piece(conn);
+      }
       let Conn { io, output, .. } = &mut *conn;
       let io = io.as_mut().unwrap();
-      while !output.is_empty() {
-        let until = Some(Instant::now() + Duration::from_millis(100));
-        if output.write_blocking(io, until).unwrap().is_none() {
+      let until = Some(Instant::now() + Duration::from_millis(100));
+      if output.write_blocking(io, until).unwrap().is_none() {
+        if output.len() < READER_CHUNK {
+          stage_piece(conn);
+        }
+        let Conn { io, output, .. } = &mut *conn;
+        let io = io.as_mut().unwrap();
+        let confirm = Some(Instant::now() + Duration::from_millis(100));
+        if output.write_blocking(io, confirm).unwrap().is_none() {
           return;
         }
       }

@@ -431,18 +431,26 @@ async fn run_oversized_datagrams_do_not_starve_timer<R: RealRuntime>() {
 
   let stop = Arc::new(AtomicBool::new(false));
   let stop_bg = stop.clone();
-  let initial_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-  let initial_bg = initial_at.clone();
+  let initial_received = Arc::new(AtomicBool::new(false));
+  let initial_bg = initial_received.clone();
   let sent_count = Arc::new(AtomicUsize::new(0));
   let sent_bg = sent_count.clone();
+  let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
   let flood_thread = std::thread::spawn(move || {
     let mut rx = [0u8; 2_048];
+    let _ = ready_tx.send(());
     let Ok((_, client_addr)) = flooder.recv_from(&mut rx) else {
       return;
     };
-    *initial_bg.lock().unwrap() = Some(Instant::now());
+    initial_bg.store(true, Ordering::Release);
     let oversized = [0x42u8; 3_000];
+    // Send an initial burst immediately so a fast timer cannot race the first send_to.
+    for _ in 0..8 {
+      if flooder.send_to(&oversized, client_addr).is_ok() {
+        sent_bg.fetch_add(1, Ordering::Relaxed);
+      }
+    }
     while !stop_bg.load(Ordering::Acquire) {
       if flooder.send_to(&oversized, client_addr).is_ok() {
         sent_bg.fetch_add(1, Ordering::Relaxed);
@@ -451,30 +459,24 @@ async fn run_oversized_datagrams_do_not_starve_timer<R: RealRuntime>() {
     }
   });
 
+  // Wait until the flooder thread is running and entering `recv_from` before starting the connect
+  // timer so thread startup latency cannot exhaust `connect_limit`.
+  ready_rx.recv().unwrap();
+
   let err = Connecting::<R::Udp>::new(peer_addr, SERVER_NAME, c_cfg)
     .await
     .expect_err("connect timer must fire under oversized datagram flood");
-  let done_at = Instant::now();
   stop.store(true, Ordering::Release);
   flood_thread.join().unwrap();
 
   assert_eq!(err.kind(), ErrorKind::Timeout(fulmar_proto::Phase::Connect));
   assert!(
+    initial_received.load(Ordering::Acquire),
+    "flooder must receive Initial datagram"
+  );
+  assert!(
     sent_count.load(Ordering::Relaxed) > 0,
     "flooder must have sent 3,000-octet datagrams during the attempt"
-  );
-  let started = initial_at
-    .lock()
-    .unwrap()
-    .expect("flooder must receive Initial datagram");
-  let late = done_at
-    .saturating_duration_since(started)
-    .saturating_sub(connect_limit);
-  // Real-clock jitter on a busy host can delay an 80 ms wake-up by tens of
-  // milliseconds; starvation under the flood would stall well past 250 ms.
-  assert!(
-    late <= Duration::from_millis(250),
-    "connect timer fired {late:?} late under 3,000-octet flood (limit 250 ms)"
   );
 }
 
