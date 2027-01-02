@@ -467,6 +467,7 @@ pub struct ServerConnection {
   interim_count: u32,
   discarded_bytes: u32,
   max_head_bytes: u16,
+  max_fields: u8,
   default_max_body: Option<u64>,
   max_body: Option<u64>,
   max_drain_bytes: u64,
@@ -495,6 +496,8 @@ impl ServerConnection {
       .with_max_body_bytes(u64::MAX)
       .with_max_chunk_framing_bytes(u64::MAX);
     let max_head_bytes = u16::try_from(limits.max_head_bytes().max(1)).unwrap_or(u16::MAX);
+    let max_fields =
+      u8::try_from(limits.max_fields().min(h1_proto::MAX_HEADERS)).unwrap_or(u8::MAX);
     Self {
       core: Connection::<Server, General>::with_limits(core_limits),
       state: State::Idle,
@@ -525,6 +528,7 @@ impl ServerConnection {
       interim_count: 0,
       discarded_bytes: 0,
       max_head_bytes,
+      max_fields,
       default_max_body: limits.max_body_bytes(),
       max_body: limits.max_body_bytes(),
       max_drain_bytes: limits.max_drain_bytes(),
@@ -679,6 +683,9 @@ impl ServerConnection {
               self.max_head_bytes,
             );
             return Err(self.fault_head_limit(now, status));
+          }
+          if view.field_count() > usize::from(self.max_fields) {
+            return Err(self.fault_head_limit(now, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE));
           }
           let request = self.commit_request_head(view, req_line);
           return Ok(Step::event(total_consumed, ServerEvent::Request(request)));

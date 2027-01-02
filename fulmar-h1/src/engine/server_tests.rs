@@ -4713,3 +4713,111 @@ fn unrecognized_status_emits_space_before_crlf() {
     String::from_utf8_lossy(&out[..n])
   );
 }
+
+#[test]
+fn server_enforces_max_fields_and_keeps_trailers_unchanged() {
+  let t0 = Instant::now();
+  let timeouts = Timeouts::server();
+
+  let build_req = |extra_lines: usize| -> Vec<u8> {
+    let mut wire = b"GET / HTTP/1.1\r\nHost: h\r\n".to_vec();
+    for i in 0..extra_lines {
+      wire.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire
+  };
+
+  // 1. max_fields = 4: 4 lines (Host + 3) accepted.
+  {
+    let limits = Limits::server().with_max_fields(4);
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let req = build_req(3);
+    let step = conn
+      .handle(t0, &req)
+      .expect("4 field lines within max_fields(4) must pass");
+    assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
+  }
+
+  // 2. max_fields = 4: 5 lines (Host + 4) refused with 431 and connection: close.
+  {
+    let limits = Limits::server().with_max_fields(4);
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let req = build_req(4);
+    let fault = conn
+      .handle(t0, &req)
+      .expect_err("5 field lines above max_fields(4) must fail");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    assert!(conn.owes_output());
+    let mut out = [0u8; 512];
+    let n = conn.transmit(t0, DATE, &mut out).expect("transmit 431");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 431 "),
+      "expected 431 refusal, got {wire}"
+    );
+    assert!(
+      wire.to_ascii_lowercase().contains("connection: close\r\n"),
+      "expected connection: close, got {wire}"
+    );
+  }
+
+  // 3. max_fields = 4 does not restrict chunked trailers beyond the head limit.
+  {
+    let limits = Limits::server().with_max_fields(4);
+    let mut conn = ServerConnection::new(&limits, &timeouts, t0);
+    let mut wire =
+      b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nX-1: a\r\nX-2: b\r\n\r\n"
+        .to_vec();
+    wire.extend_from_slice(b"2\r\nhi\r\n0\r\n");
+    for i in 0..6 {
+      wire.extend_from_slice(format!("X-T{i}: t\r\n").as_bytes());
+    }
+    wire.extend_from_slice(b"\r\n");
+
+    let step = conn
+      .handle(t0, &wire)
+      .expect("4-line head with 6 trailers must pass");
+    assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
+    let mut rest = &wire[step.consumed()..];
+    conn.want_body(t0);
+    let mut trailer_count = 0usize;
+    loop {
+      let step = conn.handle(t0, rest).expect("chunked body and trailers");
+      rest = &rest[step.consumed()..];
+      match step.into_event() {
+        Some(ServerEvent::Trailer(_)) => trailer_count += 1,
+        Some(ServerEvent::End) => break,
+        Some(ServerEvent::Data(_)) => {}
+        other => panic!("unexpected event while reading trailers: {other:?}"),
+      }
+    }
+    assert_eq!(trailer_count, 6);
+  }
+
+  // 4. Default (100, clamped to 64): 64 lines accepted, 65 lines refused with 431.
+  {
+    let mut conn = default_server(t0);
+    let req64 = build_req(63);
+    let step = conn
+      .handle(t0, &req64)
+      .expect("64 field lines under default limits must pass");
+    assert!(matches!(step.into_event(), Some(ServerEvent::Request(_))));
+
+    let mut conn_over = default_server(t0);
+    let req65 = build_req(64);
+    let fault = conn_over
+      .handle(t0, &req65)
+      .expect_err("65 field lines under default limits must fail");
+    assert_eq!(fault.kind(), ErrorKind::Refused(Limit::Head));
+    let mut out = [0u8; 512];
+    let n = conn_over
+      .transmit(t0, DATE, &mut out)
+      .expect("transmit 431");
+    let wire = std::str::from_utf8(&out[..n]).expect("utf8");
+    assert!(
+      wire.starts_with("HTTP/1.1 431 "),
+      "expected 431 refusal for 65 fields, got {wire}"
+    );
+  }
+}
