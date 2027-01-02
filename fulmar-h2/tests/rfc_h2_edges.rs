@@ -3832,13 +3832,15 @@ mod driver_tests {
     };
     assert_eq!(collected, b"late-payload");
 
-    let mut send_fut = pin!(writer.send(Bytes::from(b"done".to_vec())));
-    loop {
-      let _ = server.poll_next_request(&mut cx);
-      step_h2_client(&mut client);
-      if let Poll::Ready(res) = send_fut.as_mut().poll(&mut cx) {
-        res.expect("writer send");
-        break;
+    {
+      let mut send_fut = pin!(writer.send(Bytes::from(b"done".to_vec())));
+      loop {
+        let _ = server.poll_next_request(&mut cx);
+        step_h2_client(&mut client);
+        if let Poll::Ready(res) = send_fut.as_mut().poll(&mut cx) {
+          res.expect("writer send");
+          break;
+        }
       }
     }
     let mut fin_fut = pin!(writer.finish(None));
