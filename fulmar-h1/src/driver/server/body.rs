@@ -819,4 +819,69 @@ mod tests {
     assert_eq!(got, expected);
     resp.respond(Response::new(StatusCode::OK)).await.unwrap();
   }
+
+  #[tokio::test(flavor = "current_thread")]
+  async fn retained_chunk_then_direct_read_falls_back_to_exact_chunks() {
+    for pause_direct in [false, true] {
+      let expected = pattern(100 * 1024, if pause_direct { 109 } else { 103 });
+      let wire = post_wire(&expected);
+
+      let stream = if pause_direct {
+        PacedStream::new(wire, 16 * 1024).with_pause_after(1)
+      } else {
+        PacedStream::new(wire, 16 * 1024)
+      };
+      let stream = NetStream::boxed(stream, ConnectInfo::new(None));
+      let mut conn = ServerConnection::<TokioNet>::new(stream, &ServerOptions::new());
+      let (req, resp) = conn.next_request().await.unwrap().unwrap().into_parts();
+      let mut body = req.into_body();
+
+      let mut got = Vec::with_capacity(expected.len());
+
+      let kept = body.data().await.unwrap().unwrap();
+      assert!(
+        kept.len() >= MIN_PIECE,
+        "pause_direct={pause_direct}: first chunk {} < MIN_PIECE {MIN_PIECE}",
+        kept.len()
+      );
+      let kept_copy = kept.to_vec();
+      got.extend_from_slice(&kept);
+
+      let mut scratch = [0u8; 16 * 1024];
+      if pause_direct {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(body.poll_read(&mut cx, &mut scratch).is_pending());
+      } else {
+        let n = body.read(&mut scratch).await.unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&scratch[..n]);
+      }
+
+      let next = body.data().await.unwrap().unwrap();
+      assert!(
+        next.len() >= MIN_PIECE,
+        "pause_direct={pause_direct}: next chunk {} < MIN_PIECE {MIN_PIECE}",
+        next.len()
+      );
+      let next_vec = assert_exact_owned_chunk(
+        next,
+        &format!("after direct read (pause_direct={pause_direct})"),
+      );
+      got.extend_from_slice(&next_vec);
+
+      while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        let vec = assert_exact_owned_chunk(
+          chunk,
+          &format!("trailing chunk (pause_direct={pause_direct})"),
+        );
+        got.extend_from_slice(&vec);
+      }
+
+      assert_eq!(kept.as_ref(), kept_copy.as_slice());
+      assert_eq!(got, expected);
+      resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    }
+  }
 }
