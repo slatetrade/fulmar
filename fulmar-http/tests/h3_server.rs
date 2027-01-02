@@ -1326,6 +1326,7 @@ mod shared {
       let udp_addr = udp.local_addr().unwrap();
       let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server));
       let (endpoint, drivers) = ServerEndpoint::new::<R::Udp>(vec![udp], h3_opts).unwrap();
+      let h3_handle = endpoint.handle();
 
       let kill_driver = StopSignal::new();
       let driver_gone = StopSignal::new();
@@ -1377,8 +1378,15 @@ mod shared {
         .unwrap();
       assert_eq!(resp.status(), StatusCode::OK);
       let _ = resp.into_body().collect(64).await.unwrap();
+      conn.shutdown();
       drop(conn);
       drop(h3_pool);
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().connections() == 0,
+        "closed H3 connection retired before dropping driver",
+      )
+      .await;
 
       // Drop the H3 driver while `serve_with_http3` is still running.
       kill_driver.trigger();
@@ -4595,6 +4603,572 @@ mod shared {
     drop(h3_conn);
     drop(h3_pool);
   }
+
+  /// Connections already present on an HTTP/3 endpoint before `serve_with_http3` is called — both
+  /// mid-handshake and already waiting in the accept queue — are counted on a forced zero-drain
+  /// stop rather than returning `0`, drain cleanly (`0`) under a non-zero drain window, and count
+  /// all cut-off connections (including excess queued connections above `max_connections`).
+  pub async fn run_h3_prequeued_connection_counted_on_immediate_stop<R: TestRt>() {
+    let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
+    let client_cfg = H3ClientConfig::new(
+      H3ClientOptions::new(Arc::clone(&tls.quic_client))
+        .with_timeouts(Timeouts::client().with_connect(Some(Duration::from_secs(5)))),
+    )
+    .unwrap();
+
+    // Part A: 1 live H3 connection established right after `Connecting::new` (server may still be
+    // finishing the handshake when `serve_with_http3` runs), `stop = ready(())`, `drain = 0` -> `1`.
+    {
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let conn = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().connections() >= 1,
+        "live H3 connection present before serve_with_http3 (drain=0)",
+      )
+      .await;
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let open = serve_with_http3::<R::Net, _, _, _>(
+        listener,
+        endpoint,
+        ServeOptions::new(server_opts),
+        |_ex: Exchange<R::Net>| async {},
+        std::future::ready(()),
+      )
+      .await;
+      assert_eq!(
+        open, 1,
+        "forced zero-drain stop must count pre-existing HTTP/3 connection as cut off"
+      );
+
+      h3_drv_done.wait().await;
+      let res = conn
+        .send_request(Request::get(&format!("https://127.0.0.1:{}/gone", udp_addr.port())).unwrap())
+        .await;
+      assert!(
+        res.is_err(),
+        "cut-off H3 client connection must fail subsequent requests"
+      );
+      drop(conn);
+    }
+
+    // Part B: 1 H3 connection proven to be queued in `endpoint` (`stats.opened() >= 1`),
+    // `stop = ready(())`, `drain = 0` -> returns `1` via `__count_with`.
+    {
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let conn = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      let req_done = StopSignal::new();
+      let req_done_t = req_done.clone();
+      let req_url = format!("https://127.0.0.1:{}/queued", udp_addr.port());
+      R::spawn_detached(Box::pin(async move {
+        let res = conn.send_request(Request::get(&req_url).unwrap()).await;
+        assert!(res.is_err(), "cut-off queued H3 request must fail");
+        drop(conn);
+        req_done_t.trigger();
+      }));
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().opened() >= 1,
+        "pre-queued H3 connection reached accept queue before serve_with_http3 (drain=0)",
+      )
+      .await;
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let open = serve_with_http3::<R::Net, _, _, _>(
+        listener,
+        endpoint,
+        ServeOptions::new(server_opts),
+        |_ex: Exchange<R::Net>| async {},
+        std::future::ready(()),
+      )
+      .await;
+      assert_eq!(
+        open, 1,
+        "forced zero-drain stop must count queued HTTP/3 connection exactly once"
+      );
+
+      h3_drv_done.wait().await;
+      req_done.wait().await;
+    }
+
+    // Part C: 1 H3 connection queued in `endpoint`, `stop = ready(())`, non-zero drain -> `0`.
+    {
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::from_secs(5))));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let conn = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      let req_done = StopSignal::new();
+      let req_done_t = req_done.clone();
+      let req_url = format!("https://127.0.0.1:{}/drain", udp_addr.port());
+      R::spawn_detached(Box::pin(async move {
+        let _ = conn.send_request(Request::get(&req_url).unwrap()).await;
+        drop(conn);
+        req_done_t.trigger();
+      }));
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().opened() >= 1,
+        "pre-queued H3 connection reached accept queue before serve_with_http3 (drain=5s)",
+      )
+      .await;
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::from_secs(5))));
+      let open = serve_with_http3::<R::Net, _, _, _>(
+        listener,
+        endpoint,
+        ServeOptions::new(server_opts),
+        |_ex: Exchange<R::Net>| async {},
+        std::future::ready(()),
+      )
+      .await;
+      assert_eq!(
+        open, 0,
+        "pre-queued HTTP/3 connection must drain cleanly within non-zero drain window"
+      );
+
+      h3_drv_done.wait().await;
+      req_done.wait().await;
+    }
+
+    // Part D: 2 H3 connections queued in `endpoint` with `max_connections(1)`, `drain = 0` -> `2`
+    // (both live connections are cut off by forced shutdown).
+    {
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let conn1 = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      let conn2 = connect_h3_raw::<R>(udp_addr, Arc::clone(&client_cfg))
+        .await
+        .unwrap();
+      let done1 = StopSignal::new();
+      let done2 = StopSignal::new();
+      let done1_t = done1.clone();
+      let done2_t = done2.clone();
+      let url1 = format!("https://127.0.0.1:{}/one", udp_addr.port());
+      let url2 = format!("https://127.0.0.1:{}/two", udp_addr.port());
+      R::spawn_detached(Box::pin(async move {
+        let _ = conn1.send_request(Request::get(&url1).unwrap()).await;
+        drop(conn1);
+        done1_t.trigger();
+      }));
+      R::spawn_detached(Box::pin(async move {
+        let _ = conn2.send_request(Request::get(&url2).unwrap()).await;
+        drop(conn2);
+        done2_t.trigger();
+      }));
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || h3_handle.stats().opened() >= 2,
+        "two pre-queued H3 connections reached accept queue before serve_with_http3",
+      )
+      .await;
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+      let open = serve_with_http3::<R::Net, _, _, _>(
+        listener,
+        endpoint,
+        ServeOptions::new(server_opts).with_max_connections(1),
+        |_ex: Exchange<R::Net>| async {},
+        std::future::ready(()),
+      )
+      .await;
+      assert_eq!(
+        open, 2,
+        "forced zero-drain stop with two pre-queued H3 connections must count both cut-off connections"
+      );
+
+      h3_drv_done.wait().await;
+      done1.wait().await;
+      done2.wait().await;
+    }
+  }
+
+  /// When nobody polls the HTTP/3 drivers any more on a forced zero-drain stop, `serve_with_http3`
+  /// falls back to the HTTP/3 places count after `UNPOLLED_GRACE` and combines it with TCP places.
+  pub async fn run_h3_unpolled_driver_drain_zero_counts_from_places<R: TestRt>() {
+    use fulmar_h3::engine::{Client as H3ClientRole, Engine as H3Engine};
+    use futures_util::future::{Either, select};
+    use std::{pin::pin, task::Context};
+
+    let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
+    let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .await
+      .unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let udp_addr = udp.local_addr().unwrap();
+
+    let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+      .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+    let (endpoint, mut drivers) = ServerEndpoint::new::<R::Udp>(vec![udp], h3_opts).unwrap();
+    assert_eq!(drivers.len(), 1);
+    let h3_handle = endpoint.handle();
+    let mut h3_drv = Box::pin(drivers.pop().unwrap());
+
+    let tcp_entered = StopSignal::new();
+    let tcp_hold = StopSignal::new();
+    let tcp_entered_h = tcp_entered.clone();
+    let tcp_hold_h = tcp_hold.clone();
+
+    let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+      .unwrap()
+      .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+    let stop = StopSignal::new();
+    let stop_srv = stop.clone();
+    let done = StopSignal::new();
+    let done_task = done.clone();
+    let open_result = Arc::new(Mutex::new(None::<usize>));
+    let open_out = Arc::clone(&open_result);
+
+    let mut serve_fut = Box::pin(serve_with_http3::<R::Net, _, _, _>(
+      listener,
+      endpoint,
+      ServeOptions::new(server_opts),
+      move |_ex: Exchange<R::Net>| {
+        let entered = tcp_entered_h.clone();
+        let hold = tcp_hold_h.clone();
+        async move {
+          entered.trigger();
+          hold.wait().await;
+        }
+      },
+      async move {
+        stop_srv.wait().await;
+      },
+    ));
+
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(serve_fut.as_mut().poll(&mut noop_cx).is_pending());
+
+    R::spawn_detached(Box::pin(async move {
+      let open = serve_fut.await;
+      *open_out.lock().unwrap() = Some(open);
+      done_task.trigger();
+    }));
+
+    // 1. Open one TCP HTTP/1.1 connection that parks inside the handler (holding 1 TCP place).
+    let mut tcp = <R::Net as Net>::TcpStream::connect(tcp_addr).await.unwrap();
+    tcp
+      .write_all(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      .await
+      .unwrap();
+    tcp.flush().await.unwrap();
+    wait_until::<R>(
+      Duration::from_secs(5),
+      || tcp_entered.is_triggered(),
+      "TCP handler entered before stop",
+    )
+    .await;
+
+    // 2. Admit one HTTP/3 handshake through the gate (holding 1 H3 place), then stop polling its
+    //    driver so `EndpointHandle::shutdown(Some(Duration::ZERO))` cannot reply.
+    let client_cfg =
+      H3ClientConfig::new(H3ClientOptions::new(Arc::clone(&tls.quic_client))).unwrap();
+    let now = Instant::now();
+    let mut eng = H3Engine::<H3ClientRole>::new(client_cfg, false, now).unwrap();
+    let _ = eng.connect(now, udp_addr, "localhost").unwrap();
+    let sender = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let mut packet = Vec::new();
+    while eng.poll_transmit(now, 1, &mut packet).is_some() {
+      sender.send_to(&packet, udp_addr).unwrap();
+      packet.clear();
+    }
+
+    let admit_wait = pin!(std::future::poll_fn(|cx| {
+      let _ = h3_drv.as_mut().poll(cx);
+      if h3_handle.stats().accepted() >= 1 {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    }));
+    let admit_timeout = pin!(<R::Net as Net>::Runtime::sleep(Duration::from_secs(5)));
+    assert!(
+      matches!(
+        select(admit_wait, admit_timeout).await,
+        Either::Left(((), _))
+      ),
+      "H3 driver did not admit handshake within 5 s"
+    );
+
+    stop.trigger();
+    let shutdown_wait = pin!(done.wait());
+    let shutdown_timeout = pin!(<R::Net as Net>::Runtime::sleep(Duration::from_secs(3)));
+    assert!(
+      matches!(
+        select(shutdown_wait, shutdown_timeout).await,
+        Either::Left(((), _))
+      ),
+      "serve_with_http3 hung with unpolled H3 driver on zero drain"
+    );
+    assert_eq!(
+      *open_result.lock().unwrap(),
+      Some(2),
+      "unpolled H3 driver on zero drain must count 1 TCP place + 1 H3 place from places fallback"
+    );
+    drop(tcp);
+    drop(h3_drv);
+  }
+
+  /// An HTTP/3 handler alone whose client has already closed and retired its QUIC transport must
+  /// still be counted as `1` (never `0`) on a forced zero-drain stop.
+  pub async fn run_h3_handler_alone_after_transport_retires_counts_one_on_zero_drain<R: TestRt>() {
+    use std::task::Context;
+
+    let tls = build_tls_bundle(&[Version::H2, Version::Http11]);
+    let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+      .await
+      .unwrap();
+
+    let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+      .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+    let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+    let h3_handle = endpoint.handle();
+
+    let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+      .unwrap()
+      .with_timeouts(Timeouts::server().with_drain(Some(Duration::ZERO)));
+
+    let entered = StopSignal::new();
+    let hold = StopSignal::new();
+    let entered_h = entered.clone();
+    let hold_h = hold.clone();
+    let stop = StopSignal::new();
+    let stop_srv = stop.clone();
+
+    let mut serve_fut = Box::pin(serve_with_http3::<R::Net, _, _, _>(
+      listener,
+      endpoint,
+      ServeOptions::new(server_opts),
+      move |ex: Exchange<R::Net>| {
+        let entered = entered_h.clone();
+        let hold = hold_h.clone();
+        async move {
+          let (_req, resp) = ex.into_parts();
+          let _ = resp
+            .respond(Response::new(StatusCode::OK).with_body("done"))
+            .await;
+          entered.trigger();
+          hold.wait().await;
+        }
+      },
+      async move {
+        stop_srv.wait().await;
+      },
+    ));
+
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(serve_fut.as_mut().poll(&mut noop_cx).is_pending());
+
+    let client_cfg =
+      H3ClientConfig::new(H3ClientOptions::new(Arc::clone(&tls.quic_client))).unwrap();
+    let client_done = StopSignal::new();
+    let client_done_t = client_done.clone();
+    let url = format!("https://127.0.0.1:{}/alone", udp_addr.port());
+    R::spawn_detached(Box::pin(async move {
+      let conn = connect_h3_raw::<R>(udp_addr, client_cfg).await.unwrap();
+      let resp = conn
+        .send_request(Request::get(&url).unwrap())
+        .await
+        .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      assert_eq!(resp.into_body().collect(64).await.unwrap(), b"done");
+      conn.shutdown();
+      drop(conn);
+      client_done_t.trigger();
+    }));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(entered.is_triggered()
+      && client_done.is_triggered()
+      && h3_handle.stats().connections() == 0)
+    {
+      assert!(
+        Instant::now() < deadline,
+        "timed out waiting for client transport to retire while handler stayed parked"
+      );
+      assert!(serve_fut.as_mut().poll(&mut noop_cx).is_pending());
+      let _ = <R::Net as Net>::Runtime::sleep(Duration::from_millis(5)).await;
+    }
+
+    stop.trigger();
+    let open = serve_fut.await;
+    h3_drv_done.wait().await;
+
+    assert_eq!(
+      open, 1,
+      "handler alone after its H3 transport retired must count as 1 (never 0) on zero drain"
+    );
+  }
+
+  /// An HTTP/3 endpoint shut down with `Duration::ZERO` through a retained handle while
+  /// `serve_with_http3` is draining (with no drain limit or a long drain limit) cuts off live
+  /// HTTP/3 connections, so `serve_with_http3` must return `1` rather than discarding the gentle
+  /// shutdown's count; without that external cutoff, a clean drain still returns `0`.
+  pub async fn run_h3_external_zero_shutdown_during_gentle_drain_is_counted<R: TestRt>() {
+    use futures_util::future::{Either, select};
+    use std::pin::pin;
+
+    async fn run_case<R: TestRt>(
+      drain_limit: Option<Duration>,
+      force_external_shutdown: bool,
+    ) -> usize {
+      let tls = build_tls_bundle(&[Version::Http11]);
+      let listener = <R::Net as Net>::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+
+      let h3_opts = H3ServerOptions::new(Arc::clone(&tls.quic_server))
+        .with_timeouts(Timeouts::server().with_drain(drain_limit));
+      let (endpoint, udp_addr, h3_drv_done) = spawn_h3_endpoint::<R>(h3_opts);
+      let h3_handle = endpoint.handle();
+
+      let server_opts = ServerOptions::<R::Net>::new(AcceptorOptions::new())
+        .unwrap()
+        .with_timeouts(Timeouts::server().with_drain(drain_limit));
+
+      let entered = StopSignal::new();
+      let release = StopSignal::new();
+      let entered_h = entered.clone();
+      let release_h = release.clone();
+      let stop = StopSignal::new();
+      let stop_srv = stop.clone();
+      let done = StopSignal::new();
+      let done_task = done.clone();
+      let open_result = Arc::new(Mutex::new(None::<usize>));
+      let open_out = Arc::clone(&open_result);
+
+      R::spawn_detached(Box::pin(async move {
+        let open = serve_with_http3::<R::Net, _, _, _>(
+          listener,
+          endpoint,
+          ServeOptions::new(server_opts),
+          move |ex: Exchange<R::Net>| {
+            let entered = entered_h.clone();
+            let release = release_h.clone();
+            async move {
+              let (_req, resp) = ex.into_parts();
+              entered.trigger();
+              release.wait().await;
+              let _ = resp
+                .respond(Response::new(StatusCode::OK).with_body("ok"))
+                .await;
+            }
+          },
+          async move {
+            stop_srv.wait().await;
+          },
+        )
+        .await;
+        *open_out.lock().unwrap() = Some(open);
+        done_task.trigger();
+      }));
+
+      let client_cfg =
+        H3ClientConfig::new(H3ClientOptions::new(Arc::clone(&tls.quic_client))).unwrap();
+      let client_done = StopSignal::new();
+      let client_done_t = client_done.clone();
+      let url = format!("https://127.0.0.1:{}/hold", udp_addr.port());
+      R::spawn_detached(Box::pin(async move {
+        let conn = connect_h3_raw::<R>(udp_addr, client_cfg).await.unwrap();
+        let res = conn.send_request(Request::get(&url).unwrap()).await;
+        if force_external_shutdown {
+          assert!(res.is_err(), "cut-off HTTP/3 request must fail");
+        } else {
+          let resp = res.expect("graceful HTTP/3 request must succeed");
+          assert_eq!(resp.status(), StatusCode::OK);
+          assert_eq!(resp.into_body().collect(64).await.unwrap(), b"ok");
+          conn.shutdown();
+        }
+        drop(conn);
+        client_done_t.trigger();
+      }));
+
+      wait_until::<R>(
+        Duration::from_secs(5),
+        || entered.is_triggered(),
+        "HTTP/3 request entered handler",
+      )
+      .await;
+
+      stop.trigger();
+      let _ = <R::Net as Net>::Runtime::sleep(Duration::from_millis(25)).await;
+      assert!(
+        !done.is_triggered(),
+        "serve_with_http3 must stay draining while handler holds request"
+      );
+
+      if force_external_shutdown {
+        let cut = h3_handle.shutdown(Some(Duration::ZERO)).await;
+        assert_eq!(
+          cut, 1,
+          "external zero shutdown must cut the active H3 connection"
+        );
+      }
+      release.trigger();
+
+      let wait_done = pin!(done.wait());
+      let wait_timeout = pin!(<R::Net as Net>::Runtime::sleep(Duration::from_secs(5)));
+      assert!(
+        matches!(select(wait_done, wait_timeout).await, Either::Left(((), _))),
+        "serve_with_http3 did not finish within 5 s (drain={drain_limit:?}, force={force_external_shutdown})"
+      );
+      h3_drv_done.wait().await;
+      client_done.wait().await;
+      open_result.lock().unwrap().unwrap()
+    }
+
+    let open_unlimited_cut = run_case::<R>(None, true).await;
+    let open_long_cut = run_case::<R>(Some(Duration::from_secs(30)), true).await;
+    let open_unlimited_clean = run_case::<R>(None, false).await;
+
+    assert_eq!(
+      (open_unlimited_cut, open_long_cut, open_unlimited_clean),
+      (1, 1, 0),
+      "serve_with_http3 must return external H3 zero-drain cutoffs on unlimited and bounded drains while returning 0 on a clean drain"
+    );
+  }
 }
 
 #[cfg(feature = "tokio")]
@@ -4944,5 +5518,60 @@ async fn serve_dropped_before_first_poll_closes_idle_h3_at_once_tokio() {
 fn serve_dropped_before_first_poll_closes_idle_h3_at_once_smol() {
   smol::block_on(
     shared::run_serve_dropped_before_first_poll_closes_idle_h3_at_once::<shared::SmolRt>(),
+  );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h3_prequeued_connection_counted_on_immediate_stop_tokio() {
+  shared::run_h3_prequeued_connection_counted_on_immediate_stop::<shared::TokioRt>().await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn h3_prequeued_connection_counted_on_immediate_stop_smol() {
+  smol::block_on(shared::run_h3_prequeued_connection_counted_on_immediate_stop::<shared::SmolRt>());
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h3_unpolled_driver_drain_zero_counts_from_places_tokio() {
+  shared::run_h3_unpolled_driver_drain_zero_counts_from_places::<shared::TokioRt>().await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn h3_unpolled_driver_drain_zero_counts_from_places_smol() {
+  smol::block_on(shared::run_h3_unpolled_driver_drain_zero_counts_from_places::<shared::SmolRt>());
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h3_handler_alone_after_transport_retires_counts_one_on_zero_drain_tokio() {
+  shared::run_h3_handler_alone_after_transport_retires_counts_one_on_zero_drain::<shared::TokioRt>(
+  )
+  .await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn h3_handler_alone_after_transport_retires_counts_one_on_zero_drain_smol() {
+  smol::block_on(
+    shared::run_h3_handler_alone_after_transport_retires_counts_one_on_zero_drain::<shared::SmolRt>(
+    ),
+  );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn h3_external_zero_shutdown_during_gentle_drain_is_counted_tokio() {
+  shared::run_h3_external_zero_shutdown_during_gentle_drain_is_counted::<shared::TokioRt>().await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn h3_external_zero_shutdown_during_gentle_drain_is_counted_smol() {
+  smol::block_on(
+    shared::run_h3_external_zero_shutdown_during_gentle_drain_is_counted::<shared::SmolRt>(),
   );
 }

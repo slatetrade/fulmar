@@ -88,6 +88,8 @@ impl Default for ServerOptions {
 /// No task belongs to this connection. Keep calling [`next_request`](Self::next_request)
 /// until it returns `Ok(None)` or `Err(_)`, because it also finishes sending
 /// abandoned responses, drains unread request bodies, and closes the transport.
+/// Dropping a `ServerConnection` without calling [`abort`](Self::abort) lets any
+/// exchange that has already been handed out finish.
 pub struct ServerConnection<N: Net> {
   inner: ServerConnInner<N::TcpStream, NetClock<N>>,
 }
@@ -158,6 +160,16 @@ impl<N: Net> ServerConnection<N> {
   /// `Connection: close`.
   pub fn shutdown(&mut self) {
     self.inner.shutdown();
+  }
+
+  /// Ends the connection now, whoever still holds a part of it.
+  ///
+  /// An exchange that has begun to answer and has not ended is cut off with a
+  /// reset so that nobody takes half an answer for a whole one; any other
+  /// connection closes as it does when its last part is dropped. Behind an
+  /// upgrade this does nothing.
+  pub fn abort(&mut self) {
+    self.inner.abort();
   }
 }
 

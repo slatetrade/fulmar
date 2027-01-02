@@ -11,7 +11,8 @@ use crate::{
     server::{
       body::ServerBodySource,
       core::{
-        Clock, Core, Link, Party, PumpGoal, PumpOutcome, Turn, UpgradeStageError, WriterState,
+        Clock, Core, Link, Party, PumpGoal, PumpOutcome, TakenIo, Turn, UpgradeStageError,
+        WriterState,
       },
     },
     sync,
@@ -251,7 +252,7 @@ fn drop_writer<T: agnostic_net::TcpStream, C: Clock>(
         core.rare = core.rare.wrapping_add(1);
         core.lent = 0;
         core.fail_active_body(Error::new(ErrorKind::Closed, RetryClass::Unknown));
-        let drop_io = core.take_and_abort();
+        let drop_io = core.take_and_abort().map(TakenIo::aborted);
         (true, true, drop_io)
       }
       WriterDropMode::AbortUpgrade => {
@@ -260,15 +261,9 @@ fn drop_writer<T: agnostic_net::TcpStream, C: Clock>(
         core.closed = true;
         core.rare = core.rare.wrapping_add(1);
         let drop_io = if core.io_failed || !core.output_empty() {
-          core.take_and_abort()
+          core.take_and_abort().map(TakenIo::aborted)
         } else {
-          let mut io = core.io.take();
-          if let Some(stream) = io.as_mut() {
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            let _ = stream.poll_shutdown(&mut cx);
-          }
-          io
+          core.io.take().map(TakenIo::shutdown)
         };
         (true, true, drop_io)
       }
@@ -391,6 +386,25 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerConnInner<T, C> {
       core.engine.begin_shutdown(now);
       core.rare = core.rare.wrapping_add(1);
       (true, false, None)
+    });
+  }
+
+  pub(super) fn abort(&mut self) {
+    self.link.drop_party(Party::Loop, |core| {
+      if core.turn == Turn::Gone || core.closed {
+        return (false, false, None);
+      }
+      let cut = core.is_cut();
+      core.engine.abort();
+      let drop_io = core.take_io().map(|mut stream| {
+        if cut {
+          stream.abort();
+          TakenIo::aborted(stream)
+        } else {
+          TakenIo::shutdown(stream)
+        }
+      });
+      (true, true, drop_io)
     });
   }
 }
@@ -1611,7 +1625,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodyWriterInner<T, C> {
         core.rare = core.rare.wrapping_add(1);
         core.lent = 0;
         core.fail_active_body(Error::new(ErrorKind::Closed, RetryClass::Unknown));
-        let drop_io = core.take_and_abort();
+        let drop_io = core.take_and_abort().map(TakenIo::aborted);
         (true, true, drop_io)
       });
       return Err(Error::new(ErrorKind::InvalidMessage, RetryClass::Unknown));
@@ -1726,7 +1740,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> Drop for BodyWriterInner<T, C> {
         core.rare = core.rare.wrapping_add(1);
         core.lent = 0;
         core.fail_active_body(Error::new(ErrorKind::Closed, RetryClass::Unknown));
-        let drop_io = core.take_and_abort();
+        let drop_io = core.take_and_abort().map(TakenIo::aborted);
         (true, true, drop_io)
       } else {
         core.writer_done = true;

@@ -15,7 +15,7 @@ use futures_util::future::{Either, join, select};
 #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "h2")]
-use std::sync::{Mutex, PoisonError, atomic::AtomicUsize};
+use std::sync::{Mutex, PoisonError};
 use std::{
   future::{Future, poll_fn, ready},
   io,
@@ -24,7 +24,7 @@ use std::{
   pin::{Pin, pin},
   sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   task::{Context, Poll, Wake, Waker},
   time::{Duration, Instant},
@@ -159,6 +159,10 @@ where
 /// Whoever has made `endpoint` runs its drivers until this returns. Its options hold for HTTP/3:
 /// limits, timeouts, TLS. Of `options` HTTP/3 knows the two limits on connections and `drain`.
 /// **No client finds HTTP/3 without [`ServerOptions::with_alt_svc`].**
+///
+/// Gives the number of connections that were cut off: `0` means that nothing was. With HTTP/3
+/// the number may be a little too low, never `0` when something was, and a connection that has
+/// just closed still counts, for about three round trips.
 ///
 /// If nobody runs the drivers of `endpoint`, shutdown waits until `drain` expires (and does not
 /// return when `drain` is `None`). A handler that computes without an `.await` holds the end up,
@@ -523,39 +527,51 @@ async fn drain<N: Net>(
   state: &ServeState,
   stopped_at: Instant,
   limit: Option<Duration>,
-  gently: impl Future<Output = ()>,
-  at_once: impl Future<Output = ()>,
+  gently: impl Future<Output = usize>,
+  at_once: impl Future<Output = Option<usize>>,
 ) -> usize {
+  let h3_max = AtomicUsize::new(0);
+  let gently = async {
+    let left = gently.await;
+    h3_max.fetch_max(left, Ordering::Relaxed);
+    left
+  };
   let mut ended = pin!(join(state.wait_ended(), gently));
   match limit {
     None => {
-      ended.await;
-      return 0;
+      let ((), left) = ended.await;
+      return left;
     }
     Some(limit) if !limit.is_zero() => {
       if let Some(deadline) = stopped_at.checked_add(limit) {
         let timer = pin!(sleep_until::<N::Runtime>(deadline));
-        if let Either::Left(_) = select(ended.as_mut(), timer).await {
-          return 0;
+        if let Either::Left((((), left), _)) = select(ended.as_mut(), timer).await {
+          return left;
         }
       } else {
-        ended.await;
-        return 0;
+        let ((), left) = ended.await;
+        return left;
       }
     }
     // Nobody is waited for, so nobody is asked to come to an end by itself.
     Some(_) => {}
   }
 
-  let still_open = state.begin_over();
+  let (tcp_places, h3_places) = state.begin_over();
+  h3_max.fetch_max(h3_places, Ordering::Relaxed);
   // A task of ours ends when the poll that it is in returns, however long that takes. What is left
   // of HTTP/3 ends only if somebody still polls its drivers, and that is not in our hands.
   let rest = async {
-    let all = pin!(join(at_once, ended));
+    let force = async {
+      if let Some(left) = at_once.await {
+        h3_max.fetch_max(left, Ordering::Relaxed);
+      }
+    };
+    let all = pin!(join(force, ended));
     let _ = select(all, pin!(sleep_for::<N::Runtime>(UNPOLLED_GRACE))).await;
   };
   join(state.wait_tasks(), rest).await;
-  still_open
+  tcp_places.saturating_add(h3_max.load(Ordering::Relaxed))
 }
 
 #[cfg(all(
@@ -604,6 +620,21 @@ where
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     endpoint.as_ref().map(fulmar_h3::ServerEndpoint::handle),
   );
+  // Install the shared gate before the first poll so HTTP/3 handshakes arriving before `serve` is
+  // polled share the connection limit from the start.
+  #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
+  let own_gate = if let Some(endpoint) = endpoint.as_ref() {
+    let gate_state = Arc::clone(&state);
+    let own = endpoint.__count_with(Arc::new(move |proven| gate_state.h3_gate(proven)));
+    if !own {
+      fulmar_trace::warn!(
+        "HTTP/3 endpoint already has a counting gate; counting connections on accept"
+      );
+    }
+    own
+  } else {
+    false
+  };
 
   async move {
     let _drop_guard = drop_guard;
@@ -611,13 +642,6 @@ where
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     let (stopped_at, h3_endpoint) = match endpoint {
       Some(endpoint) => {
-        let gate_state = Arc::clone(&state);
-        let own_gate = endpoint.__count_with(Arc::new(move |proven| gate_state.h3_gate(proven)));
-        if !own_gate {
-          fulmar_trace::warn!(
-            "HTTP/3 endpoint already has a counting gate; counting connections on accept"
-          );
-        }
         let (stopped_at, endpoint) = join(
           run_tcp_accept_loop(
             listener,
@@ -644,16 +668,12 @@ where
     #[cfg(all(feature = "h3", any(feature = "tls-aws-lc-rs", feature = "tls-ring")))]
     if let Some(endpoint) = h3_endpoint {
       let h3_handle = endpoint.handle();
-      let gently = async {
-        let _ = shutdown_h3_endpoint(endpoint, None).await;
-      };
-      let at_once = async {
-        let _ = h3_handle.shutdown(Some(Duration::ZERO)).await;
-      };
+      let gently = shutdown_h3_endpoint(endpoint, None);
+      let at_once = async { Some(h3_handle.shutdown(Some(Duration::ZERO)).await) };
       return drain::<N>(&state, stopped_at, drain_timeout, gently, at_once).await;
     }
 
-    drain::<N>(&state, stopped_at, drain_timeout, ready(()), ready(())).await
+    drain::<N>(&state, stopped_at, drain_timeout, ready(0), ready(None)).await
   }
 }
 
@@ -857,8 +877,21 @@ pub(crate) async fn run_connection<N, H, F>(
   run_h1_connection(connection, handler, &state, wait_sig).await;
 }
 
+/// Aborts an HTTP/1.1 connection whenever `run_h1_connection` exits, including
+/// on a forced end or a panicking handler whose writer escaped to another task.
+/// Once the connection ended cleanly or handed over an upgrade, `abort` is a no-op.
+struct H1AbortGuard<N: Net>(ServerConnection<N>);
+
+impl<N: Net> Drop for H1AbortGuard<N> {
+  fn drop(&mut self) {
+    if let Some((h1, _)) = self.0.h1_parts_mut() {
+      h1.abort();
+    }
+  }
+}
+
 async fn run_h1_connection<N, H, F>(
-  mut connection: ServerConnection<N>,
+  connection: ServerConnection<N>,
   handler: H,
   state: &ServeState,
   mut wait_sig: Pin<&mut WaitSignal<'_>>,
@@ -867,7 +900,8 @@ async fn run_h1_connection<N, H, F>(
   H: Fn(Exchange<N>) -> F,
   F: Future<Output = ()>,
 {
-  let Some((h1_conn, alt_svc)) = connection.h1_parts_mut() else {
+  let mut connection = H1AbortGuard(connection);
+  let Some((h1_conn, alt_svc)) = connection.0.h1_parts_mut() else {
     return;
   };
   let alt_svc = alt_svc.clone();
@@ -1724,8 +1758,8 @@ mod tests {
       &state,
       stopped_at,
       Some(Duration::from_secs(10)),
-      ready(()),
-      ready(()),
+      ready(0),
+      ready(None),
     )
     .await;
     let waited = tokio::time::Instant::now().duration_since(t0);
@@ -1735,6 +1769,135 @@ mod tests {
       Duration::from_secs(1) + UNPOLLED_GRACE,
       "drain must cut 1s after a stop moment that lies 9s behind a 10s limit (plus unpolled grace)"
     );
+  }
+
+  #[cfg(all(
+    feature = "tokio",
+    feature = "h3",
+    any(feature = "tls-aws-lc-rs", feature = "tls-ring")
+  ))]
+  #[tokio::test(start_paused = true)]
+  async fn drain_zero_combines_tcp_places_with_h3_max_or_places_fallback() {
+    use core::future::pending;
+
+    type TokioNet = agnostic_net::tokio::Net;
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let now = LazyTimer::<<TokioNet as Net>::Runtime>::now();
+
+    // 1. `at_once` reports more HTTP/3 connections than `h3_places` (e.g. pre-gate connections).
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let _h3 = state.try_acquire_h3(ip).expect("h3");
+      let open =
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(0), ready(Some(3))).await;
+      assert_eq!(open, 4);
+    }
+
+    // 2. `h3_places` is larger than `at_once` (e.g. handler outlived its retired QUIC transport).
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let _h3_a = state.try_acquire_h3(ip).expect("h3 a");
+      let _h3_b = state.try_acquire_h3(ip).expect("h3 b");
+      let open =
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(0), ready(Some(0))).await;
+      assert_eq!(open, 3);
+    }
+
+    // 3. `at_once` does not complete within `UNPOLLED_GRACE` -> `h3_places` stands in for it.
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let _h3_a = state.try_acquire_h3(ip).expect("h3 a");
+      let _h3_b = state.try_acquire_h3(ip).expect("h3 b");
+      let open = drain::<TokioNet>(
+        &state,
+        now,
+        Some(Duration::ZERO),
+        ready(0),
+        pending::<Option<usize>>(),
+      )
+      .await;
+      assert_eq!(open, 3);
+    }
+
+    // 4. `gently` reports more HTTP/3 connections than both `h3_places` and `at_once`.
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let _h3_a = state.try_acquire_h3(ip).expect("h3 a");
+      let _h3_b = state.try_acquire_h3(ip).expect("h3 b");
+      let open =
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(4), ready(Some(1))).await;
+      assert_eq!(open, 5);
+    }
+  }
+
+  #[cfg(feature = "tokio")]
+  #[tokio::test(start_paused = true)]
+  async fn drain_returns_gentle_count_on_every_exit() {
+    use core::future::pending;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    type TokioNet = agnostic_net::tokio::Net;
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let now = LazyTimer::<<TokioNet as Net>::Runtime>::now();
+
+    // 1. Without a drain limit, `drain` returns the gentle end's count.
+    {
+      let state = ServeState::new(4, None);
+      let open = drain::<TokioNet>(&state, now, None, ready(2), pending()).await;
+      assert_eq!(open, 2);
+    }
+
+    // 2. With a limit that is long enough, `drain` returns the gentle end's count.
+    {
+      let state = ServeState::new(4, None);
+      let open = drain::<TokioNet>(
+        &state,
+        now,
+        Some(Duration::from_secs(10)),
+        ready(3),
+        pending(),
+      )
+      .await;
+      assert_eq!(open, 3);
+    }
+
+    // 3. With a limit past reckoning (`checked_add` overflow), `drain` returns the gentle end's count.
+    {
+      let state = ServeState::new(4, None);
+      let open = drain::<TokioNet>(&state, now, Some(Duration::MAX), ready(4), pending()).await;
+      assert_eq!(open, 4);
+    }
+
+    // 4. Behind an expired limit where `gently` already returned a count while a TCP place kept
+    //    `wait_ended` pending and `at_once` never completed, `gently`'s count still counts.
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let open = drain::<TokioNet>(
+        &state,
+        now,
+        Some(Duration::from_secs(1)),
+        ready(3),
+        pending(),
+      )
+      .await;
+      assert_eq!(open, 4);
+    }
+
+    // 5. Behind `Duration::ZERO`, `gently`'s count competes with `h3_places` and `at_once`.
+    {
+      let state = ServeState::new(4, None);
+      let _tcp = state.try_acquire(ip).expect("tcp");
+      let open =
+        drain::<TokioNet>(&state, now, Some(Duration::ZERO), ready(5), ready(Some(1))).await;
+      assert_eq!(open, 6);
+    }
   }
 
   #[cfg(all(feature = "h2", feature = "tokio"))]
