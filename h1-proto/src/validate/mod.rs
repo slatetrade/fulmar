@@ -1288,10 +1288,10 @@ where
 /// The rule spans field lines as well as commas, because RFC 9110 §5.2 makes
 /// repeated lines one comma-joined list. A recipient that read only the first
 /// line would take a length its peer contradicted on the second, which is the
-/// smuggling case (§11.2). Empty elements are refused here rather than dropped
-/// via [`crate::grammar::list_elements`]: RFC 9112 §6.3 item 5 allows a list
-/// only when every value is a valid `1*DIGIT`, and skipping an empty line or
-/// comma element would let two recipients disagree on where the message ends.
+/// smuggling case (§11.2). Empty elements are refused here rather than dropped:
+/// RFC 9112 §6.3 item 5 allows a list only when every value is a valid
+/// `1*DIGIT`, and skipping an empty line or comma element would let two
+/// recipients disagree on where the message ends.
 fn fold_content_length<'a>(values: impl Iterator<Item = &'a [u8]>) -> Result<u64, H1Error> {
   let mut agreed: Option<u64> = None;
   for value in values {
