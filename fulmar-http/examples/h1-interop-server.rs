@@ -134,7 +134,7 @@ mod app {
       && let Ok(n) = size_str.parse::<usize>()
       && n <= MAX_BODY
     {
-      let body = pattern_slice(0, n);
+      let body = pattern_slice(0, n.saturating_sub(1));
       let _ = responder
         .respond(Response::new(StatusCode::OK).with_body(body))
         .await;

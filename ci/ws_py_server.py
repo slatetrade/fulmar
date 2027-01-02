@@ -56,7 +56,8 @@ async def handler(ws) -> None:
                     reason = parts[1] if len(parts) == 2 else ""
                     await ws.close(code=code, reason=reason)
                     return
-            await ws.send(msg)
+            out = msg[1:] if isinstance(msg, str) and len(msg) > 1 else msg
+            await ws.send(out)
     except ConnectionClosed:
         pass
 

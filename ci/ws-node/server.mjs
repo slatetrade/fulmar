@@ -64,7 +64,8 @@ function attachHandler(wss) {
           return;
         }
       }
-      ws.send(data, { binary: isBinary });
+      const out = !isBinary && data.length > 1 ? data.subarray(1) : data;
+      ws.send(out, { binary: isBinary });
     });
   });
 }

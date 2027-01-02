@@ -239,6 +239,14 @@ mod app {
         }
       }
 
+      let message = match message {
+        Message::Text(text) if text.len() > 1 => {
+          let mut chars = text.as_str().chars();
+          chars.next();
+          Message::text(chars.as_str())
+        }
+        other => other,
+      };
       if use_deflate {
         let compressed = match &message {
           Message::Text(text) => ws.send_text_compressed(text).await,

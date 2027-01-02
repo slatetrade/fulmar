@@ -113,6 +113,9 @@ func serveConn(w http.ResponseWriter, r *http.Request, opts *websocket.AcceptOpt
 				return
 			}
 		}
+		if typ == websocket.MessageText && len(data) > 1 {
+			data = data[1:]
+		}
 		if err := c.Write(ctx, typ, data); err != nil {
 			return
 		}
