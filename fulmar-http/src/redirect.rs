@@ -284,7 +284,8 @@ pub(crate) fn decide<B: RedirectBody, RB>(
 
   // 7. Enforce the redirect hop bound, returning the 3xx head on `Error::head()`.
   if followed >= most {
-    let (head, body, _info) = response.into_parts();
+    let (mut head, body, _info) = response.into_parts();
+    let _ = head.fields_mut().remove("location");
     drop(body);
     return RedirectDecision::Fail(
       Error::new(ErrorKind::TooManyRedirects, RetryClass::Unknown).with_head(head),
