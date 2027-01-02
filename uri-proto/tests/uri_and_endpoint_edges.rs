@@ -57,7 +57,7 @@ fn scheme_delimiter_inside_query_stays_query_data() {
   let rel = UriRef::parse("/foo?query=http://bad").expect("valid relative reference");
   assert!(rel.is_relative());
   assert_eq!(rel.scheme(), None);
-  assert_eq!(rel.authority(), None);
+  assert!(rel.authority().is_none());
   assert_eq!(rel.path(), "/foo");
   assert_eq!(rel.query(), Some("query=http://bad"));
   assert_eq!(rel.fragment(), None);
@@ -65,7 +65,7 @@ fn scheme_delimiter_inside_query_stays_query_data() {
   let q_only = UriRef::parse("?next=https://other.example/a").expect("valid query-only ref");
   assert!(q_only.is_relative());
   assert_eq!(q_only.scheme(), None);
-  assert_eq!(q_only.authority(), None);
+  assert!(q_only.authority().is_none());
   assert_eq!(q_only.path(), "");
   assert_eq!(q_only.query(), Some("next=https://other.example/a"));
 
@@ -90,26 +90,23 @@ fn ipv4_like_hosts_with_leading_dot_or_empty_label_classify_as_reg_name() {
     "1.2.3.4.5",
   ] {
     let auth = Authority::parse(reg).expect("valid reg-name authority");
-    assert_eq!(
-      auth.host(),
-      Host::RegName(reg),
+    assert!(
+      matches!(auth.host(), Host::RegName(h) if h == reg),
       "authority host {reg:?} must classify as RegName"
     );
 
     let full = format!("http://{reg}/p");
     let uri = Uri::parse(&full).expect("valid URI with reg-name");
-    assert_eq!(
-      uri.authority().expect("authority").host(),
-      Host::RegName(reg),
+    assert!(
+      matches!(uri.authority().expect("authority").host(), Host::RegName(h) if h == reg),
       "URI host {reg:?} must classify as RegName"
     );
   }
 
   for ipv4 in ["0.0.0.0", "1.2.3.4", "255.0.0.1", "255.255.255.255"] {
     let auth = Authority::parse(ipv4).expect("valid IPv4 authority");
-    assert_eq!(
-      auth.host(),
-      Host::Ipv4(ipv4),
+    assert!(
+      matches!(auth.host(), Host::Ipv4(h) if h == ipv4),
       "host {ipv4:?} must classify as Ipv4"
     );
   }
@@ -169,15 +166,15 @@ fn resolution_treats_percent_encoded_slashes_as_opaque_segment_bytes() {
 fn asterisk_parses_as_relative_path_in_uri_ref_and_fails_absolute_uri() {
   let r = UriRef::parse("*").expect("'*' is a valid RFC 3986 relative-path reference");
   assert!(r.is_relative());
-  assert_eq!(r.as_uri(), None);
+  assert!(r.as_uri().is_none());
   assert_eq!(r.scheme(), None);
-  assert_eq!(r.authority(), None);
+  assert!(r.authority().is_none());
   assert_eq!(r.path(), "*");
   assert_eq!(r.query(), None);
   assert_eq!(r.fragment(), None);
 
   assert!(Uri::parse("*").is_err());
-  assert!(!validate::origin_form("*"));
+  assert!(validate::origin_form("*").is_err());
 }
 
 #[test]
