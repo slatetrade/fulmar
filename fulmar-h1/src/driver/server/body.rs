@@ -790,8 +790,8 @@ mod tests {
         ptrs.windows(2).all(|pair| pair[0] == pair[1]),
         "streaming chunks should reuse the same backing buffer: {ptrs:?}"
       );
-      if expected.len() == body1.len() {
-        assert!(saw_small_tail, "expected exact-sized small tail on body1");
+      if expected.len() == body2.len() {
+        assert!(saw_small_tail, "expected exact-sized small tail on body2");
       }
       resp.respond(Response::new(StatusCode::OK)).await.unwrap();
     }
