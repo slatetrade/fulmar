@@ -5,13 +5,13 @@
 //! (`io::Read` error downcasting, `length`, `trailers`, `collect`, and drop draining).
 
 use fulmar_h1::{
-  ClientOptions, ConnectInfo, Error, ErrorKind, Limits, Parking, Request,
+  ClientOptions, ConnectInfo, Error, ErrorKind, Limits, Parking, Request, Timeouts,
   blocking::{H1Connection, SendBody},
 };
 use fulmar_net::blocking::NetStream;
-use fulmar_proto::{Body, BodyLength, BodySource, Bytes, Limit, RetryClass};
+use fulmar_proto::{Body, BodyLength, BodySource, Bytes, Limit, RetryClass, StatusCode};
 use std::{
-  io::{Read as _, Write as _},
+  io::{self, Read as _, Write as _},
   net::{Shutdown, TcpListener, TcpStream},
   sync::{Arc, Mutex, mpsc},
   task::{Context, Poll},
@@ -387,4 +387,218 @@ fn blocking_http_10_keep_alive_response_is_not_reused() {
   );
 
   srv.join().unwrap();
+}
+
+#[test]
+fn blocking_early_http_10_response_keeps_1mib_upload_and_avoids_write_timeout() {
+  const UPLOAD_LEN: usize = 1024 * 1024;
+  let payload: Vec<u8> = (0..UPLOAD_LEN)
+    .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8)
+    .collect();
+
+  struct GatedReader {
+    data: Vec<u8>,
+    pos: usize,
+    gate: Option<mpsc::Receiver<()>>,
+  }
+
+  impl io::Read for GatedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      if self.pos >= 64 * 1024
+        && let Some(rx) = self.gate.take()
+      {
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+      }
+      let rem = &self.data[self.pos..];
+      if rem.is_empty() {
+        return Ok(0);
+      }
+      let n = rem.len().min(buf.len());
+      buf[..n].copy_from_slice(&rem[..n]);
+      self.pos += n;
+      Ok(n)
+    }
+  }
+
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let (head_sent_tx, head_sent_rx) = mpsc::channel::<()>();
+
+  let srv = thread::spawn(move || {
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut received = Vec::with_capacity(UPLOAD_LEN + 256);
+    let mut tmp = [0u8; 16 * 1024];
+    let head_end;
+    loop {
+      let n = sock.read(&mut tmp).unwrap();
+      assert!(n > 0, "EOF before request head finished");
+      received.extend_from_slice(&tmp[..n]);
+      if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+        head_end = pos + 4;
+        break;
+      }
+    }
+
+    while received.len() - head_end < 64 * 1024 {
+      let n = sock.read(&mut tmp).unwrap();
+      if n == 0 {
+        return received.split_off(head_end);
+      }
+      received.extend_from_slice(&tmp[..n]);
+    }
+    sock
+      .write_all(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\n")
+      .unwrap();
+    sock.flush().unwrap();
+    let _ = head_sent_tx.send(());
+
+    while received.len() - head_end < UPLOAD_LEN {
+      match sock.read(&mut tmp) {
+        Ok(0) => break,
+        Ok(n) => received.extend_from_slice(&tmp[..n]),
+        Err(err)
+          if matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+          ) =>
+        {
+          break;
+        }
+        Err(err) => panic!("server read error: {err}"),
+      }
+    }
+
+    // Wait longer than the 300 ms write timeout before sending the 1-byte answer body
+    // so a stale write clock would fire on the client.
+    thread::sleep(Duration::from_millis(450));
+    let _ = sock.write_all(b"!");
+    let _ = sock.flush();
+    received.split_off(head_end)
+  });
+
+  let tcp = TcpStream::connect(addr).unwrap();
+  let info = ConnectInfo::new(Some(addr)).with_local(tcp.local_addr().ok());
+  let timeouts = Timeouts::client()
+    .with_write(Some(Duration::from_millis(300)))
+    .with_body(Some(Duration::from_secs(10)));
+  let opts = ClientOptions::new().with_timeouts(timeouts);
+  let conn = H1Connection::new(NetStream::plain(tcp, info), &opts);
+  let parked = Arc::new(Mutex::new(None));
+  let home = RecordingHome {
+    parked: Arc::clone(&parked),
+  };
+  let reader = GatedReader {
+    data: payload.clone(),
+    pos: 0,
+    gate: Some(head_sent_rx),
+  };
+  let req = Request::post(&format!("http://{addr}/upload-http10"))
+    .unwrap()
+    .map_body(|_| SendBody::Reader(Box::new(reader), BodyLength::Exact(UPLOAD_LEN as u64)));
+
+  let resp = conn
+    .send_request(home, req, None)
+    .expect("early HTTP/1.0 200 head");
+  assert_eq!(resp.status(), StatusCode::OK);
+  let mut got = Vec::new();
+  resp
+    .into_body()
+    .read_to_end(&mut got)
+    .expect("answer body must finish without firing write timeout");
+  assert_eq!(got, b"!");
+  assert!(
+    parked.lock().unwrap().is_none(),
+    "HTTP/1.0 connection must not be parked for reuse"
+  );
+
+  let received = srv.join().unwrap();
+  assert_eq!(received.len(), payload.len());
+  assert_eq!(received, payload);
+}
+
+#[test]
+fn blocking_http_10_interim_then_http_11_final_is_not_reused() {
+  // 1. HTTP/1.0 103 followed by HTTP/1.1 200 Content-Length: 0 -> never parked.
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      read_request_head(&mut sock);
+      sock
+        .write_all(
+          b"HTTP/1.0 103 Early Hints\r\nLink: </a.css>\r\n\r\n\
+            HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+      sock.flush().unwrap();
+      let mut sink = [0u8; 16];
+      let _ = sock.read(&mut sink);
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let info = ConnectInfo::new(Some(addr)).with_local(tcp.local_addr().ok());
+    let conn = H1Connection::new(NetStream::plain(tcp, info), &ClientOptions::new());
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req = Request::get(&format!("http://{addr}/interim-10"))
+      .unwrap()
+      .map_body(SendBody::Known);
+
+    let resp = conn.send_request(home, req, None).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut got = Vec::new();
+    resp.into_body().read_to_end(&mut got).unwrap();
+    assert!(got.is_empty());
+    assert!(
+      parked.lock().unwrap().is_none(),
+      "connection that saw HTTP/1.0 103 must not be parked"
+    );
+
+    srv.join().unwrap();
+  }
+
+  // 2. Control: ordinary HTTP/1.1 200 stays parked.
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+      let (mut sock, _) = listener.accept().unwrap();
+      read_request_head(&mut sock);
+      sock
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+      sock.flush().unwrap();
+      let mut sink = [0u8; 16];
+      let _ = sock.read(&mut sink);
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    let info = ConnectInfo::new(Some(addr)).with_local(tcp.local_addr().ok());
+    let conn = H1Connection::new(NetStream::plain(tcp, info), &ClientOptions::new());
+    let parked = Arc::new(Mutex::new(None));
+    let home = RecordingHome {
+      parked: Arc::clone(&parked),
+    };
+    let req = Request::get(&format!("http://{addr}/http11-ok"))
+      .unwrap()
+      .map_body(SendBody::Known);
+
+    let resp = conn.send_request(home, req, None).unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut got = Vec::new();
+    resp.into_body().read_to_end(&mut got).unwrap();
+    assert!(got.is_empty());
+    assert!(
+      parked.lock().unwrap().is_some(),
+      "ordinary HTTP/1.1 response must stay parked"
+    );
+
+    *parked.lock().unwrap() = None;
+    srv.join().unwrap();
+  }
 }
