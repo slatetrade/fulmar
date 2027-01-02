@@ -894,3 +894,320 @@ async fn rfc9220_server_rejects_non_utf8_origin_in_extended_connect() {
   }
   let _ = bounded(pump_task).await;
 }
+
+#[cfg(feature = "websocket")]
+#[::tokio::test(start_paused = true)]
+async fn rfc9220_extended_connect_websocket_header_rejections_and_fragment_guard() {
+  use crate::{ServerEndpoint, engine::Code};
+  use fulmar_reactor::{AcceptOptions, ClientOptions as WsClientOptions};
+  use std::collections::BTreeMap;
+
+  type HeaderSlice<'a> = &'a [(&'a [u8], &'a [u8])];
+
+  // Part 1: Server `Responder::into_websocket` rejects invalid RFC 9220 request headers.
+  {
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(7302, start);
+    world.lock().unwrap().set_plan(Plan::new());
+    let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+    let certs = make_certs();
+    let s_addr = sim_addr(33, 443);
+    let c_addr = sim_addr(34, 44_200);
+
+    let srv_io = SimSocket::bind(Arc::clone(&world), s_addr);
+    let (mut ep, srv_drv) = ServerEndpoint::with_socket::<SimUdp>(
+      srv_io,
+      ServerOptions::new(certs.server.clone()).with_extended_connect(true),
+    )
+    .unwrap();
+    let handle = ep.handle();
+    let srv_drv_task = ::tokio::spawn(srv_drv);
+
+    let outcomes = Arc::new(Mutex::new(BTreeMap::<String, (StatusCode, bool)>::new()));
+    let outcomes_srv = Arc::clone(&outcomes);
+    let srv_task = ::tokio::spawn(async move {
+      let Some(mut sconn) = ep.accept().await else {
+        return;
+      };
+      while let Ok(Some(ex)) = sconn.next_request().await {
+        let outcomes_h = Arc::clone(&outcomes_srv);
+        ::tokio::spawn(async move {
+          let (req, responder) = ex.into_parts();
+          let path = req.head().path_and_query().to_owned();
+          let err = responder
+            .into_websocket::<TokioRuntime>(AcceptOptions::new())
+            .await
+            .expect_err("invalid extended CONNECT offer must fail");
+          let suggested = err.suggested_response();
+          let status = suggested.head().status();
+          let has_ver_13 =
+            suggested.head().fields().get("sec-websocket-version") == Some(b"13".as_slice());
+          let responder = err.into_responder().expect("responder returned");
+          outcomes_h
+            .lock()
+            .unwrap()
+            .insert(path, (status, has_ver_13));
+          let _ = responder.respond(suggested).await;
+        });
+      }
+    });
+
+    let peer_sock = SimSocket::bind(Arc::clone(&world), c_addr);
+    let now = LazyTimer::<TokioRuntime>::now();
+    let mut tcfg = BarePeer::transport_from_limits(Limits::client());
+    tcfg.max_idle_timeout(None);
+    let mut peer = BarePeer::client_with_tls(now, certs.client.clone(), c_addr, tcfg, s_addr);
+
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if peer.connected {
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(peer.connected);
+
+    peer.open_h3_critical(&[(0x08, 1)]);
+    for _ in 0..10 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let cases: &[HeaderSlice<'_>] = &[
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", b"/has-key"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+      ],
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", b"/has-accept"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+      ],
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", b"/dup-version"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-version", b"13"),
+      ],
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", b"/missing-version"),
+      ],
+      &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", b"/malformed-ext"),
+        (b"sec-websocket-version", b"13"),
+        (b"sec-websocket-extensions", b"permessage-deflate;;x"),
+      ],
+    ];
+
+    for &headers in cases {
+      let sid = peer.open_bi().expect("open bidi stream");
+      let frame = encode_headers_frame(&encode_qpack_literal_section(headers));
+      peer.write(sid, &frame).expect("write HEADERS");
+    }
+
+    for _ in 0..100 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if outcomes.lock().unwrap().len() == cases.len() {
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let got = outcomes.lock().unwrap().clone();
+    assert_eq!(got.len(), 5);
+    assert_eq!(got.get("/has-key"), Some(&(StatusCode::BAD_REQUEST, false)));
+    assert_eq!(
+      got.get("/has-accept"),
+      Some(&(StatusCode::BAD_REQUEST, false))
+    );
+    assert_eq!(
+      got.get("/dup-version"),
+      Some(&(StatusCode::BAD_REQUEST, false))
+    );
+    assert_eq!(
+      got.get("/missing-version"),
+      Some(&(StatusCode::BAD_REQUEST, true))
+    );
+    assert_eq!(
+      got.get("/malformed-ext"),
+      Some(&(StatusCode::BAD_REQUEST, false))
+    );
+
+    drop(peer);
+    let _ = bounded(handle.shutdown(Some(Duration::from_secs(0)))).await;
+    srv_task.abort();
+    let _ = bounded(srv_drv_task).await;
+    pump_stop.store(true, Ordering::Release);
+    if let Some(w) = world.lock().unwrap().wake_pump() {
+      w.wake();
+    }
+    let _ = bounded(pump_task).await;
+  }
+
+  // Part 2: Client rejects `#fragment` URIs before opening a stream, and
+  // rejects invalid `200` WebSocket responses with RESET_STREAM(H3_REQUEST_CANCELLED).
+  {
+    let start = LazyTimer::<TokioRuntime>::now();
+    let world = SimWorld::new(7303, start);
+    world.lock().unwrap().set_plan(Plan::new());
+    let (pump_stop, pump_task) = spawn_sim_pump(Arc::clone(&world));
+    let certs = make_certs();
+    let c_addr = sim_addr(35, 44_300);
+    let s_addr = sim_addr(36, 443);
+
+    let tcfg = BarePeer::transport_from_limits(Limits::server());
+    let mut peer = BarePeer::server_with_tls(certs.server.clone(), s_addr, tcfg);
+    let peer_sock = SimSocket::bind(Arc::clone(&world), s_addr);
+
+    let c_sock = SimSocket::bind(Arc::clone(&world), c_addr);
+    let c_cfg = make_client_config(&certs, Limits::client(), Timeouts::client(), None);
+    let connect_task = ::tokio::spawn(Connecting::<SimUdp>::with_socket(
+      s_addr,
+      SERVER_NAME,
+      c_cfg,
+      c_sock,
+    ));
+    let mut cli_pair = None;
+    for _ in 0..40 {
+      pump_bare_peer(&mut peer, &peer_sock);
+      if connect_task.is_finished() {
+        cli_pair = Some(connect_task.await.unwrap().unwrap());
+        break;
+      }
+      ::tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (cli, cli_drv) = cli_pair.expect("client must connect to bare server");
+    let cli_drv_task = ::tokio::spawn(cli_drv);
+
+    let ctrl = peer.open_uni().unwrap();
+    let _ = peer.write(ctrl, &encode_control_stream(&[(0x08, 1)]));
+    pump_bare_peer(&mut peer, &peer_sock);
+    ::tokio::time::sleep(Duration::from_millis(20)).await;
+    pump_bare_peer(&mut peer, &peer_sock);
+
+    // `#fragment` rejected before opening any stream.
+    let frag_err = cli
+      .connect_websocket::<TokioRuntime>("wss://localhost/ws#frag", WsClientOptions::new())
+      .await
+      .expect_err("URI with #fragment must fail");
+    assert_eq!(frag_err.error().kind(), ErrorKind::InvalidMessage);
+    assert_eq!(frag_err.error().retry_class(), RetryClass::Unprocessed);
+    pump_bare_peer(&mut peer, &peer_sock);
+    assert!(
+      peer.opened_bi.is_empty(),
+      "rejected #fragment URI must not open a stream"
+    );
+
+    let bad_responses: &[(&str, HeaderSlice<'_>)] = &[
+      (
+        "sec-websocket-accept in 200",
+        &[
+          (b":status", b"200"),
+          (b"sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        ],
+      ),
+      (
+        "sec-websocket-key in 200",
+        &[
+          (b":status", b"200"),
+          (b"sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+        ],
+      ),
+      (
+        "unoffered sec-websocket-extensions in 200",
+        &[
+          (b":status", b"200"),
+          (b"sec-websocket-extensions", b"permessage-deflate"),
+        ],
+      ),
+      (
+        "malformed sec-websocket-extensions in 200",
+        &[
+          (b":status", b"200"),
+          (b"sec-websocket-extensions", b"permessage-deflate;;x"),
+        ],
+      ),
+    ];
+
+    for &(label, resp_headers) in bad_responses {
+      let ws_task = ::tokio::spawn({
+        let cli = cli.clone();
+        async move {
+          cli
+            .connect_websocket::<TokioRuntime>("wss://localhost/ws", WsClientOptions::new())
+            .await
+        }
+      });
+      let mut req_sid = None;
+      for _ in 0..40 {
+        pump_bare_peer(&mut peer, &peer_sock);
+        if let Some(sid) = peer.opened_bi.pop_front() {
+          let bad_200 = encode_headers_frame(&encode_qpack_literal_section(resp_headers));
+          let _ = peer.write(sid, &bad_200);
+          req_sid = Some(sid);
+          break;
+        }
+        ::tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+      let req_sid = req_sid.expect("bare server must observe WebSocket CONNECT");
+
+      let mut ws_res = None;
+      for _ in 0..60 {
+        pump_bare_peer(&mut peer, &peer_sock);
+        if ws_task.is_finished() {
+          ws_res = Some(ws_task.await.unwrap());
+          break;
+        }
+        ::tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+      for _ in 0..15 {
+        pump_bare_peer(&mut peer, &peer_sock);
+        ::tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+
+      let err = ws_res
+        .expect("connect_websocket must finish")
+        .expect_err(label);
+      assert_eq!(err.error().kind(), ErrorKind::Protocol, "{label}");
+      assert_eq!(
+        err.error().head().expect("response head").status(),
+        StatusCode::OK,
+        "{label}"
+      );
+      assert_eq!(
+        peer.streams.get(&req_sid).unwrap().reset_code,
+        Some(Code::REQUEST_CANCELLED.get()),
+        "{label} must emit RESET_STREAM(H3_REQUEST_CANCELLED)"
+      );
+    }
+
+    cli.shutdown();
+    drop(cli);
+    let _ = bounded(cli_drv_task).await;
+    pump_stop.store(true, Ordering::Release);
+    if let Some(w) = world.lock().unwrap().wake_pump() {
+      w.wake();
+    }
+    let _ = bounded(pump_task).await;
+  }
+}

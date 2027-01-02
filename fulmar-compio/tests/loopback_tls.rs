@@ -237,3 +237,141 @@ async fn an_mlkem_only_server_reaches_certificate_verification_by_default() {
     "expected key exchange to pass and the webpki roots to refuse the issuer, got {error:?}"
   );
 }
+
+/// RFC 6455 §4.1 step 5: `wss://` sends TLS SNI and rejects a certificate
+/// issued for a different host before transmitting any HTTP request bytes.
+#[compio::test]
+async fn rfc6455_s4_1_wss_sends_sni_and_rejects_hostname_mismatch() {
+  compio::time::timeout(
+    Duration::from_secs(20),
+    wss_sni_and_hostname_mismatch_body(),
+  )
+  .await
+  .expect("wss SNI / hostname mismatch test timed out");
+}
+
+async fn wss_sni_and_hostname_mismatch_body() {
+  use std::io::Read as _;
+
+  // Part 1: wss://LocalHost:<port>/sni sends lowercased DNS SNI "localhost".
+  {
+    let (cert_der, key_der) = self_signed();
+    let server_config = rustls::ServerConfig::builder_with_provider(provider())
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_no_client_auth()
+      .with_single_cert(vec![cert_der.clone()], key_der)
+      .unwrap();
+    let server_config = Arc::new(server_config);
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let client_config = rustls::ClientConfig::builder_with_provider(provider())
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_root_certificates(roots)
+      .with_no_client_auth();
+    let connector = compio_tls::TlsConnector::from(Arc::new(client_config));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sni_tx, sni_rx) = std::sync::mpsc::channel();
+
+    let srv_thread = std::thread::spawn(move || -> std::io::Result<()> {
+      let (mut tcp, _peer) = listener.accept()?;
+      tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+      tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
+      let mut tls = rustls::ServerConnection::new(server_config).map_err(std::io::Error::other)?;
+      while tls.is_handshaking() {
+        tls.complete_io(&mut tcp)?;
+      }
+      let _ = sni_tx.send(tls.server_name().map(str::to_owned));
+      Ok(())
+    });
+
+    let url = format!("wss://LocalHost:{port}/sni");
+    let _ = connect(&url, ClientOptions::new().with_tls_connector(connector)).await;
+    srv_thread.join().unwrap().unwrap();
+    assert_eq!(
+      sni_rx.recv().unwrap().as_deref(),
+      Some("localhost"),
+      "wss:// ClientHello must send SNI for the target host"
+    );
+  }
+
+  // Part 2: certificate valid only for `other.example` fails TLS verification
+  // when dialing `wss://localhost:<port>/mismatch`, and zero HTTP bytes arrive.
+  {
+    let certified = rcgen::generate_simple_self_signed(vec!["other.example".to_owned()]).unwrap();
+    let cert_der = certified.cert.der().clone();
+    let key_der = PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
+    let server_config = rustls::ServerConfig::builder_with_provider(provider())
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_no_client_auth()
+      .with_single_cert(vec![cert_der.clone()], key_der)
+      .unwrap();
+    let server_config = Arc::new(server_config);
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let client_config = rustls::ClientConfig::builder_with_provider(provider())
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_root_certificates(roots)
+      .with_no_client_auth();
+    let connector = compio_tls::TlsConnector::from(Arc::new(client_config));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (plain_tx, plain_rx) = std::sync::mpsc::channel();
+
+    let srv_thread = std::thread::spawn(move || {
+      let (mut tcp, _peer) = listener.accept().unwrap();
+      let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+      let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+      let mut tls = rustls::ServerConnection::new(server_config).unwrap();
+      let mut got_bytes = 0usize;
+      while tls.complete_io(&mut tcp).is_ok() {
+        let mut buf = [0u8; 64];
+        match tls.reader().read(&mut buf) {
+          Ok(0) => break,
+          Ok(n) => {
+            got_bytes += n;
+            break;
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+          Err(_) => break,
+        }
+      }
+      let _ = plain_tx.send(got_bytes);
+    });
+
+    let url = format!("wss://localhost:{port}/mismatch");
+    let err = connect(&url, ClientOptions::new().with_tls_connector(connector))
+      .await
+      .expect_err("hostname mismatch must fail wss:// connect");
+    let ConnectError::Io(io_err) = err else {
+      panic!("expected ConnectError::Io on TLS hostname mismatch, got {err:?}");
+    };
+    let verdict = io_err
+      .get_ref()
+      .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    assert!(
+      matches!(
+        verdict,
+        Some(rustls::Error::InvalidCertificate(
+          rustls::CertificateError::NotValidForName
+            | rustls::CertificateError::NotValidForNameContext { .. }
+        ))
+      ),
+      "expected NotValidForName TLS refusal, got {io_err:?}"
+    );
+    srv_thread.join().unwrap();
+    assert_eq!(
+      plain_rx.recv().unwrap(),
+      0,
+      "no HTTP upgrade bytes may be sent after TLS hostname mismatch"
+    );
+  }
+}

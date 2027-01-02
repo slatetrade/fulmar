@@ -958,3 +958,138 @@ async fn dropped_at_every_pending() {
     assert!(conn.next_request().await.unwrap().is_none());
   }
 }
+
+/// RFC 6455 §4.2.1 & §4.2.2: `Responder::into_websocket` refuses malformed
+/// extension lists, duplicate subprotocol offers, duplicate `Origin`, and
+/// non-`websocket` `Upgrade` tokens while keeping the HTTP/1.1 connection
+/// usable, and omits `Sec-WebSocket-Protocol` from `101` when no offered
+/// subprotocol is selected.
+#[tokio::test(start_paused = true)]
+async fn rfc6455_s4_2_into_websocket_refusals_and_subprotocol_omission() {
+  struct Case {
+    label: &'static str,
+    raw: &'static [u8],
+    expected_err: ServerHandshakeError,
+  }
+
+  let cases = [
+    Case {
+      label: "malformed Sec-WebSocket-Extensions",
+      raw: b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate;;x\r\n\r\n",
+      expected_err: ServerHandshakeError::MalformedExtensions,
+    },
+    Case {
+      label: "duplicate Sec-WebSocket-Protocol offer",
+      raw: b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, chat\r\n\r\n",
+      expected_err: ServerHandshakeError::MalformedSubprotocols,
+    },
+    Case {
+      label: "duplicate Origin",
+      raw: concat!(
+        "GET /ws HTTP/1.1\r\n",
+        "Host: example.com\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "Origin: https://a.example\r\n",
+        "Origin: https://b.example\r\n\r\n",
+      )
+      .as_bytes(),
+      expected_err: ServerHandshakeError::DuplicateHeader,
+    },
+    Case {
+      label: "non-websocket Upgrade token",
+      raw: b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket/13\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+      expected_err: ServerHandshakeError::NotAnUpgrade,
+    },
+  ];
+
+  for (idx, case) in cases.iter().enumerate() {
+    let (client, server) = link(47_000 + idx as u64, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller.send(case.raw).await.unwrap();
+    let ex = conn.next_request().await.unwrap().expect("exchange");
+    let (_req, resp) = ex.into_parts();
+    let err = resp
+      .into_websocket(AcceptOptions::new())
+      .await
+      .expect_err(case.label);
+    assert_eq!(
+      err.error().kind(),
+      ErrorKind::InvalidMessage,
+      "{}",
+      case.label
+    );
+    let src = std::error::Error::source(&err)
+      .expect("ServerHandshakeError source")
+      .downcast_ref::<ServerHandshakeError>()
+      .expect("downcast ServerHandshakeError");
+    assert_eq!(*src, case.expected_err, "{}", case.label);
+
+    let suggested = err.suggested_response();
+    assert_eq!(suggested.status().code(), 400, "{}", case.label);
+    let resp = err.into_responder().expect("responder returned");
+    resp.respond(suggested).await.expect("send 400");
+    let ans = caller.answer(false).await.expect("400 answer");
+    assert_eq!(ans.status(), 400, "{}", case.label);
+
+    // Persistent HTTP/1.1 connection continues serving requests.
+    caller
+      .send(b"GET /ok HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+      .await
+      .unwrap();
+    let ex2 = conn.next_request().await.unwrap().expect("second exchange");
+    let (_req2, resp2) = ex2.into_parts();
+    resp2
+      .respond(Response::new(StatusCode::OK).with_body("ok"))
+      .await
+      .unwrap();
+    let ans2 = caller.answer(false).await.expect("200 answer");
+    assert_eq!(ans2.status(), 200, "{}", case.label);
+    assert!(conn.next_request().await.unwrap().is_none());
+  }
+
+  // RFC 6455 §4.2.2 item 5: when the server supports none of the client's
+  // offered subprotocols, 101 omits Sec-WebSocket-Protocol.
+  {
+    let (mut client, server) = link(47_100, Plan::new());
+    let mut conn = boxed_server(server, &ServerOptions::new());
+    let req = b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\
+      Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+      Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: alpha, beta\r\n\r\n";
+
+    let srv_task = tokio::spawn(async move {
+      let ex = conn.next_request().await.unwrap().expect("exchange");
+      let (_req, resp) = ex.into_parts();
+      let opts = AcceptOptions::new().with_supported_subprotocols(["gamma"]);
+      let ws = resp
+        .into_websocket(opts)
+        .await
+        .expect("upgrade without matching subprotocol must succeed");
+      drop(ws);
+    });
+
+    client.write_all(req).await.unwrap();
+    client.flush().await.unwrap();
+    let head = read_http_head(&mut client).await;
+    let head_lower = String::from_utf8(head).unwrap().to_ascii_lowercase();
+    assert!(
+      head_lower.starts_with("http/1.1 101 switching protocols\r\n"),
+      "expected 101 response, got:\n{head_lower}"
+    );
+    assert!(
+      !head_lower.contains("sec-websocket-protocol"),
+      "101 must omit Sec-WebSocket-Protocol when none is selected:\n{head_lower}"
+    );
+    srv_task.await.unwrap();
+  }
+}
