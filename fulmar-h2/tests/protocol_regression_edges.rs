@@ -2477,9 +2477,9 @@ mod driver_tests {
       let mut srv = H2Server::with_limits(s_end, srv_limits);
       srv.set_auto_release(false);
 
-      let (idle1_sid, idle1) = open_sim_tunnel(&mut srv, &conn, "/idle-1").await;
-      let (idle2_sid, idle2) = open_sim_tunnel(&mut srv, &conn, "/idle-2").await;
-      let (idle3_sid, idle3) = open_sim_tunnel(&mut srv, &conn, "/idle-3").await;
+      let (idle1_sid, mut idle1) = open_sim_tunnel(&mut srv, &conn, "/idle-1").await;
+      let (idle2_sid, mut idle2) = open_sim_tunnel(&mut srv, &conn, "/idle-2").await;
+      let (idle3_sid, mut idle3) = open_sim_tunnel(&mut srv, &conn, "/idle-3").await;
       let (act_sid, mut active) = open_sim_tunnel(&mut srv, &conn, "/active").await;
 
       let upload = vec![b'U'; 65_535];
@@ -2512,6 +2512,16 @@ mod driver_tests {
       }
 
       active.close().await.expect("close active");
+      idle1.close().await.expect("close idle1");
+      idle2.close().await.expect("close idle2");
+      idle3.close().await.expect("close idle3");
+      for s in [act_sid, idle1_sid, idle2_sid, idle3_sid] {
+        srv.push_data(s, Vec::new(), true);
+      }
+      for _ in 0..25 {
+        step_server(&mut srv);
+        yield_rounds(3).await;
+      }
       drop((idle1, idle2, idle3, active));
       conn.shutdown();
       drop(conn);
