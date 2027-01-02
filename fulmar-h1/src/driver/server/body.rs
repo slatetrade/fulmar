@@ -10,10 +10,78 @@ use crate::{
 use fulmar_proto::{
   BodyLength, BodySource, Bytes, DirectRead, Error, ErrorKind, Fields, RetryClass,
 };
+#[cfg(not(fulmar_loom))]
+use std::cell::Cell;
 use std::{
+  alloc::Global,
   sync::Arc,
   task::{Context, Poll},
 };
+
+/// Overhead of `Arc<[u8]>` reference counts (`strong` + `weak`) beside the slice payload.
+const ARC_OVERHEAD: usize = 2 * std::mem::size_of::<usize>();
+
+/// Reusable buffer size for direct request body reads (`16 KiB`).
+/// Matches HTTP/1.1 initial body prefixes and 16 KiB TLS records, keeping every
+/// `>= 8,200`-byte piece within `2x` of its backing block (`16,400` bytes on 64-bit).
+const CHUNK_BUF: usize = 16 * 1024;
+
+/// Minimum piece length that may share a `CHUNK_BUF` `Arc<[u8]>` without keeping
+/// a backing block larger than `2x` the piece (`16,400 / 2 = 8,200` bytes on 64-bit).
+const MIN_PIECE: usize = (CHUNK_BUF + ARC_OVERHEAD).div_ceil(2);
+
+/// Minimum declared request body length that uses the reusable direct-read chunk
+/// buffer. Smaller bodies keep the exact-sized `BodyBytes` path.
+const DIRECT_CHUNK_MIN: u64 = 16 * 1024;
+
+/// Number of reusable `16 KiB` body chunk buffers cached per worker thread.
+#[cfg(not(fulmar_loom))]
+const KEPT_CHUNKS: usize = 4;
+
+#[cfg(not(fulmar_loom))]
+thread_local! {
+  /// Per-thread cache of uniquely-owned `CHUNK_BUF` (`16 KiB`) buffers for direct
+  /// request body reads. Each worker thread keeps at most `KEPT_CHUNKS` (`4`)
+  /// buffers, or `64 KiB` per thread.
+  static CHUNK_BUFS: Cell<[Option<Arc<[u8]>>; KEPT_CHUNKS]> =
+    const { Cell::new([const { None }; KEPT_CHUNKS]) };
+}
+
+/// Borrows a uniquely-owned `CHUNK_BUF` buffer from the current thread's cache,
+/// or allocates one if the cache is empty.
+fn lend_chunk_buf() -> Arc<[u8]> {
+  #[cfg(not(fulmar_loom))]
+  {
+    let kept = CHUNK_BUFS.try_with(|bufs| {
+      let mut list = bufs.take();
+      let found = list.iter_mut().find_map(Option::take);
+      bufs.set(list);
+      found
+    });
+    if let Ok(Some(buf)) = kept {
+      return buf;
+    }
+  }
+  std::iter::repeat_n(0u8, CHUNK_BUF).collect()
+}
+
+/// Returns `buf` to the current thread's cache only when no other owner holds it.
+#[cfg(not(fulmar_loom))]
+fn give_back_chunk_buf(mut buf: Arc<[u8]>) {
+  if buf.len() != CHUNK_BUF || Arc::get_mut(&mut buf).is_none() {
+    return;
+  }
+  let _ = CHUNK_BUFS.try_with(|bufs| {
+    let mut list = bufs.take();
+    if let Some(place) = list.iter_mut().find(|place| place.is_none()) {
+      *place = Some(buf);
+    }
+    bufs.set(list);
+  });
+}
+
+#[cfg(fulmar_loom)]
+fn give_back_chunk_buf(_buf: Arc<[u8]>) {}
 
 /// Server-side request body source implementing [`BodySource`] and [`DirectRead`].
 ///
@@ -24,7 +92,10 @@ pub(super) struct ServerBodySource<T: agnostic_net::TcpStream, C: Clock> {
   link: Arc<Link<T, C>>,
   exchange_no: u64,
   begun: bool,
+  large_body: bool,
+  chunk_retained: bool,
   to_come: BodyLength,
+  chunk_buf: Option<Arc<[u8]>>,
   trailers: Option<Fields>,
   failed: Option<Error>,
   finished: bool,
@@ -36,10 +107,49 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
       link,
       exchange_no,
       begun: false,
+      large_body: matches!(length, BodyLength::Exact(n) if n >= DIRECT_CHUNK_MIN),
+      chunk_retained: false,
       to_come: length,
+      chunk_buf: None,
       trailers: None,
       failed: None,
       finished: false,
+    }
+  }
+
+  /// Acquires a uniquely-owned buffer for a direct body read, reusing the
+  /// previous chunk's buffer once the caller drops it. If the remaining body is
+  /// too small to satisfy the `<= 2x` backing-size bound or the caller retained
+  /// an earlier chunk across polls, returns `None` so exact-sized `BodyBytes`
+  /// handles the read.
+  fn take_reusable_buf(&mut self) -> Option<Arc<[u8]>> {
+    if !self.large_body || self.chunk_retained {
+      return None;
+    }
+    let min_piece = u64::try_from(MIN_PIECE).unwrap_or(u64::MAX);
+    let enough = matches!(self.to_come, BodyLength::Exact(rem) if rem >= min_piece);
+
+    if let Some(mut buf) = self.chunk_buf.take() {
+      if Arc::get_mut(&mut buf).is_some() {
+        if enough {
+          return Some(buf);
+        }
+        give_back_chunk_buf(buf);
+        return None;
+      }
+      drop(buf);
+      self.chunk_retained = true;
+      return None;
+    }
+    if !enough {
+      return None;
+    }
+    Some(lend_chunk_buf())
+  }
+
+  fn release_chunk_buf(&mut self) {
+    if let Some(buf) = self.chunk_buf.take() {
+      give_back_chunk_buf(buf);
     }
   }
 
@@ -102,6 +212,12 @@ impl<T: agnostic_net::TcpStream, C: Clock> ServerBodySource<T, C> {
   }
 }
 
+impl<T: agnostic_net::TcpStream, C: Clock> Drop for ServerBodySource<T, C> {
+  fn drop(&mut self) {
+    self.release_chunk_buf();
+  }
+}
+
 impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C> {
   fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
     if let Some(err) = &self.failed {
@@ -115,9 +231,112 @@ impl<T: agnostic_net::TcpStream, C: Clock> BodySource for ServerBodySource<T, C>
     }
 
     let exchange_no = self.exchange_no;
-    let to_come = &mut self.to_come;
     #[cfg(fulmar_loom)]
     let faults = self.link.faults;
+
+    if let Some(mut buf) = self.take_reusable_buf() {
+      let to_come = &mut self.to_come;
+      let outcome = {
+        let Some(into) = Arc::get_mut(&mut buf) else {
+          give_back_chunk_buf(buf);
+          let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+          self.failed = Some(err.clone());
+          return Poll::Ready(Some(Err(err)));
+        };
+        self.link.poll_party(Party::Reader, cx, |core, waker| {
+          let (out, drop_io, wake_self) = core.pump(
+            Party::Reader,
+            waker,
+            PumpGoal::BodyDirect {
+              exchange_no,
+              into,
+              to_come,
+            },
+            #[cfg(fulmar_loom)]
+            faults,
+          );
+          let ready = match out {
+            PumpOutcome::Pending => None,
+            PumpOutcome::BodyEnd => {
+              let trailers = if core.exchange_no == exchange_no {
+                core.body_trailers.take().map(|boxed| *boxed)
+              } else {
+                None
+              };
+              Some((PumpOutcome::BodyEnd, trailers))
+            }
+            other => Some((other, None)),
+          };
+          (ready, drop_io, wake_self)
+        })
+      };
+
+      return match outcome {
+        Poll::Pending => {
+          give_back_chunk_buf(buf);
+          Poll::Pending
+        }
+        Poll::Ready((PumpOutcome::BodyDirect(n), _)) => {
+          if n >= MIN_PIECE {
+            let bytes = match Bytes::try_from_arc(Arc::clone(&buf)) {
+              Ok(mut bytes) => {
+                bytes.truncate(n);
+                bytes
+              }
+              Err(_) => {
+                match Bytes::try_copy_from_slice_in(buf.get(..n).unwrap_or_default(), Global) {
+                  Ok(bytes) => bytes,
+                  Err(_) => {
+                    give_back_chunk_buf(buf);
+                    let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+                    self.failed = Some(err.clone());
+                    return Poll::Ready(Some(Err(err)));
+                  }
+                }
+              }
+            };
+            self.chunk_buf = Some(buf);
+            Poll::Ready(Some(Ok(bytes)))
+          } else {
+            // Piece is smaller than half the backing block: copy into an exact-sized
+            // handle so a caller retaining a small piece never pins > 2x its size.
+            let copied = Bytes::try_copy_from_slice_in(buf.get(..n).unwrap_or_default(), Global);
+            self.chunk_buf = Some(buf);
+            match copied {
+              Ok(bytes) => Poll::Ready(Some(Ok(bytes))),
+              Err(_) => {
+                self.release_chunk_buf();
+                let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+                self.failed = Some(err.clone());
+                Poll::Ready(Some(Err(err)))
+              }
+            }
+          }
+        }
+        Poll::Ready((PumpOutcome::BodyEnd, trailers)) => {
+          give_back_chunk_buf(buf);
+          self.finished = true;
+          self.to_come = BodyLength::Exact(0);
+          if trailers.is_some() {
+            self.trailers = trailers;
+          }
+          Poll::Ready(None)
+        }
+        Poll::Ready((PumpOutcome::BodyErr(err), _)) => {
+          give_back_chunk_buf(buf);
+          self.failed = Some(err.clone());
+          Poll::Ready(Some(Err(err)))
+        }
+        Poll::Ready(_) => {
+          give_back_chunk_buf(buf);
+          let err = Error::new(ErrorKind::Internal, RetryClass::Unknown);
+          self.failed = Some(err.clone());
+          Poll::Ready(Some(Err(err)))
+        }
+      };
+    }
+
+    let to_come = &mut self.to_come;
 
     let outcome = self.link.poll_party(Party::Reader, cx, |core, waker| {
       let (out, drop_io, wake_self) = core.pump(
@@ -239,6 +458,7 @@ impl<T: agnostic_net::TcpStream, C: Clock> DirectRead for ServerBodySource<T, C>
     if into.is_empty() {
       return Poll::Ready(Ok(0));
     }
+    self.release_chunk_buf();
     if let Some(err) = &self.failed {
       return Poll::Ready(Err(err.clone()));
     }
