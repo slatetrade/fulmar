@@ -451,7 +451,10 @@ where
   }
   // Items 1-2: bodiless whatever the fields say, so the fields below are ones a
   // recipient ignores rather than ones that condemn the message.
-  if bodiless_response(sl.code, req_method_head, req_connect) {
+  if req_method_head
+    || matches!(sl.code, 100..=199)
+    || (req_connect && matches!(sl.code, 200..=299))
+  {
     return Ok(None);
   }
   // Item 3, whose request twin is in `request_framing`: one rule, one

@@ -629,7 +629,6 @@ fn fold_connection_options_slow(key: &mut KeyFields, value: &[u8]) {
           at = scan.skip_ows(value, end);
           // Between one option and the next there is a comma and nothing else.
           if !matches!(value.get(at), None | Some(b',')) {
-            key.connection_malformed = true;
             return;
           }
           let option = value.get(start..end).unwrap_or_default();

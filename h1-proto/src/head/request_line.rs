@@ -364,6 +364,9 @@ pub(super) fn parse_method(bytes: &[u8]) -> Result<&str, H1Error> {
   if bytes.is_empty() {
     return Err(malformed(0, "empty method"));
   }
+  if bytes.iter().any(u8::is_ascii_lowercase) {
+    return Err(malformed(0, "lowercase method"));
+  }
   // `is_token` over the same `is_token_byte` predicate, unrolled because the
   // error has to carry WHICH byte broke the token.
   if let Some(at) = first_non_token_byte(bytes) {
