@@ -21,6 +21,125 @@ const LOW_7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 /// Splat of SP (`0x20`) across all eight byte lanes of a `u64`.
 const SP_SPLAT: u64 = 0x2020_2020_2020_2020;
 
+/// Splat of ASCII hyphen (`'-'`, `0x2D`) across all eight byte lanes of a `u64`.
+const DASH_SPLAT: u64 = 0x2D2D_2D2D_2D2D_2D2D;
+
+/// Low bit set in every byte lane of a `u32`.
+const LO32: u32 = 0x0101_0101;
+
+/// High bit set in every byte lane of a `u32`.
+const HI32: u32 = 0x8080_8080;
+
+/// Lower seven bits set in every byte lane of a `u32`.
+const LOW_7_32: u32 = 0x7F7F_7F7F;
+
+/// Splat of SP (`0x20`) across all four byte lanes of a `u32`.
+const SP_SPLAT_32: u32 = 0x2020_2020;
+
+/// Splat of ASCII hyphen (`'-'`, `0x2D`) across all four byte lanes of a `u32`.
+const DASH_SPLAT_32: u32 = 0x2D2D_2D2D;
+
+/// Returns `true` iff every byte lane of `word` is an ASCII letter
+/// (`A`..=`Z`, `a`..=`z`) or hyphen (`-`), a strict subset of RFC 9110 §5.6.2
+/// `tchar`. Carry- and borrow-free across all eight lanes.
+#[inline(always)]
+const fn all_alpha_or_dash_u64(word: u64) -> bool {
+  let low = word & LOW_7;
+  let lower = low | SP_SPLAT;
+  let is_alpha =
+    (lower | HI).wrapping_sub(0x6161_6161_6161_6161) & !lower.wrapping_add(0x0505_0505_0505_0505);
+  let is_dash = !(((low ^ DASH_SPLAT) | HI).wrapping_sub(LO));
+  ((is_alpha | is_dash) & !word & HI) == HI
+}
+
+/// Four-byte counterpart of [`all_alpha_or_dash_u64`].
+#[inline(always)]
+const fn all_alpha_or_dash_u32(word: u32) -> bool {
+  let low = word & LOW_7_32;
+  let lower = low | SP_SPLAT_32;
+  let is_alpha = (lower | HI32).wrapping_sub(0x6161_6161) & !lower.wrapping_add(0x0505_0505);
+  let is_dash = !(((low ^ DASH_SPLAT_32) | HI32).wrapping_sub(LO32));
+  ((is_alpha | is_dash) & !word & HI32) == HI32
+}
+
+const _: () = {
+  let mut b = 0u8;
+  loop {
+    let expected = b.is_ascii_alphabetic() || b == b'-';
+    assert!(all_alpha_or_dash_u64(u64::from_le_bytes([b; 8])) == expected);
+    assert!(all_alpha_or_dash_u32(u32::from_le_bytes([b; 4])) == expected);
+    if expected {
+      assert!(crate::grammar::is_token_byte(b));
+    }
+    assert!(all_alpha_or_dash_u32(u32::from_le_bytes([b'-', b, b'a', b'-'])) == expected);
+    assert!(all_alpha_or_dash_u32(u32::from_le_bytes([b, b'-', b'-', b'Z'])) == expected);
+    if b == u8::MAX {
+      break;
+    }
+    b = b.wrapping_add(1);
+  }
+};
+
+/// Fast word-at-a-time check that non-empty `bytes` consists solely of ASCII
+/// letters and hyphens (`[A-Za-z-]`), a strict subset of RFC 9110 §5.6.2
+/// `tchar` that covers almost all HTTP header names.
+///
+/// Returns `false` for empty slices, slices shorter than 4 bytes, non-letter
+/// `tchar` bytes (digits or punctuation), and invalid bytes so callers fall
+/// back to `skip_tchar` for exact validation and error offsets.
+#[inline(always)]
+pub(crate) fn is_outbound_tchar_fast(bytes: &[u8]) -> bool {
+  let len = bytes.len();
+  if len >= 8 {
+    if len <= 16 {
+      return match (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        (Some(&a), Some(&b)) => {
+          all_alpha_or_dash_u64(u64::from_le_bytes(a))
+            & all_alpha_or_dash_u64(u64::from_le_bytes(b))
+        }
+        _ => false,
+      };
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+      if !all_alpha_or_dash_u64(u64::from_le_bytes(*chunk)) {
+        return false;
+      }
+    }
+    if !tail.is_empty() {
+      return match bytes.last_chunk::<8>() {
+        Some(&last) => all_alpha_or_dash_u64(u64::from_le_bytes(last)),
+        None => false,
+      };
+    }
+    return true;
+  }
+  if len >= 4 {
+    return match (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+      (Some(&a), Some(&b)) => {
+        all_alpha_or_dash_u32(u32::from_le_bytes(a)) & all_alpha_or_dash_u32(u32::from_le_bytes(b))
+      }
+      _ => false,
+    };
+  }
+  false
+}
+
+/// Sets bit 7 of every byte lane in `word` that is a CTL (`0x00..=0x1F`,
+/// including HTAB) or DEL (`0x7F`). Carry- and borrow-free across lanes.
+#[inline(always)]
+const fn flagged_field_value_u64(word: u64) -> u64 {
+  let low = word & LOW_7;
+  (!((low | HI).wrapping_sub(SP_SPLAT)) | low.wrapping_add(LO)) & !word & HI
+}
+
+/// Four-byte counterpart of [`flagged_field_value_u64`].
+#[inline(always)]
+const fn flagged_field_value_u32(word: u32) -> u32 {
+  let low = word & LOW_7_32;
+  (!((low | HI32).wrapping_sub(SP_SPLAT_32)) | low.wrapping_add(LO32)) & !word & HI32
+}
+
 /// Splat of CR (`0x0D`) across all eight byte lanes of a `u64`.
 const CR_SPLAT: u64 = 0x0D0D_0D0D_0D0D_0D0D;
 
@@ -643,7 +762,12 @@ impl<S: memspan::Scanner> Scan for MemspanScan<S> {
 
   #[inline(always)]
   fn validate_field_value(self, bytes: &[u8]) -> Result<(), usize> {
-    if bytes.len() < MEMSPAN_SCAN_MIN {
+    let min = if self.0.kind() == memspan::TierKind::Neon {
+      NEON_FIELD_VALUE_MIN
+    } else {
+      MEMSPAN_SCAN_MIN
+    };
+    if bytes.len() < min {
       return validate_field_value_swar(bytes);
     }
     let valid = self.0.skip_field_content(bytes);
@@ -779,6 +903,12 @@ pub(crate) const HEAD_WIDE_DISPATCH_MIN: usize = if cfg!(any(test, fuzzing)) { 1
 /// Shrunk under `cfg(any(test, fuzzing))` so short inputs exercise the SIMD handoff.
 #[cfg(feature = "memspan")]
 const MEMSPAN_SCAN_MIN: usize = if cfg!(any(test, fuzzing)) { 4 } else { 16 };
+
+/// Minimum slice length before NEON field-value validation enters
+/// `memspan::Scanner::skip_field_content` instead of 64-bit SWAR, avoiding
+/// NEON-to-GPR mask extraction latency on 16–63 B header values.
+#[cfg(feature = "memspan")]
+const NEON_FIELD_VALUE_MIN: usize = if cfg!(any(test, fuzzing)) { 8 } else { 64 };
 
 /// Leading bytes peeled through 64-bit SWAR before `Avx512` strict-head value
 /// scans enter `memspan::Scanner::skip_field_content`, keeping typical `< 64 B`
@@ -919,10 +1049,25 @@ fn find_cr_or_lf_swar(bytes: &[u8]) -> Option<usize> {
 /// using 64-bit SWAR.
 #[inline]
 fn skip_field_content_swar(bytes: &[u8]) -> usize {
-  match validate_field_value_swar(bytes) {
-    Ok(()) => bytes.len(),
-    Err(pos) => pos,
+  let (chunks, tail) = bytes.as_chunks::<8>();
+  let mut base = 0usize;
+  for chunk in chunks {
+    if flagged_field_value_u64(u64::from_le_bytes(*chunk)) != 0 {
+      for (i, &b) in chunk.iter().enumerate() {
+        if !is_reason_byte(b) {
+          return base.wrapping_add(i);
+        }
+      }
+    }
+    base = base.wrapping_add(8);
   }
+  for &b in tail {
+    if !is_reason_byte(b) {
+      return base;
+    }
+    base = base.wrapping_add(1);
+  }
+  bytes.len()
 }
 
 /// Finds the first `b'\r'` or `b'\n'` byte in `bytes`, using a hoisted [`Tier`].
@@ -976,26 +1121,55 @@ pub(crate) fn find_cr_or_lf(bytes: &[u8]) -> Option<usize> {
 /// first disallowed offset is returned.
 #[inline]
 pub(crate) fn validate_field_value_swar(bytes: &[u8]) -> Result<(), usize> {
-  let (chunks, tail) = bytes.as_chunks::<8>();
-  let mut base = 0usize;
-  for chunk in chunks {
-    let word = u64::from_le_bytes(*chunk);
-    let low = word & LOW_7;
-    let flagged = (!((low | HI).wrapping_sub(SP_SPLAT)) | low.wrapping_add(LO)) & !word & HI;
-    if flagged != 0 {
-      for (i, &b) in chunk.iter().enumerate() {
-        if !is_reason_byte(b) {
-          return Err(base.wrapping_add(i));
+  let len = bytes.len();
+  if len >= 8 {
+    if len <= 16
+      && let (Some(&a), Some(&b)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>())
+      && (flagged_field_value_u64(u64::from_le_bytes(a))
+        | flagged_field_value_u64(u64::from_le_bytes(b)))
+        == 0
+    {
+      return Ok(());
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut base = 0usize;
+    for chunk in chunks {
+      if flagged_field_value_u64(u64::from_le_bytes(*chunk)) != 0 {
+        for (i, &b) in chunk.iter().enumerate() {
+          if !is_reason_byte(b) {
+            return Err(base.wrapping_add(i));
+          }
         }
       }
+      base = base.wrapping_add(8);
     }
-    base = base.wrapping_add(8);
+    if !tail.is_empty() {
+      if let Some(&last) = bytes.last_chunk::<8>()
+        && flagged_field_value_u64(u64::from_le_bytes(last)) == 0
+      {
+        return Ok(());
+      }
+      for &b in tail {
+        if !is_reason_byte(b) {
+          return Err(base);
+        }
+        base = base.wrapping_add(1);
+      }
+    }
+    return Ok(());
   }
-  for &b in tail {
+  if len >= 4
+    && let (Some(&a), Some(&b)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>())
+    && (flagged_field_value_u32(u32::from_le_bytes(a))
+      | flagged_field_value_u32(u32::from_le_bytes(b)))
+      == 0
+  {
+    return Ok(());
+  }
+  for (i, &b) in bytes.iter().enumerate() {
     if !is_reason_byte(b) {
-      return Err(base);
+      return Err(i);
     }
-    base = base.wrapping_add(1);
   }
   Ok(())
 }
