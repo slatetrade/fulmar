@@ -627,3 +627,47 @@ mod https_suite {
     run_https_smol(fulmar_tls::rustls_aws_lc_rs::DEFAULT_PROVIDER);
   }
 }
+
+/// RFC 9112 §9.6: a request carrying `Connection: close` closes its connection
+/// after reading the final response instead of parking it, so the next request
+/// dials a fresh connection.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn client_connection_close_closes_and_redials() {
+  let (addr, opened, closed) = spawn_counting_server();
+  let url = format!("http://{addr}/close");
+  let handle = fulmar_http::tokio::ClientHandle::new(ClientOptions::new()).unwrap();
+
+  let req1 = Request::get(&url)
+    .unwrap()
+    .with_field("connection", "close")
+    .unwrap();
+  let resp1 = handle.send_request(req1).await.unwrap();
+  assert_eq!(resp1.status(), StatusCode::OK);
+  assert_eq!(resp1.into_body().collect(64).await.unwrap(), b"ok");
+
+  // First connection must close rather than park in the pool.
+  let deadline = std::time::Instant::now() + Duration::from_secs(5);
+  while closed.load(Ordering::SeqCst) < 1 {
+    assert!(
+      std::time::Instant::now() < deadline,
+      "connection did not close after Connection: close (opened={}, closed={})",
+      opened.load(Ordering::SeqCst),
+      closed.load(Ordering::SeqCst),
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+  // Second request must dial a fresh connection.
+  let resp2 = handle
+    .send_request(Request::get(&url).unwrap())
+    .await
+    .unwrap();
+  assert_eq!(resp2.status(), StatusCode::OK);
+  assert_eq!(resp2.into_body().collect(64).await.unwrap(), b"ok");
+  assert_eq!(opened.load(Ordering::SeqCst), 2);
+
+  drop(handle);
+  wait_for_all_closed(&opened, &closed);
+}
