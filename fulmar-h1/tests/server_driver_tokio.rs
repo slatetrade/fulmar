@@ -3805,3 +3805,172 @@ async fn upgrade_error_into_error_preserves_kind() {
   assert_eq!(ans.status(), 500);
   srv.await.unwrap();
 }
+
+// RFC 9112 §7.1.2: chunked request trailers stay in `body.trailers()` and
+// never merge into or overwrite fields in the request head.
+#[tokio::test(start_paused = true)]
+async fn server_keeps_chunked_trailers_separate_from_request_head() {
+  let (client, server) = link(24_100, Plan::new());
+  let mut caller = Caller::new(client);
+  let mut conn = boxed_server(server, &ServerOptions::new());
+
+  let srv = tokio::spawn(async move {
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (req, resp) = ex.into_parts();
+    let (head, mut body, _) = req.into_parts();
+
+    assert!(head.fields().get("content-length").is_none());
+    assert!(head.fields().get("x-check").is_none());
+    assert_eq!(
+      head.fields().get_all("x-head").collect::<Vec<_>>(),
+      vec![b"original".as_slice()]
+    );
+
+    let mut got = Vec::new();
+    while let Some(chunk) = body.data().await {
+      got.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(got, b"hello");
+
+    let trailers = body.trailers().expect("chunked request trailers");
+    assert_eq!(trailers.get("content-length"), Some(b"99".as_slice()));
+    assert_eq!(trailers.get("x-head"), Some(b"shadowed".as_slice()));
+    assert_eq!(trailers.get("x-check"), Some(b"ok".as_slice()));
+
+    assert!(head.fields().get("content-length").is_none());
+    assert!(head.fields().get("x-check").is_none());
+    assert_eq!(
+      head.fields().get_all("x-head").collect::<Vec<_>>(),
+      vec![b"original".as_slice()]
+    );
+
+    resp
+      .respond(Response::new(StatusCode::OK).with_body("done"))
+      .await
+      .unwrap();
+    assert!(conn.next_request().await.unwrap().is_none());
+  });
+
+  caller
+    .send(
+      b"POST /trailers HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\
+        X-Head: original\r\n\r\n5\r\nhello\r\n0\r\n\
+        Content-Length: 99\r\nX-Head: shadowed\r\nX-Check: ok\r\n\r\n",
+    )
+    .await
+    .unwrap();
+  let ans = caller.answer(false).await.unwrap();
+  assert_eq!(ans.status(), 200);
+  assert_eq!(ans.body(), b"done");
+  caller.finish().await.unwrap();
+  srv.await.unwrap();
+}
+
+async fn tls_over_link(
+  seed: u64,
+  plan: Plan,
+) -> (
+  NetStream<agnostic_net::tokio::TcpStream>,
+  NetStream<agnostic_net::tokio::TcpStream>,
+) {
+  use fulmar_net::{TlsClient, TlsServer};
+  use fulmar_tls::{harness::peer, rustls_ring::DEFAULT_PROVIDER};
+
+  let (client_end, server_end) = link(seed, plan);
+  let client_cfg = peer::client_config(DEFAULT_PROVIDER).unwrap();
+  let tls_client = TlsClient::from_config(Arc::new(client_cfg));
+  let server_cfg = peer::server_config(DEFAULT_PROVIDER, &[64]).unwrap();
+  let tls_server = TlsServer::from_config(server_cfg, &[Version::Http11]).unwrap();
+  let client = NetStream::boxed(client_end, ConnectInfo::new(None));
+  let server = NetStream::boxed(server_end, ConnectInfo::new(None));
+  let (client, server) = tokio::join!(
+    tls_client.connect(client, "127.0.0.1", &[Version::Http11]),
+    tls_server.accept(server),
+  );
+  (client.unwrap(), server.unwrap())
+}
+
+async fn tls_write_all(
+  stream: &mut NetStream<agnostic_net::tokio::TcpStream>,
+  mut bytes: &[u8],
+) -> Result<(), Error> {
+  while !bytes.is_empty() {
+    let n = poll_fn(|cx| stream.poll_write(cx, &[std::io::IoSlice::new(bytes)])).await?;
+    bytes = &bytes[n..];
+  }
+  poll_fn(|cx| stream.poll_flush(cx)).await
+}
+
+async fn tls_read_to_end(stream: &mut NetStream<agnostic_net::tokio::TcpStream>) -> Vec<u8> {
+  let mut out = Vec::new();
+  let mut buf = [0u8; 4096];
+  loop {
+    let n = poll_fn(|cx| stream.poll_read(cx, &mut buf)).await.unwrap();
+    if n == 0 {
+      break;
+    }
+    out.extend_from_slice(&buf[..n]);
+  }
+  out
+}
+
+// RFC 9112 §9.8: a TLS server MUST initiate a closure alert (`close_notify`)
+// before closing the connection, both on immediate close (`Connection: close`)
+// and on staged close (early response while unread client body bytes remain).
+#[tokio::test(start_paused = true)]
+async fn tls_server_sends_close_notify_on_now_and_staged_close() {
+  // 1. Immediate close (`Close::Now` via `Connection: close`).
+  {
+    let (mut client_tls, server_tls) = tls_over_link(24_101, Plan::new()).await;
+    let mut conn = ServerConnection::<TokioNet>::new(server_tls, &ServerOptions::new());
+    let srv = tokio::spawn(async move {
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      resp
+        .respond(Response::new(StatusCode::OK).with_body("bye"))
+        .await
+        .unwrap();
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    tls_write_all(
+      &mut client_tls,
+      b"GET /now HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let resp = tls_read_to_end(&mut client_tls).await;
+    assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(resp.ends_with(b"\r\n\r\nbye"));
+    assert_eq!(client_tls.input_end(), Some(fulmar_proto::InputEnd::Clean));
+    drop(client_tls);
+    srv.await.unwrap();
+  }
+
+  // 2. Staged close (`Close::Staged`: early 413 while unread request body bytes remain).
+  {
+    let (mut client_tls, server_tls) =
+      tls_over_link(24_102, Plan::new().with_buffer(64 * 1024)).await;
+    let mut conn = ServerConnection::<TokioNet>::new(server_tls, &ServerOptions::new());
+    let srv = tokio::spawn(async move {
+      let ex = conn.next_request().await.unwrap().unwrap();
+      let (_req, resp) = ex.into_parts();
+      resp
+        .respond(Response::new(StatusCode::CONTENT_TOO_LARGE).with_body("too large"))
+        .await
+        .unwrap();
+      assert!(conn.next_request().await.unwrap().is_none());
+    });
+
+    let mut req = b"POST /big HTTP/1.1\r\nHost: h\r\nContent-Length: 1048576\r\n\r\n".to_vec();
+    req.extend_from_slice(&[b'u'; 4096]);
+    tls_write_all(&mut client_tls, &req).await.unwrap();
+
+    let resp = tls_read_to_end(&mut client_tls).await;
+    assert!(resp.starts_with(b"HTTP/1.1 413 "));
+    assert!(resp.ends_with(b"\r\n\r\ntoo large"));
+    assert_eq!(client_tls.input_end(), Some(fulmar_proto::InputEnd::Clean));
+    drop(client_tls);
+    srv.await.unwrap();
+  }
+}
