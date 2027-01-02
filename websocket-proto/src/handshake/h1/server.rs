@@ -244,6 +244,10 @@ pub enum ServerHandshakeError {
   #[error("malformed Sec-WebSocket-Extensions value")]
   MalformedExtensions,
 
+  /// An `Origin` field value was not valid UTF-8.
+  #[error("malformed Origin value")]
+  MalformedOrigin,
+
   /// The accept carried a deflate grant the request's offers cannot
   /// legalize (RFC 6455 §4.2.2 /extensions/: only offered extensions may be
   /// granted).
@@ -1562,6 +1566,7 @@ impl<'h> UpgradeOffer<'h> {
   /// [`InvalidKey`](ServerHandshakeError::InvalidKey),
   /// [`DuplicateHeader`](ServerHandshakeError::DuplicateHeader),
   /// [`UnsupportedVersion`](ServerHandshakeError::UnsupportedVersion),
+  /// [`MalformedOrigin`](ServerHandshakeError::MalformedOrigin),
   /// [`MalformedSubprotocols`](ServerHandshakeError::MalformedSubprotocols) or
   /// [`MalformedExtensions`](ServerHandshakeError::MalformedExtensions).
   pub fn from_head(head: &HeadView<'h>) -> Result<Self, ServerHandshakeError> {
@@ -2097,8 +2102,16 @@ fn websocket_request<'a>(
   // resolve is one it ANSWERS, exactly as it answers a duplicated key or
   // version, and the handshake stays reject-only so the driver still writes
   // RFC 6455 §4.2.1's "HTTP response with an appropriate error code".
-  if fields.origin().single().is_err() {
-    return Err(ServerHandshakeError::DuplicateHeader);
+  // A single value that is not UTF-8 is also refused here so downstream
+  // drivers do not substitute U+FFFD into an origin policy check; the
+  // duplicate check runs first so a repeated `Origin` stays `DuplicateHeader`
+  // regardless of its bytes.
+  match fields.origin().single() {
+    Ok(Some(origin)) if core::str::from_utf8(origin).is_err() => {
+      return Err(ServerHandshakeError::MalformedOrigin);
+    }
+    Ok(_) => {}
+    Err(_) => return Err(ServerHandshakeError::DuplicateHeader),
   }
 
   // §11.3.4 with §4.1 item 10: `1#token`, elements the client MUST keep
@@ -2980,6 +2993,136 @@ LEFTOVER-MARKER";
       Some(b"http://example.com".as_slice()),
       "one Origin is still the one Origin"
     );
+  }
+
+  fn request_replacing_origin(replacement_lines: &[u8]) -> Vec<u8> {
+    let mut raw = replaced("Origin: http://example.com\r\n", "");
+    let at = raw.len() - 2;
+    raw.splice(at..at, replacement_lines.iter().copied());
+    raw
+  }
+
+  fn head_from_general_server(request: &[u8]) -> HeadView<'_> {
+    let mut general = Connection::<Server, General>::new();
+    let mut items = general.handle(request);
+    let mut head = None;
+    while let Ok(Some(item)) = items.next() {
+      if let h1_proto::Item::Head {
+        view,
+        line: h1_proto::StartLine::Request(_),
+        ..
+      } = item
+      {
+        head = Some(view);
+      }
+    }
+    head.expect("General server pump yields a request head")
+  }
+
+  #[test]
+  fn non_utf8_origin_is_refused_with_malformed_origin() {
+    let bad = request_replacing_origin(b"Origin: http://example.com/\xff\r\n");
+
+    let mut hs = ServerHandshake::new();
+    assert_eq!(
+      hs.handle(&bad).unwrap_err(),
+      ServerHandshakeError::MalformedOrigin
+    );
+    let mut buf = [0u8; 256];
+    let n = hs
+      .encode_rejection(&Rejection::new(400, "Bad Request"), &mut buf)
+      .unwrap();
+    assert!(
+      core::str::from_utf8(&buf[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 400 Bad Request\r\n")
+    );
+
+    let mut ex = crate::handshake::h1::ServerExchange::new();
+    let err = ex.handle(&bad).unwrap_err();
+    assert_eq!(err, ServerHandshakeError::MalformedOrigin);
+    assert_eq!(ex.refuse(&err), Some(400));
+    assert!(ex.output().starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+
+    let head = head_from_general_server(&bad);
+    assert_eq!(
+      UpgradeOffer::from_head(&head).unwrap_err(),
+      ServerHandshakeError::MalformedOrigin
+    );
+    let mut adopted = ServerHandshake::adopt(Connection::<Server, Tunnel>::new());
+    assert_eq!(
+      adopted.classify(&head, &[]).unwrap_err(),
+      ServerHandshakeError::MalformedOrigin
+    );
+  }
+
+  #[test]
+  fn non_utf8_in_other_header_is_not_refused() {
+    let with_origin =
+      request_replacing_origin(b"Origin: http://example.com\r\nX-Custom: a\xffb\r\n");
+    let v = view(&with_origin);
+    assert_eq!(v.origin(), Some(b"http://example.com".as_slice()));
+    assert_eq!(v.header("x-custom"), Some(b"a\xffb".as_slice()));
+
+    let head = head_from_general_server(&with_origin);
+    let offer = UpgradeOffer::from_head(&head).expect("obs-text in X-Custom is allowed");
+    assert_eq!(
+      offer.request().header("x-custom"),
+      Some(b"a\xffb".as_slice())
+    );
+
+    let without_origin = request_replacing_origin(b"X-Custom: a\xffb\r\n");
+    let v = view(&without_origin);
+    assert_eq!(v.origin(), None);
+    assert_eq!(v.header("x-custom"), Some(b"a\xffb".as_slice()));
+  }
+
+  #[test]
+  fn utf8_origin_with_non_ascii_passes() {
+    let utf8_origin = request_replacing_origin("Origin: http://café.example\r\n".as_bytes());
+    let expected = "http://café.example".as_bytes();
+    assert_eq!(view(&utf8_origin).origin(), Some(expected));
+
+    let head = head_from_general_server(&utf8_origin);
+    let offer = UpgradeOffer::from_head(&head).expect("valid UTF-8 Origin passes");
+    assert_eq!(offer.request().origin(), Some(expected));
+  }
+
+  #[test]
+  fn duplicate_origin_stays_duplicate_header_whatever_it_holds() {
+    let cases: [(&str, &[u8]); 4] = [
+      (
+        "valid then non-UTF-8",
+        b"Origin: http://example.com\r\nOrigin: http://evil.example/\xff\r\n",
+      ),
+      (
+        "non-UTF-8 then valid",
+        b"Origin: http://evil.example/\xff\r\nOrigin: http://example.com\r\n",
+      ),
+      (
+        "both non-UTF-8",
+        b"Origin: http://a.example/\xff\r\nOrigin: http://b.example/\xff\r\n",
+      ),
+      (
+        "UTF-8 then non-UTF-8",
+        b"Origin: http://caf\xc3\xa9.example\r\nOrigin: http://evil.example/\xff\r\n",
+      ),
+    ];
+
+    for (label, lines) in cases {
+      let raw = request_replacing_origin(lines);
+      assert_eq!(
+        ServerHandshake::new().handle(&raw).unwrap_err(),
+        ServerHandshakeError::DuplicateHeader,
+        "handle: {label}"
+      );
+      let head = head_from_general_server(&raw);
+      assert_eq!(
+        UpgradeOffer::from_head(&head).unwrap_err(),
+        ServerHandshakeError::DuplicateHeader,
+        "from_head: {label}"
+      );
+    }
   }
 
   #[test]
