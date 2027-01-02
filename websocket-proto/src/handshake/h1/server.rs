@@ -244,6 +244,10 @@ pub enum ServerHandshakeError {
   #[error("malformed Sec-WebSocket-Extensions value")]
   MalformedExtensions,
 
+  /// An `Origin` field value was not valid UTF-8.
+  #[error("malformed Origin value")]
+  MalformedOrigin,
+
   /// The accept carried a deflate grant the request's offers cannot
   /// legalize (RFC 6455 §4.2.2 /extensions/: only offered extensions may be
   /// granted).
@@ -1562,6 +1566,7 @@ impl<'h> UpgradeOffer<'h> {
   /// [`InvalidKey`](ServerHandshakeError::InvalidKey),
   /// [`DuplicateHeader`](ServerHandshakeError::DuplicateHeader),
   /// [`UnsupportedVersion`](ServerHandshakeError::UnsupportedVersion),
+  /// [`MalformedOrigin`](ServerHandshakeError::MalformedOrigin),
   /// [`MalformedSubprotocols`](ServerHandshakeError::MalformedSubprotocols) or
   /// [`MalformedExtensions`](ServerHandshakeError::MalformedExtensions).
   pub fn from_head(head: &HeadView<'h>) -> Result<Self, ServerHandshakeError> {
@@ -2097,8 +2102,16 @@ fn websocket_request<'a>(
   // resolve is one it ANSWERS, exactly as it answers a duplicated key or
   // version, and the handshake stays reject-only so the driver still writes
   // RFC 6455 §4.2.1's "HTTP response with an appropriate error code".
-  if fields.origin().single().is_err() {
-    return Err(ServerHandshakeError::DuplicateHeader);
+  // A single value that is not UTF-8 is also refused here so downstream
+  // drivers do not substitute U+FFFD into an origin policy check; the
+  // duplicate check runs first so a repeated `Origin` stays `DuplicateHeader`
+  // regardless of its bytes.
+  match fields.origin().single() {
+    Ok(Some(origin)) if core::str::from_utf8(origin).is_err() => {
+      return Err(ServerHandshakeError::MalformedOrigin);
+    }
+    Ok(_) => {}
+    Err(_) => return Err(ServerHandshakeError::DuplicateHeader),
   }
 
   // §11.3.4 with §4.1 item 10: `1#token`, elements the client MUST keep
