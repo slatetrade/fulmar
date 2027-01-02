@@ -3805,3 +3805,68 @@ async fn upgrade_error_into_error_preserves_kind() {
   assert_eq!(ans.status(), 500);
   srv.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn server_driver_enforces_max_fields_with_431() {
+  let build_req = |extra_lines: usize| -> Vec<u8> {
+    let mut wire = b"GET / HTTP/1.1\r\nHost: h\r\n".to_vec();
+    for i in 0..extra_lines {
+      wire.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire
+  };
+
+  // 1. max_fields = 4 with 4 lines (Host + 3) -> accepted.
+  {
+    let (client, server) = link(23_201, Plan::new());
+    let mut caller = Caller::new(client);
+    let opts = ServerOptions::new().with_limits(Limits::server().with_max_fields(4));
+    let mut conn = boxed_server(server, &opts);
+
+    caller.send(&build_req(3)).await.unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+  }
+
+  // 2. max_fields = 4 with 5 lines (Host + 4) -> 431, connection: close, Err(Refused(Head)), None.
+  {
+    let (client, server) = link(23_202, Plan::new());
+    let mut caller = Caller::new(client);
+    let opts = ServerOptions::new().with_limits(Limits::server().with_max_fields(4));
+    let mut conn = boxed_server(server, &opts);
+
+    caller.send(&build_req(4)).await.unwrap();
+    let client_task = tokio::spawn(async move {
+      let ans = caller.answer(false).await.expect("431 refusal");
+      assert_eq!(ans.status(), 431);
+      assert!(
+        String::from_utf8_lossy(ans.head())
+          .to_ascii_lowercase()
+          .contains("connection: close")
+      );
+      let _ = caller.finish().await;
+      assert_eq!(caller.end().await, Ending::Fin);
+    });
+
+    let err = conn.next_request().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused(Limit::Head));
+    assert!(conn.next_request().await.unwrap().is_none());
+    client_task.await.unwrap();
+  }
+
+  // 3. Default limits with 64 lines (Host + 63) -> accepted.
+  {
+    let (client, server) = link(23_203, Plan::new());
+    let mut caller = Caller::new(client);
+    let mut conn = boxed_server(server, &ServerOptions::new());
+
+    caller.send(&build_req(63)).await.unwrap();
+    let ex = conn.next_request().await.unwrap().unwrap();
+    let (_req, resp) = ex.into_parts();
+    resp.respond(Response::new(StatusCode::OK)).await.unwrap();
+    assert_eq!(caller.answer(false).await.unwrap().status(), 200);
+  }
+}
