@@ -182,7 +182,10 @@ fn content_disposition_rejects_identical_duplicate_name_parameters() {
     body.extend_from_slice(b"\r\n\r\nhi\r\n--B--\r\n");
 
     let mut events = form.feed(&body);
-    assert_eq!(events.next(), Some(Err(FormDataError::RepeatedName)));
+    assert!(matches!(
+      events.next(),
+      Some(Err(FormDataError::RepeatedName))
+    ));
   }
 }
 
@@ -272,10 +275,10 @@ fn text_plain_without_filename_is_non_file_and_transfer_encoding_payload_is_raw(
               assert_eq!(mt.subtype(), "plain");
               let params: Vec<(&[u8], ParamValue<'_>)> =
                 mt.params().map(|r| r.expect("param")).collect();
-              assert_eq!(
-                params,
-                vec![(b"charset".as_slice(), ParamValue::Token(b"UTF-8"))]
-              );
+              assert!(matches!(
+                params.as_slice(),
+                [(b"charset", ParamValue::Token(b"UTF-8"))]
+              ));
             }
             other => panic!("expected Parsed text/plain, got {other:?}"),
           }
@@ -307,10 +310,10 @@ fn unterminated_part_head_fails_immediately_with_head_too_large() {
   assert!(form.feed(b"--B\r\n").next().is_none());
   let long_unterminated = b"Content-Disposition: form-data; name=\"exceeds_32_byte_head_limit\"";
   let mut events = form.feed(long_unterminated);
-  assert_eq!(
+  assert!(matches!(
     events.next(),
     Some(Err(FormDataError::Framing(MultipartError::HeadTooLarge)))
-  );
+  ));
 }
 
 #[test]
@@ -327,7 +330,10 @@ fn endless_delimiter_free_preamble_is_bounded_by_max_total_bytes() {
   assert!(form.feed(&block).next().is_none());
   // Byte 129 trips TotalTooLarge immediately without buffering preamble.
   let mut over = form.feed(b"!");
-  assert_eq!(over.next(), Some(Err(FormDataError::TotalTooLarge)));
+  assert!(matches!(
+    over.next(),
+    Some(Err(FormDataError::TotalTooLarge))
+  ));
   drop(over);
   assert!(form.finish().next().is_none());
 }
