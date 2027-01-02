@@ -658,6 +658,75 @@ async fn server_graceful_shutdown_stops_accepting_and_drains_cleanly() {
   assert_eq!(remaining, 0);
 }
 
+// RFC 9110 §10.1.1: when a client sends an Expect: 100-continue body without waiting for 100, a
+// server handler calling Responder::start before reading the request body receives the whole body.
+#[tokio::test]
+async fn server_start_before_read_delivers_whole_body_when_expect_100_client_sends_without_waiting()
+{
+  let listener =
+    <TokioNet as agnostic_net::Net>::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+      .await
+      .unwrap();
+  let addr = listener.local_addr().unwrap();
+  let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+  let options = ServeOptions::new(ServerOptions::new(AcceptorOptions::new()).unwrap());
+  let handler = |exchange: Exchange| async move {
+    let (req, resp) = exchange.into_parts();
+    let mut writer = resp
+      .start(
+        Response::new(StatusCode::OK).map_body(|_| ()),
+        fulmar_http::BodyLength::Unknown,
+      )
+      .await
+      .unwrap();
+    let body = req.into_body().collect(256).await.unwrap();
+    writer.send(body).await.unwrap();
+    writer.finish(None).await.unwrap();
+  };
+
+  let serve_task = tokio::spawn(serve::<TokioNet, _, _, _>(
+    listener,
+    options,
+    handler,
+    async move {
+      let _ = stop_rx.await;
+    },
+  ));
+
+  let payload = b"eager-body-without-waiting";
+  let mut sock = TcpStream::connect(addr).await.unwrap();
+  let req = format!(
+    "POST /eager-start HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    payload.len()
+  );
+  sock.write_all(req.as_bytes()).await.unwrap();
+  sock.write_all(payload).await.unwrap();
+  sock.flush().await.unwrap();
+
+  let mut raw = Vec::new();
+  timeout(Duration::from_secs(3), sock.read_to_end(&mut raw))
+    .await
+    .expect("response completed")
+    .unwrap();
+  let text = String::from_utf8_lossy(&raw);
+  assert!(
+    text.starts_with("HTTP/1.1 200 OK\r\n"),
+    "expected direct 200 OK without 100 Continue, got: {text:?}"
+  );
+  assert!(
+    text.contains("eager-body-without-waiting"),
+    "expected echoed whole body in response: {text:?}"
+  );
+
+  stop_tx.send(()).unwrap();
+  let remaining = timeout(Duration::from_secs(3), serve_task)
+    .await
+    .expect("serve exited cleanly")
+    .unwrap();
+  assert_eq!(remaining, 0);
+}
+
 // RFC 9112 §9.3: plaintext HTTP requests routed through an HTTP forward proxy are pooled
 // separately per target origin, reusing each origin's proxy socket across requests to that origin.
 #[tokio::test]
