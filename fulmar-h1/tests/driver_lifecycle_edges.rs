@@ -1489,9 +1489,6 @@ mod async_driver {
       .unwrap();
 
     let srv_task = tokio::spawn(async move {
-      let waker = Waker::noop();
-      let mut cx = Context::from_waker(waker);
-
       for (expected_path, reply) in [("/p1", "one"), ("/p2", "two"), ("/p3", "three")] {
         let ex = conn.next_request().await.unwrap().unwrap();
         assert_eq!(ex.request().head().path(), expected_path);
@@ -1499,6 +1496,7 @@ mod async_driver {
 
         // While the pipelined peer remains open, peer_closed must stay Pending.
         {
+          let mut cx = Context::from_waker(Waker::noop());
           let mut closed_fut = pin!(resp.peer_closed());
           assert!(
             closed_fut.as_mut().poll(&mut cx).is_pending(),
@@ -1508,6 +1506,7 @@ mod async_driver {
 
         // next_request must pause until this exchange's response completes.
         {
+          let mut cx = Context::from_waker(Waker::noop());
           let mut next_fut = pin!(conn.next_request());
           assert!(
             next_fut.as_mut().poll(&mut cx).is_pending(),
@@ -2157,7 +2156,7 @@ mod async_driver {
         head_started_s.notify();
 
         let body = req.into_body().collect(256).await.unwrap();
-        assert_eq!(body.as_ref(), payload);
+        assert_eq!(body.as_slice(), payload);
         writer.send(body).await.unwrap();
         writer.finish(None).await.unwrap();
         assert!(conn.next_request().await.unwrap().is_none());
