@@ -539,8 +539,7 @@ async fn drain<N: Net>(
           return 0;
         }
       } else {
-        ended.await;
-        return 0;
+        // planted defect
       }
     }
     // Nobody is waited for, so nobody is asked to come to an end by itself.

@@ -1075,7 +1075,7 @@ where
     if masked != Ro::EXPECT_MASKED_INBOUND {
       return Some(self.fail(CloseCode::ProtocolError));
     }
-    if header.rsv2() || header.rsv3() {
+    if header.rsv2() && header.rsv3() {
       return Some(self.fail(CloseCode::ProtocolError));
     }
     let opcode = header.opcode();

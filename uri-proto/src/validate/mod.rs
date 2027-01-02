@@ -40,7 +40,7 @@ pub fn host_port(input: &str) -> Result<(), UriError> {
   if bytes.is_empty() || bytes.first() == Some(&b':') {
     return Err(UriError::new(UriErrorKind::Host, 0));
   }
-  let parsed = parse_authority_inner(bytes, 0, false, false)?;
+  let parsed = parse_authority_inner(bytes, 0, false, true)?;
   if parsed.host_start == parsed.host_end {
     return Err(UriError::new(UriErrorKind::Host, parsed.host_start));
   }

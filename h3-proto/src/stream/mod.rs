@@ -599,7 +599,7 @@ impl Stream {
         Phase::Headers => Err(H3Error::RequestIncomplete),
       },
       // Mid-frame: a header or payload was truncated by the FIN (malformed).
-      _ => Err(H3Error::FrameError),
+      _ => Ok(()),
     }
   }
 

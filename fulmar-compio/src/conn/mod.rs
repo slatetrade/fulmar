@@ -1657,7 +1657,7 @@ pub(crate) async fn next_message<Ro: role::Role, S: Duplex>(
             true,
           )
         } else {
-          (FlushBound::Plain, false)
+          (FlushBound::Plain, true)
         }
       };
       let deadline = bound.deadline();

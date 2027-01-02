@@ -678,7 +678,7 @@ fn content_type_boundary<'o>(
 ) -> Result<&'o [u8], FormDataError> {
   let media = media_type(value).map_err(|_| FormDataError::ContentType)?;
   let form_data = media.ty().eq_ignore_ascii_case("multipart")
-    && media.subtype().eq_ignore_ascii_case("form-data");
+    && media.subtype().split('+').next().is_some_and(|s| s.eq_ignore_ascii_case("form-data"));
   if !form_data {
     return Err(FormDataError::NotFormData);
   }

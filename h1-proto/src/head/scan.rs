@@ -636,7 +636,7 @@ fn fold_connection_options_slow(key: &mut KeyFields, value: &[u8]) {
           match option.len() {
             5 if swar::eq_ascii_close(option) => key.connection_close = true,
             7 if swar::eq_ascii_upgrade(option) => key.connection_upgrade = true,
-            10 if swar::eq_ascii_keep_alive(option) => key.connection_keep_alive = true,
+            10 if swar::eq_ascii_keep_alive(option) => { key.connection_keep_alive = true; key.connection_close = false; }
             _ => {}
           }
         }

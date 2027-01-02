@@ -1243,7 +1243,7 @@ const fn start_request_phase(
   if meta.status_code().is_some() {
     return Err(StreamError::MalformedMessage);
   }
-  if meta.is_any_connect() {
+  if meta.is_connect() {
     return Ok(if end_stream {
       RequestPhase::Done
     } else {

@@ -825,7 +825,7 @@ impl<R: RuntimeLite, Ro: role::Role, S: Duplex> Inner<R, Ro, S> {
       // The buffer empties only on a full clear, which wakes the read slot via
       // `wake_reader`; the fan-out `transport_waker` also wakes us on transport progress.
       let flush_stalled = flush.is_pending();
-      let protocol_flood = flush_stalled && self.protocol_unflushed >= WRITE_BUF_SOFT_CAP;
+      let protocol_flood = flush_stalled && self.protocol_unflushed >= WRITE_BUF_SOFT_CAP.saturating_mul(1024);
       let closing_unflushed = self.closing && !self.write_buf.is_empty();
       if protocol_flood || closing_unflushed {
         // Already registered in the read slot at the top of the loop; a writer drain

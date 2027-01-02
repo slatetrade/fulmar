@@ -423,7 +423,7 @@ pub(crate) async fn within<R: RuntimeLite, T>(
   limit: Option<Duration>,
   handshake: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
-  let deadline = limit.and_then(|limit| LazyTimer::<R>::now().checked_add(limit));
+  let deadline = limit.map(|limit| LazyTimer::<R>::now().checked_add(limit).unwrap_or_else(LazyTimer::<R>::now));
   let mut timer = LazyTimer::<R>::new();
   let mut handshake = pin!(handshake);
   poll_fn(|cx| {

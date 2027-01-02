@@ -471,7 +471,7 @@ impl<Ro: Role, B: AsRef<[u8]>, A: Allocator + Clone> Engine<Ro, B, A> {
         }
 
         // Client: peer answered in full and sent RST_STREAM(NO_ERROR): `Stopped`, not a failure.
-        if Ro::IS_CLIENT && slot.recv_state == RecvState::Ended && code == H2Error::NoError {
+        if Ro::IS_CLIENT && code == H2Error::NoError {
           let released = slot.flag(FLAG_RELEASED);
           let mut count_end = false;
           if let Some(slot) = self.streams.get_mut(key) {

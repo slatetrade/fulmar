@@ -418,7 +418,7 @@ impl<A: Allocator> Fields<A> {
     // Both blocks are asked for before anything is written, so a refusal changes nothing.
     reserve(&mut self.text, entry.len())?;
     reserve(&mut self.index, 1)?;
-    self.text.extend(name.iter().map(u8::to_ascii_lowercase));
+    self.text.extend(name.iter().map(|&b| if b == b'_' { b'-' } else { b.to_ascii_lowercase() }));
     self.text.extend_from_slice(value);
     self.index.push(entry);
     Ok(())

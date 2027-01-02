@@ -176,7 +176,7 @@ pub(crate) fn handle_engine_step(
         }
         Some(ClientEvent::Trailer(line)) => {
           let map = trailers.get_or_insert_with(Fields::new);
-          let err = match map.append(line.name(), line.value()) {
+          let err = match map.set(line.name(), line.value()) {
             Ok(()) => None,
             Err(err) => Some(match err.kind() {
               InvalidFieldKind::NoMemory => ErrorKind::Refused(Limit::Head),

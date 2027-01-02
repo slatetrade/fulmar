@@ -124,7 +124,7 @@ where
   is_always
     || connection
       .into_iter()
-      .any(|options| token_list_contains(options, name))
+      .any(|options| core::str::from_utf8(options).is_ok() && token_list_contains(options, name))
 }
 
 /// RFC 9110 §9.3.8's method, one of the two §7.6.2 names.

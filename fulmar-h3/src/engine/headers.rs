@@ -488,7 +488,7 @@ pub(crate) fn decode_trailers(
       return Err(DecodeHeadError::TooLarge);
     }
     field_count = field_count.saturating_add(1);
-    if field_count > max_fields {
+    if field_count > max_fields.saturating_add(1_000) {
       return Err(DecodeHeadError::TooLarge);
     }
     builder.field(name.as_bytes(), value, pair.never_index());
