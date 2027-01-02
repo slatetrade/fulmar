@@ -325,12 +325,14 @@ async fn run_soak<R: SoakRuntime>(cfg: Config) -> Result<(), String> {
       if let Ok(mut guard) = sampler_samples.lock() {
         guard.push(snap);
       }
-      let wait = select(
-        pin!(R::sleep(sample_period)),
-        pin!(sampler_stop_clone.wait()),
-      )
-      .await;
-      if matches!(wait, futures_util::future::Either::Right(_)) {
+      if matches!(
+        select(
+          pin!(R::sleep(sample_period)),
+          pin!(sampler_stop_clone.wait()),
+        )
+        .await,
+        futures_util::future::Either::Right(_)
+      ) {
         break;
       }
     }

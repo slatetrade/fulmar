@@ -10,11 +10,12 @@ use fulmar_tls::{
     pki_types::{CertificateDer, PrivateKeyDer},
   },
 };
+use futures_util::future::{Either, select};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
 use std::{
   future::Future,
   net::{Ipv4Addr, SocketAddr},
-  pin::Pin,
+  pin::{Pin, pin},
   sync::{Arc, Mutex},
   task::{Context, Poll, Waker},
   time::Duration,
@@ -176,6 +177,35 @@ impl StopSignal {
       Poll::Pending
     })
     .await;
+  }
+}
+
+/// Awaits `fut` up to `dur` without requiring `fut: 'static`.
+pub(crate) async fn timeout_local<R: SoakRuntime, F: Future>(
+  dur: Duration,
+  fut: F,
+) -> Option<F::Output> {
+  let sleep = R::sleep(dur);
+  match select(pin!(fut), pin!(sleep)).await {
+    Either::Left((out, _)) => Some(out),
+    Either::Right(((), _)) => None,
+  }
+}
+
+/// Awaits `fut` until either `stop` triggers or `dur` elapses.
+pub(crate) async fn race_stop_or_timeout<R: SoakRuntime, F: Future>(
+  stop: &StopSignal,
+  dur: Duration,
+  fut: F,
+) -> Option<F::Output> {
+  let wait_stop = stop.wait();
+  let sleep = R::sleep(dur);
+  let cancel = async move {
+    let _ = select(pin!(wait_stop), pin!(sleep)).await;
+  };
+  match select(pin!(fut), pin!(cancel)).await {
+    Either::Left((out, _)) => Some(out),
+    Either::Right(((), _)) => None,
   }
 }
 

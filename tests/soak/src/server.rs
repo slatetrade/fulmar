@@ -3,7 +3,7 @@
 use crate::{
   hash::{MAX_BODY_BYTES, STREAM_CHUNK_BYTES, SeededStream, Sha256, seeded_sha256_hex},
   metrics::Counters,
-  runtime::{SoakRuntime, StopSignal},
+  runtime::{SoakRuntime, StopSignal, race_stop_or_timeout, timeout_local},
 };
 use agnostic_net::{Net, TcpListener as _};
 use fulmar_http::{
@@ -229,31 +229,28 @@ async fn handle_exchange<R: SoakRuntime>(exchange: Exchange<R::Net>, stop_signal
         if stop_signal.is_triggered() {
           break;
         }
-        let got = select(
-          pin!(upgraded.read_exact(&mut len_buf)),
-          pin!(select(
-            pin!(stop_signal.wait()),
-            pin!(R::sleep(Duration::from_secs(15))),
-          )),
+        let Some(Ok(())) = race_stop_or_timeout::<R, _>(
+          &stop_signal,
+          Duration::from_secs(15),
+          upgraded.read_exact(&mut len_buf),
         )
-        .await;
-        match got {
-          Either::Left((Ok(()), _)) => {}
-          _ => break,
-        }
+        .await
+        else {
+          break;
+        };
         let frame_len = (u32::from_be_bytes(len_buf) as usize).min(256 * 1024);
         let mut hasher = Sha256::new();
         let mut rem = frame_len;
         let mut failed = false;
         while rem > 0 {
           let take = rem.min(buf.len());
-          let read = select(
-            pin!(upgraded.read_exact(&mut buf[..take])),
-            pin!(R::sleep(Duration::from_secs(10))),
+          match timeout_local::<R, _>(
+            Duration::from_secs(10),
+            upgraded.read_exact(&mut buf[..take]),
           )
-          .await;
-          match read {
-            Either::Left((Ok(()), _)) => {
+          .await
+          {
+            Some(Ok(())) => {
               hasher.update(&buf[..take]);
               rem -= take;
             }
@@ -267,15 +264,12 @@ async fn handle_exchange<R: SoakRuntime>(exchange: Exchange<R::Net>, stop_signal
           break;
         }
         let digest = hasher.finish_bytes();
-        let write = select(
-          pin!(async {
-            upgraded.write_all(&digest).await?;
-            upgraded.flush().await
-          }),
-          pin!(R::sleep(Duration::from_secs(10))),
-        )
+        let wrote = timeout_local::<R, _>(Duration::from_secs(10), async {
+          upgraded.write_all(&digest).await?;
+          upgraded.flush().await
+        })
         .await;
-        if !matches!(write, Either::Left((Ok(()), _))) {
+        if !matches!(wrote, Some(Ok(()))) {
           break;
         }
       }
@@ -299,38 +293,33 @@ async fn handle_exchange<R: SoakRuntime>(exchange: Exchange<R::Net>, stop_signal
 
       loop {
         if stop_signal.is_triggered() {
-          let _ = select(
-            pin!(ws.close(CloseCode::GoingAway, "restart")),
-            pin!(R::sleep(Duration::from_secs(2))),
+          let _ = timeout_local::<R, _>(
+            Duration::from_secs(2),
+            ws.close(CloseCode::GoingAway, "restart"),
           )
           .await;
           break;
         }
-        let next = select(
-          pin!(ws.next()),
-          pin!(select(
-            pin!(stop_signal.wait()),
-            pin!(R::sleep(Duration::from_secs(20))),
-          )),
-        )
-        .await;
-        match next {
-          Either::Left((Some(Ok(msg)), _)) => {
-            let send = select(pin!(ws.send(msg)), pin!(R::sleep(Duration::from_secs(15)))).await;
-            if !matches!(send, Either::Left((Ok(()), _))) {
+        match race_stop_or_timeout::<R, _>(&stop_signal, Duration::from_secs(20), ws.next()).await {
+          Some(Some(Ok(msg))) => {
+            if !matches!(
+              timeout_local::<R, _>(Duration::from_secs(15), ws.send(msg)).await,
+              Some(Ok(()))
+            ) {
               break;
             }
           }
-          Either::Left((Some(Err(_)) | None, _)) => break,
-          Either::Right((Either::Left(((), _)), _)) => {
-            let _ = select(
-              pin!(ws.close(CloseCode::GoingAway, "restart")),
-              pin!(R::sleep(Duration::from_secs(2))),
-            )
-            .await;
+          Some(Some(Err(_)) | None) => break,
+          None => {
+            if stop_signal.is_triggered() {
+              let _ = timeout_local::<R, _>(
+                Duration::from_secs(2),
+                ws.close(CloseCode::GoingAway, "restart"),
+              )
+              .await;
+            }
             break;
           }
-          Either::Right((Either::Right(((), _)), _)) => break,
         }
       }
     }
@@ -457,13 +446,14 @@ pub(crate) async fn run_server_supervisor<R: SoakRuntime>(
   ready.trigger();
 
   loop {
-    let wait_restart = select(
-      pin!(R::sleep(Duration::from_secs(restart_secs.max(5)))),
-      pin!(shutdown.wait()),
-    )
-    .await;
-
-    let final_stop = matches!(wait_restart, Either::Right(_));
+    let final_stop = matches!(
+      select(
+        pin!(R::sleep(Duration::from_secs(restart_secs.max(5)))),
+        pin!(shutdown.wait()),
+      )
+      .await,
+      Either::Right(_)
+    );
 
     endpoints.restarting.store(true, Ordering::Release);
     gen_stop.trigger();

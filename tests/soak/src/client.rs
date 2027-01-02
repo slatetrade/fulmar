@@ -19,7 +19,7 @@ use fulmar_http::{
 use fulmar_net::NetStream;
 use fulmar_reactor::{ClientOptions as WsClientOptions, CloseCode, Message, connect as ws_connect};
 use futures_util::{
-  future::{Either, join, select},
+  future::{join, select},
   io::{AsyncReadExt as _, AsyncWriteExt as _},
 };
 use std::{
@@ -32,13 +32,24 @@ use std::{
 /// Outer safety watchdog strictly larger than per-request timeouts (`35s`), catching any hung op.
 const OP_WATCHDOG: Duration = Duration::from_secs(55);
 
-#[derive(Clone)]
 pub(crate) struct WorkerContext<R: SoakRuntime> {
   pub(crate) client: ClientHandle<R::Net>,
   pub(crate) tls_client: TlsClient,
   pub(crate) endpoints: Arc<ServerEndpoints>,
   pub(crate) counters: Arc<Counters>,
   pub(crate) stop: StopSignal,
+}
+
+impl<R: SoakRuntime> Clone for WorkerContext<R> {
+  fn clone(&self) -> Self {
+    Self {
+      client: self.client.clone(),
+      tls_client: self.tls_client.clone(),
+      endpoints: Arc::clone(&self.endpoints),
+      counters: Arc::clone(&self.counters),
+      stop: self.stop.clone(),
+    }
+  }
 }
 
 fn classify_error(
