@@ -629,3 +629,142 @@ async fn wss_upgrade_settles_tls_receive_window_and_preserves_pipelined_frames()
   .await
   .expect("wss settle test timed out");
 }
+
+#[derive(Debug)]
+struct SniRecordingResolver {
+  inner: SingleCredential,
+  server_name: Arc<Mutex<Option<String>>>,
+}
+
+impl ServerCredentialResolver for SniRecordingResolver {
+  fn resolve(&self, client_hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
+    *self.server_name.lock().unwrap() = client_hello
+      .server_name()
+      .map(|name| name.as_ref().to_owned());
+    self.inner.resolve(client_hello)
+  }
+}
+
+/// RFC 6455 §4.1 step 5: `wss://` sends TLS SNI and fails the handshake when
+/// the server certificate does not match the target host.
+#[tokio::test]
+async fn rfc6455_s4_1_wss_sends_sni_and_rejects_hostname_mismatch() {
+  type N = agnostic_net::tokio::Net;
+  type Rt = <N as Net>::Runtime;
+
+  // Part 1: wss://LocalHost:<port>/sni sends lowercased DNS SNI "localhost".
+  {
+    let (cert_der, key_der) = self_signed();
+    let provider = fulmar_tls::default_provider();
+    let identity = Arc::new(Identity::from_cert_chain(vec![cert_der.clone()]).unwrap());
+    let credentials = Credentials::from_der(identity, key_der, &provider).unwrap();
+    let observed_sni = Arc::new(Mutex::new(None));
+    let resolver = SniRecordingResolver {
+      inner: SingleCredential::from(credentials),
+      server_name: Arc::clone(&observed_sni),
+    };
+    let server_config = ServerConfig::builder_with_details(provider, Arc::new(SystemClock))
+      .with_no_client_auth()
+      .with_server_credential_resolver(Arc::new(resolver))
+      .unwrap();
+    let tls = TlsServer::from_config(server_config, &[]).unwrap();
+    let acceptor = Acceptor::<N>::new(AcceptorOptions::new().with_tls(tls)).unwrap();
+
+    let client_config = client_config_trusting(fulmar_tls::default_provider(), cert_der);
+    let listener = <N as Net>::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("wss://LocalHost:{}/sni", addr.port());
+
+    let server = async {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let tls_stream = acceptor.accept(tcp).await.unwrap();
+      assert_eq!(
+        tls_stream.info().tls().unwrap().server_name(),
+        Some("localhost")
+      );
+      let (mut ws, _) = accept::<Rt, _>(tls_stream, AcceptOptions::new())
+        .await
+        .unwrap();
+      while let Some(msg) = ws.next().await {
+        ws.send(msg.unwrap()).await.unwrap();
+      }
+    };
+    let client = async {
+      let opts = ClientOptions::new().with_dial(
+        DialOptions::new()
+          .with_resolver(Arc::new(FixedResolver(addr)))
+          .with_tls(TlsClient::from_config(Arc::new(client_config))),
+      );
+      let (mut ws, _) = connect::<N>(&url, opts).await.unwrap();
+      ws.send_text("sni-ok").await.unwrap();
+      assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("sni-ok"));
+      assert!(ws.close(CloseCode::Normal, "").await.unwrap().clean());
+    };
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+      futures_util::join!(server, client);
+    })
+    .await
+    .expect("wss SNI handshake timed out");
+
+    assert_eq!(
+      *observed_sni.lock().unwrap(),
+      Some("localhost".to_owned()),
+      "ClientHello must carry SNI for wss:// host"
+    );
+  }
+
+  // Part 2: certificate valid only for `other.example` fails TLS verification
+  // when dialing `wss://localhost:<port>/mismatch` before any HTTP bytes fly.
+  {
+    let certified = rcgen::generate_simple_self_signed(vec!["other.example".to_owned()]).unwrap();
+    let cert_der = certified.cert.der().clone();
+    let key_der = PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
+    let acceptor = tls_acceptor::<N>(fulmar_tls::default_provider(), cert_der.clone(), key_der);
+    let client_config = client_config_trusting(fulmar_tls::default_provider(), cert_der);
+
+    let listener = <N as Net>::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("wss://localhost:{}/mismatch", addr.port());
+
+    let server = async {
+      let (tcp, _) = listener.accept().await.unwrap();
+      let res = acceptor.accept(tcp).await;
+      assert!(
+        res.is_err(),
+        "server TLS accept must fail when client rejects hostname mismatch"
+      );
+    };
+    let client = async {
+      let opts = ClientOptions::new().with_dial(
+        DialOptions::new()
+          .with_resolver(Arc::new(FixedResolver(addr)))
+          .with_tls(TlsClient::from_config(Arc::new(client_config))),
+      );
+      let err = connect::<N>(&url, opts)
+        .await
+        .expect_err("hostname mismatch must fail wss:// connect");
+      let ConnectError::Dial(dial) = err else {
+        panic!("expected ConnectError::Dial on hostname mismatch, got {err:?}");
+      };
+      assert_eq!(dial.kind(), ErrorKind::Tls);
+      let verdict =
+        std::error::Error::source(&dial).and_then(|inner| inner.downcast_ref::<RecordIoError>());
+      assert!(
+        matches!(
+          verdict,
+          Some(RecordIoError::Tls(rustls::Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+          )))
+        ),
+        "expected NotValidForName TLS refusal, got {dial:?} ({verdict:?})"
+      );
+    };
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+      futures_util::join!(server, client);
+    })
+    .await
+    .expect("wss hostname mismatch test timed out");
+  }
+}
