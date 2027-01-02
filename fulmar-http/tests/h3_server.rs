@@ -4097,10 +4097,13 @@ mod shared {
           "second real H3 client at same address expected Connect refusal or H3_EXCESSIVE_LOAD, got {err:?}"
         );
         if err.kind() == fulmar_http::ErrorKind::Connect {
-          assert!(
-            h3_handle.stats().refused() > refused_before,
-            "refused validated Retry client must increment refused stat"
-          );
+          // The refusal leaves before the driver makes its counts visible.
+          wait_until::<R>(
+            Duration::from_secs(5),
+            || h3_handle.stats().refused() > refused_before,
+            "refused validated Retry client must increment refused stat",
+          )
+          .await;
         }
       }
       Ok(conn2) => {
