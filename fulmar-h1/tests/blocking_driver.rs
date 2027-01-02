@@ -529,7 +529,7 @@ fn blocking_http_10_interim_then_http_11_final_is_not_reused() {
       read_request_head(&mut sock);
       sock
         .write_all(
-          b"HTTP/1.0 103 Early Hints\r\nLink: </a.css>\r\n\r\n\
+          b"HTTP/1.0 103 Early Hints\r\nConnection: keep-alive\r\nLink: </a.css>\r\n\r\n\
             HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
         )
         .unwrap();

@@ -3423,7 +3423,7 @@ fn http_10_interim_then_http_11_final_is_not_reusable() {
       .expect("send request");
     conn.handle_sent(t0, n, 0, true);
 
-    let wire = b"HTTP/1.0 103 Early Hints\r\nLink: </a.css>\r\n\r\n\
+    let wire = b"HTTP/1.0 103 Early Hints\r\nConnection: keep-alive\r\nLink: </a.css>\r\n\r\n\
                  HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
     let step = conn.handle(t0, wire).expect("handle 1.0 103");
     match step.into_event() {
@@ -3472,7 +3472,7 @@ fn http_10_interim_then_http_11_final_is_not_reusable() {
     let n = conn.send_request(t0, req, &mut out).expect("send POST");
     conn.handle_sent(t0, n, 0, true);
 
-    let wire = b"HTTP/1.0 100 Continue\r\n\r\n";
+    let wire = b"HTTP/1.0 100 Continue\r\nConnection: keep-alive\r\n\r\n";
     let step = conn.handle(t0, wire).expect("handle 1.0 100");
     assert_eq!(step.consumed(), wire.len());
     assert!(step.into_event().is_none());
