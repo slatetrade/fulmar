@@ -39,7 +39,6 @@ fn assert_server_rejects_malformed(wire: &[u8]) {
   );
   assert_eq!(err.suggested_status(), Some(SuggestedStatus::BadRequest));
   assert_eq!(items.consumed(), 0);
-  drop(items);
   assert_eq!(conn.transport(), Transport::Failed);
 
   let mut slots = HeaderSlots::<MAX_HEADERS>::new();
@@ -64,7 +63,6 @@ fn assert_client_rejects_malformed(wire: &[u8]) {
   );
   assert_eq!(err.suggested_status(), Some(SuggestedStatus::BadRequest));
   assert_eq!(items.consumed(), 0);
-  drop(items);
   assert_eq!(conn.transport(), Transport::Failed);
 
   let mut slots = HeaderSlots::<MAX_HEADERS>::new();
@@ -106,7 +104,6 @@ fn extension_methods_and_counted_patch_or_query_bodies_parse_on_the_wire() {
       Some(Item::ExchangeComplete { .. })
     ));
     assert_eq!(items.consumed(), wire.len());
-    drop(items);
 
     let mut slots = HeaderSlots::<MAX_HEADERS>::new();
     let parsed = parse_request_head_into(wire.as_bytes(), &mut slots, ParseOptions::strict())
@@ -158,7 +155,6 @@ fn extension_methods_and_counted_patch_or_query_bodies_parse_on_the_wire() {
     assert!(completed);
     assert_eq!(received, body);
     assert_eq!(items.consumed(), first_len);
-    drop(items);
 
     let mut resp = [0u8; 256];
     conn
@@ -201,7 +197,6 @@ fn request_method_casing_is_preserved_verbatim_on_the_wire() {
       }
       other => panic!("expected request head for {method:?}, got {other:?}"),
     }
-    drop(items);
 
     let mut slots = HeaderSlots::<MAX_HEADERS>::new();
     let parsed = parse_request_head_into(wire.as_bytes(), &mut slots, ParseOptions::strict())
@@ -256,7 +251,6 @@ fn leading_empty_crlf_boundary_is_four_and_zero_when_strictly_capped() {
       Some(Item::ExchangeComplete { .. })
     ));
     assert_eq!(items.consumed(), wire.len());
-    drop(items);
 
     let mut slots = HeaderSlots::<MAX_HEADERS>::new();
     let parsed = parse_request_head_into(&wire, &mut slots, ParseOptions::strict())
@@ -311,7 +305,6 @@ fn leading_empty_crlfs_between_post_body_and_next_request_are_skipped_within_bou
     assert_eq!(body, b"hello");
     let first_consumed = items.consumed();
     assert_eq!(first_consumed, post.len());
-    drop(items);
 
     let mut resp = [0u8; 256];
     conn
@@ -350,7 +343,6 @@ fn leading_empty_crlfs_between_post_body_and_next_request_are_skipped_within_bou
   let mut items = conn.handle(&too_many);
   while items.next().expect("first exchange ok").is_some() {}
   let first_consumed = items.consumed();
-  drop(items);
 
   let mut resp = [0u8; 256];
   conn
@@ -385,7 +377,6 @@ fn origin_form_dot_segments_are_preserved_verbatim() {
       }
       other => panic!("expected head for {path}, got {other:?}"),
     }
-    drop(items);
 
     let mut slots = HeaderSlots::<MAX_HEADERS>::new();
     let parsed = parse_request_head_into(wire.as_bytes(), &mut slots, ParseOptions::strict())
@@ -411,7 +402,7 @@ fn request_target_rejects_double_at_authority_disallowed_delimiters_brackets_and
   );
 
   // Disallowed printable ASCII delimiters in origin-form path and query.
-  for bad in [b'"', b'{', b'}', b'`', b'^', b'|', b'[', b']'] {
+  for bad in *b"\"{}`^|[]" {
     let mut in_path = b"GET /a".to_vec();
     in_path.push(bad);
     in_path.extend_from_slice(b"b HTTP/1.1\r\nHost: example.com\r\n\r\n");
@@ -459,7 +450,6 @@ fn partial_invalid_initial_request_and_response_bytes_defer_until_crlf_or_head_c
     let mut items = conn.handle(prefix);
     assert!(items.next().expect("partial request waits").is_none());
     assert_eq!(items.consumed(), 0);
-    drop(items);
     assert_eq!(conn.transport(), Transport::Live);
 
     // Once CRLFCRLF completes the head, validation immediately rejects without consuming.
@@ -497,7 +487,6 @@ fn partial_invalid_initial_request_and_response_bytes_defer_until_crlf_or_head_c
     let mut items = conn.handle(prefix);
     assert!(items.next().expect("partial response waits").is_none());
     assert_eq!(items.consumed(), 0);
-    drop(items);
     assert_eq!(conn.transport(), Transport::Live);
 
     let mut terminated = prefix.to_vec();
@@ -595,7 +584,6 @@ fn response_reason_phrase_preserves_sp_htab_vchar_and_obs_text_verbatim() {
       }
       other => panic!("expected status head for {reason:?}, got {other:?}"),
     }
-    drop(items);
 
     let mut slots = HeaderSlots::<MAX_HEADERS>::new();
     let parsed = parse_response_head_into(&wire, &mut slots, ParseOptions::strict())
@@ -622,7 +610,6 @@ fn inbound_and_outbound_reason_phrases_reject_all_non_htab_control_octets() {
     let mut server = Connection::<Server, General>::new();
     let mut items = server.handle(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
     while items.next().expect("request").is_some() {}
-    drop(items);
 
     let reason = [b'O', ctl, b'K'];
     let mut out = [0u8; 256];

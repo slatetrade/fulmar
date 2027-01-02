@@ -37,7 +37,6 @@ fn assert_server_rejects_protocol(wire: &[u8]) -> H1Error {
     Error::Protocol(p) => p,
     other => panic!("expected Error::Protocol, got {other:?} for {wire:?}"),
   };
-  drop(items);
   assert_eq!(conn.transport(), Transport::Failed);
 
   let mut slots = HeaderSlots::<MAX_HEADERS>::new();
@@ -59,7 +58,6 @@ fn assert_client_rejects_protocol(wire: &[u8]) -> H1Error {
     Error::Protocol(p) => p,
     other => panic!("expected Error::Protocol, got {other:?} for {wire:?}"),
   };
-  drop(items);
   assert_eq!(conn.transport(), Transport::Failed);
 
   let mut slots = HeaderSlots::<MAX_HEADERS>::new();
@@ -103,7 +101,6 @@ fn tchar_punctuation_header_names_are_preserved_and_not_confused_with_connection
     items.next().expect("complete"),
     Some(Item::ExchangeComplete { .. })
   ));
-  drop(items);
 
   // `_onnection: close` must NOT end persistence.
   let mut resp_buf = [0u8; 256];
@@ -142,7 +139,7 @@ fn tchar_punctuation_header_names_are_preserved_and_not_confused_with_connection
     c_items.next().expect("response complete"),
     Some(Item::ExchangeComplete { .. })
   ));
-  drop(c_items);
+  assert!(c_items.next().expect("drain tail").is_none());
   assert_eq!(client.transport(), Transport::Live);
   open_client_get(&mut client);
 }
@@ -287,7 +284,6 @@ fn header_count_limits_are_enforced_at_exact_boundary_on_requests_and_responses(
     Some(Item::Head { view, .. }) => assert_eq!(view.field_count(), MAX_HEADERS),
     other => panic!("expected head, got {other:?}"),
   }
-  drop(s_items);
 
   let resp_at_cap = build_response_with_headers(MAX_HEADERS);
   let mut client = Connection::<Client, General>::new();
@@ -297,7 +293,6 @@ fn header_count_limits_are_enforced_at_exact_boundary_on_requests_and_responses(
     Some(Item::Head { view, .. }) => assert_eq!(view.field_count(), MAX_HEADERS),
     other => panic!("expected response head, got {other:?}"),
   }
-  drop(c_items);
 
   // MAX_HEADERS + 1 rejected with TooManyHeaders(MAX_HEADERS) on both roles.
   let req_over = build_request_with_headers(MAX_HEADERS + 1);
@@ -394,20 +389,18 @@ fn te_trailers_round_trips_and_is_recognized_across_comma_and_repeated_lines() {
     }
     other => panic!("expected request head, got {other:?}"),
   }
-  drop(items);
 
   // Comma-separated and repeated TE lines with mixed case vs non-trailers values.
   let has_trailers = |raw_req: &[u8]| -> bool {
     let mut s = Connection::<Server, General>::new();
     let mut it = s.handle(raw_req);
-    let found = match it.next().expect("request parses") {
+    match it.next().expect("request parses") {
       Some(Item::Head { view, .. }) => view.header_all("te").any(|line| {
         token_list_contains(line, "trailers")
           && list_elements(line).any(|el| el.eq_ignore_ascii_case(b"trailers"))
       }),
       other => panic!("expected head, got {other:?}"),
-    };
-    found
+    }
   };
 
   assert!(has_trailers(
@@ -468,7 +461,6 @@ fn duplicate_and_comma_separated_identical_content_length_with_ows_collapse_on_b
     }
     assert_eq!(body, b"hello");
     assert_eq!(items.consumed(), first_len);
-    drop(items);
 
     let mut out = [0u8; 256];
     server
@@ -526,8 +518,8 @@ fn conflicting_content_length_headers_on_204_and_304_are_ignored() {
         items.next().expect("bodiless complete"),
         Some(Item::ExchangeComplete { .. })
       ));
+      assert!(items.next().expect("drain tail").is_none());
       assert_eq!(items.consumed(), resp1.len());
-      drop(items);
 
       // Persistent connection stays usable for the next exchange.
       assert_eq!(client.transport(), Transport::Live);
@@ -638,7 +630,6 @@ fn responses_without_te_or_cl_frame_by_close_and_never_reuse_connection() {
   }
   assert_eq!(body, b"hello-eof");
   assert_eq!(items.consumed(), wire_10.len());
-  drop(items);
 
   client.handle_eof().expect("report EOF");
   let mut eof_items = client.handle(b"");
@@ -646,7 +637,6 @@ fn responses_without_te_or_cl_frame_by_close_and_never_reuse_connection() {
     eof_items.next().expect("close-delimited completes on EOF"),
     Some(Item::ExchangeComplete { .. })
   ));
-  drop(eof_items);
   assert_eq!(client.transport(), Transport::Ending);
 
   let mut out = [0u8; 256];
@@ -674,7 +664,6 @@ fn responses_without_te_or_cl_frame_by_close_and_never_reuse_connection() {
   ));
   assert!(items2.next().expect("waits for EOF").is_none());
   assert_eq!(items2.consumed(), wire_11.len());
-  drop(items2);
 
   client2.handle_eof().expect("report EOF");
   let mut eof_items2 = client2.handle(b"");
@@ -682,7 +671,6 @@ fn responses_without_te_or_cl_frame_by_close_and_never_reuse_connection() {
     eof_items2.next().expect("0-byte close-delimited completes"),
     Some(Item::ExchangeComplete { .. })
   ));
-  drop(eof_items2);
   assert_eq!(client2.transport(), Transport::Ending);
   assert!(matches!(
     client2.open_request(
@@ -737,7 +725,6 @@ fn partial_content_206_multipart_byteranges_without_cl_or_te_is_close_delimited(
     }
   }
   assert_eq!(body, payload.as_bytes());
-  drop(items);
 
   client.handle_eof().expect("report EOF");
   let mut end_items = client.handle(b"");
@@ -926,7 +913,6 @@ fn server_delivers_counted_and_chunked_bodies_on_get_and_head_and_preserves_keep
     assert!(done);
     assert_eq!(body, expected_body);
     assert_eq!(items.consumed(), first.len());
-    drop(items);
 
     let mut resp = [0u8; 256];
     server
