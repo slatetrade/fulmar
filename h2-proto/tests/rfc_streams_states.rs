@@ -1666,7 +1666,8 @@ fn client_rejects_data_before_response_headers_with_stream_protocol_error() {
 
 #[test]
 fn client_rejects_data_after_interim_1xx_without_final_headers() {
-  let cases: [(&[u8], u16, &[(&[u8], &[u8])]); 2] = [
+  type InterimCase<'a> = (&'a [u8], u16, &'a [(&'a [u8], &'a [u8])]);
+  let cases: [InterimCase<'_>; 2] = [
     (b"100", 100, &[]),
     (b"103", 103, &[(b"link", b"</app.css>; rel=preload")]),
   ];

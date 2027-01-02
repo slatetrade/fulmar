@@ -1427,18 +1427,18 @@ fn duplicate_pseudo_headers_rejected_with_protocol_error() {
 
 #[test]
 fn response_headers_reject_all_request_only_pseudo_headers() {
-  let req_pseudos: &[(&str, (&[u8], &[u8]))] = &[
-    ("method", (b":method", b"GET")),
-    ("scheme", (b":scheme", b"https")),
-    ("authority", (b":authority", b"a.example")),
-    ("path", (b":path", b"/")),
-    ("protocol", (b":protocol", b"websocket")),
+  let req_pseudos: &[(&str, &[u8], &[u8])] = &[
+    ("method", b":method", b"GET"),
+    ("scheme", b":scheme", b"https"),
+    ("authority", b":authority", b"a.example"),
+    ("path", b":path", b"/"),
+    ("protocol", b":protocol", b"websocket"),
   ];
 
   // Inbound on Client: each request-only pseudo-header alongside :status (after and before)
   // AND alone without :status.
   let mut cli = open_client();
-  for &(name, (k, v)) in req_pseudos {
+  for &(name, k, v) in req_pseudos {
     let after_status = hpack_block(&[(b":status", b"200"), (k, v)]);
     let label = format!("{name}_after_status");
     assert_client_rejects_response_block(&mut cli, &after_status, true, &label);
@@ -1456,7 +1456,7 @@ fn response_headers_reject_all_request_only_pseudo_headers() {
   let mut srv = open_server();
   feed_all(&mut srv, &raw_headers(1, &get_block(), true, true), |_| {}).expect("GET");
   let _ = drain_tx(&mut srv);
-  for &(_, (k, v)) in req_pseudos {
+  for &(_, k, v) in req_pseudos {
     let bad = SliceHeaders(&[(b":status", b"200"), (k, v)]);
     assert_eq!(
       srv.send_response(sid(1), &bad, true),
@@ -3865,13 +3865,13 @@ fn malformed_request_headers_and_response_trailers_split_across_continuation() {
   // 1. Malformed request headers split across HEADERS + CONTINUATION on Server:
   //    pseudo-header in continuation, uppercase name, and NUL byte in value (including splitting
   //    in the middle of the malformed field itself).
-  let bad_req_tails: &[(&str, (&[u8], &[u8]))] = &[
-    ("late_pseudo", (b":status", b"200")),
-    ("uppercase_name", (b"X-Upper-Cont", b"1")),
-    ("nul_in_value", (b"x-nul", b"a\x00b")),
+  let bad_req_tails: &[(&str, &[u8], &[u8])] = &[
+    ("late_pseudo", b":status", b"200"),
+    ("uppercase_name", b"X-Upper-Cont", b"1"),
+    ("nul_in_value", b"x-nul", b"a\x00b"),
   ];
 
-  for &(label, (bad_name, bad_val)) in bad_req_tails {
+  for &(label, bad_name, bad_val) in bad_req_tails {
     for split_mid_field in [false, true] {
       let mut srv = open_server();
       let mut full = get_block();
@@ -3935,13 +3935,13 @@ fn malformed_request_headers_and_response_trailers_split_across_continuation() {
   }
 
   // 2. Malformed response trailers split across HEADERS + CONTINUATION on Client.
-  let bad_tr_tails: &[(&str, (&[u8], &[u8]))] = &[
-    ("trailer_pseudo", (b":status", b"200")),
-    ("trailer_uppercase", (b"X-Trailer-Bad", b"1")),
-    ("trailer_nul", (b"x-tr", b"bad\x00val")),
+  let bad_tr_tails: &[(&str, &[u8], &[u8])] = &[
+    ("trailer_pseudo", b":status", b"200"),
+    ("trailer_uppercase", b"X-Trailer-Bad", b"1"),
+    ("trailer_nul", b"x-tr", b"bad\x00val"),
   ];
 
-  for &(label, (bad_name, bad_val)) in bad_tr_tails {
+  for &(label, bad_name, bad_val) in bad_tr_tails {
     let mut cli = open_client();
     let s1 = cli.send_request(&get_headers(), true).expect("s1");
     let _ = drain_tx(&mut cli);
