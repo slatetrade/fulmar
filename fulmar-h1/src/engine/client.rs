@@ -878,6 +878,12 @@ impl ClientConnection {
             }
             RequestBody::Cancelled => {}
           }
+          // RFC 9112 §§6.1, 6.3, 9.3: do not return an HTTP/1.0 connection to
+          // the pool so subsequent requests cannot send `Transfer-Encoding` to
+          // a known HTTP/1.0 server.
+          if version == Version::Http10 {
+            self.spent_after_end = true;
+          }
 
           self.state = State::Receiving;
           self.response_body = response_body;

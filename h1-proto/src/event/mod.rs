@@ -507,6 +507,8 @@ pub struct Items<'a, 'c> {
   /// lifecycle cannot carry, since both ends can close a connection but only the
   /// peer's decision releases this end from sending.
   pub(crate) peer_close: &'c mut bool,
+  /// Whether a response received on a client connection stated `HTTP/1.0`.
+  pub(crate) peer_http_10: &'c mut bool,
   /// Whether a completed CLIENT exchange left bytes behind in the offer that
   /// completed it, which no request may be opened over (RFC 9112 §9.2).
   pub(crate) tail_unresolved: &'c mut bool,
@@ -544,6 +546,7 @@ impl<'a, 'c> Items<'a, 'c> {
       lifecycle,
       read_closed,
       peer_close,
+      peer_http_10,
       tail_unresolved,
       aborted,
       pending_cr,
@@ -565,6 +568,7 @@ impl<'a, 'c> Items<'a, 'c> {
       lifecycle,
       read_closed,
       peer_close,
+      peer_http_10,
       tail_unresolved,
       aborted,
       pending_cr,
