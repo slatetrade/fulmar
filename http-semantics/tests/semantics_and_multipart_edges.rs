@@ -88,18 +88,18 @@ fn media_type_keeps_starred_charset_parameters_distinct_from_charset() {
     .params()
     .map(|r| r.expect("valid parameter"))
     .collect();
-  assert_eq!(
-    params,
-    vec![(b"charset*".as_slice(), ParamValue::Token(b"utf-8''utf-8"))]
-  );
+  assert!(matches!(
+    params.as_slice(),
+    [(b"charset*", ParamValue::Token(b"utf-8''utf-8"))]
+  ));
 
   let cont = media_type(b"text/plain; charset*0=utf-8").expect("valid token parameter");
   let cont_params: Vec<(&[u8], ParamValue<'_>)> =
     cont.params().map(|r| r.expect("valid parameter")).collect();
-  assert_eq!(
-    cont_params,
-    vec![(b"charset*0".as_slice(), ParamValue::Token(b"utf-8"))]
-  );
+  assert!(matches!(
+    cont_params.as_slice(),
+    [(b"charset*0", ParamValue::Token(b"utf-8"))]
+  ));
 
   // An Accept range requiring `charset=utf-8` does not match `charset*` or `charset*0`.
   assert_eq!(
@@ -397,10 +397,10 @@ fn overlapping_and_repeated_byte_ranges_exceeding_length_resolve_individually_wi
   let spec = RangesSpecifier::parse(b"bytes=0-,1-,2-,3-,4-").expect("5 overlapping specs parse");
   assert_eq!(spec.len(), 5);
   let mut summed_bytes = 0u64;
-  for i in 0..5 {
-    let expected = Resolved::Range(i as u64, 9);
+  for (i, start) in (0u64..5).enumerate() {
+    let expected = Resolved::Range(start, 9);
     assert_eq!(spec.resolve(i, 10), Some(expected));
-    summed_bytes += 10 - i as u64;
+    summed_bytes += 10 - start;
   }
   assert!(summed_bytes > 10);
 
