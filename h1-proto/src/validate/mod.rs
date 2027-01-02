@@ -25,8 +25,8 @@
 use crate::{
   error::{H1Error, MalformedDetail},
   grammar::{
-    QuotedScan, eq_ignore_ascii, is_valid_authority, list_elements, scan_quoted,
-    scan_quoted_after_join, skip_ows, token_end,
+    QuotedScan, eq_ignore_ascii, is_valid_authority, scan_quoted, scan_quoted_after_join, skip_ows,
+    token_end, trim_ows,
   },
   head::{
     HeadView, RequestLine, StatusLine, Target, Version,
@@ -1288,11 +1288,14 @@ where
 /// The rule spans field lines as well as commas, because RFC 9110 §5.2 makes
 /// repeated lines one comma-joined list. A recipient that read only the first
 /// line would take a length its peer contradicted on the second, which is the
-/// smuggling case (§11.2).
+/// smuggling case (§11.2). Empty elements are refused here rather than dropped
+/// via [`crate::grammar::list_elements`]: RFC 9112 §6.3 item 5 allows a list
+/// only when every value is a valid `1*DIGIT`, and skipping an empty line or
+/// comma element would let two recipients disagree on where the message ends.
 fn fold_content_length<'a>(values: impl Iterator<Item = &'a [u8]>) -> Result<u64, H1Error> {
   let mut agreed: Option<u64> = None;
   for value in values {
-    for element in list_elements(value) {
+    for element in value.split(|&b| b == b',').map(trim_ows) {
       let length = parse_content_length(element)?;
       match agreed {
         Some(seen) if seen != length => {

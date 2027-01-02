@@ -224,7 +224,11 @@ pub fn trim_ows(v: &[u8]) -> &[u8] {
 /// [`crate::validator::TagList`] is a consumer it cannot — `etagc` admits a
 /// comma between the DQUOTEs, so `"a,b"` is one entity tag that this split
 /// reads as two malformed elements — and any list whose own grammar hides a
-/// delimiter inside an element is in the same position.
+/// delimiter inside an element is in the same position. `Content-Length` is a
+/// second exception beside entity tags: RFC 9112 §6.3 item 5 accepts a
+/// comma-separated list only when every element is a valid `1*DIGIT`, so its
+/// validator splits on `,` itself and refuses empty elements rather than
+/// dropping them here.
 ///
 /// §5.6.1.2's MUST does not come along with a new walker, so an exception owns
 /// the rule: it states it where it parses, and tests it there. Which is also
