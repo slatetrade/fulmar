@@ -97,7 +97,7 @@ def nginx_config(fixture, port, protocol, tls, output):
 worker_processes 2;
 pid {root}/nginx.pid;
 error_log {root}/nginx-error.log warn;
-events {{ worker_connections 4096; }}
+events {{ worker_connections 8192; }}
 http {{
     access_log off;
     default_type application/octet-stream;
