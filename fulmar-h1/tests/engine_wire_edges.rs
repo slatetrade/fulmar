@@ -157,7 +157,9 @@ fn client_surfaces_non_canonical_and_empty_reason_phrases_with_headers_and_body(
   let mut conn = client_engine();
   let mut out = [0u8; 256];
 
-  let cases: [(&[u8], u16, &[u8], &[u8]); 3] = [
+  type ReasonCase<'a> = (&'a [u8], u16, &'a [u8], &'a [u8]);
+
+  let cases: [ReasonCase<'_>; 3] = [
     (
       b"HTTP/1.1 200 Custom Kettle Ready\r\nX-Note: alpha\r\nContent-Length: 5\r\n\r\nhello",
       200,
