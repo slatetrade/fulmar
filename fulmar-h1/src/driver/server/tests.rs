@@ -1474,4 +1474,484 @@ mod idle {
       closed_fut.await;
     }
   }
+
+  mod fail_reset {
+    use super::super::super::futures::ServerConnInner;
+    use super::{ConnectInfo, NetClock, NetStream, Response, ServerOptions, StatusCode, TokioNet};
+    use agnostic_net::{TcpListener as _, TcpStream as _};
+    use fulmar_proto::{Body, BodyLength, Bytes, ErrorKind};
+    use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+    use std::{
+      fmt,
+      future::Future,
+      io,
+      net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+      pin::Pin,
+      sync::{Arc, Mutex},
+      task::{Context, Poll},
+      time::Duration,
+    };
+
+    struct FailWriteState {
+      write_limit: Option<usize>,
+      fail_next_write: bool,
+      fail_after_one_write: bool,
+      fail_reads: bool,
+      fail_after_one_read: bool,
+      linger_calls: Vec<Option<Duration>>,
+    }
+
+    impl FailWriteState {
+      fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+          write_limit: None,
+          fail_next_write: false,
+          fail_after_one_write: false,
+          fail_reads: false,
+          fail_after_one_read: false,
+          linger_calls: Vec::new(),
+        }))
+      }
+    }
+
+    struct FailWriteTcp {
+      inner: agnostic_net::tokio::TcpStream,
+      state: Arc<Mutex<FailWriteState>>,
+    }
+
+    struct FailWriteReuniteError(
+      <agnostic_net::tokio::TcpStream as agnostic_net::TcpStream>::OwnedReadHalf,
+      <agnostic_net::tokio::TcpStream as agnostic_net::TcpStream>::OwnedWriteHalf,
+    );
+
+    impl fmt::Debug for FailWriteReuniteError {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FailWriteReuniteError")
+      }
+    }
+
+    impl fmt::Display for FailWriteReuniteError {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("fail write reunite error")
+      }
+    }
+
+    impl std::error::Error for FailWriteReuniteError {}
+
+    impl agnostic_net::ReuniteError<FailWriteTcp> for FailWriteReuniteError {
+      fn into_components(
+        self,
+      ) -> (
+        <agnostic_net::tokio::TcpStream as agnostic_net::TcpStream>::OwnedReadHalf,
+        <agnostic_net::tokio::TcpStream as agnostic_net::TcpStream>::OwnedWriteHalf,
+      ) {
+        (self.0, self.1)
+      }
+    }
+
+    impl TryFrom<std::net::TcpStream> for FailWriteTcp {
+      type Error = io::Error;
+
+      fn try_from(_: std::net::TcpStream) -> Result<Self, Self::Error> {
+        Err(io::Error::other("FailWriteTcp::try_from"))
+      }
+    }
+
+    #[cfg(unix)]
+    impl agnostic_net::os::AsFd for FailWriteTcp {
+      fn as_fd(&self) -> agnostic_net::os::BorrowedFd<'_> {
+        agnostic_net::os::AsFd::as_fd(&self.inner)
+      }
+    }
+
+    #[cfg(unix)]
+    impl agnostic_net::os::AsRawFd for FailWriteTcp {
+      fn as_raw_fd(&self) -> agnostic_net::os::RawFd {
+        agnostic_net::os::AsRawFd::as_raw_fd(&self.inner)
+      }
+    }
+
+    #[cfg(windows)]
+    impl agnostic_net::os::AsSocket for FailWriteTcp {
+      fn as_socket(&self) -> agnostic_net::os::BorrowedSocket<'_> {
+        agnostic_net::os::AsSocket::as_socket(&self.inner)
+      }
+    }
+
+    #[cfg(windows)]
+    impl agnostic_net::os::AsRawSocket for FailWriteTcp {
+      fn as_raw_socket(&self) -> agnostic_net::os::RawSocket {
+        agnostic_net::os::AsRawSocket::as_raw_socket(&self.inner)
+      }
+    }
+
+    impl futures_util::AsyncRead for FailWriteTcp {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+      ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let (fail_reads, fail_after) = {
+          let st = this.state.lock().unwrap();
+          (st.fail_reads, st.fail_after_one_read)
+        };
+        if fail_reads {
+          return Poll::Ready(Err(io::Error::other("injected read error")));
+        }
+        let poll = futures_util::AsyncRead::poll_read(Pin::new(&mut this.inner), cx, buf);
+        if fail_after && matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
+          let mut st = this.state.lock().unwrap();
+          st.fail_reads = true;
+          st.fail_after_one_read = false;
+        }
+        poll
+      }
+    }
+
+    impl futures_util::AsyncWrite for FailWriteTcp {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let (fail_next, limit, fail_after) = {
+          let st = this.state.lock().unwrap();
+          (st.fail_next_write, st.write_limit, st.fail_after_one_write)
+        };
+        if fail_next {
+          return Poll::Ready(Err(io::Error::other("injected write error")));
+        }
+        let slice = match limit {
+          Some(max) => &buf[..buf.len().min(max)],
+          None => buf,
+        };
+        let poll = futures_util::AsyncWrite::poll_write(Pin::new(&mut this.inner), cx, slice);
+        if fail_after && matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
+          let mut st = this.state.lock().unwrap();
+          st.fail_next_write = true;
+          st.fail_after_one_write = false;
+        }
+        poll
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.state.lock().unwrap().fail_next_write {
+          return Poll::Ready(Err(io::Error::other("injected flush error")));
+        }
+        futures_util::AsyncWrite::poll_flush(Pin::new(&mut this.inner), cx)
+      }
+
+      fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        futures_util::AsyncWrite::poll_close(Pin::new(&mut self.get_mut().inner), cx)
+      }
+    }
+
+    impl tokio::io::AsyncRead for FailWriteTcp {
+      fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+      ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.state.lock().unwrap().fail_reads {
+          return Poll::Ready(Err(io::Error::other("injected read error")));
+        }
+        tokio::io::AsyncRead::poll_read(Pin::new(&mut this.inner), cx, buf)
+      }
+    }
+
+    impl tokio::io::AsyncWrite for FailWriteTcp {
+      fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+      ) -> Poll<io::Result<usize>> {
+        futures_util::AsyncWrite::poll_write(self, cx, buf)
+      }
+
+      fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        futures_util::AsyncWrite::poll_flush(self, cx)
+      }
+
+      fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        futures_util::AsyncWrite::poll_close(self, cx)
+      }
+    }
+
+    impl agnostic_net::TcpStream for FailWriteTcp {
+      type Runtime = <agnostic_net::tokio::TcpStream as agnostic_net::TcpStream>::Runtime;
+      type OwnedReadHalf =
+        <agnostic_net::tokio::TcpStream as agnostic_net::TcpStream>::OwnedReadHalf;
+      type OwnedWriteHalf =
+        <agnostic_net::tokio::TcpStream as agnostic_net::TcpStream>::OwnedWriteHalf;
+      type ReuniteError = FailWriteReuniteError;
+
+      fn connect<A: agnostic_net::ToSocketAddrs<Self::Runtime>>(
+        _: A,
+      ) -> impl Future<Output = io::Result<Self>> + Send
+      where
+        Self: Sized,
+      {
+        std::future::ready(Err(io::Error::other("FailWriteTcp::connect")))
+      }
+
+      fn connect_timeout(
+        _: &SocketAddr,
+        _: Duration,
+      ) -> impl Future<Output = io::Result<Self>> + Send
+      where
+        Self: Sized,
+      {
+        std::future::ready(Err(io::Error::other("FailWriteTcp::connect_timeout")))
+      }
+
+      fn peek(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        self.inner.peek(buf)
+      }
+
+      fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+      }
+
+      fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.peer_addr()
+      }
+
+      fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+        self.inner.set_ttl(ttl)
+      }
+
+      fn ttl(&self) -> io::Result<u32> {
+        self.inner.ttl()
+      }
+
+      fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        self.inner.set_nodelay(nodelay)
+      }
+
+      fn nodelay(&self) -> io::Result<bool> {
+        self.inner.nodelay()
+      }
+
+      fn is_write_vectored(&self) -> bool {
+        false
+      }
+
+      fn into_split(self) -> (Self::OwnedReadHalf, Self::OwnedWriteHalf) {
+        self.inner.into_split()
+      }
+
+      fn set_linger(&self, duration: Option<Duration>) -> io::Result<()> {
+        self.state.lock().unwrap().linger_calls.push(duration);
+        self.inner.set_linger(duration)
+      }
+
+      fn reunite(
+        r: Self::OwnedReadHalf,
+        w: Self::OwnedWriteHalf,
+      ) -> Result<Self, Self::ReuniteError> {
+        Err(FailWriteReuniteError(r, w))
+      }
+    }
+
+    async fn loopback_pair() -> (
+      agnostic_net::tokio::TcpStream,
+      FailWriteTcp,
+      Arc<Mutex<FailWriteState>>,
+    ) {
+      let bind_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+      let listener = <TokioNet as agnostic_net::Net>::TcpListener::bind(bind_v4)
+        .await
+        .unwrap();
+      let addr = listener.local_addr().unwrap();
+      let (client, (server, _)) = futures_util::future::try_join(
+        <TokioNet as agnostic_net::Net>::TcpStream::connect(addr),
+        listener.accept(),
+      )
+      .await
+      .unwrap();
+      let state = FailWriteState::new();
+      let wrapped = FailWriteTcp {
+        inner: server,
+        state: Arc::clone(&state),
+      };
+      (client, wrapped, state)
+    }
+
+    fn new_conn(tcp: FailWriteTcp) -> ServerConnInner<FailWriteTcp, NetClock<TokioNet>> {
+      let opts = ServerOptions::new();
+      ServerConnInner::new(
+        NetStream::plain(tcp, ConnectInfo::new(None)),
+        opts.limits(),
+        opts.timeouts(),
+        NetClock::<TokioNet>::new(),
+      )
+    }
+
+    async fn read_until_contains(
+      client: &mut agnostic_net::tokio::TcpStream,
+      needle: &[u8],
+    ) -> Vec<u8> {
+      let mut got = Vec::new();
+      let mut buf = [0u8; 512];
+      tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+          let n = client.read(&mut buf).await.unwrap();
+          assert!(n > 0, "unexpected clean EOF before {needle:?}, got {got:?}");
+          got.extend_from_slice(&buf[..n]);
+          if got.windows(needle.len()).any(|w| w == needle) {
+            return;
+          }
+        }
+      })
+      .await
+      .expect("timed out waiting for initial response prefix");
+      got
+    }
+
+    async fn assert_peer_sees_reset(client: &mut agnostic_net::tokio::TcpStream) {
+      let mut buf = [0u8; 512];
+      tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+          match client.read(&mut buf).await {
+            Ok(0) => panic!("peer observed clean EOF (FIN) instead of TCP reset"),
+            Ok(_) => continue,
+            Err(_) => return,
+          }
+        }
+      })
+      .await
+      .expect("timed out waiting for peer TCP reset");
+    }
+
+    #[tokio::test]
+    async fn http10_streaming_write_failure_resets_transport_on_loop_close() {
+      let (mut client, server_tcp, state) = loopback_pair().await;
+      let mut conn = new_conn(server_tcp);
+
+      client
+        .write_all(b"GET /h10 HTTP/1.0\r\n\r\n")
+        .await
+        .unwrap();
+      client.flush().await.unwrap();
+
+      let (_req, resp) = conn.next_request().await.unwrap().expect("request");
+      let mut writer = resp
+        .start(
+          Response::new(StatusCode::OK).map_body(|_| ()),
+          BodyLength::Unknown,
+        )
+        .await
+        .unwrap();
+      writer.send(Bytes::from_static(b"prefix-")).await.unwrap();
+
+      // Confirm the client received the HTTP/1.0 head and first body prefix over TCP.
+      let prefix = read_until_contains(&mut client, b"prefix-").await;
+      assert!(prefix.starts_with(b"HTTP/1.0 200 OK\r\n"));
+
+      // Inject a write failure while the underlying OS socket is still healthy.
+      state.lock().unwrap().fail_next_write = true;
+      let werr = writer
+        .send(Bytes::from_static(b"missing-tail"))
+        .await
+        .unwrap_err();
+      assert_eq!(werr.kind(), ErrorKind::Io);
+
+      // Keep `writer` alive so the loop's `Close::Now` with `io_failed` closes the socket.
+      let cerr = conn.next_request().await.unwrap_err();
+      assert_eq!(cerr.kind(), ErrorKind::Io);
+
+      assert_eq!(
+        state.lock().unwrap().linger_calls,
+        vec![Some(Duration::ZERO)],
+        "Close::Now behind a failed write must reset the transport with SO_LINGER(0)"
+      );
+      assert_peer_sees_reset(&mut client).await;
+      drop(writer);
+    }
+
+    #[tokio::test]
+    async fn buffered_respond_write_failure_resets_transport_across_closers() {
+      enum Closer {
+        LoopClose,
+        Abort,
+        CoreDrop,
+      }
+
+      for closer in [Closer::LoopClose, Closer::Abort, Closer::CoreDrop] {
+        let (mut client, server_tcp, state) = loopback_pair().await;
+        let mut conn = new_conn(server_tcp);
+
+        client
+          .write_all(b"GET /buf HTTP/1.0\r\n\r\n")
+          .await
+          .unwrap();
+        client.flush().await.unwrap();
+
+        let (req, resp) = conn.next_request().await.unwrap().expect("request");
+        drop(req);
+        {
+          let mut st = state.lock().unwrap();
+          st.write_limit = Some(48);
+          st.fail_after_one_write = true;
+        }
+
+        // First write sends 48 bytes; second write fails while `output` still holds the rest,
+        // even though `writer_state` is already `Complete`.
+        let werr = resp
+          .respond(
+            Response::new(StatusCode::OK).with_body(Body::full(Bytes::from(vec![b'x'; 4096]))),
+          )
+          .await
+          .unwrap_err();
+        assert_eq!(werr.kind(), ErrorKind::Io);
+
+        let initial = read_until_contains(&mut client, b"HTTP/1.0 200 OK").await;
+        assert!(!initial.is_empty());
+
+        match closer {
+          Closer::LoopClose => {
+            let cerr = conn.next_request().await.unwrap_err();
+            assert_eq!(cerr.kind(), ErrorKind::Io);
+          }
+          Closer::Abort => {
+            conn.abort();
+          }
+          Closer::CoreDrop => {
+            drop(conn);
+          }
+        }
+
+        assert_eq!(
+          state.lock().unwrap().linger_calls,
+          vec![Some(Duration::ZERO)],
+          "failed buffered response must still reset transport after Core::fail clears output"
+        );
+        assert_peer_sees_reset(&mut client).await;
+      }
+    }
+
+    #[tokio::test]
+    async fn read_failure_before_response_does_not_reset_transport() {
+      let (mut client, server_tcp, state) = loopback_pair().await;
+      state.lock().unwrap().fail_after_one_read = true;
+      let mut conn = new_conn(server_tcp);
+
+      client
+        .write_all(b"GET /partial HTTP/1.1\r\n")
+        .await
+        .unwrap();
+      client.flush().await.unwrap();
+
+      let cerr = conn.next_request().await.unwrap_err();
+      assert_eq!(cerr.kind(), ErrorKind::Io);
+      assert!(
+        state.lock().unwrap().linger_calls.is_empty(),
+        "read failure before any response starts must not set SO_LINGER(0)"
+      );
+    }
+  }
 }
