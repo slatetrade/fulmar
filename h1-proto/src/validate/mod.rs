@@ -475,12 +475,10 @@ where
 /// wrapped length would frame the body at the wrong offset. Leading zeros are
 /// digits like any other (`007` is 7).
 ///
-/// The caller splits a comma-separated value into its elements first: this
-/// parses a single value, and item 5's identical-list rule is applied around
-/// it. A [`HeadView`] does exactly that with the public companions
-/// [`grammar::list_elements`](crate::grammar::list_elements) and
-/// [`grammar::trim_ows`](crate::grammar::trim_ows), which a caller composes
-/// the same way.
+/// To parse a comma-separated value, split at every comma, trim each element
+/// with [`grammar::trim_ows`](crate::grammar::trim_ows), and hand each one
+/// over, the empty ones too; this function refuses them, and item 5's
+/// identical-list rule is applied around it.
 ///
 /// # Errors
 ///
